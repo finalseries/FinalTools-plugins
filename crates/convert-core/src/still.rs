@@ -64,14 +64,17 @@ fn ico(from: &Picture) -> Result<Vec<u8>> {
     if sides.is_empty() {
         sides.push(long);
     }
+    let square = from.squares()?;
     let mut pictures = Vec::new();
-    for side in &sides {
+    for &side in &sides {
+        let picture = square(side)?;
         pictures.push(match side {
             // As rows it would be a quarter of a megabyte.
-            256 => from.square(*side)?.whole(false)?,
-            _ => icon_rows(*side, &from.square(*side)?.rgba()?),
+            256 => picture.whole(false)?,
+            _ => icon_rows(side, &picture.rgba()?),
         });
     }
+    drop(square);
     let mut all = vec![0, 0, 1, 0];
     all.extend((sides.len() as u16).to_le_bytes());
     let mut at = 6 + 16 * sides.len();

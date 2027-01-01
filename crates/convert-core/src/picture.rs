@@ -859,8 +859,15 @@ impl Picture {
         Ok(dots)
     }
 
+    /// Decode once for one icon. Each size is scaled from the original dots.
+    pub fn squares(&self) -> Result<impl Fn(u32) -> Result<Picture> + '_> {
+        // SAFETY: only calls to Windows.
+        let dots = unsafe { self.held_dots() }.map_err(|_| Failed::TooLarge)?;
+        Ok(move |side| self.square(&dots, side))
+    }
+
     /// In the middle of a square of this side, with nothing beside it.
-    pub fn square(&self, side: u32) -> Result<Picture> {
+    fn square(&self, dots: &IWICBitmapSource, side: u32) -> Result<Picture> {
         let long = self.size.0.max(self.size.1);
         let part =
             |n: u32| (u64::from(n) * u64::from(side) + u64::from(long) / 2) / u64::from(long);
@@ -869,10 +876,7 @@ impl Picture {
             part(self.size.1).max(1) as u32,
         );
         // SAFETY: only calls to Windows.
-        let small = unsafe {
-            let dots = self.held_dots();
-            dots.and_then(|dots| resized(&self.factory, &dots, (wide, high)))
-        };
+        let small = unsafe { resized(&self.factory, dots, (wide, high)) };
         let small = self.with(
             small.map_err(|_| Failed::TooLarge)?,
             (wide, high),
