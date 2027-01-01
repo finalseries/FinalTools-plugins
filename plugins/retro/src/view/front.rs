@@ -13,7 +13,8 @@ use own_window::hosted::{Stand, LARGE};
 
 use super::parts::{main, other, On};
 use crate::app::{ask, Ask};
-use crate::inside::{Inside, Nest, News};
+use crate::esde::Lean;
+use crate::inside::{Inside, Nest, News, Start};
 use crate::kept::{Folder, Front};
 use crate::mail::Mail;
 
@@ -26,6 +27,8 @@ enum State {
     Waits,
     Begins,
     Here,
+    /// The panel was put away, and it is there again as soon as that is seen.
+    Asleep,
     Failed,
 }
 
@@ -119,7 +122,12 @@ impl Desk {
                 let folder = self.folder.clone();
                 // For the settings, which show what there is to choose from. The next one may do when this cannot be written.
                 let shows = move |picture| drop(folder.put_es_de(&picture));
-                self.inside = Some(Inside::start(&self.program, nest, shows, tell));
+                let (program, home) = (self.program.clone(), self.folder.es_de_home());
+                let start = move || Start {
+                    lean: Lean::make(&program, &home),
+                    program,
+                };
+                self.inside = Some(Inside::start(start, nest, shows, tell));
                 self.state = State::Begins;
                 cx.notify();
             }
@@ -140,6 +148,7 @@ impl Desk {
                     self.keyboard(cx);
                 }
             }
+            News::Asleep => self.state = State::Asleep,
             News::Away => {
                 self.inside = None;
                 self.state = State::Waits;
@@ -194,9 +203,11 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let failed = self.state == State::Failed;
-        let words = match failed {
-            true => "没能打开 ES-DE",
-            false => "正在打开 ES-DE…",
+        let words = match self.state {
+            State::Failed => "没能打开 ES-DE",
+            // It is there before it could be read.
+            State::Asleep => "",
+            _ => "正在打开 ES-DE…",
         };
         let all = div()
             .size_full()
