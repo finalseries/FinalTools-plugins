@@ -2,6 +2,8 @@
 #include <mgba/core/core.h>
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
+#include <mgba/gba/interface.h>
+#include <mgba/internal/gba/sio/lockstep.h>
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/memory.h>
 #include <mgba-util/vfs.h>
@@ -144,4 +146,135 @@ int game_go_to(struct Game* game, const void* moment, size_t size, int with_save
 		mAudioBufferClear(game->core->getAudioBuffer(game->core));
 	}
 	return ok;
+}
+
+/* Two consoles with a cable between them, on one thread: when one has to wait for the other, mGBA says so, and it is not run
+ * until it is woken. What comes of the same buttons is the same each time, on every computer. */
+struct Seat {
+	struct mLockstepUser user;
+	struct GBASIOLockstepDriver driver;
+	struct Game* game;
+	int number;
+	bool sleeps;
+	/* The picture that it is to get to. */
+	uint32_t to;
+};
+
+struct Cable {
+	struct GBASIOLockstepCoordinator middle;
+	struct Seat seats[2];
+};
+
+static void seat_sleep(struct mLockstepUser* user) {
+	((struct Seat*) user)->sleeps = true;
+}
+
+static void seat_wake(struct mLockstepUser* user) {
+	((struct Seat*) user)->sleeps = false;
+}
+
+static int seat_number(struct mLockstepUser* user) {
+	return ((struct Seat*) user)->number;
+}
+
+/* Switches both off and on again, with the cable in. Both have the clock at `clock` then, in milliseconds since 1970, and it goes
+ * on with their pictures. They outlive the cable. */
+struct Cable* cable_open(struct Game* first, struct Game* second, int64_t clock) {
+	struct Cable* cable = calloc(1, sizeof(*cable));
+	if (!cable) {
+		return NULL;
+	}
+	GBASIOLockstepCoordinatorInit(&cable->middle);
+	for (int i = 0; i < 2; ++i) {
+		struct Seat* seat = &cable->seats[i];
+		struct mCore* core = (i ? second : first)->core;
+		seat->game = i ? second : first;
+		seat->number = i;
+		seat->user.sleep = seat_sleep;
+		seat->user.wake = seat_wake;
+		seat->user.requestedId = seat_number;
+		GBASIOLockstepDriverCreate(&seat->driver, &seat->user);
+		GBASIOLockstepCoordinatorAttach(&cable->middle, &seat->driver);
+		core->rtc.override = RTC_FAKE_EPOCH;
+		core->rtc.value = clock;
+		core->setPeripheral(core, mPERIPH_GBA_LINK_PORT, &seat->driver.d);
+		core->reset(core);
+		seat->to = core->frameCounter(core);
+	}
+	return cable;
+}
+
+void cable_close(struct Cable* cable) {
+	for (int i = 1; i >= 0; --i) {
+		struct mCore* core = cable->seats[i].game->core;
+		core->setPeripheral(core, mPERIPH_GBA_LINK_PORT, NULL);
+		core->rtc.override = RTC_NO_OVERRIDE;
+	}
+	GBASIOLockstepCoordinatorDeinit(&cable->middle);
+	free(cable);
+}
+
+/* One picture of both. 0 when they do not get there, which no game should bring about. */
+int cable_frame(struct Cable* cable, uint32_t first, uint32_t second) {
+	for (int i = 0; i < 2; ++i) {
+		struct mCore* core = cable->seats[i].game->core;
+		core->setKeys(core, i ? second : first);
+		++cable->seats[i].to;
+	}
+	/* Each turn is a few instructions at least; a picture has fewer than 300,000 cycles. */
+	for (int turns = 0; turns < 2000000; ++turns) {
+		bool there = true;
+		bool ran = false;
+		for (int i = 0; i < 2; ++i) {
+			struct Seat* seat = &cable->seats[i];
+			struct mCore* core = seat->game->core;
+			there = there && (int32_t) (core->frameCounter(core) - seat->to) >= 0;
+		}
+		if (there) {
+			return 1;
+		}
+		for (int i = 0; i < 2; ++i) {
+			struct Seat* seat = &cable->seats[i];
+			if (!seat->sleeps) {
+				seat->game->core->runLoop(seat->game->core);
+				ran = true;
+			}
+		}
+		if (!ran) {
+			return 0;
+		}
+	}
+	return 0;
+}
+
+static uint64_t mark(uint64_t so_far, const void* data, size_t size) {
+	const uint8_t* at = data;
+	for (size_t i = 0; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
+		uint64_t word;
+		memcpy(&word, at + i, sizeof(word));
+		so_far = (so_far ^ word) * 0x9E3779B97F4A7C15ULL;
+		so_far ^= so_far >> 29;
+	}
+	return so_far;
+}
+
+/* A number for what both have in their memory. */
+uint64_t cable_mark(struct Cable* cable) {
+	uint64_t all = 1;
+	for (int i = 0; i < 2; ++i) {
+		struct mCore* core = cable->seats[i].game->core;
+		const struct mCoreMemoryBlock* blocks;
+		size_t count = core->listMemoryBlocks(core, &blocks);
+		for (size_t n = 0; n < count; ++n) {
+			/* Not the cartridge, which does not change. */
+			if ((blocks[n].flags & mCORE_MEMORY_WRITE) && blocks[n].size <= 0x40000) {
+				size_t size = 0;
+				const void* data = core->getMemoryBlock(core, blocks[n].id, &size);
+				if (data) {
+					all = mark(all, data, size);
+				}
+			}
+		}
+	}
+	return all;
 }

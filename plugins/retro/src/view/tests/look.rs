@@ -403,6 +403,76 @@ fn play_to(board: &mut Board, name: &str, script: &str, ago: u64, seconds: u64) 
     kept.seconds = seconds;
 }
 
+/// The pages for two, and the game while they play, which is the one in `FT_TWO`.
+async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
+    use crate::link::{End, Phase};
+    let kept = Temporary::new();
+    let place = kept.0.join("games");
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::copy(game, place.join("Two.gba")).unwrap();
+    let look = Look::new(&kept, folder, cx).await;
+    let given = vec![place.clone()];
+    look.window.update(cx, |b, _, cx| b.add(given, cx)).unwrap();
+    look.covers(&place, cx).await;
+    look.shows(
+        "two-menu",
+        |b, cx| {
+            b.menu = true;
+            cx.notify();
+        },
+        cx,
+    )
+    .await;
+    look.shows("two-first", |b, cx| b.open_link(cx), cx).await;
+    let waits = |near| Phase::Waits {
+        code: "gbalink-".into(),
+        near,
+    };
+    for (name, guest, phase) in [
+        ("two-room", false, waits(false)),
+        ("two-near", false, waits(true)),
+        ("two-answer", true, waits(false)),
+        ("two-swaps", true, Phase::Swaps(40)),
+        ("two-lacks", true, Phase::Ends(End::Lacks)),
+    ] {
+        look.shows(name, |b, cx| b.pretends_to_wait(guest, phase, cx), cx)
+            .await;
+    }
+    let link = look.window.update(cx, |b, _, cx| {
+        b.close_link(cx);
+        b.open_link(cx);
+        b.open_room(cx);
+    });
+    link.unwrap();
+    look.settle(cx).await;
+    let code = loop {
+        look.wait(20, cx).await;
+        if let Some(code) = look.window.update(cx, |b, _, _| b.code()).unwrap() {
+            break code;
+        }
+    };
+    let code = crate::link::code::Code::find(&code).unwrap();
+    let link = crate::link::Link::join(super::friends_offer(&kept), &code);
+    let link = link.unwrap().unwrap();
+    super::ready(&link);
+    let other = super::friend(&kept, link);
+    for _ in 0..120 {
+        look.draw(None, cx);
+        look.wait(16, cx).await;
+    }
+    other.stand();
+    look.wait(400, cx).await;
+    look.shoot("two-stands", cx).await;
+    other.go(0);
+    look.shows("two-pause", |b, cx| b.event(&key("escape"), cx), cx)
+        .await;
+    look.wait(600, cx).await;
+    look.shoot("two-pause", cx).await;
+    other.end();
+    look.wait(600, cx).await;
+    look.shoot("two-apart", cx).await;
+}
+
 /// The pictures of the store. In `FT_DECK` are games that anyone may show, and covers of games that do not exist.
 async fn store(folder: PathBuf, cx: &mut AsyncApp) {
     let kept = Temporary::new();
@@ -561,12 +631,17 @@ fn pictures() {
     lang::inherit();
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
     let games = std::env::var_os("FT_GAMES").map(PathBuf::from);
+    let game = std::env::var_os("FT_TWO").map(PathBuf::from);
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
     Application::with_platform(Rc::new(platform))
         .with_assets(Icons)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             cx.spawn(async move |cx| {
+                if let Some(game) = game {
+                    two(folder, game, cx).await;
+                    return cx.update(|cx| cx.quit());
+                }
                 match games {
                     Some(games) => all(folder, games, cx).await,
                     None if std::env::var_os("FT_STORE").is_some() => store(folder, cx).await,

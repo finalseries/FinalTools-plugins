@@ -1,0 +1,64 @@
+//! Asks a server on the internet under which address it sees this computer: what the router made of it. That is all such a server
+//! is told and tells (RFC 8489).
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+const COOKIE: u32 = 0x2112_a442;
+
+pub type Id = [u8; 12];
+
+pub fn ask(id: &Id) -> Vec<u8> {
+    let mut all = vec![0, 1, 0, 0];
+    all.extend(COOKIE.to_be_bytes());
+    all.extend(id);
+    all
+}
+
+/// The address in the answer to `id`. None when it is something else.
+pub fn answer(bytes: &[u8], id: &Id) -> Option<SocketAddrV4> {
+    let (head, mut rest) = bytes.split_first_chunk::<20>()?;
+    if head[..2] != [1, 1] || head[4..8] != COOKIE.to_be_bytes() || head[8..] != *id {
+        return None;
+    }
+    while let Some((about, more)) = rest.split_first_chunk::<4>() {
+        let kind = u16::from_be_bytes([about[0], about[1]]);
+        let long = usize::from(u16::from_be_bytes([about[2], about[3]]));
+        let value = more.get(..long)?;
+        // XOR-MAPPED-ADDRESS, of the fourth version.
+        if let (0x20, [_, 1, p0, p1, a, b, c, d]) = (kind, value) {
+            let port = u16::from_be_bytes([*p0, *p1]) ^ (COOKIE >> 16) as u16;
+            let ip = u32::from_be_bytes([*a, *b, *c, *d]) ^ COOKIE;
+            return Some(SocketAddrV4::new(Ipv4Addr::from(ip), port));
+        }
+        rest = more.get(long.next_multiple_of(4)..).unwrap_or_default();
+    }
+    None
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// What a server says to who asked from `place`.
+    pub fn says(asked: &[u8], place: SocketAddrV4) -> Vec<u8> {
+        let mut all = vec![1, 1, 0, 20];
+        all.extend(&asked[4..20]);
+        // Something else before it, which is not as long as it is made.
+        all.extend([0x80, 0x22, 0, 3, b'a', b'b', b'c', 0]);
+        all.extend([0, 0x20, 0, 8, 0, 1]);
+        all.extend((place.port() ^ 0x2112).to_be_bytes());
+        all.extend((u32::from(*place.ip()) ^ COOKIE).to_be_bytes());
+        all
+    }
+
+    #[test]
+    fn the_address_is_read() {
+        let place = "203.0.113.9:40000".parse().unwrap();
+        let says = says(&ask(&[7; 12]), place);
+        assert_eq!(answer(&says, &[7; 12]), Some(place));
+        assert_eq!(answer(&says, &[8; 12]), None);
+        for end in 0..says.len() {
+            assert_eq!(answer(&says[..end], &[7; 12]), None);
+        }
+    }
+}

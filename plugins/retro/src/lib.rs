@@ -17,6 +17,7 @@ mod hands;
 mod inside;
 mod kept;
 mod library;
+mod link;
 mod looks;
 #[path = "../../../shared/mail.rs"]
 mod mail;

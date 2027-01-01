@@ -4,7 +4,7 @@
   "name": "复古游戏",
   "version": "0.5.0",
   "author": "FinalTools",
-  "description": "在 FinalTools 的面板里玩你自己的 GBA、GB、GBC 游戏：把游戏拖进来就能玩，离开时自动记住玩到哪里，可以往回倒一分钟，随时存档。PSP、PS2 等其他主机的游戏也在同一面墙上，用你电脑上的模拟器打开，有没有 EmuDeck 都行。键盘和 Xbox 手柄都能用。不附带任何游戏，也不联网。",
+  "description": "在 FinalTools 的面板里玩你自己的 GBA、GB、GBC 游戏：把游戏拖进来就能玩，离开时自动记住玩到哪里，可以往回倒一分钟，随时存档。PSP、PS2 等其他主机的游戏也在同一面墙上，用你电脑上的模拟器打开，有没有 EmuDeck 都行。键盘和 Xbox 手柄都能用。GBA 游戏可以和远方的朋友两个人联机。不附带任何游戏，不联机时不连网络。",
   "keywords": ["游戏", "复古", "模拟器", "掌机", "retro", "game", "gba", "gbc"],
   "entry": "retro.exe",
   "icon": "icon.png",
@@ -14,6 +14,6 @@
   "settings": true,
   "en": {
     "name": "Retro Games",
-    "description": "Play your own GBA, GB, and GBC games right in the FinalTools panel. Drag a game in and play. Your progress is saved when you leave, you can go back up to a minute, and you can save anytime. Games for PSP, PS2, and other consoles share the same wall and open in the emulators on your PC, with or without EmuDeck. Works with a keyboard or an Xbox controller. No games are included, and it doesn’t go online."
+    "description": "Play your own GBA, GB, and GBC games right in the FinalTools panel. Drag a game in and play. Your progress is saved when you leave, you can go back up to a minute, and you can save anytime. Games for PSP, PS2, and other consoles share the same wall and open in the emulators on your PC, with or without EmuDeck. Works with a keyboard or an Xbox controller. Play GBA games together with a friend far away. No games are included, and it only goes online when you play together."
   }
 }

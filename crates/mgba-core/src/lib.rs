@@ -36,6 +36,11 @@ struct Raw {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct RawCable {
+    _private: [u8; 0],
+}
+
 extern "C" {
     fn game_setup();
     fn game_open(
@@ -61,6 +66,10 @@ extern "C" {
         context: *mut c_void,
     ) -> i32;
     fn game_go_to(game: *mut Raw, moment: *const u8, size: usize, with_save: i32) -> i32;
+    fn cable_open(first: *mut Raw, second: *mut Raw, clock: i64) -> *mut RawCable;
+    fn cable_close(cable: *mut RawCable);
+    fn cable_frame(cable: *mut RawCable, first: u32, second: u32) -> i32;
+    fn cable_mark(cable: *mut RawCable) -> u64;
 }
 
 /// A game that is in its console, switched on.
@@ -195,6 +204,74 @@ impl Drop for Game {
     fn drop(&mut self) {
         // SAFETY: made by `game_open`, and gone after this.
         unsafe { game_close(self.raw) }
+    }
+}
+
+/// Two games for the GBA in two consoles with a cable between them. With the same games, saves, clock and buttons it goes the same
+/// way on every computer, so each of two people has both, and only the buttons travel.
+pub struct Pair {
+    cable: *mut RawCable,
+    games: [Game; 2],
+}
+
+// SAFETY: as for `Game`; the cable is this pair's alone.
+unsafe impl Send for Pair {}
+
+impl Pair {
+    /// Puts the cable in and switches both on. The first is the one that leads on the cable. None when one of them is not for the
+    /// GBA. `clock`: what the clock of a cartridge says, in milliseconds since 1970; it goes on with the pictures.
+    pub fn new(games: [Game; 2], clock: i64) -> Option<Pair> {
+        if !games.iter().all(Game::is_gba) {
+            return None;
+        }
+        // SAFETY: both live as long as the cable: `Drop` and `part` take that out first.
+        let cable = unsafe { cable_open(games[0].raw, games[1].raw, clock) };
+        (!cable.is_null()).then_some(Pair { cable, games })
+    }
+
+    /// Goes on by one picture of both, with these buttons held. False when they wait for each other for ever.
+    #[must_use]
+    pub fn frame(&mut self, down: [u16; 2]) -> bool {
+        let [first, second] = down.map(|d| u32::from(d & 0x3ff));
+        // SAFETY: the cable and both games live.
+        unsafe { cable_frame(self.cable, first, second) != 0 }
+    }
+
+    /// To look at, to hear, and to keep. It is not to be run or moved by itself.
+    pub fn game(&mut self, which: usize) -> &mut Game {
+        &mut self.games[which]
+    }
+
+    pub fn peek(&self, which: usize) -> &Game {
+        &self.games[which]
+    }
+
+    /// Takes the cable out and switches the other one off. The one that is left goes on by itself.
+    pub fn part(self, which: usize) -> Game {
+        let pair = std::mem::ManuallyDrop::new(self);
+        // SAFETY: the cable goes first, and both games are taken out once, as `pair` is never dropped.
+        let [first, second] = unsafe {
+            cable_close(pair.cable);
+            std::ptr::read(&pair.games)
+        };
+        if which == 0 {
+            first
+        } else {
+            second
+        }
+    }
+
+    /// A number for everything in the memory of both: another one means that they went another way.
+    pub fn mark(&mut self) -> u64 {
+        // SAFETY: only reads what is the games'.
+        unsafe { cable_mark(self.cable) }
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        // SAFETY: the games are dropped after this.
+        unsafe { cable_close(self.cable) }
     }
 }
 

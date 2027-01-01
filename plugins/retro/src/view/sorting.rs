@@ -143,6 +143,10 @@ impl Board {
         if self.session.is_some() || self.sorting.left.is_empty() || self.sorting.moving.is_some() {
             return;
         }
+        // Somebody may be on the way here. It is asked after that.
+        if self.linking.is_some() {
+            return;
+        }
         (self.page, self.menu) = (Page::Sort, false);
         (self.sorting.picked, self.sorting.chosen) = (0, false);
         self.look_for_emulator(cx);

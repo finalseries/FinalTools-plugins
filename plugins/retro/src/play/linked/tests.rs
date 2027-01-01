@@ -1,0 +1,106 @@
+use std::sync::{Arc, Mutex};
+
+use super::super::tests::{until, Test};
+use super::*;
+use crate::kept::Folder;
+use crate::link::tests::{deal, offer, two};
+use crate::play::{From, Order, Play, State};
+use crate::tiny;
+
+/// Two people, each with a folder of their own, who play one game.
+struct Two {
+    tests: [Test; 2],
+    plays: [Option<Play>; 2],
+}
+
+impl Two {
+    fn new(saves: [u8; 2]) -> Two {
+        let tests = [Test::new(), Test::new()];
+        let game = tiny::gba();
+        let offers = [0, 1].map(|n| {
+            let test: &Test = &tests[n];
+            let save = vec![saves[n]; 0x8000];
+            test.folder().put_save(&test.id(), &save).unwrap();
+            let path = test.own.0.join("Game.gba");
+            offer(&game, save, &[(&game, path.to_str().unwrap())])
+        });
+        let links = two(offers, |place| place);
+        links.iter().for_each(|l| drop(deal(l)));
+        let mut links = links.map(Some);
+        let plays = [0, 1].map(|n| {
+            let test: &Test = &tests[n];
+            let held: Arc<Mutex<Option<Held>>> = test.held.clone();
+            let order = Order {
+                path: test.own.0.join("Game.gba"),
+                id: test.id(),
+                from: From::Left,
+                folder: test.folder(),
+                link: links[n].take(),
+            };
+            Some(Play::new(order, 0, move || *held.lock().unwrap()))
+        });
+        Two { tests, plays }
+    }
+
+    fn play(&self, n: usize) -> &Play {
+        self.plays[n].as_ref().unwrap()
+    }
+
+    fn folder(&self, n: usize) -> Folder {
+        self.tests[n].folder()
+    }
+}
+
+fn is(said: Option<Text>, words: Text) -> bool {
+    said.is_some_and(|said| said.s() == words.s())
+}
+
+#[test]
+fn two_play_stand_together_and_keep_their_own() {
+    let mut two = Two::new([10, 20]);
+    for n in [0, 1] {
+        until(two.play(n), |now| now.seconds >= 2);
+    }
+    // Neither runs away from the other.
+    let far = two.play(0).now().number.abs_diff(two.play(1).now().number);
+    assert!(far < 15, "{far}");
+
+    // One stands: so does the other, and says why.
+    two.play(0).stand();
+    until(two.play(0), |now| now.state == State::Stands);
+    let waits = until(two.play(1), |now| is(now.waits, STANDS));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(two.play(1).now().number, waits.number);
+    assert_eq!(two.play(0).now().past.len(), 1);
+    two.play(0).go(0);
+    until(two.play(1), |now| {
+        now.number > waits.number + 30 && now.waits.is_none()
+    });
+
+    // One goes. The other is told, and both have what is theirs.
+    assert!(two.plays[0].take().unwrap().end().is_none());
+    let now = until(two.play(1), |now| {
+        now.state == State::Stands && now.apart.is_some()
+    });
+    assert!(is(now.apart, words(End::Left)));
+    assert!(two.plays[1].take().unwrap().end().is_none());
+    for (n, save) in [(0, 11), (1, 21)] {
+        let id = two.tests[n].id();
+        assert_eq!(two.folder(n).save(&id).unwrap()[0], save);
+        // It goes on from there alone.
+        assert!(two.folder(n).left(&id).unwrap().is_some());
+        let play = two.tests[n].play(From::Left);
+        until(&play, |now| now.number > 5);
+    }
+}
+
+#[test]
+fn it_goes_at_the_pace_of_the_console() {
+    let two = Two::new([0, 0]);
+    let first = until(two.play(0), |now| now.number > 30).number;
+    let began = Instant::now();
+    let last = until(two.play(0), |now| now.number >= first + 120).number;
+    let rate = (last - first) as f64 / began.elapsed().as_secs_f64();
+    // The busy computers of the tests are given some room.
+    assert!((50.0..64.).contains(&rate), "{rate}");
+}

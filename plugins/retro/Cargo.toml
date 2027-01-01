@@ -24,6 +24,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 flate2 = "1"
 png = "0.18"
 raw-window-handle = "0.6"
+# Seals what two computers say to each other when two people play together. LocalSend 互传 has it already.
+ring = "0.17"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

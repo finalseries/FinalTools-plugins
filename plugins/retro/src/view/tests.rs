@@ -16,7 +16,11 @@ use crate::hands::{Button, Held, Keys};
 use crate::kept::tests::Temporary;
 use crate::kept::{Case, Face, Folder, Kept, SPOTS};
 use crate::library::News;
+use crate::link::code::Code;
+use crate::link::tests::{deal, offer, waits};
+use crate::link::{Link, Offer};
 use crate::picture::dusk;
+use crate::play::{From, Order, Play};
 use crate::setup::Setup;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
@@ -1228,4 +1232,206 @@ fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
         assert!(!lang::has_chinese(&super::starting("A", true)));
         assert_eq!(super::starting("A", false), "Opening “A”…");
     });
+}
+
+/// A board with one game for the GBA, which was played before, and who is to play with it: on this computer too, but with no window.
+fn for_two<'a>(own: &Temporary, cx: &'a mut TestAppContext) -> (Person<'a>, String) {
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    fs::write(place.join("Two.gba"), tiny::gba()).unwrap();
+    let mut person = Person::new(own, cx);
+    person.gives(place);
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    let id = person.is(|b| b.games[0].id.to_string());
+    person.does(|b, cx| b.open_link(cx));
+    assert_eq!(person.is(|b| b.page), Page::Link);
+    (person, id)
+}
+
+fn friend(own: &Temporary, link: Link) -> Play {
+    let path = own.0.join("games").join("Two.gba");
+    let order = Order {
+        id: crate::find::id(&fs::read(&path).unwrap()),
+        path,
+        from: From::Start,
+        folder: Folder::new(&own.0.join("friend")),
+        link: Some(link),
+    };
+    Play::new(order, 0, || Some(Held::default()))
+}
+
+fn friends_offer(own: &Temporary) -> Offer {
+    let path = own.0.join("games").join("Two.gba");
+    let game = fs::read(&path).unwrap();
+    offer(&game, Vec::new(), &[(&game, path.to_str().unwrap())])
+}
+
+fn ready(link: &Link) {
+    drop(deal(link));
+}
+
+#[gpui::test]
+fn a_room_is_opened_and_two_play(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (mut person, id) = for_two(&own, cx);
+    person.press("enter");
+    person.until(|b| b.code().is_some());
+    let code = person.is(|b| b.code().unwrap());
+    // What is no answer, or not for this room, changes nothing.
+    person.does(|b, cx| b.answer_with("hello", cx));
+    assert!(person.is(|b| reads(b, "先复制")));
+    person.does(|b, cx| b.answer_with(&code, cx));
+    assert!(person.is(|b| reads(b, "这是邀请码")));
+
+    let link = Link::join(friends_offer(&own), &Code::find(&code).unwrap());
+    let link = link.unwrap().unwrap();
+    ready(&link);
+    let other = friend(&own, link);
+    person.until(|b| b.page == Page::Play && b.linking.is_none());
+    assert!(person.is(|b| reads(b, "在「存档」里")));
+    let folder = Folder::new(&own.0.join("own"));
+    assert_eq!(folder.read().games[&id].spots.len(), 1);
+    person.until(|b| {
+        let play = b.session.as_ref().unwrap().play.as_ref().unwrap();
+        play.now().number > 30
+    });
+
+    // The friend stands, and it is said. Then the person does, and goes on.
+    other.stand();
+    person.until(|b| b.session.as_ref().unwrap().waits.is_some());
+    assert_eq!(person.is(|b| b.page), Page::Play);
+    other.go(0);
+    person.until(|b| b.session.as_ref().unwrap().waits.is_none());
+    person.press("escape");
+    person.until(|b| b.page == Page::Pause);
+    person.press("spots");
+    assert!(person.is(|b| !b.spots));
+    person.press("enter");
+    person.until(|b| b.page == Page::Play);
+
+    // The friend goes, also while this one stands.
+    person.press("escape");
+    person.until(|b| b.page == Page::Pause);
+    other.end();
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| reads(b, "对方结束了联机")));
+    assert!(person.is(|b| b.session.is_none()));
+    // It goes on alone from there.
+    assert!(folder.left(&id).unwrap().is_some());
+    person.press("enter");
+    person.plays();
+    assert!(person.is(|b| !b.session.as_ref().unwrap().linked));
+}
+
+#[gpui::test]
+fn a_person_comes_to_a_room(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (mut person, _) = for_two(&own, cx);
+    person.does(|b, cx| b.join_with("nothing", cx));
+    assert!(person.is(|b| reads(b, "先复制朋友发来的邀请码")));
+
+    let room = Link::open(friends_offer(&own)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&format!("来玩 {code} 快"), cx));
+    person.until(|b| b.page == Page::Play);
+    let other = friend(&own, room);
+    person.until(|b| {
+        let play = b.session.as_ref().unwrap().play.as_ref().unwrap();
+        play.now().number > 20
+    });
+    person.press("escape");
+    person.until(|b| b.page == Page::Pause);
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    let began = Instant::now();
+    while other.now().apart.is_none() {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn one_gives_up_waiting(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (mut person, _) = for_two(&own, cx);
+    person.press("enter");
+    person.until(|b| b.code().is_some());
+    // First the room goes, then the page.
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Link);
+    person.press("escape");
+    assert!(person.is(|b| b.page == Page::Wall && b.linking.is_none()));
+
+    // The friend has another game, which is not here.
+    person.does(|b, cx| b.open_link(cx));
+    let mut another = tiny::gba();
+    another[0x300] = 1;
+    let path = own.0.join("games").join("Two.gba");
+    let files: [(&[u8], &str); 1] = [(&another, path.to_str().unwrap())];
+    let room = Link::open(offer(&another, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    person.until(|b| b.has_failed());
+    assert_eq!(person.is(|b| b.page), Page::Link);
+
+    // A game that is not for the GBA is not for two.
+    fs::write(own.0.join("games").join("One.gb"), tiny::gb(1)).unwrap();
+    person.does(|b, cx| b.close_link(cx));
+    person.gives(own.0.join("games").join("One.gb"));
+    assert_eq!(person.name(), "One");
+    person.does(|b, cx| b.open_link(cx));
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+#[gpui::test]
+fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
+    use crate::link::{End, Phase};
+    lang::with(lang::Lang::En, || {
+        let own = Temporary::new();
+        let (mut person, _) = for_two(&own, cx);
+        let waits = |near| Phase::Waits {
+            code: "gbalink-".into(),
+            near,
+        };
+        let all = [
+            (false, Phase::Opens),
+            (false, waits(true)),
+            (false, waits(false)),
+            (true, waits(false)),
+            (true, Phase::Swaps(7)),
+            (true, Phase::Ready),
+            (true, Phase::Ends(End::Lacks)),
+        ];
+        let words = person.is(|b| b.link_words());
+        assert!(
+            words.contains("Open a Room") && !lang::has_chinese(&words),
+            "{words}"
+        );
+        for (guest, phase) in all {
+            person.does(|b, cx| b.pretends_to_wait(guest, phase, cx));
+            let words = person.is(|b| b.link_words());
+            assert!(!lang::has_chinese(&words), "{words}");
+        }
+        for text in ["nothing", "gbalink-nothing"] {
+            person.does(|b, cx| b.answer_with(text, cx));
+            person.does(|b, cx| b.join_with(text, cx));
+            let said = person.is(|b| b.said().unwrap());
+            assert!(said.starts_with("Copy the invitation code"), "{said}");
+        }
+    });
+    for end in [
+        End::Offline,
+        End::Left,
+        End::Gone,
+        End::Lacks,
+        End::Lacked,
+        End::Version,
+        End::Apart,
+    ] {
+        lang::with(lang::Lang::En, || {
+            assert!(!lang::has_chinese(crate::play::words(end).s()));
+        });
+    }
 }

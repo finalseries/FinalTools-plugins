@@ -189,3 +189,103 @@ fn games_run_beside_each_other() {
         assert_eq!(one.join().unwrap(), alone);
     }
 }
+
+/// Sends as fast as the cable can, and mixes what comes, the buttons and the line of the screen into one number: a single cycle of
+/// difference is to be seen in all that follows.
+fn talks() -> Vec<u8> {
+    let mut code: Vec<u32> = vec![
+        0xe3a00301, 0xe3a01b01, 0xe2811003, 0xe1c010b0,
+        0xe3a02406, // the screen on, r2: what is seen
+        0xe3a01000, 0xe2807f4d, 0xe1c710b0, // the cable for many
+        0xe2807f4a, 0xe2804f48, 0xe3a0aa02, 0xe28aa003, 0xe1c7a0b0, 0xe28ab080, 0xe3a09000,
+    ];
+    let again = code.len() as i32;
+    let to = |from: usize| (again - (from as i32 + 2)) as u32 & 0xff_ffff;
+    code.extend([0xe1d710b0, 0xe3110080]); // until it is not busy
+    code.push(0x1a00_0000 | to(code.len()));
+    code.extend([
+        0xe1d030b6, 0xe0888003, // the line
+        0xe1d430b0, 0xe08382e8, 0xe5823014, // what the first sent
+        0xe1d450b2, 0xe0288805, 0xe5825010, // what the second sent
+        0xe1d431b0, 0xe0288383, // the buttons
+        0xe1c480ba, // to be sent next
+        0xe5828008, 0xe2899001, 0xe582900c, 0xe1a06a09, 0xe0826826, 0xe5868020, // to be seen
+        0xe3110004, 0x01c7b0b0, // the first begins the next
+    ]);
+    code.push(0xea00_0000 | to(code.len()));
+    let mut rom = vec![0; 0x400];
+    rom[..4].copy_from_slice(&0xea00_002e_u32.to_le_bytes());
+    rom[0xa0..0xa4].copy_from_slice(b"TALK");
+    rom[0xb2] = 0x96;
+    for (at, word) in code.iter().enumerate() {
+        rom[0xc0 + at * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    rom
+}
+
+fn pair() -> Pair {
+    let game = || Game::open(talks(), &[]).unwrap();
+    Pair::new([game(), game()], 1_800_000_000_000).unwrap()
+}
+
+/// Other buttons all the time, the same for the same `at`.
+fn buttons(at: u32) -> [u16; 2] {
+    let some = |n: u32| 1 << ((n.wrapping_mul(0x9e37_79b1) >> 20) % 10);
+    [some(at / 5), some(at / 3 + 1000)]
+}
+
+#[test]
+fn a_cable_goes_the_same_way_each_time() {
+    let (mut one, mut two) = (pair(), pair());
+    for at in 0..600 {
+        assert!(one.frame(buttons(at)) && two.frame(buttons(at)));
+        if at % 20 == 0 {
+            assert_eq!(one.mark(), two.mark(), "{at}");
+        }
+    }
+    // What came over the cable is what the other sent, at both ends, and neither is nobody's.
+    let seen = |game: &Game| [point(game, 8), point(game, 10)];
+    let both = [seen(one.peek(0)), seen(one.peek(1))];
+    assert_eq!(both[0], both[1]);
+    assert!(both[0].iter().all(|p| *p & 0xff_ffff != 0xff_ffff));
+
+    // Another button of one of them is known to both.
+    let other = |at| [buttons(at)[0] ^ 1, buttons(at)[1]];
+    assert!(one.frame(buttons(600)) && two.frame(other(600)));
+    assert!(one.frame(buttons(601)) && two.frame(buttons(601)));
+    assert_ne!(one.mark(), two.mark());
+    assert_ne!(one.peek(1).pixels, two.peek(1).pixels);
+}
+
+#[test]
+fn whoever_is_left_goes_on_without_the_cable() {
+    for which in [0, 1] {
+        let mut pair = pair();
+        (0..60).for_each(|at| assert!(pair.frame(buttons(at))));
+        let moment = pair.game(which).moment().unwrap();
+        let mut left = pair.part(which);
+        (0..60).for_each(|_| left.frame(0));
+        // A moment from when the cable was in is good for a game without one.
+        assert!(left.go_to(&moment, true));
+        (0..60).for_each(|_| left.frame(0));
+        let mut alone = Game::open(talks(), &[]).unwrap();
+        assert!(alone.go_to(&moment, true));
+        (0..60).for_each(|_| alone.frame(0));
+        assert_eq!(alone.size(), (240, 160));
+    }
+}
+
+#[test]
+fn each_of_a_pair_keeps_its_own_save() {
+    let game = |save| Game::open(gba(), &[save; 0x8000]).unwrap();
+    let mut pair = Pair::new([game(10), game(20)], 0).unwrap();
+    (0..90).for_each(|_| assert!(pair.frame([0; 2])));
+    assert_eq!([0, 1].map(|n| pair.game(n).saved()[0]), [11, 21]);
+    assert_eq!(pair.part(1).end()[0], 21);
+}
+
+#[test]
+fn only_two_for_the_gba_have_a_cable() {
+    let games = [gba(), gb()].map(|rom| Game::open(rom, &[]).unwrap());
+    assert!(Pair::new(games, 0).is_none());
+}

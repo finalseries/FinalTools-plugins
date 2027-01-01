@@ -218,7 +218,7 @@ impl Board {
         let wall = self.grown < 1.
             && !matches!(
                 self.page,
-                Page::Results | Page::Consoles | Page::Sort | Page::Needs
+                Page::Results | Page::Consoles | Page::Sort | Page::Needs | Page::Link
             );
         let (covers, names, left) = match wall {
             true => self.covers(window),
