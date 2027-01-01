@@ -38,7 +38,7 @@ mod plugin {
 
     use crate::kept::Kept;
     use crate::mixer::Order;
-    use crate::panel::{Panel, Stand};
+    use crate::panel::Panel;
     use crate::{core_audio, icons};
 
     /// How long `Open` waits for the first look at the volumes, so that the first tree is the real one.
@@ -84,13 +84,12 @@ mod plugin {
     }
 
     impl Volume {
-        fn open(&mut self, host: &Host, stand: Stand) {
+        fn open(&mut self, host: &Host) {
             self.close();
             let (orders, taken) = channel();
             let (ask, asked) = channel();
             let kept = Kept::read(host.data_dir());
-            let mut panel = Panel::new(host.remote(), orders.clone(), ask, kept.pictures());
-            panel.stand_at(stand);
+            let panel = Panel::new(host.remote(), orders.clone(), ask, kept.pictures());
             let open = Open {
                 panel: Arc::new(Mutex::new(panel)),
                 orders: orders.clone(),
@@ -144,7 +143,7 @@ mod plugin {
     impl Plugin for Volume {
         fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
             match (message, &self.open) {
-                (ToPlugin::Open { .. }, _) => self.open(host, Stand::default()),
+                (ToPlugin::Open { .. }, _) => self.open(host),
                 (ToPlugin::Close, _) => self.close(),
                 (ToPlugin::Input { text }, Some(open)) => open.panel().typed(&text),
                 (ToPlugin::Event { event }, Some(open)) => open.panel().event(event),
@@ -156,14 +155,13 @@ mod plugin {
             lang::told(&host.language());
         }
 
-        /// The names of what Windows has none for are in the language too: everything is read again.
-        fn language(&mut self, language: &str, host: &mut Host) {
+        fn language(&mut self, language: &str, _: &mut Host) {
             lang::told(language);
-            let Some(before) = &self.open else {
-                return;
-            };
-            let stand = before.panel().stand();
-            self.open(host, stand);
+            if let Some(open) = &self.open {
+                open.panel().draw();
+                // What Windows has no name for is named as it is read.
+                let _ = open.orders.send(Order::Look);
+            }
         }
 
         fn quit(&mut self, _: &mut Host) {

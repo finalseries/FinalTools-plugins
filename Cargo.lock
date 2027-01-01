@@ -1529,6 +1529,7 @@ version = "0.0.0"
 dependencies = [
  "ft-plugin-core",
  "ft-plugin-host",
+ "lang",
  "serde_json",
 ]
 

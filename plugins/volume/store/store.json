@@ -37,8 +37,8 @@
     "running": "Ends when you close the panel",
     "cost": "Free",
     "shots": [
-      { "file": "programs.png", "title": "A slider for each app" },
-      { "file": "typed.png", "title": "Type to adjust" }
+      { "file": "programs-en.png", "title": "A slider for each app" },
+      { "file": "typed-en.png", "title": "Type to adjust" }
     ]
   }
 }

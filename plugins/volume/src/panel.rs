@@ -68,17 +68,6 @@ pub struct Panel {
     closed: bool,
 }
 
-/// What of a panel goes on in the one that is opened in its place. What was done already is not in `typed`, so that Enter
-/// does not do it again.
-#[derive(Default)]
-pub struct Stand {
-    chosen: Option<String>,
-    text: String,
-    typed: Typed,
-    entered: bool,
-    page: usize,
-}
-
 /// The pictures asked for in this panel, each once, by the numbers FinalTools gets them with.
 struct Pictures {
     remote: Remote,
@@ -167,26 +156,6 @@ impl Panel {
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) {
         self.closed = true;
-    }
-
-    /// Where the person is in it, for the panel in its place. What waits for the first look is done there and not here.
-    pub fn stand(&mut self) -> Stand {
-        Stand {
-            chosen: self.chosen.clone(),
-            text: self.text.clone(),
-            typed: self.typed.clone(),
-            entered: std::mem::take(&mut self.entered),
-            page: self.page,
-        }
-    }
-
-    /// As the panel before this one stood, before this one is drawn.
-    pub fn stand_at(&mut self, before: Stand) {
-        self.chosen = before.chosen;
-        self.text = before.text;
-        self.typed = before.typed;
-        self.entered = before.entered;
-        self.page = before.page;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -512,9 +481,7 @@ impl Panel {
                     )),
                     None => {}
                     Some(device) => {
-                        // The first that is shown goes on at the page of the panel before.
-                        let before = self.shown.replace(device.id);
-                        if before.is_some_and(|id| id != device.id) {
+                        if self.shown.replace(device.id) != Some(device.id) {
                             self.page = 0;
                         }
                         let apart = apart(&self.puts, device.id, Some(device.percent));
@@ -1459,41 +1426,30 @@ mod tests {
         assert_eq!(drawn().unwrap()[0], "未知应用 1% [静音 mute.10]");
     }
 
-    /// Another language has another panel opened in the place of this one.
+    /// It is drawn again, and read again for the names of what has none.
     #[test]
-    fn a_panel_in_the_place_of_another_goes_on_where_that_was() {
-        let many = || {
-            let programs = (10..10 + 2 * MAX_PROGRAMS as u32).map(|id| program(id, "abc", 1, true));
+    fn in_another_language_the_panel_is_where_it_was() {
+        let many = |name: &str| {
+            let programs = (10..10 + 2 * MAX_PROGRAMS as u32).map(|id| program(id, name, 1, true));
             Some(vec![device(1, "扬声器", true, programs.collect())])
         };
-        let (mut before, _rx) = panel();
-        found(&mut before, many(), 0);
-        before.event(clicked("page.next"));
-        before.event(Event::Entered { text: "+10".into() });
-        before.close();
-        let (mut next, orders) = panel();
-        next.stand_at(before.stand());
-        found(&mut next, many(), 0);
-        let shown = drawn().unwrap().join("\n");
-        assert!(shown.contains("第 2 / 2 页"), "{shown}");
-        assert!(!shown.contains("enter."), "done already: {shown}");
+        let (mut p, orders) = panel();
+        found(&mut p, many("未知应用"), 0);
+        p.event(clicked("page.next"));
+        p.event(Event::Entered { text: "+10".into() });
+        assert!(orders.try_recv().is_ok());
+        drawn();
+        lang::with(lang::Lang::En, || {
+            p.draw();
+            let shown = drawn().unwrap().join("\n");
+            assert!(shown.contains("Page 2 of 2"), "{shown}");
+            assert!(!shown.contains("enter."), "done already: {shown}");
+            found(&mut p, many("Unknown App"), 1);
+            let shown = drawn().unwrap().join("\n");
+            assert!(shown.contains("Page 2 of 2"), "{shown}");
+            assert!(shown.contains("Unknown App 1% [Mute mute.110]"), "{shown}");
+        });
         assert!(orders.try_recv().is_err());
-        // Enter before the first look is still to come, once, even if the look comes between.
-        let (mut before, other) = panel();
-        before.event(Event::Entered { text: "30".into() });
-        let (mut next, orders) = panel();
-        next.stand_at(before.stand());
-        found(&mut before, many(), 0);
-        before.close();
-        assert!(other.try_recv().is_err());
-        found(&mut next, many(), 0);
-        let change = Change::Percent(30);
-        let set = Order::Set {
-            id: 1,
-            change,
-            number: 1,
-        };
-        assert_eq!(orders.try_recv(), Ok(set));
     }
 
     #[test]
