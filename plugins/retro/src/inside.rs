@@ -3,13 +3,16 @@
 //! It is looked after on a thread of its own, since what is asked of its window waits for it. It ends with this process
 //! whatever happens to that, but for the time in which it plays a game: the emulator is ES-DE's, and is not to be lost. Then it
 //! gets its own window back.
+//!
+//! To start takes it seconds. So while the panel is put away it only sleeps: no part of it runs, nothing of it is seen or heard,
+//! and it is back at once.
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,20 +24,33 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_F13};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::esde::Lean;
 
 /// How long its window may take to come. It is there at once, unless the computer has much else to do.
 const COMES: Duration = Duration::from_secs(20);
 /// How often it is looked after.
 const LOOKS: Duration = Duration::from_millis(250);
-/// Out of sight for this long, it ends: it goes on to draw and to sound.
+/// Out of sight for this long, it sleeps: it would go on to draw and to sound.
 const UNSEEN: Duration = Duration::from_millis(900);
 /// How long it may take to write down what it has to when it ends.
 const ENDS: Duration = Duration::from_secs(5);
 /// How long the end of our window waits until the other one is out of it.
 const LEAVES: Duration = Duration::from_millis(700);
+
+/// How long it sleeps before it ends after all: it has its memory, and that of the graphics card.
+const SLEEPS: Duration = Duration::from_secs(30 * 60);
+/// It takes the time for which it slept for one in which nobody touched it. After this long it may begin with its screen saver.
+const DOZES: Duration = Duration::from_secs(20);
+/// How long it may take to be there again. One that takes longer is started anew.
+const WAKES: Duration = Duration::from_secs(3);
+/// How long it is waited for what may have changed while it slept.
+const CHANGED: Duration = Duration::from_millis(150);
+/// How long it may read its games before it is shown in any case.
+const READS: Duration = Duration::from_secs(6);
 
 /// When pictures of it are taken, after it came: it may still read its games at first. Then it is one every now and then, for the
 /// person may have given it another theme.
@@ -48,7 +64,9 @@ const LATE: Duration = Duration::from_secs(5);
 pub enum News {
     /// It is in the window.
     Here,
-    /// The panel was put away or has another size, and it ended for that.
+    /// The panel was put away, and it sleeps.
+    Asleep,
+    /// The panel has another size, it slept for long, or there is something new for it to read: it ended for that.
     Away,
     /// The person ended it, or it ended by itself.
     Ended,
@@ -56,30 +74,46 @@ pub enum News {
     Failed,
 }
 
+/// What the thread that looks after it is told.
+enum Word {
+    /// It is to go. It is answered once it is out of our window.
+    Go(Sender<()>),
+    /// The panel is shown.
+    Seen,
+}
+
+/// What is started, and how.
+pub struct Start {
+    pub program: PathBuf,
+    /// Where it comes from sooner, if it does.
+    pub lean: Option<Lean>,
+}
+
 /// ES-DE in our window. It goes when this is dropped.
 pub struct Inside {
-    ends: Sender<Sender<()>>,
+    words: Sender<Word>,
 }
 
 impl Inside {
-    /// Starts `program` for this place, whose size it takes. `shows` is given what it looks like, from time to time.
+    /// Starts it for this place, whose size it takes. `start` is asked on another thread. `shows` is given what it looks like,
+    /// from time to time.
     pub fn start(
-        program: &Path,
+        start: impl FnOnce() -> Start + Send + 'static,
         nest: Nest,
         shows: impl Fn(RgbaImage) + Send + 'static,
         tell: impl Fn(News) + Send + 'static,
     ) -> Inside {
-        let (ends, end) = channel();
-        let program = program.to_path_buf();
+        let (words, hears) = channel();
+        nest.hears(words.clone());
         std::thread::spawn(move || {
-            let said = match Guest::start(&program, HWND(nest.own as _)) {
-                Some(guest) => guest.stay(&nest, &end, &shows, &tell),
+            let said = match Guest::start(start(), HWND(nest.own as _)) {
+                Some(guest) => guest.stay(&nest, &hears, &shows, &tell),
                 None => News::Failed,
             };
-            nest.child.store(0, Ordering::Release);
+            nest.put(None);
             tell(said);
         });
-        Inside { ends }
+        Inside { words }
     }
 }
 
@@ -87,7 +121,7 @@ impl Drop for Inside {
     /// Our window may go right after: what is in it would go with it.
     fn drop(&mut self) {
         let (out, is_out) = channel();
-        if self.ends.send(out).is_ok() {
+        if self.words.send(Word::Go(out)).is_ok() {
             let _ = is_out.recv_timeout(LEAVES);
         }
     }
@@ -109,6 +143,42 @@ struct Guest {
     /// What ends it with us. What it starts is not in it.
     tie: Handle,
     size: (i32, i32),
+    with: Start,
+}
+
+/// What became of it while it slept.
+enum Slept {
+    /// It is in our window again.
+    Woke,
+    Ended,
+    /// It is to go, and whoever wants that is to be told.
+    Goes(Option<Sender<()>>),
+}
+
+/// Whether nothing is heard for now, or why it is to go.
+fn hear(word: Result<Word, RecvTimeoutError>) -> Result<(), Option<Sender<()>>> {
+    match word {
+        Ok(Word::Go(out)) => Err(Some(out)),
+        Err(RecvTimeoutError::Disconnected) => Err(None),
+        Ok(Word::Seen) | Err(RecvTimeoutError::Timeout) => Ok(()),
+    }
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    /// Every thread of a process stands still until the other one. They are not in the kit, and as old as Windows XP.
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+/// What it would find if it started now, told by a thread of its own: a drive may take long to answer.
+fn stamp(program: &Path) -> Receiver<u64> {
+    let (gives, stamp) = channel();
+    let program = program.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = gives.send(crate::esde::stamp(&program));
+    });
+    stamp
 }
 
 /// How large the inner part of a window is.
@@ -177,7 +247,8 @@ fn take_picture(window: HWND) -> Receiver<Option<RgbaImage>> {
 }
 
 impl Guest {
-    fn start(program: &Path, own: HWND) -> Option<Guest> {
+    fn start(with: Start, own: HWND) -> Option<Guest> {
+        let program = &with.program;
         let size = inner(own);
         if size.0 < 100 || size.1 < 100 {
             return None;
@@ -189,7 +260,14 @@ impl Guest {
         let rest = format!("\" --resolution {} {} --no-update-check", size.0, size.1);
         let mut line = vec![u16::from(b'"')];
         line.extend(program.as_os_str().encode_wide());
-        line.extend(rest.encode_utf16().chain([0]));
+        line.extend(rest.encode_utf16());
+        if let Some(lean) = &with.lean {
+            // It is there before its own first picture would be.
+            line.extend(" --no-splash --home \"".encode_utf16());
+            line.extend(lean.home.as_os_str().encode_wide());
+            line.push(u16::from(b'"'));
+        }
+        line.push(0);
         let begin = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             // Its window is not seen before it is in ours.
@@ -234,6 +312,7 @@ impl Guest {
                 number: made.dwProcessId,
                 tie,
                 size,
+                with,
             })
         }
     }
@@ -290,42 +369,42 @@ impl Guest {
     fn stay(
         self,
         nest: &Nest,
-        end: &Receiver<Sender<()>>,
+        words: &Receiver<Word>,
         shows: &impl Fn(RgbaImage),
         tell: &impl Fn(News),
     ) -> News {
-        let (own, place) = (HWND(nest.own as _), HWND(nest.place as _));
+        let own = HWND(nest.own as _);
         let begun = Instant::now();
         let window = loop {
             if let Some(window) = self.window() {
                 break window;
             }
-            if !matches!(end.try_recv(), Err(TryRecvError::Empty)) {
+            if !matches!(words.try_recv(), Err(TryRecvError::Empty) | Ok(Word::Seen)) {
                 return News::Away;
             }
             if begun.elapsed() > COMES || self.is_over(Duration::from_millis(4)) {
                 return News::Failed;
             }
         };
-        let had_to_end = self.watch(COMES);
-        // SAFETY: windows that are asked and told; one that is gone does nothing.
+        // SAFETY: only asks.
         let frame = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
-        // SAFETY: as above.
-        unsafe {
-            // First a part of a window by its kind, and then of this one: the other way its title stays.
-            let bare = (frame & !((WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU).0 as isize))
-                & !((WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as isize);
-            SetWindowLongPtrW(window, GWL_STYLE, bare | WS_CHILD.0 as isize);
-            if SetParent(window, Some(place)).is_err() {
-                return News::Failed;
-            }
-            self.place(window, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-            self.place(place, SWP_SHOWWINDOW);
-        }
-        if had_to_end() || self.is_over(Duration::ZERO) {
+        let had_to_end = self.watch(COMES);
+        let is_in = self.nestle(nest, window, frame);
+        if had_to_end() || !is_in || self.is_over(Duration::ZERO) {
             return News::Failed;
         }
-        nest.child.store(window.0 as isize, Ordering::Release);
+        // It is black until it has read everything.
+        let begun = Instant::now();
+        while self.with.lean.as_ref().is_some_and(|l| !l.is_ready()) && begun.elapsed() < READS {
+            if let Err(out) = hear(words.recv_timeout(Duration::from_millis(10))) {
+                self.leave(nest, window, frame, out);
+                return News::Away;
+            }
+            if self.is_over(Duration::ZERO) {
+                return News::Ended;
+            }
+        }
+        self.show(nest, window);
         tell(News::Here);
         let mut unseen: Option<Instant> = None;
         let here = Instant::now();
@@ -333,16 +412,9 @@ impl Guest {
         let mut next = pictures.next().unwrap_or(AGAIN);
         let mut taken: Option<(Instant, Receiver<Option<RgbaImage>>)> = None;
         loop {
-            match end.recv_timeout(LOOKS) {
-                Err(RecvTimeoutError::Timeout) => {}
-                Ok(out) => {
-                    self.leave(nest, window, frame, Some(out));
-                    return News::Away;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.leave(nest, window, frame, None);
-                    return News::Away;
-                }
+            if let Err(out) = hear(words.recv_timeout(LOOKS)) {
+                self.leave(nest, window, frame, out);
+                return News::Away;
             }
             if self.is_over(Duration::ZERO) {
                 return News::Ended;
@@ -354,10 +426,27 @@ impl Guest {
                 unseen = None;
             }
             // While a game runs it only waits, and is wanted again.
-            let done = !seen && since.elapsed() > UNSEEN || seen && inner(own) != self.size;
-            if done && !self.plays() {
-                self.leave(nest, window, frame, None);
-                return News::Away;
+            let (rests, other) = (!seen && since.elapsed() > UNSEEN, inner(own) != self.size);
+            if (rests || seen && other) && !self.plays() {
+                let slept = match rests && !other {
+                    true => self.sleep(nest, window, frame, words, tell),
+                    false => Slept::Goes(None),
+                };
+                match slept {
+                    Slept::Woke => {
+                        tell(News::Here);
+                        unseen = None;
+                        // One that was begun waited for it, and is of something in between.
+                        taken = None;
+                        next = here.elapsed() + AGAIN;
+                        continue;
+                    }
+                    Slept::Ended => return News::Away,
+                    Slept::Goes(out) => {
+                        self.leave(nest, window, frame, out);
+                        return News::Away;
+                    }
+                }
             }
             // It makes itself a little wider while a game runs.
             if inner(window) != self.size && !self.plays() {
@@ -382,6 +471,107 @@ impl Guest {
                 taken = Some((Instant::now(), take_picture(window)));
             }
         }
+    }
+
+    /// Makes its window a part of ours, which is not seen yet. Whether it is.
+    fn nestle(&self, nest: &Nest, window: HWND, frame: isize) -> bool {
+        // First a part of a window by its kind, and then of this one: the other way its title stays.
+        let bare = (frame & !((WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU).0 as isize))
+            & !((WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as isize);
+        // SAFETY: windows that are told; one that is gone does nothing.
+        let is_in = unsafe {
+            SetWindowLongPtrW(window, GWL_STYLE, bare | WS_CHILD.0 as isize);
+            SetParent(window, Some(HWND(nest.place as _))).is_ok()
+        };
+        if is_in {
+            self.place(window, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        }
+        is_in
+    }
+
+    /// Lets it be seen, and have the keyboard.
+    fn show(&self, nest: &Nest, window: HWND) {
+        self.place(HWND(nest.place as _), SWP_SHOWWINDOW);
+        nest.put(Some(window));
+    }
+
+    /// Takes its window out of ours, to where no window is ever seen, or to the desktop.
+    fn take_out(&self, nest: &Nest, window: HWND, frame: isize, to: Option<HWND>) {
+        nest.put(None);
+        // SAFETY: windows that are told.
+        unsafe {
+            let _ = ShowWindowAsync(HWND(nest.place as _), SW_HIDE);
+            // Not without waiting: it would be seen on the desktop for a moment.
+            let _ = ShowWindow(window, SW_HIDE);
+            let _ = SetParent(window, to);
+            SetWindowLongPtrW(window, GWL_STYLE, frame & !(WS_VISIBLE.0 as isize));
+        }
+    }
+
+    /// Stands still until the panel is seen again. Its window may not be in ours for that, which would wait for it, nor on the
+    /// desktop: there are programs that tell every window something, and wait for all of them.
+    fn sleep(
+        &self,
+        nest: &Nest,
+        window: HWND,
+        frame: isize,
+        words: &Receiver<Word>,
+        tell: &impl Fn(News),
+    ) -> Slept {
+        let had_to_end = self.watch(ENDS);
+        self.take_out(nest, window, frame, Some(HWND_MESSAGE));
+        if had_to_end() {
+            return Slept::Ended;
+        }
+        // It answered just now, between two of its pictures: it is not in the middle of writing down how long a game was played.
+        // SAFETY: the process is ours to stop.
+        if unsafe { NtSuspendProcess(self.process.0) } < 0 {
+            return Slept::Goes(None);
+        }
+        let begun = Instant::now();
+        let before = stamp(&self.with.program);
+        tell(News::Asleep);
+        let own = HWND(nest.own as _);
+        let out = loop {
+            // SAFETY: only asks.
+            if unsafe { IsWindowVisible(own) }.as_bool() {
+                break None;
+            }
+            if self.is_over(Duration::ZERO) {
+                return Slept::Ended;
+            }
+            match hear(words.recv_timeout(LOOKS)) {
+                Ok(()) if begun.elapsed() < SLEEPS => {}
+                Ok(()) => break Some(None),
+                Err(out) => break Some(out),
+            }
+        };
+        let now = out.is_none().then(|| stamp(&self.with.program));
+        // SAFETY: as above. It was stopped once.
+        unsafe { NtResumeProcess(self.process.0) };
+        if let Some(out) = out {
+            return Slept::Goes(out);
+        }
+        if inner(own) != self.size {
+            return Slept::Goes(None);
+        }
+        let had_to_end = self.watch(WAKES);
+        if begun.elapsed() > DOZES {
+            stir(window);
+        }
+        let is_in = self.nestle(nest, window, frame);
+        if had_to_end() || !is_in || self.is_over(Duration::ZERO) {
+            return Slept::Ended;
+        }
+        // What cannot be told in time is taken for the same.
+        let now = now.and_then(|now| now.recv_timeout(CHANGED).ok());
+        if let (Some(now), Ok(before)) = (now, before.try_recv()) {
+            if now != before {
+                return Slept::Goes(None);
+            }
+        }
+        self.show(nest, window);
+        Slept::Woke
     }
 
     fn place(&self, window: HWND, more: SET_WINDOW_POS_FLAGS) {
@@ -440,13 +630,9 @@ impl Guest {
     fn leave(self, nest: &Nest, window: HWND, frame: isize, out: Option<Sender<()>>) {
         let plays = self.plays();
         let had_to_end = self.watch(ENDS);
+        self.take_out(nest, window, frame, None);
         // SAFETY: windows that are told, and our own process's things.
         unsafe {
-            let _ = ShowWindowAsync(HWND(nest.place as _), SW_HIDE);
-            // Not without waiting: it would be seen on the desktop for a moment.
-            let _ = ShowWindow(window, SW_HIDE);
-            let _ = SetParent(window, None);
-            SetWindowLongPtrW(window, GWL_STYLE, frame & !(WS_VISIBLE.0 as isize));
             if plays {
                 let how = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
                 let mut r = RECT {
@@ -480,6 +666,24 @@ impl Guest {
     }
 }
 
+/// Ends the screen saver that it begins with when it slept for long. That comes with its first picture, and goes with any key:
+/// this one is on no keyboard that is made today, and nothing else of ES-DE's listens to it.
+fn stir(window: HWND) {
+    const KEY: WPARAM = WPARAM(VK_F13.0 as usize);
+    const DOWN: isize = 1 | 0x64 << 16;
+    // SAFETY: a window that is told. It answers once for every picture.
+    unsafe {
+        for _ in 0..3 {
+            SendMessageW(window, WM_NULL, None, None);
+        }
+        let _ = PostMessageW(Some(window), WM_KEYDOWN, KEY, LPARAM(DOWN));
+        let _ = PostMessageW(Some(window), WM_KEYUP, KEY, LPARAM(DOWN | 0xc000_0000));
+        for _ in 0..2 {
+            SendMessageW(window, WM_NULL, None, None);
+        }
+    }
+}
+
 /// # Safety
 /// The job is one of ours.
 unsafe fn limit(tie: &Handle, how: JOB_OBJECT_LIMIT) -> Option<()> {
@@ -499,15 +703,23 @@ pub struct Nest {
     own: isize,
     /// What it stands in. What we draw is not in our window but over it, so that this one has to be drawn by itself.
     place: isize,
+    with: Arc<With>,
+}
+
+/// What our window has to know of it.
+#[derive(Default)]
+struct With {
     /// Its window, while it is there.
-    child: Arc<AtomicIsize>,
+    child: AtomicIsize,
+    /// Who is told that ours is shown.
+    words: Mutex<Option<Sender<Word>>>,
 }
 
 impl Nest {
     /// In our window, which hands the keyboard on whenever it gets it. None when Windows does not let it.
     pub fn new(own: u64) -> Option<Nest> {
         let own = HWND(own as usize as _);
-        let child = Arc::new(AtomicIsize::new(0));
+        let with = Arc::new(With::default());
         // SAFETY: the window is this thread's; what it is given is taken back when it goes, or here when it was not taken. The
         // other one goes with it.
         unsafe {
@@ -527,7 +739,7 @@ impl Nest {
             )
             .ok()?;
             SetLayeredWindowAttributes(place, COLORREF(0), 255, LWA_ALPHA).ok()?;
-            let given = Arc::into_raw(child.clone());
+            let given = Arc::into_raw(with.clone());
             if !SetWindowSubclass(own, Some(passes), ID, given as usize).as_bool() {
                 drop(Arc::from_raw(given));
                 return None;
@@ -535,14 +747,24 @@ impl Nest {
             Some(Nest {
                 own: own.0 as isize,
                 place: place.0 as isize,
-                child,
+                with,
             })
         }
     }
 
+    fn hears(&self, words: Sender<Word>) {
+        let last = self.with.words.lock();
+        *last.unwrap_or_else(PoisonError::into_inner) = Some(words);
+    }
+
+    fn put(&self, child: Option<HWND>) {
+        let child = child.map_or(0, |c| c.0 as isize);
+        self.with.child.store(child, Ordering::Release);
+    }
+
     /// The keyboard is in ours already.
     pub fn pass_keys(&self) {
-        let child = HWND(self.child.load(Ordering::Acquire) as _);
+        let child = HWND(self.with.child.load(Ordering::Acquire) as _);
         // SAFETY: only for a window that is a part of ours, on our window's thread.
         unsafe {
             if !child.is_invalid() && GetForegroundWindow() == HWND(self.own as _) {
@@ -564,22 +786,28 @@ unsafe extern "system" fn passes(
     w: WPARAM,
     l: LPARAM,
     _: usize,
-    child: usize,
+    with: usize,
 ) -> LRESULT {
-    let child = child as *const AtomicIsize;
-    // SAFETY: `child` lives until the window's last message.
+    let with = with as *const With;
+    // SAFETY: `with` lives until the window's last message, and that one has what Windows says it has.
     unsafe {
         let said = DefSubclassProc(own, message, w, l);
         match message {
             WM_SETFOCUS => {
-                let child = HWND((*child).load(Ordering::Acquire) as _);
+                let child = HWND((*with).child.load(Ordering::Acquire) as _);
                 if !child.is_invalid() {
                     let _ = SetFocus(Some(child));
                 }
             }
+            WM_WINDOWPOSCHANGED if (*(l.0 as *const WINDOWPOS)).flags.contains(SWP_SHOWWINDOW) => {
+                let words = (*with).words.lock();
+                if let Some(words) = &*words.unwrap_or_else(PoisonError::into_inner) {
+                    let _ = words.send(Word::Seen);
+                }
+            }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(own, Some(passes), ID);
-                drop(Arc::from_raw(child));
+                drop(Arc::from_raw(with));
             }
             _ => {}
         }
@@ -621,27 +849,23 @@ mod tests {
         assert!(picture(HWND::default()).is_none());
     }
 
-    /// Writes what it looks like to the folder in `FT_INTO`.
-    #[test]
-    #[ignore = "starts the ES-DE in FT_ES_DE"]
-    fn it_has_a_picture() {
-        let of = |name| {
-            std::env::var_os(name)
-                .map(std::path::PathBuf::from)
-                .unwrap()
-        };
-        let folder = crate::kept::Folder::new(&of("FT_INTO"));
-        let nest = Nest::new(window().0 as usize as u64).unwrap();
-        let (shows, shown) = channel();
-        let (tells, _told) = channel();
-        let inside = Inside::start(
-            &of("FT_ES_DE"),
-            nest,
-            move |picture| drop(shows.send(picture)),
-            move |said| tells.send(said).unwrap_or_default(),
-        );
+    fn of(name: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os(name).unwrap())
+    }
+
+    /// The one in `FT_ES_DE`, with what is the plug-in's in `FT_INTO`.
+    fn start() -> Start {
+        let (program, home) = (of("FT_ES_DE"), of("FT_INTO").join("es-de"));
+        Start {
+            lean: Lean::make(&program, &home),
+            program,
+        }
+    }
+
+    /// What comes, while this thread's windows get what is for them.
+    fn wait<T>(comes: &Receiver<T>, within: Duration) -> Option<T> {
         let begun = Instant::now();
-        let picture = loop {
+        while begun.elapsed() < within {
             let mut one = MSG::default();
             // SAFETY: what is for the windows of this thread.
             unsafe {
@@ -649,13 +873,95 @@ mod tests {
                     DispatchMessageW(&one);
                 }
             }
-            if let Ok(picture) = shown.recv_timeout(Duration::from_millis(10)) {
-                break picture;
+            if let Ok(what) = comes.recv_timeout(Duration::from_millis(2)) {
+                return Some(what);
             }
-            assert!(begun.elapsed() < Duration::from_secs(25));
-        };
+        }
+        None
+    }
+
+    /// Writes what it looks like to the folder in `FT_INTO`.
+    #[test]
+    #[ignore = "starts the ES-DE in FT_ES_DE"]
+    fn it_has_a_picture() {
+        let folder = crate::kept::Folder::new(&of("FT_INTO"));
+        let nest = Nest::new(window().0 as usize as u64).unwrap();
+        let (shows, shown) = channel();
+        let shows = move |picture| drop(shows.send(picture));
+        let inside = Inside::start(start, nest, shows, |_| {});
+        let picture = wait(&shown, Duration::from_secs(25)).unwrap();
         folder.put_es_de(&picture).unwrap();
         assert_eq!(picture.dimensions(), (1470, 828));
         drop(inside);
+    }
+
+    /// The panel is put away and comes again. `FT_ES_DE` is one that may be written to. What it looks like afterwards is in
+    /// `FT_INTO`. With `FT_LONG` it sleeps for that many seconds.
+    #[test]
+    #[ignore = "starts the ES-DE in FT_ES_DE"]
+    fn it_sleeps_while_the_panel_is_away_and_is_back_at_once() {
+        let own = window();
+        let nest = Nest::new(own.0 as usize as u64).unwrap();
+        let (tells, told) = channel();
+        let begin = |tells: Sender<News>| {
+            let tell = move |said| tells.send(said).unwrap_or_default();
+            (
+                Instant::now(),
+                Inside::start(start, nest.clone(), |_| {}, tell),
+            )
+        };
+        let show = |on| {
+            // SAFETY: a window of this thread.
+            let _ = unsafe { ShowWindow(own, if on { SW_SHOWNA } else { SW_HIDE }) };
+            Instant::now()
+        };
+        let soon = Duration::from_secs(15);
+        let (begun, inside) = begin(tells.clone());
+        assert_eq!(wait(&told, soon), Some(News::Here));
+        println!("there after {:?}", begun.elapsed());
+        let child = || HWND(nest.with.child.load(Ordering::Acquire) as _);
+        let window = child();
+        let (_, never) = channel::<()>();
+        let long = std::env::var("FT_LONG").map_or(1, |l| l.parse().unwrap());
+        for (n, long) in [1, 1, 1, long].into_iter().enumerate() {
+            wait(&never, Duration::from_secs(1));
+            show(false);
+            assert_eq!(wait(&told, soon), Some(News::Asleep));
+            // SAFETY: only asks.
+            assert!(child().is_invalid() && !unsafe { IsWindowVisible(window) }.as_bool());
+            wait(&never, Duration::from_secs(long));
+            let begun = show(true);
+            assert_eq!(wait(&told, soon), Some(News::Here));
+            println!("back after {:?}", begun.elapsed());
+            assert_eq!(child(), window);
+            wait(&never, Duration::from_millis(300));
+            let picture = picture(window).expect("it draws");
+            picture
+                .save(of("FT_INTO").join(format!("back-{n}.png")))
+                .unwrap();
+        }
+
+        // Something new: it is another one then.
+        show(false);
+        assert_eq!(wait(&told, soon), Some(News::Asleep));
+        wait(&never, Duration::from_millis(300));
+        let lists = of("FT_ES_DE").with_file_name("ES-DE").join("gamelists");
+        std::fs::create_dir_all(lists.join("a-test")).unwrap();
+        std::fs::write(lists.join("a-test/gamelist.xml"), "<gameList/>").unwrap();
+        show(true);
+        assert_eq!(wait(&told, soon), Some(News::Away));
+        std::fs::remove_dir_all(lists.join("a-test")).unwrap();
+        drop(inside);
+
+        // It ends from its sleep.
+        let (_, inside) = begin(tells);
+        assert_eq!(wait(&told, soon), Some(News::Here));
+        show(false);
+        assert_eq!(wait(&told, soon), Some(News::Asleep));
+        let begun = Instant::now();
+        drop(inside);
+        println!("out after {:?}", begun.elapsed());
+        assert!(begun.elapsed() < LEAVES);
+        assert_eq!(wait(&told, soon), Some(News::Away));
     }
 }

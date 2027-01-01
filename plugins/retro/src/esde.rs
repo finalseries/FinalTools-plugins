@@ -23,6 +23,9 @@ use crate::kept::{Folder, Shown};
 use crate::setup::{self, Setup};
 use crate::win;
 
+mod lean;
+pub use lean::{stamp, Lean};
+
 /// ES-DE's own lists, for who does not have it, and where EmuDeck has what those look for elsewhere.
 const LISTS: &str = include_str!("esde/es_systems.xml");
 const RULES: &str = include_str!("esde/es_find_rules_portable.xml");
@@ -1087,14 +1090,19 @@ pub fn program(deck: Option<&EmuDeck>) -> Option<PathBuf> {
     all.map(|f| f.join("ES-DE.exe")).find(|p| p.is_file())
 }
 
+/// Where this ES-DE has what it writes.
+fn data(program: &Path) -> Option<PathBuf> {
+    let own = program.parent()?;
+    Some(match own.join("portable.txt").is_file() {
+        true => own.join("ES-DE"),
+        false => Path::new(&std::env::var_os("USERPROFILE")?).join("ES-DE"),
+    })
+}
+
 /// A picture of this ES-DE as it looks with the theme that the person chose: those who made the themes have one of each in the
 /// list that ES-DE gets them from. None when it never got that.
 pub fn theme(program: &Path) -> Option<PathBuf> {
-    let own = program.parent()?;
-    let data = match own.join("portable.txt").is_file() {
-        true => own.join("ES-DE"),
-        false => Path::new(&std::env::var_os("USERPROFILE")?).join("ES-DE"),
-    };
+    let data = data(program)?;
     let settings = read(&data.join("settings/es_settings.xml"))?;
     let set = |name| setting(&settings, name).unwrap_or_default();
     let all = data.join("themes/themes-list");

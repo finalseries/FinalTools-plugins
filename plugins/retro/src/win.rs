@@ -116,6 +116,72 @@ pub fn rename(file: &std::fs::File, to: &Path) -> std::io::Result<()> {
     .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
 }
 
+/// Makes a folder that is only another way to `there`, a folder of this computer. Whoever removes it does nothing to that one.
+/// It is of the kind that needs no rights of its own.
+pub fn link(link: &Path, there: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows::Win32::System::IO::DeviceIoControl;
+    /// `IO_REPARSE_TAG_MOUNT_POINT`.
+    const KIND: u32 = 0xa000_0003;
+    if !matches!(prefix(there), Some(std::path::Prefix::Disk(_))) || !there.is_absolute() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let there = there.as_os_str().encode_wide();
+    // Windows knows no other line here.
+    let there = there.map(|c| {
+        if c == u16::from(b'/') {
+            u16::from(b'\\')
+        } else {
+            c
+        }
+    });
+    let name: Vec<u16> = r"\??\".encode_utf16().chain(there).collect();
+    // The name, and another to be shown, which is none. Each has a nought at its end.
+    let bytes = u16::try_from(name.len() * 2).ok().filter(|b| *b < 16_000);
+    let bytes = bytes.ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut all = KIND.to_le_bytes().to_vec();
+    for number in [8 + bytes + 4, 0, 0, bytes, bytes + 2, 0].into_iter() {
+        all.extend(number.to_le_bytes());
+    }
+    for letter in name.into_iter().chain([0, 0]) {
+        all.extend(letter.to_le_bytes());
+    }
+    std::fs::create_dir(link)?;
+    let made = (|| {
+        let mut how = std::fs::OpenOptions::new();
+        how.write(true)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
+        let own = how.open(link)?;
+        let (from, long) = (all.as_ptr().cast(), all.len() as u32);
+        let mut wrote = 0;
+        // SAFETY: it is as long as it says and lives through the call, as does the handle.
+        unsafe {
+            let own = HANDLE(own.as_raw_handle());
+            let wrote = Some(&raw mut wrote);
+            DeviceIoControl(
+                own,
+                FSCTL_SET_REPARSE_POINT,
+                Some(from),
+                long,
+                None,
+                0,
+                wrote,
+                None,
+            )
+        }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    made
+}
+
 /// The very file that is called so, which nobody else changes, moves or deletes for as long as this is there; and whether we may.
 fn itself(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
     use std::os::windows::fs::OpenOptionsExt;
