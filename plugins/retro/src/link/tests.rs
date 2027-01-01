@@ -720,10 +720,9 @@ fn all_addresses_are_found_also_when_nothing_leads_out() {
     let all = all_here(&[]);
     assert!(!all.iter().any(|ip| ip.is_loopback() || ip.is_multicast()));
     assert!(all.iter().enumerate().all(|(n, ip)| !all[..n].contains(ip)));
-    // A computer without any network has none.
-    if let Some(first) = here(WAYS[0].into()) {
-        assert_eq!(all[0], first);
-        assert!(all.contains(&here(WAYS[1].into()).unwrap()));
+    // Which ways there are is up to the computer.
+    for way in WAYS {
+        assert!(here(way.into()).is_none_or(|ip| all.contains(&ip)));
     }
 }
 
@@ -779,4 +778,32 @@ fn the_last_time_they_are_compared_counts_too() {
     links[1].mark(60, 1);
     until(|| links[0].settled().then_some(()));
     assert_eq!(links[0].ends(), None);
+}
+
+#[test]
+fn what_cannot_be_is_not_believed() {
+    let links = same_game(|place| place);
+    links.iter().for_each(|l| drop(deal(l)));
+    links[0].put(1);
+    links[0].put(1);
+    links[0].stand(true);
+    let mut state = links[0].0.lock();
+    let says = |at, needs, saw| Keys {
+        turn: 7,
+        saw,
+        at,
+        needs,
+        down: vec![1; 9],
+        ..Keys::default()
+    };
+    for keys in [says(3, 3, 1), says(0, 3, 1), says(2, 1, 1), says(2, 2, 2)] {
+        links[0].0.take_keys(&mut state, keys);
+        let flow = &state.flow;
+        assert_eq!(
+            (flow.other_at, flow.other_turn, flow.theirs.len()),
+            (0, 0, 0)
+        );
+    }
+    links[0].0.take_keys(&mut state, says(2, 2, 1));
+    assert_eq!((state.flow.other_at, state.flow.theirs.len()), (2, 9));
 }

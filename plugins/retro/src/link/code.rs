@@ -123,6 +123,12 @@ impl Code {
     }
 }
 
+/// Whether one computer alone can be there.
+pub fn is_ones_own(place: &SocketAddrV4) -> bool {
+    let ip = place.ip();
+    !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || place.port() == 0)
+}
+
 fn places(bytes: &[u8]) -> Option<Vec<SocketAddrV4>> {
     let (all, rest) = bytes.as_chunks::<6>();
     if !rest.is_empty() || all.is_empty() || all.len() > PLACES {
@@ -131,9 +137,8 @@ fn places(bytes: &[u8]) -> Option<Vec<SocketAddrV4>> {
     let read = |b: &[u8; 6]| {
         let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
         let port = u16::from_be_bytes([b[4], b[5]]);
-        // Only what is one computer's own.
-        let bad = ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || port == 0;
-        (!bad).then(|| SocketAddrV4::new(ip, port))
+        let place = SocketAddrV4::new(ip, port);
+        is_ones_own(&place).then_some(place)
     };
     all.iter().map(read).collect()
 }

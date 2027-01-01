@@ -3,6 +3,8 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use super::code::is_ones_own;
+
 const COOKIE: u32 = 0x2112_a442;
 
 pub type Id = [u8; 12];
@@ -28,7 +30,8 @@ pub fn answer(bytes: &[u8], id: &Id) -> Option<SocketAddrV4> {
         if let (0x20, [_, 1, p0, p1, a, b, c, d]) = (kind, value) {
             let port = u16::from_be_bytes([*p0, *p1]) ^ (COOKIE >> 16) as u16;
             let ip = u32::from_be_bytes([*a, *b, *c, *d]) ^ COOKIE;
-            return Some(SocketAddrV4::new(Ipv4Addr::from(ip), port));
+            let place = SocketAddrV4::new(Ipv4Addr::from(ip), port);
+            return is_ones_own(&place).then_some(place);
         }
         rest = more.get(long.next_multiple_of(4)..).unwrap_or_default();
     }
@@ -57,6 +60,15 @@ pub mod tests {
         let says = says(&ask(&[7; 12]), place);
         assert_eq!(answer(&says, &[7; 12]), Some(place));
         assert_eq!(answer(&says, &[8; 12]), None);
+        for nobody in [
+            "0.0.0.0:40000",
+            "224.0.0.1:40000",
+            "255.255.255.255:40000",
+            "203.0.113.9:0",
+        ] {
+            let says = self::says(&ask(&[7; 12]), nobody.parse().unwrap());
+            assert_eq!(answer(&says, &[7; 12]), None);
+        }
         for end in 0..says.len() {
             assert_eq!(answer(&says[..end], &[7; 12]), None);
         }

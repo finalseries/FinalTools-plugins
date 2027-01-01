@@ -888,6 +888,11 @@ impl Inside {
 
     fn take_keys(&self, state: &mut State, keys: Keys) {
         let flow = &mut state.flow;
+        // It cannot have played, or have, what this one never gave. Nothing in there is true then.
+        let given = flow.mine_first + flow.mine.len() as u32;
+        if keys.at > keys.needs || keys.needs > given || keys.saw > flow.turn {
+            return;
+        }
         flow.begun = true;
         (flow.other_at, flow.other_when) = (keys.at, Instant::now());
         flow.other_saw = keys.saw;
