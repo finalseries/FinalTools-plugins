@@ -207,13 +207,7 @@ impl Folder {
     }
 
     pub fn add_places(&self, new: &[PathBuf]) -> io::Result<()> {
-        self.change_places(|places| {
-            for place in new {
-                if !places.contains(place) {
-                    places.push(place.clone());
-                }
-            }
-        })
+        self.change_places(|places| append_places(places, new))
     }
 
     pub fn forget_place(&self, place: &Path) -> io::Result<()> {
@@ -508,6 +502,29 @@ impl Folder {
     }
 }
 
+fn append_places(places: &mut Vec<PathBuf>, new: &[PathBuf]) {
+    // A few paths are cheaper to check directly.
+    if new.len() <= 4 {
+        for place in new {
+            if !places.contains(place) {
+                places.push(place.clone());
+            }
+        }
+        return;
+    }
+
+    // Equal drive-relative paths like C:one and C:./one can hash differently on Windows.
+    // Index only the selection, then take each remaining path at its first occurrence.
+    let mut pending: BTreeSet<_> = new.iter().collect();
+    for place in places.iter() {
+        pending.remove(place);
+        if pending.is_empty() {
+            return;
+        }
+    }
+    places.extend(new.iter().filter(|p| pending.remove(*p)).cloned());
+}
+
 /// Takes a file away. It is no error when there is none.
 fn gone(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
@@ -603,6 +620,61 @@ pub mod tests {
         assert_eq!(folder.read().games["abc"].seconds, 12);
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
+    }
+
+    #[test]
+    fn adding_places_keeps_old_duplicates_and_the_first_spelling_in_order() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        fs::write(own.0.join("kept.json"), r#"{"places":["games","games/"]}"#).unwrap();
+        let paths = [
+            "z/./one.gb",
+            "games",
+            "a.gb",
+            "z/one.gb",
+            "a.gb",
+            "games/two.gb",
+        ]
+        .map(PathBuf::from);
+        folder.add_places(&paths).unwrap();
+        folder.add_places(&paths).unwrap();
+        let places = folder.places();
+        let names: Vec<_> = places.iter().map(|p| p.as_os_str()).collect();
+        assert_eq!(
+            names,
+            ["games", "games/", "z/./one.gb", "a.gb", "games/two.gb"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adding_places_uses_windows_path_equality_even_without_unicode() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let unusual = |unit| PathBuf::from(OsString::from_wide(&[unit]));
+        let paths = [
+            PathBuf::from(r"\\server\share\one.gb"),
+            PathBuf::from(r"\\server\share\.\one.gb"),
+            PathBuf::from(r"C:\games\A.gb"),
+            PathBuf::from("c:/games/A.gb"),
+            PathBuf::from("C:/games/a.gb"),
+            PathBuf::from("C:one"),
+            PathBuf::from("C:./one"),
+            unusual(0xd800),
+            unusual(0xd801),
+            unusual(0xd800),
+        ];
+        let mut places = Vec::new();
+        append_places(&mut places, &paths);
+        assert_eq!(places, [0, 2, 4, 5, 7, 8].map(|i| paths[i].clone()));
+
+        // A path that JSON cannot represent must not overwrite an existing list.
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        folder.add_places(&paths[..1]).unwrap();
+        assert!(folder.add_places(&paths).is_err());
+        assert_eq!(folder.places(), paths[..1]);
     }
 
     #[test]

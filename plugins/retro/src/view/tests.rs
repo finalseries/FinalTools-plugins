@@ -146,6 +146,24 @@ fn games(own: &Temporary, count: u8) -> PathBuf {
 }
 
 #[gpui::test]
+fn a_batch_brings_back_a_hidden_game_even_when_its_path_is_already_kept(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 5);
+    let paths = [3, 1, 4, 0, 2].map(|n| place.join(format!("Game {n:02}.gb")));
+    let mut person = Person::new(&own, cx);
+    person.gives(paths[0].clone());
+    person.does(|b, cx| b.remove(cx));
+    assert!(person.is(|b| b.games.is_empty()));
+    person.does(|b, cx| {
+        b.all = false;
+        b.add(paths.to_vec(), cx);
+    });
+    person.until(|b| b.all);
+    assert_eq!(person.is(|b| b.games.len()), 5);
+    assert_eq!(Folder::new(&own.0.join("own")).places(), paths);
+}
+
+#[gpui::test]
 fn games_are_given_found_and_taken_away(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let mut person = Person::new(&own, cx);
