@@ -437,7 +437,9 @@ fn a_slow_upload_shows_progress_before_the_first_write_and_rolls_it_back() {
 
     let b = Side::new("乙", Some(Answer::Yes));
     let mut raw = Raw::new(&b);
-    let accepted = raw.accepted(&[("slow.bin", 4096, None), ("b.txt", 1, None)]);
+    // At the card's precision, b.txt alone rounds down to zero, one more byte does not.
+    let size = 1000;
+    let accepted = raw.accepted(&[("slow.bin", size, None), ("b.txt", 1, None)]);
     assert_eq!(raw.ask(&upload(&accepted, "b.txt"), b"b").0, 200);
     let path = upload(&accepted, "slow.bin");
     let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
@@ -446,7 +448,7 @@ fn a_slow_upload_shows_progress_before_the_first_write_and_rolls_it_back() {
     let mut wire = rustls::StreamOwned::new(tls, tcp);
     write!(
         wire,
-        "POST {BASE}{path} HTTP/1.1\r\nContent-Length: 4096\r\n\r\n"
+        "POST {BASE}{path} HTTP/1.1\r\nContent-Length: {size}\r\n\r\n"
     )
     .unwrap();
     until("progress on the card", || {
