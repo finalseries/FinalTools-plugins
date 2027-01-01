@@ -604,17 +604,18 @@ pub fn theme(program: &Path) -> Option<PathBuf> {
     let set = |name| setting(&settings, name).unwrap_or_default();
     let all = data.join("themes/themes-list");
     let list = read(&all.join("themes.json"))?;
-    let image = pictured(&list, &set("Theme"), &set("ThemeColorScheme"))?;
-    let image = Path::new(&image);
+    let images = pictured(&list, &set("Theme"), &set("ThemeColorScheme"));
     // It is one of that list, and no other computer is asked for it.
-    let inside = image
-        .components()
-        .all(|c| matches!(c, Component::Normal(_)));
-    inside.then(|| all.join(image)).filter(|i| i.is_file())
+    let inside = |image: &String| {
+        let mut parts = Path::new(image).components();
+        parts.all(|c| matches!(c, Component::Normal(_)))
+    };
+    let images = images.into_iter().filter(inside).map(|i| all.join(i));
+    images.into_iter().find(|i| i.is_file())
 }
 
-/// Of the theme's pictures the one with all consoles, in the person's colours if there is one.
-fn pictured(list: &str, theme: &str, colours: &str) -> Option<String> {
+/// The theme's pictures, the best first: with all consoles, and in the person's colours.
+fn pictured(list: &str, theme: &str, colours: &str) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct List {
         themes: Vec<Theme>,
@@ -632,8 +633,9 @@ fn pictured(list: &str, theme: &str, colours: &str) -> Option<String> {
         image: String,
         caption: String,
     }
-    let list: List = serde_json::from_str(list).ok()?;
-    let theme = list.themes.into_iter().find(|t| t.reponame == theme)?;
+    let list = serde_json::from_str(list).map_or_else(|_| Vec::new(), |l: List| l.themes);
+    let theme = list.into_iter().find(|t| t.reponame == theme);
+    let mut shots = theme.unwrap_or_default().screenshots;
     let colours = colours.to_lowercase();
     let colours = colours.split('-').next().filter(|c| !c.is_empty());
     let worse = |shot: &Shot| {
@@ -644,11 +646,8 @@ fn pictured(list: &str, theme: &str, colours: &str) -> Option<String> {
         };
         (!has("system"), !colours.is_some_and(has))
     };
-    theme
-        .screenshots
-        .into_iter()
-        .min_by_key(worse)
-        .map(|s| s.image)
+    shots.sort_by_key(worse);
+    shots.into_iter().map(|s| s.image).collect()
 }
 
 /// What is to be done for a game to be played.
@@ -1294,6 +1293,9 @@ pub mod tests {
         assert_eq!(chosen("x-es-de", "ps4-custom").unwrap(), "three.jpg");
         assert_eq!(chosen("x-es-de", "ps5").unwrap(), "two.jpg");
         assert_eq!(chosen("x-es-de", "").unwrap(), "two.jpg");
+        // When it is not there the next one will do.
+        fs::remove_file(all.join("shots/three.jpg")).unwrap();
+        assert_eq!(chosen("x-es-de", "ps4").unwrap(), "two.jpg");
         for theme in ["none-es-de", "far-es-de", "other", ""] {
             assert_eq!(chosen(theme, "ps4"), None, "{theme}");
         }

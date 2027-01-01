@@ -1,7 +1,8 @@
 //! What is kept, all of it in the plug-in's own folder: which games there are and when they were played, and for each game what it
 //! saved, where it was left, and the spots that the person kept. The files of the games themselves are never written to.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -251,18 +252,12 @@ impl Folder {
         Picture::from_png(&fs::read(self.face_file(id, face)).ok()?)
     }
 
-    /// Games that have a cover, `most` of them: the one that was played last first.
-    pub fn covers(&self, most: usize) -> Vec<String> {
-        let kept = self.read();
-        let all = fs::read_dir(self.0.join("games")).into_iter().flatten();
-        let names = all
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok());
-        let mut all: Vec<_> = names
-            .map(|id| (kept.games.get(&id).cloned().unwrap_or_default(), id))
-            .filter(|(game, _)| !game.hidden)
-            .map(|(game, id)| (std::cmp::Reverse(game.played), id))
-            .collect();
+    /// `most` of these games, without those that have no cover: the one that was played last first.
+    pub fn covers(&self, games: BTreeSet<String>, most: usize) -> Vec<String> {
+        let kept = self.read().games;
+        let about = |id: String| (kept.get(&id).cloned().unwrap_or_default(), id);
+        let all = games.into_iter().map(about).filter(|(g, _)| !g.hidden);
+        let mut all: Vec<_> = all.map(|(g, id)| (Reverse(g.played), id)).collect();
         all.sort();
         let ids = all.into_iter().map(|(_, id)| id);
         ids.filter(|id| self.has_cover(id)).take(most).collect()

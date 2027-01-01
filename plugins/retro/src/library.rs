@@ -1,7 +1,7 @@
 //! The games there are. Files are looked for and read on a thread of its own, which then has a picture made of every game that
 //! has none: it is played by nobody for some seconds, and the liveliest moment of it is the cover.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -71,6 +71,32 @@ impl Drop for Search {
     fn drop(&mut self) {
         self.ends.store(true, Ordering::Relaxed);
     }
+}
+
+/// Where games are looked for: in what the person gave, and in EmuDeck's folders.
+pub fn places(folder: &Folder, deck: Option<&EmuDeck>) -> Vec<PathBuf> {
+    let mut places = folder.places();
+    if let Some(deck) = deck {
+        let roms = esde::roms(deck);
+        // Mostly those of ES-DE are the same.
+        let roms = Some(&roms).filter(|r| **r != deck.games);
+        places.extend(
+            [&deck.games]
+                .into_iter()
+                .chain(roms)
+                .flat_map(|g| find::places(g)),
+        );
+    }
+    places
+}
+
+/// The games that there are now, as far as the files were read before. It may take a while.
+pub fn ids(folder: &Folder, deck: Option<&EmuDeck>) -> BTreeSet<String> {
+    let known = folder.read().known;
+    let files = find::all(&places(folder, deck));
+    let own = files.iter().filter_map(|f| known.get(&f.path)?.id.clone());
+    let away = deck.map(esde::games).unwrap_or_default();
+    own.chain(away.into_iter().map(|g| g.id)).collect()
 }
 
 pub fn search(
@@ -292,6 +318,52 @@ mod tests {
         }
         assert_eq!(all.len(), count);
         all
+    }
+
+    #[test]
+    fn only_games_that_are_there_now_are_told() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let (one, two) = (own.0.join("one"), own.0.join("two"));
+        for (place, rom) in [(&one, tiny::gb(1)), (&two, tiny::gb(2))] {
+            fs::create_dir_all(place).unwrap();
+            fs::write(place.join("game.gb"), rom).unwrap();
+        }
+        folder.add_places(&[one.clone(), two.clone()]).unwrap();
+        // None is known before the files were read.
+        assert!(ids(&folder, None).is_empty());
+        let mail = Mail::default();
+        let places = places(&folder, None);
+        let goes = || true;
+        let ends = Arc::default();
+        run(
+            &places,
+            None,
+            BTreeMap::new(),
+            &folder,
+            (&goes, &ends),
+            &mail,
+        );
+        let mut kept = folder.read();
+        for one in news(&mail, 3) {
+            if let News::Games { known, .. } = one {
+                kept.known = known;
+            }
+        }
+        let of = |place: &PathBuf| kept.known[&place.join("game.gb")].id.clone().unwrap();
+        let (first, second) = (of(&one), of(&two));
+        kept.game(&second).played = 5;
+        folder.write(&kept).unwrap();
+        let all = ids(&folder, None);
+        assert_eq!(all, [first.clone(), second.clone()].into());
+        assert_eq!(folder.covers(all, 9), [second.clone(), first.clone()]);
+        // Its cover stays, and is not shown.
+        folder.forget_place(&two).unwrap();
+        assert_eq!(folder.covers(ids(&folder, None), 9).concat(), first);
+        assert!(folder.has_cover(&second));
+        kept.game(&first).hidden = true;
+        folder.write(&kept).unwrap();
+        assert!(folder.covers(ids(&folder, None), 9).is_empty());
     }
 
     #[test]

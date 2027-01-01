@@ -1,8 +1,9 @@
 //! What the panel can show, as pictures to choose from in the settings. Both are the person's own: the wall with the covers of their
 //! games, and ES-DE with the theme they chose in it. What is missing of that is painted here.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use image::codecs::png::PngEncoder;
 use image::imageops::{crop_imm, resize, thumbnail, FilterType};
@@ -25,6 +26,7 @@ const ZOOM: f32 = 0.82;
 const MANY: usize = 24;
 
 /// Each as a PNG.
+/// The same are those that were made at once.
 #[derive(Clone, Debug)]
 pub struct Looks {
     /// On light and on dark ground.
@@ -44,12 +46,30 @@ fn once<T: Clone>(last: &Last<T>, files: &[PathBuf], make: impl FnOnce() -> T) -
     }
 }
 
+impl PartialEq for Looks {
+    fn eq(&self, other: &Looks) -> bool {
+        let same = |a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>| Arc::ptr_eq(a, b);
+        same(&self.wall[0], &other.wall[0]) && same(&self.es_de, &other.es_de)
+    }
+}
+
 impl Looks {
-    /// `theme`: a picture of ES-DE as it looks there.
-    pub fn of(folder: &Folder, theme: Option<PathBuf>) -> Looks {
+    /// As large as the others, for as long as those are made.
+    pub fn blank() -> Looks {
+        static BLANK: OnceLock<Looks> = OnceLock::new();
+        let blank = |colours: &Colours| Arc::new(framed(empty(colours.ground), colours));
+        let make = || Looks {
+            wall: [&LIGHT, &DARK].map(blank),
+            es_de: blank(&DARK),
+        };
+        BLANK.get_or_init(make).clone()
+    }
+
+    /// With the covers of these games. `theme`: a picture of ES-DE as it looks there.
+    pub fn of(folder: &Folder, games: BTreeSet<String>, theme: Option<PathBuf>) -> Looks {
         static WALL: Last<[Arc<Vec<u8>>; 2]> = Mutex::new(None);
         static ES_DE: Last<Arc<Vec<u8>>> = Mutex::new(None);
-        let games = folder.covers(MANY);
+        let games = folder.covers(games, MANY);
         let file = |id: &String| folder.face_file(id, Face::Cover);
         let files: Vec<_> = games.iter().map(file).collect();
         let wall = once(&WALL, &files, || {
@@ -341,7 +361,8 @@ mod tests {
     fn they_are_made_again_only_when_something_is_another() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0);
-        let none = Looks::of(&folder, None);
+        let make = |theme| Looks::of(&folder, ["a".into()].into(), theme);
+        let none = make(None);
         for file in [&none.wall[0], &none.wall[1], &none.es_de] {
             assert_eq!(size(file), (WIDE, HIGH));
             // All of a page's pictures are to fit into 4 MB.
@@ -351,18 +372,18 @@ mod tests {
 
         let red = Picture::new(240, 160, |_, _| 0x2020e0);
         folder.put_face("a", Face::Cover, &red).unwrap();
-        let one = Looks::of(&folder, None);
+        let one = make(None);
         assert_ne!(one.wall, none.wall);
         assert_eq!(one.es_de, none.es_de);
-        let again = Looks::of(&folder, None);
-        assert!(Arc::ptr_eq(&one.wall[0], &again.wall[0]));
+        let again = make(None);
+        assert!(one == again && one != none && one != Looks::blank());
         assert!(Arc::ptr_eq(&one.es_de, &none.es_de));
 
         let theme = own.0.join("theme.jpg");
         image::RgbImage::from_pixel(400, 300, image::Rgb([20, 200, 40]))
             .save(&theme)
             .unwrap();
-        let two = Looks::of(&folder, Some(theme.clone()));
+        let two = make(Some(theme.clone()));
         assert_eq!(two.wall, one.wall);
         let seen = image::load_from_memory(&two.es_de).unwrap().to_rgba8();
         let [r, g, b, a] = seen.get_pixel(WIDE / 2, HIGH / 2).0;
@@ -370,7 +391,7 @@ mod tests {
         assert_eq!(seen.get_pixel(0, 0).0[3], 0);
         // One that cannot be read is as none.
         std::fs::write(&theme, "no picture").unwrap();
-        assert_eq!(Looks::of(&folder, Some(theme)).es_de, none.es_de);
+        assert_eq!(make(Some(theme)).es_de, none.es_de);
     }
 
     #[test]
@@ -392,9 +413,12 @@ mod tests {
         let theme = program.and_then(|p| crate::esde::theme(&p));
         println!("{theme:?}");
         let began = std::time::Instant::now();
-        let looks = Looks::of(&Folder::new(&kept), theme);
+        let folder = Folder::new(&kept);
+        let games = crate::library::ids(&folder, crate::find::EmuDeck::here().as_ref());
+        println!("{} games {:?}", games.len(), began.elapsed());
+        let looks = Looks::of(&folder, games, theme);
         println!("{:?}", began.elapsed());
-        let none = Looks::of(&Folder::new(&into.join("none")), None);
+        let none = Looks::of(&Folder::new(&into.join("none")), BTreeSet::new(), None);
         for (name, file) in [
             ("wall-light", &looks.wall[0]),
             ("wall-dark", &looks.wall[1]),

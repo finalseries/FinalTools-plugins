@@ -43,6 +43,7 @@ mod plugin {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
 
     use ft_plugin_guest::core::protocol::{Level, ToPlugin};
     use ft_plugin_guest::core::settings::{Page, Trouble, Value};
@@ -53,7 +54,7 @@ mod plugin {
     use crate::kept::{Folder, CANNOT};
     use crate::looks::Looks;
     use crate::settings::{self, Now, Wish};
-    use crate::{esde, win};
+    use crate::{esde, library, win};
 
     /// Whether a window to choose a folder in is open. One is enough.
     static ASKS: AtomicBool = AtomicBool::new(false);
@@ -74,10 +75,47 @@ mod plugin {
         remote.settings(page);
     }
 
+    /// What the panel can show, as it was made last.
+    static LOOKS: Mutex<Option<Looks>> = Mutex::new(None);
+
+    fn looks() -> Looks {
+        let last = LOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+        last.clone().unwrap_or_else(Looks::blank)
+    }
+
+    /// Makes them anew when something is another by now. The folders may be far away: nothing waits for this, and the settings
+    /// are shown again when it is done.
+    fn see(folder: &Folder, remote: Remote) {
+        static WANTED: AtomicBool = AtomicBool::new(false);
+        static ONE: Mutex<()> = Mutex::new(());
+        // One that has not begun yet sees all that there is now.
+        if WANTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let folder = folder.clone();
+        std::thread::spawn(move || {
+            let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+            WANTED.store(false, Ordering::Release);
+            let deck = EmuDeck::here();
+            let Some(program) = esde::program(deck.as_ref()) else {
+                return;
+            };
+            let games = library::ids(&folder, deck.as_ref());
+            let new = Looks::of(&folder, games, esde::theme(&program));
+            if new == looks() {
+                return;
+            }
+            *LOOKS.lock().unwrap_or_else(PoisonError::into_inner) = Some(new);
+            // The page that was asked for when this began is to be there before.
+            std::thread::sleep(Duration::from_millis(150));
+            tell(&folder, &remote, None);
+        });
+    }
+
     fn page(folder: &Folder) -> Page {
         let deck = EmuDeck::here();
         let now = Now {
-            looks: esde::program(deck.as_ref()).map(|p| Looks::of(folder, esde::theme(&p))),
+            looks: esde::program(deck.as_ref()).map(|_| looks()),
             asks: ASKS.load(Ordering::Acquire),
             turned: TURNED.load(Ordering::Relaxed),
         };
@@ -107,6 +145,7 @@ mod plugin {
             let row = of.as_ref().map_or("add", |(row, _)| row);
             tell(&folder, &remote, done.as_ref().err().map(|_| (row, CANNOT)));
             if done.is_ok() && !chosen.is_empty() {
+                see(&folder, remote);
                 app::ask(Ask::Look(chosen));
             }
         });
@@ -134,7 +173,9 @@ mod plugin {
         }
 
         fn settings(&mut self, host: &mut Host) -> Page {
-            page(&Folder::new(host.data_dir()))
+            let folder = Folder::new(host.data_dir());
+            see(&folder, host.remote());
+            page(&folder)
         }
 
         fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), String> {

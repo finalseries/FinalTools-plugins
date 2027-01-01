@@ -32,10 +32,10 @@ use gpui::{Context, PathPromptOptions, RenderImage, SharedString, Task};
 use own_window::hosted::{Stand, LARGE};
 
 use crate::esde;
-use crate::find::{self, EmuDeck};
+use crate::find::EmuDeck;
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
 use crate::kept::{Case, Face, Folder, Kept};
-use crate::library::{search, Found, NewSpot, News, Search};
+use crate::library::{self, search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
 use crate::play::{fits, From, Order, Play, State};
@@ -450,12 +450,9 @@ impl Board {
     // ---- the games
 
     fn look_for_games(&mut self) {
-        let mut places = self.folder.places();
-        self.made = settings::made(self.documents.as_deref()).filter(|m| places.contains(m));
-        let games = self.emudeck.as_ref().map(|d| &d.games);
-        // Mostly those of ES-DE are the same.
-        let roms = self.roms.as_ref().filter(|r| Some(*r) != games);
-        places.extend(games.into_iter().chain(roms).flat_map(|g| find::places(g)));
+        let places = library::places(&self.folder, self.emudeck.as_ref());
+        let given = self.folder.places();
+        self.made = settings::made(self.documents.as_deref()).filter(|m| given.contains(m));
         self.done = false;
         self.search = Some(search(
             places,
