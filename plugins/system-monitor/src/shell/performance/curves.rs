@@ -337,8 +337,8 @@ impl Shell {
         });
         let summaries: Vec<_> = summaries.collect();
         let read = curve.probe.as_ref().map(|(_, read)| read.clone());
-        let plot = self.plot_view(&curve, handle.clone(), rems(9.), cx);
         let title = curve.chart.name.clone();
+        let plot = self.plot_view(curve, handle.clone(), rems(9.), cx);
         named_quietly(
             div().id(name).role(Role::Image),
             format!("{said} {range} {top}"),
@@ -404,7 +404,7 @@ impl Shell {
 
     fn plot_view(
         &self,
-        curve: &Curve,
+        curve: Curve,
         handle: FocusHandle,
         high: gpui::Rems,
         cx: &mut Context<Self>,
@@ -412,7 +412,7 @@ impl Shell {
         let n = curve.place;
         let at = self.performance.model.at();
         let picture = Picture {
-            lines: curve.lines.clone(),
+            lines: curve.lines,
             range: self.range(),
             at,
             top: curve.top,
@@ -537,7 +537,7 @@ impl Shell {
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(now)),
                 )
                 .child(self.top_view(top))
-                .child(self.plot_view(&curve, handle.clone(), rems(4.), cx))
+                .child(self.plot_view(curve, handle.clone(), rems(4.), cx))
                 .child(self.ends_of_time())
                 .child(
                     div()
