@@ -23,8 +23,11 @@ struct Said {
 };
 
 // Where the rules contradict themselves (UPSTREAM.md). `upper` is the model.
-static bool is_old_corsair(const CString &upper, const CString &firmware) {
-    return upper.Find(L"CORSAIR PERFORMANCE PRO") == 0 && _tstof(firmware) < 1.059;
+static bool is_old_corsair(const CString &upper, const wchar_t *firmware) {
+    wchar_t *end;
+    double version = wcstod(firmware, &end);
+    while (*end == L' ') end++;
+    return upper.Find(L"CORSAIR PERFORMANCE PRO") == 0 && end != firmware && !*end && version > 0 && version < 1.059;
 }
 
 static void mend(CAtaSmart::ATA_SMART_INFO &disk, const CString &upper) {

@@ -223,8 +223,9 @@ fn sata_verdict(
                 firmware,
                 ssd,
                 page,
-            })?;
-            Some((attributes, reading))
+            });
+            // What every maker means the same by them holds without the rules.
+            Some((attributes, reading.unwrap_or_default()))
         });
         // The standard's own page holds without the attributes.
         let (attributes, reading) = said.or(standard.map(|_| Default::default()))?;

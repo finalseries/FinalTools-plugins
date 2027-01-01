@@ -18,7 +18,7 @@ Seen in 9.9.6. `upstream/` stays as it is: `src/shim.cpp` mends the first three,
 mended one itself, take it out there.
 
 - Corsair Performance Pro with a firmware before 1.059 counts in ten minutes, but the rule looks for a name in small letters
-  after the model was put in capitals.
+  after the model was put in capitals. A firmware that is no number is not taken for an old one.
 - The NAND writes of F5 (Micron MU03, Kingston, Silicon Motion, SCY) lose what is above 32 bits before they are divided.
 - SanDisk Z400S 2.5 is to be read as Dell's, but the rule for Z400 comes before it and reads its life otherwise. Which one is
   right nobody here can tell, so its life is not known.
