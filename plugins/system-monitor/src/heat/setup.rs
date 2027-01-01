@@ -7,6 +7,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -21,11 +22,12 @@ use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBO
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Services::*;
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use super::ask::Outcome;
 use super::plan::{self, Failed, Hands, PAWNIO_NAME};
-use super::SERVICE;
+use super::{sys, SERVICE};
 use crate::words;
 
 /// Version 2.2.0, as its maker has published and signed it. It may be given on unchanged (pawnio/README.md).
@@ -36,8 +38,8 @@ const PAWNIO_KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninst
 /// Among the programs that Windows lists, so that it can be removed without the plug-in.
 const OWN_KEY: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsSystemMonitorReader");
-/// Whether the driver came with it.
-const BROUGHT: PCWSTR = w!("BroughtPawnIO");
+/// At the driver's entry: it came with the service. Whoever removes the driver removes its entry, and this with it.
+const OURS: PCWSTR = w!("BroughtByFinalToolsSystemMonitor");
 
 /// People who are signed in may start it and see how it is. All else is for the system and for administrators.
 const WHO: PCWSTR =
@@ -120,12 +122,12 @@ impl Hands for Windows {
         }
     }
 
-    fn brought(&self) -> Result<bool, Failed> {
-        Ok(number(BROUGHT)? == Some(1))
+    fn is_ours(&self) -> Result<bool, Failed> {
+        Ok(number(PAWNIO_KEY, OURS)? == Some(1))
     }
 
-    fn set_brought(&self, is: bool) -> Result<(), Failed> {
-        Ok(set_number(BROUGHT, is.into())?)
+    fn make_ours(&self) -> Result<(), Failed> {
+        Ok(make_ours()?)
     }
 
     fn later(&self, of: &Path) {
@@ -189,13 +191,13 @@ fn set_text(name: PCWSTR, value: &str) -> windows::core::Result<()> {
 }
 
 /// None when it was never written.
-fn number(name: PCWSTR) -> windows::core::Result<Option<u32>> {
+fn number(key: PCWSTR, name: PCWSTR) -> windows::core::Result<Option<u32>> {
     let (mut value, mut long) = (0_u32, size_of::<u32>() as u32);
     // SAFETY: the names and places outlive the call.
     let read = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            OWN_KEY,
+            key,
             name,
             RRF_RT_REG_DWORD,
             None,
@@ -207,6 +209,19 @@ fn number(name: PCWSTR) -> windows::core::Result<Option<u32>> {
         ERROR_SUCCESS => Ok(Some(value)),
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
         other => Err(other.into()),
+    }
+}
+
+/// Never makes the entry: that there is one says that the driver is there.
+fn make_ours() -> windows::core::Result<()> {
+    let mut open = HKEY::default();
+    let write = KEY_SET_VALUE | KEY_WOW64_64KEY;
+    // SAFETY: names and places that outlive the calls; what is opened is closed.
+    unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, PAWNIO_KEY, None, write, &mut open).ok()?;
+        let set = RegSetValueExW(open, OURS, None, REG_DWORD, Some(&1_u32.to_le_bytes()));
+        let _ = RegCloseKey(open);
+        set.ok()
     }
 }
 
@@ -248,27 +263,77 @@ fn service() -> windows::core::Result<Option<Handle>> {
     }
 }
 
-/// Until it has stopped, and its process with it: the driver is not free before.
+/// Until it has stopped, and its process is gone: what that holds is not free before.
 fn stop() -> windows::core::Result<()> {
     let Some(own) = service()? else {
         return Ok(());
     };
-    let mut status = SERVICE_STATUS::default();
-    // SAFETY: the service is open, and the place outlives the calls. That it does not run already is no failure.
-    unsafe {
-        let _ = ControlService(own.0, SERVICE_CONTROL_STOP, &mut status);
-        let since = Instant::now();
-        loop {
-            QueryServiceStatus(own.0, &mut status)?;
-            if status.dwCurrentState == SERVICE_STOPPED {
-                std::thread::sleep(Duration::from_millis(500));
-                return Ok(());
-            }
-            if since.elapsed() > Duration::from_secs(15) {
-                return Err(ERROR_SERVICE_REQUEST_TIMEOUT.to_hresult().into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    let late = || windows::core::Error::from(ERROR_SERVICE_REQUEST_TIMEOUT.to_hresult());
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut process = None;
+    loop {
+        let (state, number) = sys::state(own.0)?;
+        if state == SERVICE_STOPPED {
+            break;
         }
+        if process.is_none() && number != 0 {
+            process = Process::open(number)?;
+            // Only if it is still that one: its number may be another's by now.
+            if !matches!(sys::state(own.0)?, (is, of) if is != SERVICE_STOPPED && of == number) {
+                process = None;
+                continue;
+            }
+        }
+        // While it begins it takes no word, and it is told again once it does.
+        if state != SERVICE_START_PENDING && state != SERVICE_STOP_PENDING {
+            let mut status = SERVICE_STATUS::default();
+            // SAFETY: the service is open, and the place outlives the call.
+            match unsafe { ControlService(own.0, SERVICE_CONTROL_STOP, &mut status) } {
+                Err(e) if !is_between(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        if Instant::now() > end {
+            return Err(late());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    match process {
+        Some(process) if !process.ends(end) => Err(late()),
+        _ => Ok(()),
+    }
+}
+
+/// It has just begun or ended, and the next look tells which.
+fn is_between(e: &windows::core::Error) -> bool {
+    [ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL]
+        .iter()
+        .any(|of| of.to_hresult() == e.code())
+}
+
+/// To wait for, and nothing else.
+struct Process(OwnedHandle);
+
+impl Process {
+    /// None when it is gone.
+    fn open(number: u32) -> windows::core::Result<Option<Process>> {
+        // SAFETY: what is opened is closed by its owner, once.
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, number) } {
+            Ok(own) => Ok(Some(Process(unsafe {
+                OwnedHandle::from_raw_handle(own.0)
+            }))),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether it does until then.
+    fn ends(&self, end: Instant) -> bool {
+        let left = end.saturating_duration_since(Instant::now());
+        // SAFETY: the process is open.
+        let waited =
+            unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), left.as_millis() as u32) };
+        waited == WAIT_OBJECT_0
     }
 }
 
@@ -408,6 +473,23 @@ mod tests {
             sum(include_bytes!("../../pawnio/AMDFamily17.bin")),
             "dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91"
         );
+    }
+
+    #[test]
+    fn a_process_is_waited_for_until_it_is_gone() {
+        use std::process::Stdio;
+        // It reads what it is given until there is no more.
+        let mut child = Command::new("findstr")
+            .arg("x")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Process::open(child.id()).unwrap().unwrap();
+        assert!(!process.ends(Instant::now() + Duration::from_millis(100)));
+        drop(child.stdin.take());
+        assert!(process.ends(Instant::now() + Duration::from_secs(10)));
+        child.wait().unwrap();
     }
 
     #[test]

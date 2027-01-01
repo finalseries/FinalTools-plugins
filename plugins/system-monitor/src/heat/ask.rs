@@ -38,11 +38,13 @@ pub enum Outcome {
     Unsure,
     /// It failed in the middle, and not all is as it was before.
     NotRestored,
+    /// It failed in the middle, and all is as it was before from the next start of Windows.
+    BackAtRestart,
     /// It could not be run, or did not say.
     Unknown,
 }
 
-const CODES: [(Outcome, u32); 10] = [
+const CODES: [(Outcome, u32); 11] = [
     (Outcome::Done, 0),
     (Outcome::NeedsRestart, 10),
     (Outcome::NotAdministrator, 11),
@@ -53,6 +55,7 @@ const CODES: [(Outcome, u32); 10] = [
     (Outcome::KeptDriver, 16),
     (Outcome::Unsure, 17),
     (Outcome::NotRestored, 18),
+    (Outcome::BackAtRestart, 19),
 ];
 
 impl Outcome {

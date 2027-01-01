@@ -1195,7 +1195,7 @@ words! {
     HEAT_IS_THERE = "已安装，正在读取";
     HEAT_SILENT = "已安装，但现在读不到：{}";
     HEAT_INSTALLED = "处理器温度装好了，在效能页的处理器里看得到。";
-    HEAT_REMOVED = "处理器温度的服务移除了。PawnIO 驱动如果是随它装上的，也一起移除了；原本就在这台电脑上的，会留着。";
+    HEAT_REMOVED = "处理器温度的服务移除了。PawnIO 驱动如果是随它装上的，也一起移除了；不是随它装上的，会留着。";
     HEAT_RESTART = "已经完成，重新启动 Windows 之后才完全生效。";
     HEAT_NOT_INSTALLED = "处理器温度没有装好：{}。其他功能照常使用，随时可以在设置里再装。";
     HEAT_NOT_REMOVED = "处理器温度没有完全移除：{}。";
@@ -1207,6 +1207,7 @@ words! {
     HEAT_BUSY = "另一次安装或移除还没有结束";
     HEAT_KEPT_DRIVER = "服务已经移除，但 PawnIO 驱动没能移除。如果有别的程序正在用它，先关闭那个程序，再到 Windows 设置的“应用”里移除“系统监控的处理器温度”";
     HEAT_NOT_RESTORED = "中途失败，而且没能完全恢复成原来的样子。可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_BACK_AT_RESTART = "中途失败，已经恢复成原来的样子，但 PawnIO 驱动要到重新启动 Windows 之后才移除完";
     HEAT_UNSURE = "读不到 PawnIO 驱动是否在这台电脑上，所以没有动它";
     /// How Windows calls it, among the programs and the services.
     HEAT_PROGRAM = "系统监控的处理器温度";
@@ -1235,7 +1236,7 @@ words! {
     REMOVE_OTHERS = "两种选择都不改变任何启动项。这台电脑如果有其他账号，它们也可能有由系统监控停用的启动项和自己的数据；这里没有列出，也不会删除。";
     REMOVE = "移除";
     REMOVE_DELETING = "正在删除数据";
-    REMOVE_HEAT = "处理器温度的服务和 PawnIO 驱动会一起移除，Windows 会问你是否允许。驱动如果原本就在这台电脑上，会留着。";
+    REMOVE_HEAT = "处理器温度的服务和 PawnIO 驱动会一起移除，Windows 会问你是否允许。驱动如果不是随它装上的，会留着。";
     REMOVE_HEAT_GOING = "正在移除处理器温度的服务和驱动。请在 Windows 的询问里选择是否允许";
     REMOVE_HEAT_LEFT = "处理器温度还没有移除";
     REMOVE_HEAT_LEFT_WHAT = "{}。可以再试一次；也可以先移除系统监控，之后在 Windows 设置的“应用”里移除“系统监控的处理器温度”。它留着时不会自己运行。";
