@@ -4,6 +4,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1            what main's build holds; changes nothing
 #   powershell ... tools\publish.ps1 -Start                                          a CI run of main's own for this release
 #   powershell ... tools\publish.ps1 -Run <id> [-Packages | -Index ...]              take that run's packages, not main's newest
+#   powershell ... tools\publish.ps1 -Run <id> -Keep <plug-in>[,<plug-in>] [...]     those stay as the store has them
 #   powershell ... tools\publish.ps1 -Packages                                       a Release for each package without one
 #   powershell ... tools\publish.ps1 -Index [-SkipSign]                              the store's index of those Releases
 #   powershell ... tools\publish.ps1 -Index -Op <program> -KeyRef <op://...>         the key read by another 1Password sign-in
@@ -18,6 +19,10 @@
 # store's pages, screenshots, and the Releases' target are that commit's, and GitHub's signature must name that commit.
 # A run older than the store would take a plug-in's version back, or a plug-in out: -Run stops before that.
 #
+# What main holds of a plug-in may not be for people yet while another one is to be released. -Keep leaves it as the store
+# has it: its new version gets no Release, and the index keeps the package, the page and the screenshots of the one before,
+# from the commit GitHub signed that package for. Give it with each of the steps.
+#
 # What the store's pages say and their screenshots (plugins/<id>/store) come from that same commit, not from the files here.
 #
 # The private key is read with one `op read`; it is never written to disk or printed. The public key it derives is compared
@@ -29,6 +34,8 @@ param(
   [switch]$SkipSign,
   # The CI run whose packages are published, in place of the run for main's newest commit.
   [long]$Run = 0,
+  # The plug-ins that stay as the store has them, by id, with commas between.
+  [string]$Keep = '',
   # Starts that run on main and prints its id. The push run of the same commit, if it is still going, is cancelled: the
   # new run builds the same thing, and the two together would take more machines than the organization has at once.
   [switch]$Start,
@@ -84,10 +91,14 @@ function Assert-Run([long]$id, [object]$run, [string]$main) {
   if ($wrong.Count) { throw "run $id is not one to publish from: $($wrong -join '; ')" }
 }
 
-# Stops when publishing these packages would take any plug-in in the store's index back to an older version, or out of it.
-function Assert-NoStepBack([object[]]$packages, [string]$work) {
+# The store's index as it is now.
+function Get-Store([string]$work) {
   Invoke-Checked "fetching the store's index" { gh release download $IndexTag -R $Repo -p index.json -D "$work\store" } | Out-Null
-  $store = [IO.File]::ReadAllText("$work\store\index.json") | ConvertFrom-Json
+  return [IO.File]::ReadAllText("$work\store\index.json") | ConvertFrom-Json
+}
+
+# Stops when publishing these packages would take any plug-in in the store's index back to an older version, or out of it.
+function Assert-NoStepBack([object[]]$packages, [object]$store) {
   $built = @{}
   foreach ($package in $packages) { $built[$package.Id] = $package.Version }
   $back = @()
@@ -240,7 +251,7 @@ function Start-Run {
 }
 
 if ($Start) {
-  if ($Run -or $Packages -or $Index) { throw '-Start only starts the run; publish from it with -Run <id> once it has finished' }
+  if ($Run -or $Packages -or $Index -or $Keep) { throw '-Start only starts the run; publish from it with -Run <id> once it has finished' }
   Start-Run
   return
 }
@@ -268,9 +279,25 @@ $taken = @()
 foreach ($zip in Get-ChildItem "$work\built" -Filter *.zip) {
   Assert-Built $zip.FullName $commit
   $plugin = Read-Package $zip.FullName "$work\icons\$($zip.BaseName)"
-  $taken += [pscustomobject]@{ Zip = $zip; Id = $plugin.Id; Name = $plugin.Name; Version = $plugin.Version; Description = $plugin.Description; Icon = $plugin.Icon }
+  $taken += [pscustomobject]@{ Zip = $zip; File = $zip.Name; Kept = $false; Id = $plugin.Id; Name = $plugin.Name; Version = $plugin.Version; Description = $plugin.Description; Icon = $plugin.Icon }
 }
-if ($Run) { Assert-NoStepBack $taken $work }
+$keeps = @($Keep -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($Run -or $keeps.Count) {
+  $store = Get-Store $work
+  Assert-NoStepBack $taken $store
+}
+foreach ($id in $keeps) {
+  $plugin = $taken | Where-Object { $_.Id -eq $id }
+  $listed = $store.plugins | Where-Object { $_.id -eq $id }
+  if (-not $plugin -or -not $listed) { throw "-Keep $id`: there is no such plug-in in both the store and the run" }
+  # Before anything is released: a Release missing here would stop the loop below halfway.
+  $tag = "$($plugin.Id)-v$($listed.version)"
+  if (-not $released.ContainsKey($tag) -or $released[$tag].draft) { throw "the store has $tag, and there is no such Release to keep" }
+  if ($plugin.Version -ne $listed.version) { Write-Host "$($plugin.Id) $($plugin.Version) is not released; the store keeps $($listed.version)" }
+  $plugin.Kept = $true
+  $plugin.Version = $listed.version
+  $plugin.File = "$($plugin.Id)-$($listed.version).zip"
+}
 
 foreach ($plugin in $taken) {
   $zip = $plugin.Zip
@@ -289,10 +316,10 @@ foreach ($plugin in $taken) {
     continue
   }
   if ($Index) {
-    Invoke-Checked "fetching $tag" { gh release download $tag -R $Repo -p $zip.Name -D "$work\released" }
-    Assert-Built "$work\released\$($zip.Name)"
+    Invoke-Checked "fetching $tag" { gh release download $tag -R $Repo -p $plugin.File -D "$work\released" }
+    Assert-Built "$work\released\$($plugin.File)"
     # The icon the index will point at, as the released package has it.
-    $icon = (Read-Package "$work\released\$($zip.Name)" "$work\released\$tag").Icon
+    $icon = (Read-Package "$work\released\$($plugin.File)" "$work\released\$tag").Icon
     if ($icon) {
       $name = Split-Path -Leaf $icon
       Invoke-Checked "fetching the icon of $tag" { gh release download $tag -R $Repo -p $name -D "$work\released\$tag\there" }
@@ -309,6 +336,16 @@ if ($Index) {
     Invoke-Checked "fetching $commit" { git fetch -q "https://github.com/$Repo.git" $commit } | Out-Null
     Invoke-Checked "reading the store's pages of $commit" { git archive --format=zip -o "$work\pages.zip" $commit plugins } | Out-Null
     Expand-Archive "$work\pages.zip" "$work\pages"
+    foreach ($plugin in $taken | Where-Object { $_.Kept }) {
+      # The page that belongs to that package: of the commit its Release is for, if that is what it was built from.
+      $tag = "$($plugin.Id)-v$($plugin.Version)"
+      Invoke-Checked "fetching $tag's commit" { git fetch -q "https://github.com/$Repo.git" "refs/tags/$tag" } | Out-Null
+      $before = (Invoke-Checked "reading $tag's commit" { git rev-parse 'FETCH_HEAD^{commit}' }).Trim()
+      Assert-Built "$work\released\$($plugin.File)" $before
+      Remove-Item -Recurse -Force "$work\pages\plugins\$($plugin.Id)"
+      Invoke-Checked "reading the page of $tag" { git archive --format=zip -o "$work\$tag.zip" $before "plugins/$($plugin.Id)" } | Out-Null
+      Expand-Archive "$work\$tag.zip" "$work\pages" -Force
+    }
     Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json --store "$work\pages\plugins" --images "$work\images" $zips } | Write-Host
   } finally { Pop-Location }
   if ($SkipSign) { Write-Host "not signed: $json"; return }
