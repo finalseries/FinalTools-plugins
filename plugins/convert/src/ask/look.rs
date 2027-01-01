@@ -52,13 +52,20 @@ async fn all(folder: &Path, cx: &mut AsyncApp) {
     let photo = folder.join("照片.jpg");
     let files = [photo.clone(), folder.join("b.jpg"), folder.join("c.jpg")];
     let (size, small) = convert_core::seen(&photo, Some(card::SEEN)).unwrap();
-    for (ask, count, name) in [
-        (Ask::Size, 1, "size"),
-        (Ask::Size, 3, "sizes"),
-        (Ask::Bytes, 1, "bytes"),
-        (Ask::Bytes, 3, "all-bytes"),
+    for (ask, count, name, is_film) in [
+        (Ask::Size, 1, "size", false),
+        (Ask::Size, 3, "sizes", false),
+        (Ask::Bytes, 1, "bytes", false),
+        (Ask::Bytes, 3, "all-bytes", false),
+        (Ask::Size, 1, "film", true),
+        (Ask::Bytes, 3, "all-films", true),
     ] {
-        let files = files[..count].to_vec();
+        // Of a film nothing else is another.
+        let of = |f: &PathBuf| match is_film {
+            true => f.with_extension("mp4"),
+            false => f.clone(),
+        };
+        let files: Vec<_> = files[..count].iter().map(of).collect();
         let window = cx.update(|cx| {
             let options = hidden(beside(card::size(ask), cx));
             cx.open_window(options, move |window, cx| {

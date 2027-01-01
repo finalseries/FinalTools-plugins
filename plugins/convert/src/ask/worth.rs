@@ -1,6 +1,6 @@
 //! What is meant by what was typed on the card, and what comes of it, in words.
 
-use convert_core::{within, To};
+use convert_core::{even, within, To, FILM_SIDE};
 
 /// On a side: more a JPEG cannot have.
 const SIDE: u32 = 65_500;
@@ -24,8 +24,12 @@ pub enum Typed<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct About {
     pub count: usize,
+    /// They are films and not pictures.
+    pub is_film: bool,
     /// Of the one, once it was read.
     pub size: Option<(u32, u32)>,
+    /// Nothing here can read it yet.
+    pub is_unknown: bool,
     /// Why it could not be.
     pub unread: Option<String>,
     /// How many bytes the largest has.
@@ -35,7 +39,27 @@ pub struct About {
 impl About {
     /// Whether its sides are still to come.
     pub fn is_read_first(&self) -> bool {
-        self.count == 1 && self.size.is_none() && self.unread.is_none()
+        let is_known = self.size.is_some() || self.unread.is_some() || self.is_unknown;
+        self.count == 1 && !is_known
+    }
+}
+
+impl About {
+    /// Before what is said of every one, if there are several.
+    pub fn each(&self) -> &'static str {
+        match (self.count > 1, self.is_film) {
+            (false, _) => "",
+            (_, true) => "每个都",
+            _ => "每张都",
+        }
+    }
+
+    /// As it can be made.
+    fn made(&self, size: (u32, u32)) -> (u32, u32) {
+        match self.is_film {
+            true => even(size),
+            false => size,
+        }
     }
 }
 
@@ -81,7 +105,8 @@ pub fn beside(side: u32, to: u32, of: u32) -> u32 {
 pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
     let fits = |size: (u32, u32)| {
         let dots = u64::from(size.0) * u64::from(size.1);
-        match size.0.max(size.1) <= SIDE && dots <= DOTS {
+        let side = if about.is_film { FILM_SIDE } else { SIDE };
+        match size.0.max(size.1) <= side && dots <= DOTS {
             true => Ok(()),
             false => Err("太大了，做不出来".to_owned()),
         }
@@ -96,7 +121,7 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             }
             let to = To::Scaled(percent as u16);
             let Some(size) = about.size else {
-                let each = if about.count > 1 { "每张都" } else { "" };
+                let each = about.each();
                 return Ok(Will {
                     to,
                     says: format!("{each}变成原来的"),
@@ -105,7 +130,7 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             };
             // As it is made.
             let part = |side: u32| beside(side, percent, 100);
-            let size = (part(size.0), part(size.1));
+            let size = about.made((part(size.0), part(size.1)));
             fits(size)?;
             Ok(Will {
                 to,
@@ -122,25 +147,26 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             }
             // One that is not read yet may have to be made larger.
             if about.is_read_first() {
-                return Err("正在读取图片…".into());
+                let what = if about.is_film { "视频" } else { "图片" };
+                return Err(format!("正在读取{what}…"));
             }
             let Some(size) = about.size else {
                 fits((wide, high))?;
                 return Ok(Will {
                     to: To::Sized(wide, high, false),
-                    says: "每张都不超过".into(),
+                    says: format!("{}不超过", about.each()),
                     size: sides((wide, high)),
                 });
             };
             let made = within(size, (wide, high));
             fits(made)?;
-            if made == size {
+            if about.made(made) == about.made(size) {
                 return Err("和原来一样大".into());
             }
             Ok(Will {
                 to: To::Sized(made.0, made.1, true),
                 says: "变成".into(),
-                size: sides(made),
+                size: sides(about.made(made)),
             })
         }
         Typed::Most(text) => {
@@ -183,7 +209,28 @@ mod tests {
             size: Some((4032, 3024)),
             unread: None,
             largest: 8 << 20,
+            ..About::default()
         }
+    }
+
+    #[test]
+    fn a_film_has_even_sides_and_may_not_be_read() {
+        let mut film = About {
+            is_film: true,
+            size: Some((1919, 1079)),
+            ..one()
+        };
+        let made = will(&Typed::Percent("50"), &film).unwrap();
+        assert_eq!(made.size, "960 × 540");
+        let made = will(&Typed::Sides("1001", "9999"), &film).unwrap();
+        let to = To::Sized(1001, 563, true);
+        assert_eq!((made.to, &*made.size), (to, "1000 × 562"));
+        assert!(will(&Typed::Percent("400"), &film).is_ok());
+        assert!(will(&Typed::Sides("9000", "9000"), &film).is_err());
+        (film.size, film.is_unknown) = (None, true);
+        let made = will(&Typed::Sides("1280", "720"), &film).unwrap();
+        assert_eq!(made.to, To::Sized(1280, 720, false));
+        assert_eq!(made.says + &made.size, "不超过1280 × 720");
     }
 
     #[test]

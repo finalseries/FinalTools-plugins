@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use convert_core::{convert, kit, Failed, To, Told};
+use convert_core::{convert, film_seen, kit, Failed, To, Told};
 
 struct Room {
     folder: PathBuf,
@@ -110,7 +110,8 @@ fn has(said: &str, all: &[&str]) {
     }
 }
 
-const PLAIN: &str = "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -vf scale=160:90 -c:a aac";
+const PLAIN: &str =
+    "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -vf scale=160:90,setsar=1 -c:a aac";
 
 #[test]
 #[ignore = "takes FFmpeg"]
@@ -178,10 +179,188 @@ fn a_song_becomes_every_other_with_its_cover() {
     let cover = "-map 1:a -map 0:v -frames:v 1 -c:v mjpeg -pix_fmt yuvj420p \
         -disposition:v attached_pic -c:a libmp3lame -metadata title=歌";
     let song = room.put("b.mp3", 2.0, cover);
-    for to in [To::M4a, To::Flac] {
+    for to in [To::M4a, To::Flac, To::Aiff] {
         has(&room.made(&song, to), &["(attached pic)", "歌"]);
     }
     has(&room.made(&song, To::Wav), &["pcm_s16le", "歌"]);
+    has(&room.made(&song, To::Wma), &["wmav2", "歌"]);
+    has(&room.made(&song, To::Ogg), &["vorbis", "歌"]);
+    has(&room.made(&song, To::Aac), &["Audio: aac"]);
+}
+
+#[test]
+#[ignore = "takes FFmpeg"]
+fn a_film_goes_into_other_kinds_of_file() {
+    let room = Room::new();
+    let film = room.put("a.mp4", 1.0, PLAIN);
+    has(&room.made(&film, To::Mov), &["Video: h264", "Audio: aac"]);
+    let mkv = room.made(&film, To::Mkv);
+    has(&mkv, &["Input #0, matroska", "Video: h264", "Audio: aac"]);
+    let avi = room.made(&film, To::Avi);
+    has(&avi, &["Input #0, avi", "Video: mpeg4", "Audio: mp3"]);
+    has(
+        &room.made(&film, To::Flv),
+        &["Input #0, flv", "Video: h264"],
+    );
+    // From one that does not say when each picture is to be seen.
+    let old = room.folder.join("a.avi");
+    for (to, sound) in [(To::Mov, "mp3"), (To::Mkv, "mp3"), (To::Flv, "aac")] {
+        let sound = format!("Audio: {sound}");
+        has(&room.made(&old, to), &["Video: h264", &sound, "00:00:01"]);
+    }
+}
+
+#[test]
+#[ignore = "takes FFmpeg"]
+fn every_sound_and_subtitle_goes_into_an_mkv() {
+    let room = Room::new();
+    let text = room.folder.join("a.srt");
+    fs::write(&text, "1\n00:00:00,100 --> 00:00:00,900\n你好\n").unwrap();
+    let film = room.put("b.mp4", 1.0, PLAIN);
+    let all = room.folder.join("c.mp4");
+    let done = Command::new(&room.program)
+        .args(["-v", "error", "-i"])
+        .arg(&film)
+        .arg("-i")
+        .arg(&text)
+        .args("-map 0 -map 0:a -map 1 -c copy -c:a:1 ac3 -c:s mov_text".split(' '))
+        .arg(&all)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let three = ["Audio: aac", "Audio: ac3", "Subtitle: subrip"];
+    has(&room.made(&all, To::Mkv), &three);
+    let small = room.made(&room.folder.join("c.mkv"), To::Scaled(50));
+    has(&small, &three);
+    has(&small, &[", 80x44"]);
+}
+
+#[test]
+#[ignore = "takes FFmpeg"]
+fn a_sound_goes_into_other_kinds_of_file() {
+    let room = Room::new();
+    let film = room.put("a.mp4", 1.0, PLAIN);
+    let song = room.put("b.wav", 1.0, "-map 1:a -c:a pcm_f32le -ac 6 -ar 96000");
+    for file in [&film, &song] {
+        has(&room.made(file, To::Aac), &["Input #0, aac", "Audio: aac"]);
+        has(
+            &room.made(file, To::Ogg),
+            &["Input #0, ogg", "Audio: vorbis"],
+        );
+        let wma = room.made(file, To::Wma);
+        has(&wma, &["Input #0, asf", "Audio: wmav2"]);
+        has(&room.made(file, To::Aiff), &["Input #0, aiff", "pcm_s"]);
+    }
+}
+
+#[test]
+#[ignore = "takes FFmpeg"]
+fn a_film_gets_another_size_or_is_turned() {
+    let room = Room::new();
+    let film = room.put("a.mp4", 1.0, PLAIN);
+    has(
+        &room.made(&film, To::Scaled(50)),
+        &["Video: h264", ", 80x44"],
+    );
+    has(&room.made(&film, To::Sized(320, 999, true)), &[", 320x180"]);
+    has(&room.made(&film, To::Turned(90)), &[", 90x160"]);
+    has(&room.made(&film, To::Turned(180)), &[", 160x90"]);
+    has(&room.made(&film, To::Turned(45)), &[", 176x17"]);
+    let same = room.all(&film, To::Sized(160, 90, false)).0.unwrap();
+    assert_eq!(same, film);
+    let far = To::Sized(20_000, 20_000, true);
+    assert!(matches!(room.all(&film, far).0, Err(Failed::TooLarge)));
+    let names = ["a-180°", "a-320×180", "a-45°", "a-50%", "a-90°", "a"];
+    assert_eq!(room.names(), names.map(|n| format!("{n}.mp4")));
+    // As a phone does it: on its side, with a note to turn it.
+    let phone = room.folder.join("b.mov");
+    let done = Command::new(&room.program)
+        .args(["-v", "error", "-display_rotation", "90", "-i"])
+        .arg(&film)
+        .args(["-c", "copy"])
+        .arg(&phone)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let half = room.made(&phone, To::Scaled(50));
+    has(&half, &["Input #0, mov", ", 44x80"]);
+    assert!(!half.contains("rotation of"), "{half}");
+    let (size, dots) = film_seen(&room.program, &phone, 80).unwrap();
+    assert_eq!((size, dots.size), ((90, 160), (45, 80)));
+    // Dots that are not as wide as high.
+    let wide = room.put(
+        "c.mpg",
+        1.0,
+        "-vf scale=720:576,setsar=64/45 -c:v mpeg2video",
+    );
+    has(
+        &room.made(&wide, To::Scaled(50)),
+        &["Input #0, mov", ", 512x288 [SAR 1:1"],
+    );
+    let quick = "-pix_fmt yuv420p -deadline realtime -cpu-used 8";
+    for (name, args, codec) in [("d.mkv", PLAIN, "h264"), ("e.webm", quick, "vp9")] {
+        let film = room.put(name, 1.0, args);
+        let codec = format!("Video: {codec}");
+        has(
+            &room.made(&film, To::Turned(90)),
+            &["Input #0, matroska", &codec],
+        );
+    }
+    let bright = "-vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc \
+        -c:v libx264 -preset ultrafast -pix_fmt yuv420p10le -c:a aac";
+    let bright = room.put("g.mp4", 1.0, bright);
+    has(&room.about(&bright), &["smpte2084"]);
+    for to in [To::Scaled(50), To::Smaller(Some(40))] {
+        has(&room.made(&bright, to), &["yuv420p(", "bt709"]);
+    }
+    let sound = room.put("f.mp4", 1.0, "-map 1:a");
+    assert!(matches!(
+        room.all(&sound, To::Turned(90)).0,
+        Err(Failed::NoPictures)
+    ));
+}
+
+#[test]
+#[ignore = "takes FFmpeg"]
+fn a_film_has_no_more_bytes_than_it_may() {
+    let room = Room::new();
+    // With noise: what is easy has too few anyway.
+    let noisy = "-c:v libx264 -preset ultrafast -crf 16 -pix_fmt yuv420p -c:a aac \
+        -vf scale=1280:720,noise=alls=10:allf=t";
+    let film = room.put("a.mp4", 8.0, noisy);
+    let had = fs::metadata(&film).unwrap().len();
+    assert!(had > 5 << 20, "{had}");
+    for most in [2048, 700] {
+        let (made, parts) = room.all(&film, To::Smaller(Some(most)));
+        let made = made.unwrap();
+        let bytes = fs::metadata(&made).unwrap().len();
+        println!(
+            "{most} KB: {bytes} bytes, {}",
+            room.about(&made).lines().count()
+        );
+        assert!(bytes <= u64::from(most) << 10, "{bytes}");
+        assert!(bytes > u64::from(most) * 700, "{bytes} is too little");
+        assert!(parts.is_sorted() && parts.len() > 2, "{parts:?}");
+        has(
+            &room.about(&made),
+            &["Video: h264", "Audio: aac", "00:00:08"],
+        );
+    }
+    let small = room.all(&film, To::Smaller(None)).0.unwrap();
+    assert!(fs::metadata(&small).unwrap().len() < had);
+    let enough = To::Smaller(Some(1 << 20));
+    assert_eq!(room.all(&film, enough).0.unwrap(), film);
+    let never = room.all(&film, To::Smaller(Some(20))).0;
+    assert!(matches!(never, Err(Failed::NotSoSmall)));
+    // One that is as small as it gets is its own result.
+    let easy = room.put(
+        "b.mp4",
+        1.0,
+        "-c:v libx264 -crf 40 -pix_fmt yuv420p -c:a aac",
+    );
+    assert_eq!(room.all(&easy, To::Smaller(None)).0.unwrap(), easy);
+    let names = ["a-压缩 (1)", "a-压缩 (2)", "a-压缩", "a", "b"];
+    assert_eq!(room.names(), names.map(|n| format!("{n}.mp4")));
 }
 
 #[test]
