@@ -1,0 +1,456 @@
+//! A person at a window that is not on the screen.
+
+use std::fs;
+
+use gpui::{
+    point, size, ClipboardItem, Image, ImageFormat, Modifiers, MouseButton, ScrollDelta,
+    ScrollEvent, TestAppContext, VisualTestContext,
+};
+
+use super::*;
+
+type Cx<'a> = &'a mut VisualTestContext;
+
+/// A folder that is gone with the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let path = std::env::temp_dir().join(format!("ft-media-{name}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+
+    /// 400 by 300, white, and grey in the right half.
+    fn picture(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, white((400, 300))).unwrap();
+        path
+    }
+
+    fn names(&self) -> Vec<String> {
+        let all = fs::read_dir(&self.0).unwrap();
+        let name = |f: std::io::Result<fs::DirEntry>| f.unwrap().file_name();
+        let mut all: Vec<_> = all.map(|f| name(f).into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn white(size: (u32, u32)) -> Vec<u8> {
+    let dot = |n: u32| match n % size.0 < size.0 / 2 {
+        true => [255; 4],
+        false => [200, 200, 200, 255],
+    };
+    let dots: Vec<u8> = (0..size.0 * size.1).flat_map(dot).collect();
+    photo::coded(&dots, size, false, false).unwrap()
+}
+
+fn open<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
+    cx.executor().allow_parking();
+    let pictures = folder.0.clone();
+    let (desk, cx) = cx.add_window_view(|window, cx| Desk::new(pictures, window, cx));
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (desk, cx)
+}
+
+/// With a picture in it, of 400 by 300.
+fn with<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
+    let file = folder.picture("a.png");
+    let (desk, cx) = open(folder, cx);
+    take(&desk, What::File(file), cx);
+    (desk, cx)
+}
+
+fn take(desk: &Entity<Desk>, what: What, cx: Cx) {
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.open(what, window, cx)));
+    until(desk, cx, |d| d.opening.is_none());
+}
+
+#[track_caller]
+fn until(desk: &Entity<Desk>, cx: Cx, what: impl Fn(&Desk) -> bool) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if desk.update(cx, |d, _| what(d)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("it never came to that");
+}
+
+/// Where a dot of what is seen is in the window.
+fn on(desk: &Entity<Desk>, (x, y): Dot, cx: Cx) -> Point<Pixels> {
+    desk.update(cx, |d, _| {
+        let (x, y) = (d.view.left + x * d.view.k, d.view.top + y * d.view.k);
+        d.stage.origin + point(px(x), px(y))
+    })
+}
+
+fn drag(desk: &Entity<Desk>, from: Dot, to: Dot, cx: Cx) {
+    let none = Modifiers::default();
+    let (from, to) = (on(desk, from, cx), on(desk, to, cx));
+    let half = point((from.x + to.x) / 2., (from.y + to.y) / 2.);
+    cx.simulate_mouse_move(from, None, none);
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(half, MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    cx.run_until_parked();
+}
+
+fn click(desk: &Entity<Desk>, at: Dot, cx: Cx) {
+    let at = on(desk, at, cx);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn pick(desk: &Entity<Desk>, tool: Tool, cx: Cx) {
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.pick(Some(tool), window, cx)));
+    cx.run_until_parked();
+}
+
+fn look(desk: &Entity<Desk>, cx: Cx) -> Look {
+    desk.update(cx, |d, _| d.look().unwrap().clone())
+}
+
+/// What is on the screen is what would be in the file.
+fn assert_shown(desk: &Entity<Desk>, cx: Cx) {
+    desk.update(cx, |d, _| {
+        let work = d.work.as_ref().unwrap();
+        let shown = d.shown.dots();
+        let whole = paint::whole_picture(&work.source, &work.steps.now);
+        assert_eq!(d.view.k, 0.5, "each dot is one of the screen");
+        assert!(shown == whole);
+    });
+}
+
+#[gpui::test]
+fn what_is_drawn_is_seen_and_kept(cx: &mut TestAppContext) {
+    let folder = Folder::new("drawn");
+    let (desk, cx) = with(&folder, cx);
+    for (tool, from, to) in [
+        (Tool::Pen, (20., 20.), (120., 60.)),
+        (Tool::Arrow, (200., 200.), (300., 120.)),
+        (Tool::Frame, (30., 100.), (130., 200.)),
+        (Tool::Cover, (250., 20.), (350., 50.)),
+    ] {
+        pick(&desk, tool, cx);
+        drag(&desk, from, to, cx);
+    }
+    let marks = look(&desk, cx).marks;
+    assert_eq!(marks.len(), 4);
+    assert!(matches!(&marks[0].shape, Shape::Pen(dots) if dots.len() == 3));
+    assert!(matches!(marks[1].shape, Shape::Arrow(_, to) if (to.0 - 300.).abs() < 1.));
+    assert_shown(&desk, cx);
+    // A press that goes nowhere draws nothing.
+    drag(&desk, (60., 60.), (61., 61.), cx);
+    assert_eq!(look(&desk, cx).marks.len(), 4);
+
+    cx.simulate_keystrokes("ctrl-s enter");
+    until(&desk, cx, |d| d.saving.is_none() && d.note.is_some());
+    assert_eq!(folder.names(), ["a-编辑.png", "a.png"]);
+    let (made, was) = (folder.0.join("a-编辑.png"), folder.0.join("a.png"));
+    assert!(fs::read(was).unwrap() == white((400, 300)));
+    let made = photo::read(&made).unwrap();
+    assert_eq!((made.width, made.height), (400, 300));
+    let dot = |x: usize, y: usize| &made.rgba[(y * 400 + x) * 4..][..4];
+    assert_eq!(dot(300, 30), [17, 17, 17, 255]);
+    assert_eq!(dot(30, 150), [232, 54, 45, 255]);
+    assert_eq!(dot(5, 5), [255; 4]);
+    // It is kept, so nobody asks.
+    assert!(!desk.update(cx, |d, _| d.is_new()));
+}
+
+#[gpui::test]
+fn what_was_done_is_undone_and_done_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("undone");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    pick(&desk, Tool::Cut, cx);
+    drag(&desk, (0., 0.), (100., 50.), cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(look(&desk, cx).size(), (300, 250));
+    assert!(desk.update(cx, |d, _| d.tool.is_none() && d.cut.is_none()));
+    assert_shown(&desk, cx);
+
+    pick(&desk, Tool::Cut, cx);
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.turn(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(look(&desk, cx).size(), (250, 300));
+    assert_shown(&desk, cx);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(look(&desk, cx).size(), (400, 300));
+    assert_eq!(look(&desk, cx).marks.len(), 1);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(look(&desk, cx), Look::new((400, 300)));
+    cx.simulate_keystrokes("ctrl-y ctrl-shift-z ctrl-y ctrl-y");
+    assert_eq!(look(&desk, cx).size(), (250, 300));
+}
+
+#[gpui::test]
+fn a_frame_keeps_its_shape(cx: &mut TestAppContext) {
+    let folder = Folder::new("shape");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Cut, cx);
+    cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            d.ratio = 1;
+            d.renew(window, cx);
+        })
+    });
+    cx.run_until_parked();
+    drag(&desk, (350., 300.), (250., 210.), cx);
+    cx.simulate_keystrokes("enter");
+    let (w, h) = look(&desk, cx).size();
+    assert!(w == h && (205..=215).contains(&w), "{w} by {h}");
+}
+
+#[gpui::test]
+fn words_are_typed_moved_and_changed(cx: &mut TestAppContext) {
+    let folder = Folder::new("words");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Words, cx);
+    click(&desk, (60., 100.), cx);
+    cx.simulate_input("价格 12");
+    cx.run_until_parked();
+    // Nothing of what is typed is taken for something else.
+    cx.simulate_keystrokes("backspace");
+    assert!(desk.update(cx, |d, _| d.typing.is_some()));
+    cx.simulate_keystrokes("enter");
+    let text = |desk: &Entity<Desk>, cx: Cx| match &look(desk, cx).marks[0].shape {
+        Shape::Words { text, at, .. } => (text.clone(), *at),
+        other => panic!("{other:?}"),
+    };
+    let (is, at) = text(&desk, cx);
+    assert_eq!(is, "价格 1");
+    assert_shown(&desk, cx);
+
+    // Without a tool it is moved, and typed on after two presses.
+    cx.simulate_keystrokes("escape");
+    drag(&desk, (80., 100.), (120., 160.), cx);
+    let (_, moved) = text(&desk, cx);
+    assert!((moved.0 - at.0 - 40.).abs() < 1. && (moved.1 - at.1 - 60.).abs() < 1.);
+    let blue = |d: &mut Desk, _: &mut Context<Desk>| d.change(false, |m| m.color = COLORS[3]);
+    desk.update(cx, blue);
+    assert_eq!(look(&desk, cx).marks[0].color, COLORS[3]);
+    let at = on(&desk, (120., 160.), cx);
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_input("9");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&desk, cx).0, "价格 19");
+    assert_eq!(look(&desk, cx).marks.len(), 1);
+
+    // Nothing is left of words without any.
+    click(&desk, (120., 160.), cx);
+    cx.simulate_keystrokes("delete");
+    assert!(look(&desk, cx).marks.is_empty());
+    pick(&desk, Tool::Words, cx);
+    click(&desk, (60., 100.), cx);
+    cx.simulate_keystrokes("enter");
+    assert!(look(&desk, cx).marks.is_empty());
+}
+
+#[gpui::test]
+fn the_size_is_typed(cx: &mut TestAppContext) {
+    let folder = Folder::new("size");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Size, cx);
+    cx.simulate_input("200");
+    assert_eq!(desk.update(cx, |d, cx| d.typed_size(cx)), Some((200, 150)));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(look(&desk, cx).size(), (200, 150));
+    for wrong in ["0", "宽", "-5"] {
+        cx.simulate_input(wrong);
+        cx.simulate_keystrokes("enter");
+        assert!(desk.update(cx, |d, _| d.note.as_ref().is_some_and(|n| n.bad)));
+        assert_eq!(look(&desk, cx).size(), (200, 150));
+        desk.update(cx, |d, cx| d.wide.update(cx, |f, cx| f.select_all(cx)));
+    }
+}
+
+#[gpui::test]
+fn another_size_is_seen_at_once_from_near_too(cx: &mut TestAppContext) {
+    let folder = Folder::new("sizes");
+    let (desk, cx) = with(&folder, cx);
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.widen_to(800, window, cx)));
+    desk.update(cx, |d, cx| {
+        // So near that the window is full of it in both sizes.
+        (d.view.k, d.view.left, d.view.top, d.view.fits) = (3., 20., 12., false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let shown = |desk: &Entity<Desk>, cx: Cx| desk.update(cx, |d, _| d.shown.dots().to_vec());
+    let before = shown(&desk, cx);
+    desk.update(cx, |d, cx| {
+        d.step(|look| look.widen(400));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shown(&desk, cx) != before);
+}
+
+#[gpui::test]
+fn what_is_pasted_goes_to_the_folder_for_pictures(cx: &mut TestAppContext) {
+    let folder = Folder::new("pasted");
+    let (desk, cx) = open(&folder, cx);
+    cx.simulate_keystrokes("ctrl-v");
+    assert!(desk.update(cx, |d, _| d.note.is_some() && d.work.is_none()));
+    let image = Image::from_bytes(ImageFormat::Png, white((80, 60)));
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+    cx.simulate_keystrokes("ctrl-v");
+    until(&desk, cx, |d| d.work.is_some());
+    pick(&desk, Tool::Cover, cx);
+    drag(&desk, (0., 0.), (40., 30.), cx);
+
+    cx.simulate_keystrokes("ctrl-c");
+    until(&desk, cx, |d| d.saving.is_none());
+    let copied = cx.read_from_clipboard().unwrap().into_entries().next();
+    let Some(ClipboardEntry::Image(image)) = copied else {
+        panic!("{copied:?}");
+    };
+    let copied = photo::of_bytes(image.bytes().to_vec()).unwrap();
+    assert_eq!(copied.rgba[..4], [17, 17, 17, 255]);
+
+    cx.simulate_keystrokes("ctrl-s enter");
+    until(&desk, cx, |d| d.saving.is_none());
+    let names = folder.names();
+    assert!(
+        names.len() == 1 && names[0].starts_with("截图 20"),
+        "{names:?}"
+    );
+}
+
+#[gpui::test]
+fn nobody_loses_what_they_did_without_a_word(cx: &mut TestAppContext) {
+    let folder = Folder::new("lost");
+    let (desk, cx) = with(&folder, cx);
+    let other = folder.picture("b.png");
+    take(&desk, What::File(other.clone()), cx);
+    let name = |d: &mut Desk| d.work.as_ref().unwrap().path.clone();
+    assert_eq!(desk.update(cx, |d, _| name(d)), other);
+
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    assert!(!cx.simulate_close());
+    cx.simulate_keystrokes("escape");
+    assert!(desk.update(cx, |d, _| d.card.is_none()));
+    take(&desk, What::File(folder.0.join("a.png")), cx);
+    assert_eq!(desk.update(cx, |d, _| name(d)), other);
+    assert_eq!(look(&desk, cx).marks.len(), 1);
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.lose(window, cx)));
+    until(&desk, cx, |d| d.opening.is_none());
+    assert!(desk.update(cx, |d, _| name(d)).ends_with("a.png"));
+    assert!(look(&desk, cx).marks.is_empty());
+    assert!(cx.simulate_close());
+}
+
+#[gpui::test]
+fn words_that_are_being_changed_are_not_lost(cx: &mut TestAppContext) {
+    let folder = Folder::new("half");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Words, cx);
+    click(&desk, (60., 100.), cx);
+    cx.simulate_input("一");
+    cx.simulate_keystrokes("enter ctrl-s enter");
+    until(&desk, cx, |d| d.saving.is_none());
+    assert!(!desk.update(cx, |d, _| d.is_new()));
+    click(&desk, (70., 100.), cx);
+    cx.simulate_input("二");
+    take(&desk, What::File(folder.0.join("a.png")), cx);
+    let asks = desk.update(cx, |d, _| matches!(d.card, Some(Card::Lose(_))));
+    let marks = look(&desk, cx).marks;
+    assert!(asks && matches!(&marks[0].shape, Shape::Words { text, .. } if text == "一二"));
+
+    // Words without any are nothing to ask about.
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.lose(window, cx)));
+    until(&desk, cx, |d| d.opening.is_none());
+    pick(&desk, Tool::Words, cx);
+    click(&desk, (60., 100.), cx);
+    assert!(cx.simulate_close());
+}
+
+#[gpui::test]
+fn the_window_stays_until_the_file_is_whole(cx: &mut TestAppContext) {
+    let folder = Folder::new("whole");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.save(window, cx)));
+    assert!(!cx.simulate_close());
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.windows().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cx.windows().is_empty());
+    assert_eq!(folder.names(), ["a-编辑.png", "a.png"]);
+}
+
+#[gpui::test]
+fn what_cannot_be_opened_says_why(cx: &mut TestAppContext) {
+    let folder = Folder::new("why");
+    let (desk, cx) = with(&folder, cx);
+    for (name, bytes, says) in [
+        ("film.mp4", &b"?"[..], "只能改图片"),
+        ("text.txt", b"words", "不是图片"),
+        ("half.png", &white((40, 30))[..60], "坏了"),
+        ("gone.heic", b"????ftypwhat", "扩展"),
+    ] {
+        let file = folder.0.join(name);
+        fs::write(&file, bytes).unwrap();
+        take(&desk, What::File(file), cx);
+        let note = desk.update(cx, |d, _| d.note.as_ref().unwrap().text.clone());
+        assert!(note.contains(says), "{name}: {note}");
+        // What was there still is.
+        assert_eq!(look(&desk, cx).size(), (400, 300));
+    }
+}
+
+#[gpui::test]
+fn it_is_seen_from_near(cx: &mut TestAppContext) {
+    let folder = Folder::new("near");
+    let (desk, cx) = with(&folder, cx);
+    let at = on(&desk, (200., 150.), cx);
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Lines(point(0., 20.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let k = desk.update(cx, |d, _| d.view.k);
+    assert!(k > 2., "{k}");
+    let after = on(&desk, (200., 150.), cx);
+    assert!((after.x - at.x).abs() < px(1.) && (after.y - at.y).abs() < px(1.));
+    // What is drawn lies where the mouse was.
+    pick(&desk, Tool::Cover, cx);
+    drag(&desk, (190., 145.), (210., 155.), cx);
+    let marks = look(&desk, cx).marks;
+    let Shape::Cover(a, b) = marks[0].shape else {
+        panic!();
+    };
+    assert!((a.0 - 190.).abs() < 0.5 && (b.1 - 155.).abs() < 0.5);
+    cx.simulate_keystrokes("ctrl-0");
+    cx.run_until_parked();
+    assert_eq!(desk.update(cx, |d, _| d.view.k), 0.5);
+}
