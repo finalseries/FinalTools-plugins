@@ -1018,7 +1018,7 @@ fn a_picture_fits_into_a_size_and_keeps_its_shape() {
     let film = room.put("d.mp4", "none");
     assert!(matches!(
         failed(&film, To::Sized(9, 9, true)),
-        Failed::Unfit
+        Failed::NoFfmpeg
     ));
 }
 
@@ -1171,7 +1171,7 @@ fn a_smaller_one_is_smaller_or_the_same_file() {
         );
     }
     let film = room.put("d.mp4", "none");
-    assert!(matches!(failed(&film, To::Smaller(None)), Failed::Unfit));
+    assert!(matches!(failed(&film, To::Smaller(None)), Failed::NoFfmpeg));
 }
 
 #[test]

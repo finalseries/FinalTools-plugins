@@ -132,7 +132,7 @@ impl Asked {
             .spawn();
         let mut asked = Asked(child.unwrap());
         let file = workspace().join("testdata").join("photo.jpg");
-        let order = serde_json::json!({ "ask": ask, "files": [file], "dark": true });
+        let order = serde_json::json!({ "ask": ask, "files": [file], "folder": "", "dark": true });
         let to = asked.0.stdin.as_mut().unwrap();
         // It hears of another theme at any time.
         write!(to, "{order}\nfalse\n").unwrap();

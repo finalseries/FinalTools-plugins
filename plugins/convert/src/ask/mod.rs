@@ -19,11 +19,11 @@ mod worth;
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 
-use convert_core::{Dots, To};
+use convert_core::{film_seen, kind, kit, seen, Dots, Kind, To};
 use gpui::prelude::*;
 use gpui::{
     point, px, size, App, Application, AsyncApp, Bounds, Entity, Pixels, QuitMode, Render, Size,
@@ -42,7 +42,7 @@ pub const ASK: &str = "--ask";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ask {
-    /// How large pictures are to be.
+    /// How large pictures or films are to be.
     Size,
     /// How many bytes they may have.
     Bytes,
@@ -66,6 +66,8 @@ impl Ask {
 struct Order {
     ask: Ask,
     files: Vec<PathBuf>,
+    /// Where FFmpeg is if it was fetched.
+    folder: PathBuf,
     dark: bool,
 }
 
@@ -100,6 +102,7 @@ fn tell(to: &mut impl Write, what: &impl Serialize) -> io::Result<()> {
 pub fn start(
     ask: Ask,
     files: Vec<PathBuf>,
+    folder: &Path,
     dark: bool,
     said: impl FnOnce(Option<To>) + Send + 'static,
 ) -> io::Result<Asking> {
@@ -114,7 +117,13 @@ pub fn start(
     let (Some(mut to), Some(from)) = (window.stdin.take(), window.stdout.take()) else {
         return Err(io::ErrorKind::BrokenPipe.into());
     };
-    let told = tell(&mut to, &Order { ask, files, dark });
+    let order = Order {
+        ask,
+        files,
+        folder: folder.into(),
+        dark,
+    };
+    let told = tell(&mut to, &order);
     let asking = Asking { window, to };
     told?;
     std::thread::spawn(move || {
@@ -130,6 +139,8 @@ enum Heard {
     Dark(bool),
     /// The size of the first picture and some of its dots, or why there are none.
     Seen(Result<((u32, u32), Dots), String>),
+    /// It is a film, and there is no FFmpeg yet that reads it.
+    Unknown,
 }
 
 /// This process's window.
@@ -137,7 +148,13 @@ pub fn run() {
     let mut order = String::new();
     let read = io::stdin().lock().read_line(&mut order);
     let order = read.ok().and_then(|_| serde_json::from_str(&order).ok());
-    let Some(Order { ask, files, dark }) = order else {
+    let Some(Order {
+        ask,
+        files,
+        folder,
+        dark,
+    }) = order
+    else {
         return;
     };
     theme::set_dark(dark);
@@ -162,7 +179,7 @@ pub fn run() {
             cx.spawn(async move |cx| {
                 match ask {
                     Ask::Colour => colour(files, &mail, cx).await,
-                    _ => number(ask, files, &mail, cx).await,
+                    _ => number(ask, files, folder, &mail, cx).await,
                 }
                 win::end();
             })
@@ -178,20 +195,36 @@ fn done(to: Option<To>) {
     win::end();
 }
 
-/// Reads the first of the files, or all its dots where no size is given.
-fn see(files: &[PathBuf], most: Option<u32>, mail: &Mail<Heard>) {
+/// Reads the first of the files, or all its dots where no size is given. `folder` is where FFmpeg may be.
+fn see(files: &[PathBuf], most: Option<u32>, folder: PathBuf, mail: &Mail<Heard>) {
     let Some(file) = files.first().cloned() else {
         return;
     };
     let to = mail.clone();
     std::thread::spawn(move || {
-        let seen = convert_core::seen(&file, most);
+        let seen = match most {
+            Some(most) if is_film(&file) => match kit::find(&folder) {
+                Some(program) => film_seen(&program, &file, most),
+                None => return to.send(Heard::Unknown),
+            },
+            _ => seen(&file, most),
+        };
         to.send(Heard::Seen(seen.map_err(|why| because(&why, Some(&file)))));
     });
 }
 
-async fn number(ask: Ask, files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut AsyncApp) {
-    see(&files, Some(card::SEEN), mail);
+fn is_film(file: &Path) -> bool {
+    kind(file) == Some(Kind::Video)
+}
+
+async fn number(
+    ask: Ask,
+    files: Vec<PathBuf>,
+    folder: PathBuf,
+    mail: &Mail<Heard>,
+    cx: &mut AsyncApp,
+) {
+    see(&files, Some(card::SEEN), folder, mail);
     let opening = cx.update(|cx| {
         let options = beside(card::size(ask), cx);
         cx.open_window(options, move |window, cx| {
@@ -202,12 +235,13 @@ async fn number(ask: Ask, files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut Asyn
         Heard::Dark(_) => cx.notify(),
         Heard::Seen(Ok((size, dots))) => card.seen(size, &dots, cx),
         Heard::Seen(Err(why)) => card.unseen(why, cx),
+        Heard::Unknown => card.unknown(cx),
     };
     shows(opening.await.ok(), mail, hears, |_| (), cx).await;
 }
 
 async fn colour(files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut AsyncApp) {
-    see(&files, None, mail);
+    see(&files, None, PathBuf::new(), mail);
     let name = files.first().map(|f| name(f)).unwrap_or_default();
     let opening = cx.update(|cx| {
         let options = framed(&name, cx);
@@ -219,6 +253,7 @@ async fn colour(files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut AsyncApp) {
     let hears = |pick: &mut Pick, heard, cx: &mut gpui::Context<Pick>| match heard {
         Heard::Dark(_) => pick.again(cx),
         Heard::Seen(seen) => pick.seen(seen.map(|s| s.1), cx),
+        Heard::Unknown => {}
     };
     shows(opening.await.ok(), mail, hears, dress, cx).await;
 }

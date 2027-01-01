@@ -148,6 +148,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Run <编�
 - 两轮发布同时启动会互相取消（同一个组）：有一轮还没跑完时 `-Start` 会拒绝；等它跑完，直接 `-Run` 它。在 Actions 页面重跑旧运行同样会取消正在跑的那轮。
 - `-Run <编号>` 先核对那次运行：属于本仓库、工作流是 `.github/workflows/ci.yml`、分支 `main`、由 push 或手动触发、结论 success、提交等于 `main` 或是 `main` 的祖先，有一项不符就停。之后 Release 的 target、商店页面与截图、索引用的 `store/` 都用那次运行的提交，不和 `main` 最新提交混用；每个包的来源证明除了原有的检查，还必须写着这个提交（`gh attestation verify --source-digest`）。
 - 指定的运行比商店旧时（任何插件的版本会变低，或商店里有的插件这轮没有包），`-Run` 停下并列出哪些，不发布。
+- `main` 上有插件的新版本还不能给人用，又要发别的插件时，每一步都加 `-Keep <插件>`（几个就用逗号隔开）：它的新版本不建 Release，索引里仍是商店现有的那个包、页面和截图，页面取自那个包的来源证明写着的提交。没有合并进 `main` 就不需要它；长期不发的用 `UNRELEASED`。
 
 想在本机看打包结果：
 

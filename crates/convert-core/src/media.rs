@@ -15,6 +15,10 @@ use crate::picture::Picture;
 use crate::place::take_away;
 use crate::{Failed, Go, Result, To};
 
+mod film;
+
+pub use film::{change, even, seen, SIDE};
+
 /// A longer one would be many hundred megabytes.
 const GIF_SECONDS: f64 = 60.0;
 const GIF_SIDE: u32 = 480;
@@ -23,7 +27,13 @@ const GIF_SIDE: u32 = 480;
 const SAID: usize = 64 << 10;
 const FACTS: usize = 1 << 20;
 const LINE: usize = 4 << 10;
-const FACT: [&str; 3] = ["Input #0, ", "Duration: ", "Stream #0:"];
+const FACT: [&str; 5] = [
+    "Input #0, ",
+    "Duration: ",
+    "Stream #0:",
+    "Display Matrix: rotation of ",
+    "displaymatrix: rotation of ",
+];
 /// It is asked so often whether to go on.
 const STEP: Duration = Duration::from_millis(100);
 /// It leaves the computer to who works at it.
@@ -40,9 +50,15 @@ struct About {
     format: String,
     seconds: Option<f64>,
     pictures: Option<Stream>,
-    sound: Option<Stream>,
+    /// They are not kept as they are seen: whoever shows them turns them.
+    is_turned: bool,
+    /// Onto another side, so that the width is the height.
+    is_on_side: bool,
+    sounds: Vec<Stream>,
     /// The picture that goes with sound.
     cover: Option<Stream>,
+    /// Subtitles.
+    texts: Vec<Stream>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -57,13 +73,35 @@ impl Stream {
     fn is(&self, codecs: &[&str]) -> bool {
         codecs.contains(&&*self.codec)
     }
+
+    /// The number before this word, as in `29.97 fps`.
+    fn number(&self, of: &str) -> Option<f64> {
+        let mut parts = self.said.split([',', '(']);
+        parts.find_map(|p| p.trim().strip_suffix(of)?.trim().parse().ok())
+    }
+
+    /// As it is kept: `1440x1080 [SAR 4:3 DAR 16:9]`. The second is how wide a dot is for its height.
+    fn size(&self) -> Option<((u32, u32), f64)> {
+        let two = |words: &str, between| {
+            let (a, b) = words.split_once(between)?;
+            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        };
+        let (size, rest) = self.said.split(", ").find_map(|part| {
+            let (size, rest) = part.split_once(' ').unwrap_or((part, ""));
+            Some((two(size, 'x')?, rest))
+        })?;
+        let dot = rest.split_once("SAR ").map_or("", |(_, r)| r);
+        let dot = two(dot.split(' ').next()?, ':').filter(|d| d.0 > 0 && d.1 > 0);
+        let dot = dot.map_or(1., |(wide, high)| f64::from(wide) / f64::from(high));
+        (size.0 > 0 && size.1 > 0).then_some((size, dot))
+    }
 }
 
 impl About {
     /// From what FFmpeg says of a file it opened.
     fn read(said: &str) -> Option<About> {
         let mut about = About::default();
-        let mut is_there = false;
+        let (mut is_there, mut is_film) = (false, false);
         for line in said.lines().map(str::trim) {
             if let Some(rest) = line.strip_prefix(FACT[0]) {
                 is_there = true;
@@ -71,17 +109,21 @@ impl About {
             } else if let Some(rest) = line.strip_prefix(FACT[1]) {
                 about.seconds = seconds(rest.split(',').next()?);
             } else if let Some(rest) = line.strip_prefix(FACT[2]) {
-                about.add(rest);
+                is_film = about.add(rest);
+            } else if let Some(rest) = FACT[3..].iter().find_map(|f| line.strip_prefix(f)) {
+                let degrees = rest.split(' ').next()?.parse::<f64>().unwrap_or(0.);
+                about.is_turned |= is_film;
+                about.is_on_side |= is_film && (degrees.abs() - 90.).abs() < 45.;
             }
         }
         is_there.then_some(about)
     }
 
-    /// `1[0x2](und): Audio: aac (LC), 44100 Hz`
-    fn add(&mut self, line: &str) {
+    /// `1[0x2](und): Audio: aac (LC), 44100 Hz`. Says whether it is the film.
+    fn add(&mut self, line: &str) -> bool {
         let digits = line.bytes().take_while(u8::is_ascii_digit).count();
         let Ok(number) = line[..digits].parse() else {
-            return;
+            return false;
         };
         let of = |kind: &str| line.split_once(kind).map(|(_, said)| said);
         let stream = |said: &str| Stream {
@@ -90,16 +132,29 @@ impl About {
             said: said.to_owned(),
         };
         if let Some(said) = of(": Video: ") {
-            let is_cover = said.contains("(attached pic)");
-            let place = if is_cover {
-                &mut self.cover
-            } else {
-                &mut self.pictures
-            };
-            place.get_or_insert_with(|| stream(said));
+            if said.contains("(attached pic)") {
+                self.cover.get_or_insert_with(|| stream(said));
+            } else if self.pictures.is_none() {
+                self.pictures = Some(stream(said));
+                return true;
+            }
         } else if let Some(said) = of(": Audio: ") {
-            self.sound.get_or_insert_with(|| stream(said));
+            self.sounds.push(stream(said));
+        } else if let Some(said) = of(": Subtitle: ") {
+            self.texts.push(stream(said));
         }
+        false
+    }
+
+    /// As it is seen, in dots that are as wide as high.
+    fn size(&self) -> Option<(u32, u32)> {
+        let ((wide, high), dot) = self.pictures.as_ref()?.size()?;
+        let wide = (f64::from(wide) * dot).round().max(1.) as u32;
+        Some(if self.is_on_side {
+            (high, wide)
+        } else {
+            (wide, high)
+        })
     }
 
     fn is_hdr(&self) -> bool {
@@ -129,17 +184,21 @@ pub fn make(
     let mut about = about(program, from, go)?;
     // What was written as it was recorded does not say how long it is.
     if let (To::Gif, None, Some(pictures)) = (to, about.seconds, &about.pictures) {
-        about.seconds = Some(measured(program, from, pictures, go)?);
+        about.seconds = Some(measured(program, from, pictures, Some(GIF_SECONDS), go)?);
     }
-    let palette = match to {
-        To::Gif => Palette::new()?,
-        _ => Palette::default(),
+    // The colours of a GIF.
+    let aside = match to {
+        To::Gif => Some(Aside::new()?),
+        _ => None,
     };
-    for args in steps(&about, to, &palette.0)? {
+    let palette = aside
+        .as_ref()
+        .map_or(PathBuf::new(), |a| a.file("colours.png"));
+    for args in steps(&about, to, &palette)? {
         let last = args.is_last;
         let mut all = before(from);
         all.extend(args.words.iter().map(OsString::from));
-        all.push(if last { file(out) } else { file(&palette.0) });
+        all.push(if last { file(out) } else { file(&palette) });
         let whole = about.seconds.filter(|s| last && *s > 0.0);
         // Sound and pictures are not as far as each other, and it says now the one, now the other.
         let most = Cell::new(0.0);
@@ -154,10 +213,15 @@ pub fn make(
             Ok(())
         })?;
     }
-    if std::fs::metadata(out)?.len() == 0 {
-        return Err(Failed::Damaged);
+    is_there(out)
+}
+
+/// Of some files it says nothing, and there is nothing of them either.
+fn is_there(out: &Path) -> Result<()> {
+    match std::fs::metadata(out)?.len() {
+        0 => Err(Failed::Damaged),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Makes a WebP or an AVIF of a picture, in the colours of a screen: neither would be told of any others.
@@ -167,14 +231,15 @@ pub fn picture(program: &Path, from: &Picture, to: To, out: &Path, go: &Go) -> R
     if width.max(height) > most {
         return Err(Failed::TooLarge);
     }
-    let dots = Palette::new()?;
-    std::fs::write(&dots.0, from.rgba()?)?;
+    let aside = Aside::new()?;
+    let dots = aside.file("dots");
+    std::fs::write(&dots, from.rgba()?)?;
     go.on()?;
     let mut all = Words::default();
     all.say("-hide_banner -nostdin -nostats -v error -y -protocol_whitelist file");
     all.say(&format!("-f rawvideo -pix_fmt rgba -s {width}x{height} -i"));
     let mut words: Vec<OsString> = all.0.into_iter().map(OsString::from).collect();
-    words.push(file(&dots.0));
+    words.push(file(&dots));
     let mut how = Words::default();
     // Said of the dots and in the file: what is not said is taken for something else by the one or the other.
     let colours = "scale=out_color_matrix=bt709:out_range=pc:flags=accurate_rnd+full_chroma_int";
@@ -202,10 +267,7 @@ pub fn picture(program: &Path, from: &Picture, to: To, out: &Path, go: &Go) -> R
     words.extend(how.0.iter().map(OsString::from));
     words.push(file(out));
     run(program, &words, go, &|_| Ok(()))?;
-    if std::fs::metadata(out)?.len() == 0 {
-        return Err(Failed::Damaged);
-    }
-    Ok(())
+    is_there(out)
 }
 
 fn is_short_enough(to: To, seconds: f64) -> Result<()> {
@@ -215,8 +277,14 @@ fn is_short_enough(to: To, seconds: f64) -> Result<()> {
     }
 }
 
-/// How long it is, by going through it. It is left as soon as it is too long for a GIF.
-fn measured(program: &Path, from: &Path, pictures: &Stream, go: &Go) -> Result<f64> {
+/// How long it is, by going through it. It is left as soon as it is longer than `most`.
+fn measured(
+    program: &Path,
+    from: &Path,
+    pictures: &Stream,
+    most: Option<f64>,
+    go: &Go,
+) -> Result<f64> {
     let mut words = Words::default();
     words.map(pictures);
     words.say("-c copy -f null -");
@@ -225,7 +293,10 @@ fn measured(program: &Path, from: &Path, pictures: &Stream, go: &Go) -> Result<f
     let seconds = Cell::new(None);
     run(program, &all, go, &|at| {
         seconds.set(Some(at.max(seconds.get().unwrap_or(0.0))));
-        is_short_enough(To::Gif, at)
+        match most {
+            Some(most) if at > most + 1.0 => Err(Failed::TooLong),
+            _ => Ok(()),
+        }
     })?;
     // Nothing was seen of it.
     seconds.get().ok_or(Failed::Damaged)
@@ -293,50 +364,8 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
     let pictures = || about.pictures.as_ref().ok_or(Failed::NoPictures);
     let mut all = Words::default();
     match to {
-        To::Mp4 => {
-            let from = pictures()?;
-            all.map(from);
-            // One of another kind may not say when each picture is to be seen.
-            let is_timed = ["mov", "matroska", "flv"].iter().any(|f| about.has(f));
-            let is_plain = ["yuv420p(", "yuv420p,", "yuvj420p(", "yuvj420p,"]
-                .iter()
-                .any(|p| from.said.contains(p));
-            if is_timed && is_plain && from.is(&["h264"]) && !about.is_hdr() {
-                all.say("-c:v copy");
-            } else {
-                all.say("-c:v libx264 -preset fast -crf 19 -vf");
-                all.add(&format!("{}{EVEN},format=yuv420p", hdr(about)));
-            }
-            if let Some(sound) = &about.sound {
-                all.map(sound);
-                all.say(if sound.is(&["aac", "mp3"]) {
-                    "-c:a copy"
-                } else {
-                    "-c:a aac -b:a 192k"
-                });
-            }
-            all.say("-movflags +faststart -f mp4");
-        }
-        To::Webm => {
-            let from = pictures()?;
-            all.map(from);
-            if about.has("matroska") && from.is(&["vp8", "vp9", "av1"]) && !about.is_hdr() {
-                all.say("-c:v copy");
-            } else {
-                all.say("-c:v libvpx-vp9 -crf 31 -b:v 0 -row-mt 1 -deadline good -cpu-used 4 -vf");
-                all.add(&format!("{}{EVEN},format=yuv420p", hdr(about)));
-            }
-            if let Some(sound) = &about.sound {
-                all.map(sound);
-                if sound.is(&["opus", "vorbis"]) {
-                    all.say("-c:a copy");
-                } else {
-                    // It takes no other order of loudspeakers.
-                    all.say("-c:a libopus -b:a 160k -af");
-                    all.add("aformat=channel_layouts=7.1|5.1|stereo|mono");
-                }
-            }
-            all.say("-f webm");
+        To::Mp4 | To::Mov | To::Mkv | To::Webm | To::Avi | To::Flv => {
+            film(&mut all, about, pictures()?, to, None);
         }
         To::Gif => {
             let from = pictures()?;
@@ -366,10 +395,11 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
             return Ok(vec![first.step(false), all.step(true)]);
         }
         _ => {
-            let from = about.sound.as_ref().ok_or(Failed::NoSound)?;
+            let from = about.sounds.first().ok_or(Failed::NoSound)?;
             all.map(from);
             let cover = about.cover.as_ref().filter(|c| c.is(&["mjpeg", "png"]));
-            if let Some(cover) = cover.filter(|_| to != To::Wav) {
+            let has_place = matches!(to, To::Mp3 | To::M4a | To::Flac | To::Aiff);
+            if let Some(cover) = cover.filter(|_| has_place) {
                 all.map(cover);
                 all.say("-c:v copy -disposition:v:0 attached_pic");
             }
@@ -383,6 +413,17 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
                 To::Flac if from.is(&["flac"]) => "-c:a copy",
                 To::Flac if is_fine => "-c:a flac -sample_fmt s32",
                 To::Flac => "-c:a flac -sample_fmt s16",
+                // Of the others that kind of file has no way to say what they are.
+                To::Aac if ["aac (LC)", "aac (HE-AAC"].iter().any(|k| from.said.starts_with(k)) => {
+                    "-c:a copy"
+                }
+                To::Aac => "-c:a aac -b:a 256k",
+                To::Ogg if from.is(&["vorbis"]) => "-c:a copy",
+                To::Ogg => "-c:a libvorbis -q:a 6",
+                // It takes no more loudspeakers and no finer sound.
+                To::Wma => "-c:a wmav2 -b:a 192k -af aformat=sample_rates=48000|44100|32000|22050|16000|8000:channel_layouts=stereo|mono",
+                To::Aiff if is_fine => "-c:a pcm_s24be",
+                To::Aiff => "-c:a pcm_s16be",
                 _ if is_fine => "-c:a pcm_s24le",
                 _ => "-c:a pcm_s16le",
             });
@@ -390,11 +431,149 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
                 To::Mp3 => "-id3v2_version 3 -f mp3",
                 To::M4a => "-movflags +faststart -f ipod",
                 To::Flac => "-f flac",
+                To::Aac => "-f adts",
+                To::Ogg => "-f ogg",
+                To::Wma => "-f asf",
+                To::Aiff => "-write_id3v2 1 -f aiff",
                 _ => "-rf64 auto -f wav",
             });
         }
     }
     Ok(vec![all.step(true)])
+}
+
+/// The pictures, the sound and the kind of file. `look` is what is changed about the pictures; then none is taken over.
+fn film(all: &mut Words, about: &About, from: &Stream, to: To, look: Option<&str>) {
+    all.map(from);
+    // One of another kind may not say when each picture is to be seen.
+    let is_timed = ["mov", "matroska", "flv"].iter().any(|f| about.has(f));
+    let is_plain = ["yuv420p(", "yuv420p,", "yuvj420p(", "yuvj420p,"]
+        .iter()
+        .any(|p| from.said.contains(p));
+    let is_usual = is_plain && from.is(&["h264"]) && !about.is_hdr();
+    let is_right = match to {
+        To::Mp4 => is_usual,
+        // Neither says to all who show it that it is to be turned.
+        To::Flv | To::Mkv if about.is_turned => false,
+        To::Flv => is_usual,
+        // Both are for those who go on with it.
+        To::Mov => is_usual || from.is(&["hevc", "prores"]),
+        To::Mkv => from.is(&[
+            "h264",
+            "hevc",
+            "vp8",
+            "vp9",
+            "av1",
+            "mpeg4",
+            "mpeg2video",
+            "prores",
+            "mjpeg",
+        ]),
+        To::Webm => about.has("matroska") && from.is(&["vp8", "vp9", "av1"]) && !about.is_hdr(),
+        _ => false,
+    };
+    if is_right && is_timed && look.is_none() {
+        all.say("-c:v copy");
+        if to == To::Mov && from.is(&["hevc"]) {
+            all.say("-tag:v hvc1");
+        }
+    } else {
+        all.say(match to {
+            To::Webm => "-c:v libvpx-vp9 -crf 31 -b:v 0 -row-mt 1 -deadline good -cpu-used 4",
+            // What plays these at all plays this.
+            To::Avi => "-c:v mpeg4 -vtag XVID -q:v 3",
+            _ => "-c:v libx264 -preset fast -crf 19",
+        });
+        all.look(about, look.unwrap_or(EVEN));
+    }
+    // Only one kind has a place for all of them.
+    let sounds = about.sounds.iter().take(match to {
+        To::Mkv => usize::MAX,
+        _ => 1,
+    });
+    for (n, sound) in sounds.enumerate() {
+        all.map(sound);
+        let as_it_is: &[&str] = match to {
+            To::Mp4 => &["aac", "mp3"],
+            To::Mov => &["aac", "mp3", "alac", "pcm_s16le", "pcm_s24le"],
+            To::Webm => &["opus", "vorbis"],
+            To::Avi => &["mp3"],
+            To::Flv => &["aac"],
+            _ => &[
+                "aac",
+                "mp3",
+                "ac3",
+                "eac3",
+                "dts",
+                "flac",
+                "opus",
+                "vorbis",
+                "alac",
+                "truehd",
+                "pcm_s16le",
+                "pcm_s24le",
+            ],
+        };
+        let how = match to {
+            _ if sound.is(as_it_is) => "copy",
+            // It takes no other order of loudspeakers.
+            To::Webm => "libopus -b:a 160k -af aformat=channel_layouts=7.1|5.1|stereo|mono",
+            To::Avi => "libmp3lame -b:a 192k",
+            _ => "aac -b:a 192k",
+        };
+        let one = if to == To::Mkv {
+            format!(":{n}")
+        } else {
+            String::new()
+        };
+        all.say(&format!("-c:a{one} {how}"));
+    }
+    if to == To::Mkv {
+        for (n, (text, how)) in about.texts.iter().filter_map(subtitle).enumerate() {
+            all.map(text);
+            all.say(&format!("-c:s:{n} {how}"));
+        }
+    }
+    all.say(match to {
+        To::Mp4 => "-movflags +faststart -f mp4",
+        To::Mov => "-movflags +faststart -f mov",
+        To::Webm => "-f webm",
+        To::Avi => "-f avi",
+        To::Flv => "-f flv",
+        _ => "-f matroska",
+    });
+}
+
+/// How one goes into an MKV, if FFmpeg can read it or there is a place for it as it is.
+fn subtitle(text: &Stream) -> Option<(&Stream, &'static str)> {
+    let as_it_is = [
+        "subrip",
+        "ass",
+        "webvtt",
+        "dvd_subtitle",
+        "hdmv_pgs_subtitle",
+        "dvb_subtitle",
+    ];
+    let as_words = [
+        "mov_text",
+        "eia_608",
+        "text",
+        "microdvd",
+        "subviewer",
+        "subviewer1",
+        "sami",
+        "realtext",
+        "jacosub",
+        "mpl2",
+        "stl",
+        "pjs",
+        "vplayer",
+    ];
+    match (text.is(&as_it_is), text.is(&as_words)) {
+        (true, _) => Some((text, "copy")),
+        (_, true) => Some((text, "srt")),
+        _ => None,
+    }
 }
 
 /// Neither of the two kinds takes a side of an odd number of dots.
@@ -432,6 +611,12 @@ impl Words {
         self.say(&format!("-map 0:{}", stream.number));
     }
 
+    /// What is done to the pictures, and what they are in the end.
+    fn look(&mut self, about: &About, look: &str) {
+        self.say("-vf");
+        self.add(&format!("{}{look},format=yuv420p", hdr(about)));
+    }
+
     fn step(self, is_last: bool) -> Step {
         Step {
             words: self.0,
@@ -440,31 +625,35 @@ impl Words {
     }
 }
 
-/// The colours of a GIF, in a file that is gone with this. There may be none.
-#[derive(Default)]
-struct Palette(PathBuf);
+/// A new folder among those that do not stay, for what is only needed meanwhile. It is gone with this.
+struct Aside(PathBuf);
 
-impl Palette {
-    /// It is there from now on, so that it is nobody else's.
-    fn new() -> Result<Palette> {
+impl Aside {
+    fn new() -> Result<Aside> {
         let (folder, process) = (std::env::temp_dir(), std::process::id());
         for n in 0..1000 {
-            let path = folder.join(format!("finaltools-convert-{process}-{n}.png"));
-            match File::create_new(&path) {
-                Ok(_) => return Ok(Palette(path)),
+            let path = folder.join(format!("finaltools-convert-{process}-{n}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Aside(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
         }
         Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
     }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
 }
 
-impl Drop for Palette {
+impl Drop for Aside {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            take_away(&self.0);
+        // Nobody else puts anything there.
+        for file in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            take_away(&file.path());
         }
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
@@ -581,7 +770,9 @@ At least one output file must be specified";
         let about = About::read(PHONE).unwrap();
         assert!(about.has("mov") && about.is_hdr());
         assert_eq!(about.seconds, Some(64.5));
-        let (pictures, sound) = (about.pictures.unwrap(), about.sound.unwrap());
+        assert!(about.is_turned && about.is_on_side);
+        assert_eq!(about.size(), Some((1080, 1920)));
+        let (pictures, sound) = (about.pictures.unwrap(), &about.sounds[0]);
         assert_eq!((pictures.number, &*pictures.codec), (0, "hevc"));
         assert_eq!((sound.number, &*sound.codec), (1, "aac"));
         assert_eq!(about.cover, None);
@@ -610,6 +801,89 @@ At least one output file must be specified";
     }
 
     #[test]
+    fn the_size_is_what_is_seen() {
+        let of = |said: &str| {
+            let codec = "h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), ";
+            let mut about = About::default();
+            about.add(&format!("0: Video: {codec}{said}"));
+            let pictures = about.pictures.as_ref().unwrap();
+            (
+                about.size(),
+                pictures.number(" fps"),
+                pictures.number(" kb/s"),
+            )
+        };
+        let plain = of("1920x1080, 642 kb/s, 29.97 fps, 30 tbr, 90k tbn (default)");
+        assert_eq!(plain, (Some((1920, 1080)), Some(29.97), Some(642.)));
+        let wide = of("1440x1080 [SAR 4:3 DAR 16:9], 25 fps, 25 tbr");
+        assert_eq!(wide, (Some((1920, 1080)), Some(25.), None));
+        assert_eq!(of("720x576 [SAR 0:1 DAR 0:1]").0, Some((720, 576)));
+        assert_eq!(of("none").0, None);
+    }
+
+    #[test]
+    fn all_sounds_and_subtitles_go_into_the_one_kind_that_has_a_place() {
+        let said = PHONE.replace(
+            "  Stream #0:2",
+            "  Stream #0:3[0x4](eng): Audio: amr_nb, 8000 Hz, mono\n  \
+             Stream #0:4[0x5](und): Subtitle: mov_text (tx3g)\n  Stream #0:2",
+        );
+        let mkv = told(&said, To::Mkv).remove(0);
+        // It lies on its side.
+        assert!(mkv.contains("libx264") && mkv.contains("tonemap"), "{mkv}");
+        let straight = said.replace("Display Matrix", "Something");
+        let mkv = told(&straight, To::Mkv).remove(0);
+        let all = "-map 0:0 -c:v copy -map 0:1 -c:a:0 copy -map 0:3 -c:a:1 aac -b:a 192k \
+            -map 0:4 -c:s:0 srt -f matroska";
+        assert_eq!(mkv, all);
+        let mov = told(&said, To::Mov).remove(0);
+        assert!(mov.contains("-c:v copy -tag:v hvc1") && !mov.contains("0:3"));
+        let flv = told(&said, To::Flv).remove(0);
+        assert!(flv.contains("tonemap") && flv.ends_with("-f flv"));
+    }
+
+    #[test]
+    fn what_has_to_be_turned_is_turned_where_nobody_would_be_told() {
+        let usual = "h264 (High), yuv420p(tv, bt709)";
+        let phone = PHONE.replace(
+            "hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67)",
+            usual,
+        );
+        assert!(phone.contains(usual));
+        for (to, is_copied) in [
+            (To::Flv, false),
+            (To::Mkv, false),
+            (To::Mp4, true),
+            (To::Mov, true),
+        ] {
+            for degrees in ["-90.00", "180.00"] {
+                let said = phone.replace("-90.00", degrees);
+                assert_eq!(
+                    told(&said, to)[0].contains("-c:v copy"),
+                    is_copied,
+                    "{to:?}"
+                );
+            }
+            let straight = phone.replace("Display Matrix", "Something");
+            assert!(told(&straight, to)[0].contains("-c:v copy"));
+        }
+    }
+
+    #[test]
+    fn only_what_an_aac_file_can_name_is_taken_over_into_one() {
+        for (kind, is_copied) in [
+            ("LC", true),
+            ("HE-AACv2", true),
+            ("ELD", false),
+            ("LD", false),
+        ] {
+            let said = PHONE.replace("aac (LC)", &format!("aac ({kind})"));
+            let aac = told(&said, To::Aac).remove(0);
+            assert_eq!(aac.contains("-c:a copy"), is_copied, "{kind}");
+        }
+    }
+
+    #[test]
     fn what_is_too_bright_is_never_taken_over() {
         let film = |codec: &str| {
             let said = "Input #0, matroska,webm, from 'a':\n  Duration: N/A, start: 0\n  Stream #0:0: Video: ";
@@ -624,9 +898,10 @@ At least one output file must be specified";
     }
 
     #[test]
-    fn a_palette_is_its_own_and_gone_afterwards() {
-        let (a, b) = (Palette::new().unwrap(), Palette::new().unwrap());
+    fn what_is_aside_is_its_own_and_gone_afterwards() {
+        let (a, b) = (Aside::new().unwrap(), Aside::new().unwrap());
         assert!(a.0 != b.0 && a.0.exists());
+        std::fs::write(a.file("one"), "1").unwrap();
         let path = a.0.clone();
         drop(a);
         assert!(!path.exists());

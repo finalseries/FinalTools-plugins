@@ -20,7 +20,7 @@ use crate::{bytes, Failed, Go, Result, To};
 /// About what the largest cameras make.
 const MAX_DOTS: u64 = 400_000_000;
 /// A JPEG has no more on a side.
-const MAX_JPEG: u32 = 65_500;
+pub const MAX_JPEG: u32 = 65_500;
 /// Nobody sees a difference, at a fraction of the size.
 const QUALITY: f32 = 0.92;
 /// So many bytes, or one row, are taken at a time.
@@ -177,6 +177,24 @@ fn why(format: Format) -> Failed {
 impl Pictures {
     pub fn count(&self) -> usize {
         self.count as usize
+    }
+
+    /// Whether it has more than one, each in place of the one before.
+    pub fn moves(&self) -> bool {
+        match self.format {
+            Format::Gif => {
+                let mut options = gif::DecodeOptions::new();
+                options.skip_frame_decoding(true);
+                let Ok(mut decoder) = options.read_info(&*self.bytes) else {
+                    return false;
+                };
+                (0..2).all(|_| decoder.next_frame_info().is_ok_and(|f| f.is_some()))
+            }
+            Format::WebP => image_webp::WebPDecoder::new(std::io::Cursor::new(&*self.bytes))
+                .is_ok_and(|d| d.is_animated()),
+            Format::Png => png_part(&self.bytes, b"acTL").is_some(),
+            _ => false,
+        }
     }
 
     pub fn each(&self, go: &Go, mut with: impl FnMut(&Picture) -> Result<()>) -> Result<()> {
@@ -876,6 +894,32 @@ impl Picture {
         let mut plain = self.on_screen(&self.rgba()?, self.size, self.clear)?;
         plain.gray = self.gray;
         Ok(plain)
+    }
+
+    /// Of dots that were never in a file.
+    pub fn of_dots(dots: &[u8], size: (u32, u32), clear: bool) -> Result<Picture> {
+        if size.0 == 0 || size.1 == 0 || dots.len() != room(size.0, size.1)? {
+            return Err(Failed::Damaged);
+        }
+        let factory = factory().map_err(|_| Failed::Unknown)?;
+        // SAFETY: Windows is told how many bytes there are, and copies them.
+        let made = unsafe {
+            let kind = &GUID_WICPixelFormat32bppRGBA;
+            factory.CreateBitmapFromMemory(size.0, size.1, kind, size.0 * 4, dots)
+        };
+        Ok(Picture {
+            source: made.and_then(|m| m.cast()).map_err(|_| Failed::TooLarge)?,
+            size,
+            clear,
+            gray: false,
+            profile: None,
+            notes: None,
+            is_lossy: false,
+            turn: 1,
+            is_jpeg: false,
+            factory,
+            bytes: Arc::new([]),
+        })
     }
 
     /// Of dots as `rgba` gives them.

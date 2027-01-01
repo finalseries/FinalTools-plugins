@@ -18,7 +18,7 @@ pub const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The numbers of what can be done, on the ring, in the menu and in the panel, and what it is called there and after "已转成", or
 /// after "已" if it stays of its kind. What the person gives a size of their own has no number ([`crate::ask`]).
-const ALL: [(To, &str, &str); 38] = [
+const ALL: [(To, &str, &str); 49] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
@@ -57,6 +57,21 @@ const ALL: [(To, &str, &str); 38] = [
     (To::Read, "文字识别", "识别文字"),
     (To::Cut(false), "只去掉外围", "去除背景"),
     (To::Cut(true), "中间的也去掉", "去除背景"),
+    (To::Mov, "MOV", "MOV"),
+    (To::Mkv, "MKV", "MKV"),
+    (To::Avi, "AVI", "AVI"),
+    (To::Flv, "FLV", "FLV"),
+    (To::Aac, "AAC", "AAC"),
+    (To::Ogg, "OGG", "OGG"),
+    (To::Wma, "WMA", "WMA"),
+    (To::Aiff, "AIFF", "AIFF"),
+    (To::Smaller(Some(50 << 10)), "不超过 50 MB", "压缩"),
+    (To::Smaller(Some(25 << 10)), "不超过 25 MB", "压缩"),
+    (
+        To::Smaller(Some(20 << 10)),
+        "不超过 20 MB（Discord）",
+        "压缩",
+    ),
 ];
 
 fn known(to: To) -> Option<usize> {
@@ -149,6 +164,8 @@ pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str,
         To::Bare | To::Read | To::Cut(_) => return None,
         To::Webp | To::Avif | To::Heic | To::Ico => return None,
         To::GifPicture | To::Bmp | To::Svg => return None,
+        To::Mov | To::Mkv | To::Avi | To::Flv => return None,
+        To::Aac | To::Ogg | To::Wma | To::Aiff => return None,
     })
 }
 
@@ -275,7 +292,7 @@ pub fn run() {
         tell(News::Done(Done { file, result }));
     };
     let mut ffmpeg = None;
-    if to.takes_ffmpeg() {
+    if to.takes_ffmpeg(&files) {
         ffmpeg = kit::find(&folder);
         if ffmpeg.is_none() && !may_fetch {
             return tell(News::NoFfmpeg);
