@@ -7,6 +7,7 @@ mod google;
 mod responses;
 
 use ft_plugin_guest::core::protocol::Header;
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -110,14 +111,59 @@ pub fn headers(who: Who, key: &str) -> Vec<Header> {
         .collect()
 }
 
+// As with Google, keep the standalone plug-in's sorted keys for the objects we
+// make, and write the service's steps in their own order.
+#[derive(Serialize)]
+struct Message<T> {
+    content: T,
+    role: &'static str,
+}
+
+fn message<T>(role: &'static str, content: T) -> Message<T> {
+    Message { content, role }
+}
+
+enum Steps {
+    AssistantContent,
+    InputItems,
+}
+
+struct History<'a> {
+    model: &'a str,
+    turns: &'a [Turn],
+    question: &'a str,
+    steps: Steps,
+}
+
+impl Serialize for History<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        for turn in self.turns {
+            seq.serialize_element(&message("user", &turn.question))?;
+            match (turn.steps_for(self.model), &self.steps) {
+                (None, _) => seq.serialize_element(&message("assistant", &turn.answer))?,
+                (Some(steps), Steps::AssistantContent) => {
+                    seq.serialize_element(&message("assistant", steps))?;
+                }
+                (Some(steps), Steps::InputItems) => {
+                    for step in steps {
+                        seq.serialize_element(step)?;
+                    }
+                }
+            }
+        }
+        seq.serialize_element(&message("user", self.question))?;
+        seq.end()
+    }
+}
+
 /// The body that asks `question` after `turns`. The service is asked to keep nothing, so all that was said goes along.
 pub fn request(who: Who, model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
-    let body = match who {
-        Who::Gemini => return google::request(model, turns, question),
+    match who {
+        Who::Gemini => google::request(model, turns, question),
         Who::Claude => anthropic::request(model, turns, question),
         Who::ChatGpt | Who::Grok => responses::request(model, turns, question),
-    };
-    body.to_string().into_bytes()
+    }
 }
 
 /// What an answer comes to, or why there is none, in the person's words.

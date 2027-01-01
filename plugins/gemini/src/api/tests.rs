@@ -151,6 +151,52 @@ fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
 }
 
 #[test]
+fn messages_and_responses_keep_the_service_steps_and_repeat_the_same_request() {
+    for who in [Who::Claude, Who::ChatGpt, Who::Grok] {
+        let model = who.models()[0].id;
+        let mut reply = body(who, false);
+        let steps = if who == Who::Claude {
+            "content"
+        } else {
+            "output"
+        };
+        reply[steps][0]["extra"] = json!({"z": [null, {}, 1.5], "a": "原樣\n\0"});
+        let mut turn = read(who, &reply).unwrap();
+        turn.question = "問\n\"🌐\"\0".into();
+        let mut other = turn.clone();
+        other.model = who.models()[1].id.into();
+        let mut forgot = turn.clone();
+        forgot.forget_steps();
+
+        // Only the objects we make have sorted keys. The steps above deliberately do not
+        // when serde_json's preserve_order is enabled.
+        let user = json!({"content": turn.question, "role": "user"});
+        let words = json!({"content": turn.answer, "role": "assistant"});
+        let last = json!({"content": "\\\t新問題", "role": "user"});
+        let expected = if who == Who::Claude {
+            json!({
+                "max_tokens": 16000,
+                "messages": [user, {"content": reply["content"], "role": "assistant"},
+                    user, words, user, words, last],
+                "model": model, "output_config": {"effort": "medium"}
+            })
+        } else {
+            json!({
+                "include": ["reasoning.encrypted_content"],
+                "input": [user, reply["output"][0], reply["output"][1],
+                    user, words, user, words, last],
+                "model": model, "store": false
+            })
+        };
+        let turns = [turn, other, forgot];
+        let sent = request(who, model, &turns, "\\\t新問題");
+        assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
+        assert_eq!(sent, expected.to_string().as_bytes());
+        assert_eq!(request(who, model, &turns, "\\\t新問題"), sent);
+    }
+}
+
+#[test]
 fn a_key_goes_where_each_looks_for_it() {
     for (who, name, value) in [
         (Who::Gemini, "x-goog-api-key", "k"),
