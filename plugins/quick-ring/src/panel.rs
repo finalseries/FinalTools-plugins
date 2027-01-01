@@ -101,10 +101,13 @@ fn how(look: &Look, count: usize) -> String {
     let settings = look.settings;
     let mut how = match settings.launch {
         true if count == 0 => "也可以直接打应用的名字来找。".to_owned(),
+        true if settings.keys.is_empty() => {
+            "常用的快捷键都被别的程序占用了，在「管理中心 › 我的扩展」里录一个。".into()
+        }
         true => format!(
-            "按住 {}，往应用的方向甩一下鼠标，松开就打开。\
+            "{}，往应用的方向甩一下鼠标，松开就打开。\
             方向、名字和按键在「管理中心 › 我的扩展」里改。",
-            keys::says(&settings.keys)
+            keys::how(&settings.keys)
         ),
         false => "启动圆环已关闭，可以在「管理中心 › 我的扩展」里打开。".into(),
     };

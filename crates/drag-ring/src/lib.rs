@@ -7,11 +7,12 @@
 //! Ctrl is held, wherever the files are dragged meanwhile.
 //!
 //! The mouse is only listened to (Raw Input), never held up: a hook would have the whole computer wait for this process at each
-//! move. Of the keyboard only Esc is heard, and only while the ring waits for files that left it. The ring is a window that
-//! nobody sees until files are over it, as only then it is known that there are any. It never takes the focus.
+//! move. So is the keyboard, for Esc while the ring waits for files that left it, and for Ctrl where that is pressed twice
+//! ([`Keys::CtrlTwice`]): of any other key it is only known that there was one. The ring is a window that nobody sees until
+//! files are over it, as only then it is known that there are any. It never takes the focus.
 //!
 //! While the hotkey is held, and only then, there is a hook for the keyboard: the key goes on repeating once Alt is let go
-//! before it, and the program below would get those letters.
+//! before it, and the program below would get those letters. Ctrl+Esc would open the Start menu.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -22,6 +23,7 @@ mod hold;
 mod letters;
 mod motion;
 mod shape;
+mod taps;
 #[allow(unsafe_code)]
 mod text;
 #[allow(unsafe_code)]
@@ -56,11 +58,14 @@ impl std::fmt::Debug for Icon {
     }
 }
 
-/// Keys that are held together, as Windows takes them: `MOD_*`, and a virtual key.
+/// What is held for the ring to be there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Keys {
-    pub mods: u32,
-    pub key: u16,
+pub enum Keys {
+    /// These together, as Windows takes them: `MOD_*`, and a virtual key. No other program gets them.
+    Together { mods: u32, key: u16 },
+    /// Ctrl, pressed twice and held the second time. It is for the program in front as well, and when anything else is pressed
+    /// meanwhile, or clicked beside the ring, it is for that alone.
+    CtrlTwice,
 }
 
 /// One thing to choose.
@@ -154,11 +159,11 @@ impl Ring {
     }
 
     /// It opens for as long as these are held, or no more. In a program that fills the whole screen, such as a game, only with
-    /// `in_full`: anywhere else the keys are taken from whatever program is used, and there they are left to it. Whether Windows
-    /// gave them: another program may have them.
-    pub fn hold(&self, keys: Option<Keys>, in_full: bool) -> bool {
+    /// `in_full`, and never in those of `not_in`, the names of their files in small letters: anywhere else the keys are taken from
+    /// whatever program is used, and there they are left to it. Whether Windows gave them: another program may have them.
+    pub fn hold(&self, keys: Option<Keys>, in_full: bool, not_in: Vec<String>) -> bool {
         let (say, said) = std::sync::mpsc::sync_channel(1);
-        self.0.tell(win::Do::Hold(keys, in_full, say));
+        self.0.tell(win::Do::Hold(keys, in_full, not_in, say));
         said.recv().unwrap_or(false)
     }
 

@@ -170,7 +170,8 @@ impl Picture {
     }
 }
 
-fn open(path: &Path) -> Option<image::ImageReader<std::io::BufReader<std::fs::File>>> {
+/// Any picture, if it is of a size that one may have.
+pub fn open(path: &Path) -> Option<image::ImageReader<std::io::BufReader<std::fs::File>>> {
     let mut art = image::ImageReader::open(path).ok()?;
     let mut limits = image::Limits::default();
     (limits.max_image_width, limits.max_image_height) = (Some(12_000), Some(12_000));

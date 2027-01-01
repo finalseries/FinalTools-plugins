@@ -716,10 +716,17 @@ dependencies = [
  "file-menu",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "line-field",
+ "own-window",
  "program-about",
+ "raw-window-handle",
  "ring-link",
  "serde",
  "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -734,6 +741,7 @@ dependencies = [
  "jpeg-encoder",
  "lopdf",
  "png 0.18.1",
+ "serde",
  "tinyimg-core",
  "windows 0.101.0",
 ]
@@ -994,9 +1002,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-health"
+version = "0.1.0"
+dependencies = [
+ "disk-smart",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "disk-scan"
 version = "0.1.0"
 dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "disk-smart"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
  "windows 0.101.0",
 ]
 
@@ -1303,6 +1333,19 @@ dependencies = [
 name = "file-menu"
 version = "0.1.0"
 dependencies = [
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "file-menu-shell"
+version = "0.1.0"
+dependencies = [
+ "file-menu",
+ "serde_json",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]
@@ -3231,6 +3274,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "netspeed"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-numerics 0.101.0",
+]
+
+[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3982,7 +4038,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-ring"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "drag-ring",
  "ft-common",
@@ -4358,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "retro"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "ft-plugin-guest",
@@ -4413,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "claxon",
  "ft-plugin-guest",
@@ -5080,13 +5136,14 @@ dependencies = [
 
 [[package]]
 name = "system-monitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "image",
  "line-field",
  "own-window",
  "program-about",

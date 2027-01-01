@@ -1,21 +1,26 @@
-//! The hotkey: heard by the ring's window, held until it is let go, and given back to programs that fill the screen.
+//! The hotkey: heard by the ring's window, held until it is let go, and given back to programs that fill the screen, and to
+//! those the person named.
 
 use std::cell::Cell;
 
-use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{Result, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_ALT, MOD_NOREPEAT, MOD_WIN, VIRTUAL_KEY,
-    VK_ESCAPE,
+    VK_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::Keys;
+use crate::taps::Taps;
+use crate::{win, Keys};
 
 /// Its number, of this window.
 const NUMBER: i32 = 1;
@@ -31,6 +36,8 @@ pub struct Hold {
     window: HWND,
     pub keys: Keys,
     in_full: bool,
+    not_in: Vec<String>,
+    pub taps: Taps,
     /// Windows tells of them now.
     is_on: bool,
     hears: HWINEVENTHOOK,
@@ -46,7 +53,7 @@ thread_local! {
 
 impl Hold {
     /// None if another program has the keys.
-    pub fn new(window: HWND, keys: Keys, in_full: bool) -> Option<Hold> {
+    pub fn new(window: HWND, keys: Keys, in_full: bool, not_in: Vec<String>) -> Option<Hold> {
         register(window, keys).ok()?;
         WINDOW.set(window.0 as isize);
         // SAFETY: called on this thread, for as long as this is there.
@@ -65,6 +72,8 @@ impl Hold {
             window,
             keys,
             in_full,
+            not_in,
+            taps: Taps::default(),
             is_on: true,
             hears,
         };
@@ -76,19 +85,37 @@ impl Hold {
         Some(hold)
     }
 
-    /// Gives the keys back where the whole screen is used, and takes them again after. Whether they are for the ring now.
+    /// Gives the keys back where the whole screen is used, or a program they are not for, and takes them again after. Whether
+    /// they are for the ring now.
     pub fn look(&mut self) -> bool {
-        let is_full = !self.in_full && is_full();
-        // SAFETY: the window is this thread's, and so is the hotkey.
-        unsafe {
-            if is_full && self.is_on {
-                let _ = UnregisterHotKey(Some(self.window), NUMBER);
-                self.is_on = false;
-            } else if !is_full && !self.is_on {
-                self.is_on = register(self.window, self.keys).is_ok();
-            }
+        let is_theirs = !self.in_full && is_full() || self.is_named();
+        if is_theirs && self.is_on {
+            unregister(self.window, self.keys);
+            self.is_on = false;
+        } else if !is_theirs && !self.is_on {
+            self.taps = Taps::default();
+            self.is_on = register(self.window, self.keys).is_ok();
         }
         self.is_on
+    }
+
+    /// Whether the keyboard is heard for it now.
+    pub fn hears_keys(&self) -> bool {
+        self.is_on && self.keys == Keys::CtrlTwice
+    }
+
+    fn is_named(&self) -> bool {
+        !self.not_in.is_empty() && in_front().is_some_and(|name| self.not_in.contains(&name))
+    }
+}
+
+impl Keys {
+    /// The one that is down for as long as it is held.
+    pub(crate) fn key(self) -> u16 {
+        match self {
+            Keys::Together { key, .. } => key,
+            Keys::CtrlTwice => VK_CONTROL.0,
+        }
     }
 }
 
@@ -98,17 +125,54 @@ impl Drop for Hold {
         unsafe {
             let _ = UnhookWinEvent(self.hears);
             let _ = KillTimer(Some(self.window), LOOKS);
-            if self.is_on {
-                let _ = UnregisterHotKey(Some(self.window), NUMBER);
-            }
+        }
+        if self.is_on {
+            unregister(self.window, self.keys);
         }
     }
 }
 
 fn register(window: HWND, keys: Keys) -> Result<()> {
-    let mods = HOT_KEY_MODIFIERS(keys.mods) | MOD_NOREPEAT;
-    // SAFETY: the window is this thread's.
-    unsafe { RegisterHotKey(Some(window), NUMBER, mods, keys.key.into()) }
+    match keys {
+        Keys::Together { mods, key } => {
+            let mods = HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT;
+            // SAFETY: the window is this thread's.
+            unsafe { RegisterHotKey(Some(window), NUMBER, mods, key.into()) }
+        }
+        Keys::CtrlTwice => match win::hears_keys(window, true) {
+            true => Ok(()),
+            false => Err(windows::core::Error::empty()),
+        },
+    }
+}
+
+fn unregister(window: HWND, keys: Keys) {
+    match keys {
+        Keys::Together { .. } => {
+            // SAFETY: the window is this thread's, and so is the hotkey.
+            let _ = unsafe { UnregisterHotKey(Some(window), NUMBER) };
+        }
+        // Files that left the ring may need the keyboard still: `win::hears` asks what does.
+        Keys::CtrlTwice => {}
+    }
+}
+
+/// The name of the file of the program in front, in small letters.
+fn in_front() -> Option<String> {
+    let mut path = [0; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: only asks, writes what is given here, and what is opened is closed.
+    unsafe {
+        let mut process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let to = PWSTR(path.as_mut_ptr());
+        let said = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, to, &mut length);
+        let _ = CloseHandle(process);
+        said.ok()?;
+    }
+    let path = String::from_utf16_lossy(&path[..length as usize]);
+    Some(path.rsplit('\\').next()?.to_lowercase())
 }
 
 unsafe extern "system" fn front(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
@@ -154,11 +218,16 @@ pub struct Quiet(Option<HHOOK>);
 
 /// No program hears of the key while this is there.
 pub fn quiet(keys: Keys) -> Quiet {
-    if keys.mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
+    // Ctrl goes on to the program in front, which has it down already.
+    let (mods, repeats) = match keys {
+        Keys::Together { mods, key } => (mods, key),
+        Keys::CtrlTwice => (0, 0),
+    };
+    if mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
         // Without another key between, the program below would open its menu when Alt is let go, and Windows its own.
         press_nothing();
     }
-    KEY.set(keys.key);
+    KEY.set(repeats);
     ESC.set(false);
     // SAFETY: called on this thread, which takes messages, for as long as this is there.
     let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), None, 0) };
@@ -239,6 +308,15 @@ mod tests {
         assert!(covers(of(1912, -8, 3848, 1088), screen));
         assert!(!covers(of(1920, 0, 3840, 1040), screen));
         assert!(!covers(of(0, 0, 1920, 1080), screen));
+    }
+
+    #[test]
+    fn the_program_in_front_has_a_name() {
+        // There is none where nobody is signed in.
+        if let Some(name) = in_front() {
+            assert!(name.ends_with(".exe") && !name.contains('\\'), "{name}");
+            assert_eq!(name, name.to_lowercase());
+        }
     }
 
     #[test]

@@ -135,6 +135,7 @@ pub fn run() {
         }
     };
     Application::with_platform(Rc::new(platform))
+        .with_assets(shell::icons::Icons)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             bind(cx);
@@ -204,6 +205,8 @@ fn open(start: Start, cx: &mut App) {
         display_id: display,
         titlebar: Some(TitlebarOptions {
             title: Some(shell::title(start.elevated)),
+            // The window has its own, with the pages in it.
+            appears_transparent: true,
             ..Default::default()
         }),
         window_min_size: Some(size(px(LEAST.0), px(LEAST.1))),

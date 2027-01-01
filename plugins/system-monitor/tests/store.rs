@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use made::seen::{data, opened};
+use made::seen::{data, opened, t};
 use made::{Computer, HOUR};
 use person::{pause, Person, Place};
 use serde_json::{json, Value};
@@ -21,14 +21,19 @@ use system_monitor::history::device::{Is, Keys};
 use system_monitor::history::segment::{About, Segment};
 use system_monitor::history::{shelf, Cell, Kind};
 use system_monitor::metrics::outside::{Outside, LONG as LETTERS};
+use system_monitor::startup::switch::{off, BINARY};
+use system_monitor::startup::sys::{Roots, TEXT};
+use system_monitor::startup::{Key, Origin};
+use system_monitor::words;
 
 struct Program {
     file: &'static str,
     title: &'static str,
     said: &'static str,
-    /// How many of it there are, and what they take together: of all processors, in MB, in MB a second, of the card.
+    /// How many of it there are, and what they take together: of all processors, in MB, in MB a second, of the card,
+    /// in MB a second of the network, and in MB of the card's memory.
     count: u32,
-    takes: [f64; 4],
+    takes: [f64; 6],
 }
 
 const fn program(
@@ -36,7 +41,7 @@ const fn program(
     title: &'static str,
     said: &'static str,
     count: u32,
-    takes: [f64; 4],
+    takes: [f64; 6],
 ) -> Program {
     Program {
         file,
@@ -53,87 +58,106 @@ const PROGRAMS: [Program; 14] = [
         "海边的一天.cut",
         "剪辑台",
         1,
-        [0.164, 2860., 48., 0.34],
+        [0.164, 2860., 48., 0.34, 0.2, 2150.],
     ),
     program(
         r"Harbor\Harbor.exe",
         "旅行攻略 - 港湾浏览器",
         "港湾浏览器",
         6,
-        [0.068, 1940., 3.2, 0.07],
+        [0.068, 1940., 3.2, 0.07, 4.6, 420.],
     ),
     program(
         r"Forge\Forge.exe",
         "",
         "编译工具",
         3,
-        [0.051, 760., 21., 0.],
+        [0.051, 760., 21., 0., 0., 0.],
     ),
     program(
         r"Studio\Studio.exe",
         "main.rs - 码坊",
         "码坊",
         4,
-        [0.023, 1180., 0.8, 0.02],
+        [0.023, 1180., 0.8, 0.02, 0.4, 186.],
     ),
     program(
         r"Tune\Tune.exe",
         "正在播放：远山",
         "小调音乐",
         1,
-        [0.009, 312., 0.3, 0.01],
+        [0.009, 312., 0.3, 0.01, 0.32, 58.],
     ),
     program(
         r"Chat\Chat.exe",
         "周末小组",
         "聊聊",
         2,
-        [0.006, 486., 0.1, 0.],
+        [0.006, 486., 0.1, 0., 0.06, 44.],
     ),
     program(
         r"Cloudbox\Cloudbox.exe",
         "",
         "云盒同步",
         1,
-        [0.005, 148., 1.6, 0.],
+        [0.005, 148., 1.6, 0., 2.1, 0.],
     ),
     program(
         r"Notes\Notes.exe",
         "读书笔记",
         "随手记",
         1,
-        [0.003, 96., 0., 0.],
+        [0.003, 96., 0., 0., 0., 22.],
     ),
     program(
         r"Mail\Mail.exe",
         "收件箱",
         "信鸽邮件",
         1,
-        [0.002, 224., 0.05, 0.],
+        [0.002, 224., 0.05, 0., 0.03, 0.],
     ),
-    program(r"Photo\Photo.exe", "", "相片整理", 1, [0.001, 410., 0., 0.]),
+    program(
+        r"Photo\Photo.exe",
+        "",
+        "相片整理",
+        1,
+        [0.001, 410., 0., 0., 0., 96.],
+    ),
     program(
         r"Backup\Backup.exe",
         "",
         "定时备份",
         1,
-        [0.001, 62., 0.4, 0.],
+        [0.001, 62., 0.4, 0., 0., 0.],
     ),
     program(
         r"Reader\Reader.exe",
         "说明书.pdf",
         "阅读器",
         1,
-        [0., 176., 0., 0.],
+        [0., 176., 0., 0., 0., 38.],
     ),
-    program(r"Dock\Dock.exe", "", "桌面小组件", 1, [0., 58., 0., 0.]),
-    program(r"Weather\Weather.exe", "", "天气", 1, [0., 44., 0., 0.]),
+    program(
+        r"Dock\Dock.exe",
+        "",
+        "桌面小组件",
+        1,
+        [0., 58., 0., 0., 0., 31.],
+    ),
+    program(
+        r"Weather\Weather.exe",
+        "",
+        "天气",
+        1,
+        [0., 44., 0., 0., 0.01, 0.],
+    ),
 ];
 
 const COMPANY: &str = "示例软件";
 const DISK: &str = "示例固态硬盘 1 TB";
 const NETWORK: &str = "示例有线网卡";
-const CARD: &str = "示例显卡";
+const BUILT_IN: &str = "示例内置显卡";
+const CARD: &str = "示例独立显卡";
 const MB: f64 = 1048576.;
 const GB: f64 = 1024. * MB;
 
@@ -143,6 +167,13 @@ fn units(text: &str) -> Vec<u16> {
 
 fn path(of: &Program) -> String {
     format!(r"C:\Program Files\{}", of.file)
+}
+
+/// Drawn for these pictures.
+fn icon(of: &Program) -> PathBuf {
+    let name = of.file.split('\\').next().unwrap().to_lowercase();
+    let icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/icons");
+    icons.join(format!("{name}.png"))
 }
 
 fn first(place: usize) -> u32 {
@@ -156,7 +187,7 @@ fn processes() -> Value {
         let parts: f64 = (1..=of.count).map(|n| 1. / f64::from(n)).sum();
         for n in 0..of.count {
             let part = 1. / f64::from(n + 1) / parts;
-            let [share, memory, moved, card] = of.takes.map(|all| all * part);
+            let [share, memory, moved, card, network, held] = of.takes.map(|all| all * part);
             all.push(json!({
                 "pid": first(place) + n * 28,
                 "parent": if n == 0 { 0 } else { first(place) },
@@ -167,11 +198,40 @@ fn processes() -> Value {
                 "share": share,
                 "memory": memory,
                 "moved": moved,
-                "card": card,
+                "network": network,
+                // What is seen is drawn by the one in the processor.
+                "cards": [[card * 0.12, 0., held * 0.4], [card, held, held * 0.08]],
+                "icon": icon(of),
             }));
         }
     }
     Value::from(all)
+}
+
+/// What is started when the person signs in: most of it theirs, two for everybody.
+fn startup(place: &Place) {
+    std::fs::create_dir_all(place.startup()).unwrap();
+    let roots = Roots::apart(&place.startup());
+    let all = [
+        (Origin::UserRun, "Cloudbox", true),
+        (Origin::UserRun, "Chat", true),
+        (Origin::UserRun, "Tune", false),
+        (Origin::UserRun, "Mail", true),
+        (Origin::UserRun, "Harbor", false),
+        (Origin::MachineRun, "Backup", true),
+        (Origin::MachineRun, "Studio", true),
+    ];
+    for (origin, name, is_on) in all {
+        let of = |of: &&Program| of.file.starts_with(&format!(r"{name}\"));
+        let of = PROGRAMS.iter().find(of).unwrap();
+        let key = Key::new(origin, &of.said.encode_utf16().collect::<Vec<_>>());
+        let command = format!("\"{}\"\0", path(of));
+        let command: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        roots.plant(&key, Some((TEXT, &command)));
+        if !is_on {
+            roots.turn(&key, Some((BINARY, &off(133_000_000_000_000_000))));
+        }
+    }
 }
 
 /// Up and down between 0 and 1, never the same for two of them, and the same again after two minutes.
@@ -208,6 +268,9 @@ fn computer() -> Value {
             "now": times(&|s| vec![wave(s, 7).powi(2) * 9. * MB, wave(s, 8).powi(2) * 2. * MB]),
         }],
         "cards": [{
+            "name": units(BUILT_IN),
+            "now": times(&|s| vec![0.03 + 0.12 * wave(s, 4), 0.1 * GB, 0.9 * GB]),
+        }, {
             "name": units(CARD),
             "now": times(&|s| vec![0.2 + 0.5 * wave(s, 9), 3.4 * GB, 0.3 * GB]),
         }],
@@ -391,7 +454,7 @@ fn the_pages_are_shown() {
     std::fs::create_dir_all(&to).unwrap();
     // Each in a window of its own, which begins with that page. The curve is to be there from one end to the other.
     let pages = [
-        ("processes", 5),
+        ("processes", 64),
         ("links", 5),
         ("history", 5),
         ("performance", 64),
@@ -416,9 +479,98 @@ fn the_pages_are_shown() {
                     place.wish("dark");
                 }
                 history(&data(&place));
+                startup(&place);
                 let person = opened(&place);
                 pause(wait * 1000);
+                if page == "history" {
+                    person.presses(&t(words::HISTORY_PEAK));
+                    pause(1500);
+                }
                 shoot(&person, page);
+            });
+        }
+    });
+}
+
+/// Any of them as they are wanted, such as `performance,dark,640x480,12`: a page, the wishes, the size and the seconds
+/// until then. Several are parted by a space, and a space in a name is written `_`.
+#[test]
+#[ignore = "to be looked at"]
+fn pages_are_looked_at() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let to = PathBuf::from(std::env::var_os("SM_SHOTS").expect("the folder for the pictures"));
+    let wanted = std::env::var("SM_LOOK").expect("what is to be looked at");
+    std::thread::scope(|threads| {
+        for (n, one) in wanted.split_whitespace().enumerate() {
+            let (root, to) = (&root, &to);
+            threads.spawn(move || {
+                let parts: Vec<&str> = one.split(',').collect();
+                let is_size = |p: &&&str| {
+                    p.split_once('x')
+                        .is_some_and(|(w, _)| w.parse::<u32>().is_ok())
+                };
+                let size = parts.iter().find(is_size).unwrap_or(&"1040x720");
+                let (wide, high) = size.split_once('x').unwrap();
+                let wait = parts.iter().find_map(|p| p.parse().ok()).unwrap_or(5);
+                let place = Place::new(&format!("look-{n}"));
+                // As it is before anybody has switched it on.
+                let is_new = parts.contains(&"new");
+                let items = json!({"history": true, "history_hours": 720});
+                let settings = json!({"format": 1, "saved": 1, "items": items});
+                if !is_new {
+                    place.put("settings.json", settings.to_string().as_bytes());
+                    history(&data(&place));
+                }
+                let (w, h): (u32, u32) = (wide.parse().unwrap(), high.parse().unwrap());
+                let area = json!({"x": 0, "y": 0, "width": w, "height": h});
+                let page = format!("page-{}", parts[0]);
+                let frame = json!({"area": area, "maximized": false, "page": page});
+                place.put("window.json", frame.to_string().as_bytes());
+                place.wish("as-released");
+                place.wish_with("processes.json", &processes().to_string());
+                place.wish_with("links.json", &links().to_string());
+                let mut made = computer();
+                if parts.contains(&"asleep") {
+                    let name: Vec<u16> = "示例移动硬盘 2 TB".encode_utf16().collect();
+                    let disks = made["disks"].as_array_mut().unwrap();
+                    disks.push(json!({"name": name, "now": [[0, "asleep"]]}));
+                    let volumes = made["volumes"].as_array_mut().unwrap();
+                    volumes.push(json!({"letter": "D", "on": [1]}));
+                }
+                place.wish_with("made-up.json", &made.to_string());
+                for wish in &parts[1..] {
+                    if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=~".contains(c)) {
+                        place.wish(wish);
+                    }
+                }
+                startup(&place);
+                let person = match parts[0] {
+                    // What is asked before the plug-in is removed.
+                    "removal" => {
+                        let mut run = place.launch(&made::seen::exe());
+                        run.tell(|h| h.removing());
+                        Person::at(run)
+                    }
+                    _ => opened(&place),
+                };
+                pause(wait * 1000);
+                // What is pressed first: a control by its name, or a row by what is in it.
+                for press in &parts[1..] {
+                    if let Some(name) = press.strip_prefix('+') {
+                        person.presses(&name.replace('_', " "));
+                    } else if let Some(name) = press.strip_prefix('~') {
+                        person.turns_to(&name.replace('_', " "));
+                    } else if let Some(row) = press.strip_prefix('=') {
+                        person.presses_row(&row.replace('_', " "));
+                    }
+                    pause(400);
+                }
+                pause(1200);
+                let mut of = Command::new("python");
+                of.arg(root.join("tools/shots/window.py"))
+                    .arg(person.pid.to_string());
+                of.arg(to.join(format!("{}.png", one.replace([',', '+', '='], "-"))));
+                assert!(of.args([wide, high]).status().unwrap().success());
             });
         }
     });
