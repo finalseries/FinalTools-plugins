@@ -32,13 +32,15 @@ pub enum Outcome {
     Service,
     /// Another one is at it.
     Busy,
-    /// All else is gone, but the driver is in use.
+    /// All else is gone, but the driver would not go: another program uses it, or its own setup failed.
     KeptDriver,
+    /// It could not be told whether the driver is there, and whose it is. Nothing was done to it.
+    Unsure,
     /// It could not be run, or did not say.
     Unknown,
 }
 
-const CODES: [(Outcome, u32); 8] = [
+const CODES: [(Outcome, u32); 9] = [
     (Outcome::Done, 0),
     (Outcome::NeedsRestart, 10),
     (Outcome::NotAdministrator, 11),
@@ -47,6 +49,7 @@ const CODES: [(Outcome, u32); 8] = [
     (Outcome::Service, 14),
     (Outcome::Busy, 15),
     (Outcome::KeptDriver, 16),
+    (Outcome::Unsure, 17),
 ];
 
 impl Outcome {

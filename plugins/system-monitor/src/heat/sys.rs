@@ -13,6 +13,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Services::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NO_CONSOLE,
@@ -82,6 +83,12 @@ impl Service {
         }
         None
     }
+}
+
+/// Milliseconds since Windows began, also those it slept: the same for every process.
+pub fn ticks() -> u64 {
+    // SAFETY: a call without anything to go by.
+    unsafe { GetTickCount64() }
 }
 
 /// Whose pipe it is.

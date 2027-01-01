@@ -33,6 +33,7 @@ pub(super) fn why_not(of: Outcome) -> Option<Word> {
         Outcome::Service => words::HEAT_SERVICE,
         Outcome::Busy => words::HEAT_BUSY,
         Outcome::KeptDriver => words::HEAT_KEPT_DRIVER,
+        Outcome::Unsure => words::HEAT_UNSURE,
         Outcome::Unknown => words::LACK_UNKNOWN,
     })
 }
@@ -51,6 +52,8 @@ fn said(verb: Verb, outcome: Outcome) -> gpui::SharedString {
 }
 
 impl Shell {
+    /// It listens until this process ends, which is when the window is closed. What may stay in the background then is another
+    /// process, which has nothing to do with this (`src/resident.rs`).
     pub(super) fn heat_opened(&self) {
         // What the tests of the window find is not to depend on the computer they run on.
         if cfg!(test) {
@@ -144,7 +147,7 @@ impl Shell {
 mod tests {
     use super::*;
 
-    const ALL: [Outcome; 10] = [
+    const ALL: [Outcome; 11] = [
         Outcome::Done,
         Outcome::NeedsRestart,
         Outcome::Refused,
@@ -154,6 +157,7 @@ mod tests {
         Outcome::Service,
         Outcome::Busy,
         Outcome::KeptDriver,
+        Outcome::Unsure,
         Outcome::Unknown,
     ];
 

@@ -89,8 +89,10 @@ impl Driver {
         let own = Handle(handle.map_err(|_| Said::NoDriver)?);
         // SAFETY: the module outlives the call, which writes nothing.
         let loaded = unsafe {
-            let from = Some(module.as_ptr().cast());
-            DeviceIoControl(own.0, LOAD, from, module.len() as u32, None, 0, None, None)
+            let (from, mut long) = (Some(module.as_ptr().cast()), 0);
+            let length = module.len() as u32;
+            // Without the place for a length Windows may fail, though nothing is written.
+            DeviceIoControl(own.0, LOAD, from, length, None, 0, Some(&mut long), None)
         };
         // It refuses a processor that it is not for.
         loaded.map_err(|_| Said::NoDriver)?;
