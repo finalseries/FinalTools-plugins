@@ -1,13 +1,17 @@
 //! What is kept, all of it in the plug-in's own folder: which games there are and when they were played, and for each game what it
 //! saved, where it was left, and the spots that the person kept. The files of the games themselves are never written to.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::carry::Pair;
+use crate::esde::Copies;
 use crate::hands::Chosen;
 use crate::picture::{pack, unpack, Picture};
 
@@ -17,8 +21,8 @@ pub const SPOTS: usize = 12;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Kept {
-    /// Folders and files with games that the person gave.
-    pub places: Vec<PathBuf>,
+    /// The person's folders and files with games as they were before they had a file of their own: [`Folder::places`].
+    places: Vec<PathBuf>,
     /// By [`Known::id`].
     pub games: BTreeMap<String, Game>,
     /// What is in the files that were read before, by their path.
@@ -128,7 +132,40 @@ pub fn mark(art: &Path) -> Option<String> {
     Some(format!("{}\n{} {times:?}", art.display(), about.len()))
 }
 
+/// The places have a file of their own, because two change it: the panel, and the settings in FinalTools' window.
+const PLACES: &str = "places.json";
+/// What the panel shows, for the same reason in a file of its own.
+const FRONT: &str = "front.json";
+/// The emulators that the person showed.
+const EMULATORS: &str = "shown.json";
+const MOVES: &str = "moves.json";
+const COPIES: &str = "copies.json";
+
+/// What the panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Front {
+    /// The wall of covers.
+    #[default]
+    Wall,
+    /// The person's ES-DE.
+    EsDe,
+}
+
+/// When they could not be changed, for the person.
+pub const CANNOT: &str = "没能记住这次的改动，磁盘可能满了或不能写入";
+
+/// One after the other.
+static CHANGES: Mutex<()> = Mutex::new(());
+
 /// The plug-in's folder.
+/// An emulator that the person showed: what ES-DE's lists call it, as several have a program of the same name, and where it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub name: String,
+    pub program: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct Folder(PathBuf);
 
@@ -154,12 +191,215 @@ impl Folder {
         put(&path, &all)
     }
 
+    /// Folders and files with games that the person gave, as they are now.
+    pub fn places(&self) -> Vec<PathBuf> {
+        self.read_places().unwrap_or_default()
+    }
+
+    /// An error is a file that is there and cannot be read now: to write another one would lose what is in it.
+    fn read_places(&self) -> io::Result<Vec<PathBuf>> {
+        match fs::read(self.0.join(PLACES)) {
+            Ok(all) => serde_json::from_slice(&all)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(self.read().places),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn add_places(&self, new: &[PathBuf]) -> io::Result<()> {
+        self.change_places(|places| {
+            for place in new {
+                if !places.contains(place) {
+                    places.push(place.clone());
+                }
+            }
+        })
+    }
+
+    pub fn forget_place(&self, place: &Path) -> io::Result<()> {
+        self.change_places(|places| places.retain(|p| p != place))
+    }
+
+    /// Has `new` read in the place of another.
+    pub fn change_place(&self, place: &Path, new: &Path) -> io::Result<()> {
+        self.change_places(|places| {
+            let is_there = places.iter().any(|p| p == new);
+            match places.iter_mut().find(|p| *p == place) {
+                Some(_) if is_there && place == new => {}
+                Some(_) if is_there => places.retain(|p| p != place),
+                Some(at) => *at = new.into(),
+                None if is_there => {}
+                None => places.push(new.into()),
+            }
+        })
+    }
+
+    fn change_places(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut places = self.read_places()?;
+        change(&mut places);
+        let all = serde_json::to_vec(&places).map_err(io::Error::other)?;
+        put(&self.0.join(PLACES), &all)
+    }
+
+    pub fn front(&self) -> Front {
+        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
+        let kept = fs::read(self.0.join(FRONT)).ok().and_then(read);
+        kept.unwrap_or_default()
+    }
+
+    pub fn set_front(&self, front: Front) -> io::Result<()> {
+        let all = serde_json::to_vec(&front).map_err(io::Error::other)?;
+        put(&self.0.join(FRONT), &all)
+    }
+
+    /// What the person's ES-DE looked like when the panel showed it last.
+    pub fn es_de_file(&self) -> PathBuf {
+        self.0.join("es-de.png")
+    }
+
+    /// No larger than it is shown anywhere.
+    pub fn put_es_de(&self, picture: &image::RgbaImage) -> io::Result<()> {
+        const WIDE: u32 = 1280;
+        let (wide, high) = picture.dimensions();
+        let small = (wide > WIDE)
+            .then(|| image::imageops::thumbnail(picture, WIDE, (high * WIDE / wide).max(1)));
+        let mut all = io::Cursor::new(Vec::new());
+        let picture = small.as_ref().unwrap_or(picture);
+        let done = picture.write_to(&mut all, image::ImageFormat::Png);
+        done.map_err(io::Error::other)?;
+        put(&self.es_de_file(), all.get_ref())
+    }
+
+    /// The last one first.
+    pub fn emulators(&self) -> Vec<Shown> {
+        self.read_emulators().unwrap_or_default()
+    }
+
+    /// An error is as with the places.
+    fn read_emulators(&self) -> io::Result<Vec<Shown>> {
+        match fs::read(self.0.join(EMULATORS)) {
+            Ok(all) => serde_json::from_slice(&all)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn add_emulator(&self, new: Shown) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.read_emulators()?;
+        all.retain(|s| *s != new);
+        all.insert(0, new);
+        all.truncate(50);
+        let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
+        put(&self.0.join(EMULATORS), &all)
+    }
+
+    /// What was found of large games that may be copies. It is read again when it is lost.
+    pub fn copies(&self) -> Copies {
+        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
+        let kept = fs::read(self.0.join(COPIES)).ok().and_then(read);
+        kept.unwrap_or_default()
+    }
+
+    pub fn put_copies(&self, tells: String, same: bool) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.copies();
+        all.insert(tells, same);
+        let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
+        put(&self.0.join(COPIES), &all)
+    }
+
+    /// Forgets all but these.
+    pub fn keep_copies(&self, used: &BTreeSet<String>) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.copies();
+        let was = all.len();
+        all.retain(|tells, _| used.contains(tells));
+        if all.len() == was {
+            return Ok(());
+        }
+        let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
+        put(&self.0.join(COPIES), &all)
+    }
+
+    /// Writes down that the files of a game go to other places, before the first of them does. One file is always whole.
+    pub fn begin_move(&self, files: &[Pair]) -> io::Result<()> {
+        self.change_moves(|moves| {
+            if files.len() > 1 {
+                moves.push(files.into());
+            }
+        })
+    }
+
+    /// All of them are where they were, or where they were to be.
+    pub fn end_move(&self, files: &[Pair]) -> io::Result<()> {
+        self.change_moves(|moves| moves.retain(|m| m != files))
+    }
+
+    /// Files that went to another place without the others of their game, which are still where they were.
+    pub fn apart(&self) -> Vec<PathBuf> {
+        let mut apart = Vec::new();
+        let _ = self.change_moves(|moves| {
+            moves.retain(|files| {
+                // It is over when all of it is in one place. What is on a drive that is not there now may still be apart.
+                let is_whole = files.iter().all(|(from, _)| from.is_file())
+                    || files.iter().all(|(_, to)| to.is_file());
+                let is_old = |(from, to): &Pair| from.is_file() && !to.exists();
+                let is_new = |(from, to): &&Pair| to.is_file() && !from.exists();
+                let new = files.iter().filter(is_new).map(|(_, to)| to.clone());
+                let new: Vec<_> = new.collect();
+                if files.iter().any(is_old) {
+                    apart.extend(new);
+                }
+                !is_whole
+            });
+        });
+        apart
+    }
+
+    fn change_moves(&self, change: impl FnOnce(&mut Vec<Vec<Pair>>)) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = self.0.join(MOVES);
+        let was: Vec<Vec<Pair>> = match fs::read(&path) {
+            Ok(all) => serde_json::from_slice(&all).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut moves = was.clone();
+        change(&mut moves);
+        match moves.is_empty() {
+            _ if moves == was => Ok(()),
+            true => gone(&path),
+            false => put(
+                &path,
+                &serde_json::to_vec(&moves).map_err(io::Error::other)?,
+            ),
+        }
+    }
+
     fn game(&self, id: &str) -> PathBuf {
         self.0.join("games").join(id)
     }
 
+    pub fn face_file(&self, id: &str, face: Face) -> PathBuf {
+        self.game(id).join(face.file())
+    }
+
     pub fn face(&self, id: &str, face: Face) -> Option<Picture> {
-        Picture::from_png(&fs::read(self.game(id).join(face.file())).ok()?)
+        Picture::from_png(&fs::read(self.face_file(id, face)).ok()?)
+    }
+
+    /// `most` of these games, without those that have no cover: the one that was played last first.
+    pub fn covers(&self, games: BTreeSet<String>, most: usize) -> Vec<String> {
+        let kept = self.read().games;
+        let about = |id: String| (kept.get(&id).cloned().unwrap_or_default(), id);
+        let all = games.into_iter().map(about).filter(|(g, _)| !g.hidden);
+        let mut all: Vec<_> = all.map(|(g, id)| (Reverse(g.played), id)).collect();
+        all.sort();
+        let ids = all.into_iter().map(|(_, id)| id);
+        ids.filter(|id| self.has_cover(id)).take(most).collect()
     }
 
     pub fn has_cover(&self, id: &str) -> bool {
@@ -296,12 +536,6 @@ fn put(path: &Path, all: &[u8]) -> io::Result<()> {
 }
 
 impl Kept {
-    pub fn add(&mut self, place: PathBuf) {
-        if !self.places.contains(&place) {
-            self.places.push(place);
-        }
-    }
-
     pub fn game(&mut self, id: &str) -> &mut Game {
         self.games.entry(id.into()).or_default()
     }
@@ -358,12 +592,9 @@ pub mod tests {
         let folder = Folder::new(&own.0);
         assert_eq!(folder.read(), Kept::default());
         let mut kept = Kept::default();
-        kept.add("C:/games".into());
-        kept.add("C:/games".into());
         kept.game("abc").seconds = 12;
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
-        assert_eq!(kept.places.len(), 1);
 
         // Broken by something else: the one before it is as good as there is.
         kept.game("abc").seconds = 13;
@@ -372,6 +603,93 @@ pub mod tests {
         assert_eq!(folder.read().games["abc"].seconds, 12);
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
+    }
+
+    #[test]
+    fn folders_from_before_they_had_a_file_stay() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        assert!(folder.places().is_empty());
+        fs::write(own.0.join("kept.json"), r#"{ "places": ["C:/games"] }"#).unwrap();
+        // Written again for something else, they are still there.
+        folder.write(&folder.read()).unwrap();
+        assert_eq!(folder.places(), [Path::new("C:/games")]);
+        let more = ["D:/more".into(), "C:/games".into()];
+        folder.add_places(&more).unwrap();
+        folder.forget_place(Path::new("C:/games")).unwrap();
+        // It does not come back out of the old file.
+        folder.write(&folder.read()).unwrap();
+        assert_eq!(folder.places(), [Path::new("D:/more")]);
+        folder.forget_place(Path::new("D:/more")).unwrap();
+        assert!(folder.places().is_empty());
+        // What is there and cannot be read is not written over.
+        fs::write(own.0.join(PLACES), "[\"C:/ga").unwrap();
+        assert!(folder.places().is_empty() && folder.add_places(&more).is_err());
+        assert_eq!(fs::read(own.0.join(PLACES)).unwrap(), b"[\"C:/ga");
+        fs::remove_file(own.0.join(PLACES)).unwrap();
+        fs::create_dir(own.0.join(PLACES)).unwrap();
+        assert!(folder.add_places(&more).is_err());
+        assert!(own.0.join(PLACES).is_dir());
+    }
+
+    #[test]
+    fn a_game_in_two_places_is_told_of_until_it_is_together() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let files = ["A.cue", "A.bin"].map(|n| (own.0.join(n), own.0.join("psx").join(n)));
+        fs::create_dir(own.0.join("psx")).unwrap();
+        for (from, _) in &files {
+            fs::write(from, "x").unwrap();
+        }
+        folder.begin_move(&files).unwrap();
+        // It ends here, after the first of them.
+        fs::rename(&files[0].0, &files[0].1).unwrap();
+        for _ in 0..2 {
+            assert_eq!(folder.apart(), [files[0].1.clone()]);
+        }
+        // The drive is taken out, and comes again.
+        let (out, aside) = (own.0.join("psx"), own.0.join("aside"));
+        fs::create_dir(&aside).unwrap();
+        for (one, other) in [(0, 1), (1, 0)] {
+            let of = |n| match n {
+                0 => [out.join("A.cue"), files[1].0.clone()],
+                _ => ["A.cue", "A.bin"].map(|f| aside.join(f)),
+            };
+            for (from, to) in of(one).iter().zip(of(other)) {
+                fs::rename(from, to).unwrap();
+            }
+            assert_eq!(folder.apart().len(), one, "{one}");
+        }
+        fs::rename(&files[0].1, &files[0].0).unwrap();
+        assert!(folder.apart().is_empty() && !own.0.join("own").join(MOVES).exists());
+        folder.begin_move(&files).unwrap();
+        folder.end_move(&files).unwrap();
+        assert!(!own.0.join("own").join(MOVES).exists());
+        // One that is there as a whole is as good.
+        folder.begin_move(&files).unwrap();
+        for (from, to) in &files {
+            fs::rename(from, to).unwrap();
+        }
+        assert!(folder.apart().is_empty());
+    }
+
+    #[test]
+    fn emulators_that_were_shown_are_kept() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        assert!(folder.emulators().is_empty());
+        let shown = |name: &str| Shown {
+            name: name.into(),
+            program: "C:/a.exe".into(),
+        };
+        for one in ["A", "B", "A"] {
+            folder.add_emulator(shown(one)).unwrap();
+        }
+        assert_eq!(folder.emulators(), ["A", "B"].map(shown));
+        // What cannot be read now is not written over.
+        fs::write(own.0.join(EMULATORS), "[{").unwrap();
+        assert!(folder.add_emulator(shown("C")).is_err());
+        assert_eq!(fs::read(own.0.join(EMULATORS)).unwrap(), b"[{");
     }
 
     #[test]

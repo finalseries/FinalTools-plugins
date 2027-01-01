@@ -81,6 +81,8 @@ impl Render for Board {
             Page::Pause => self.pause(window, cx),
             Page::Keys => self.keys_page(cx),
             Page::Consoles => self.consoles(window, cx),
+            Page::Sort => self.sort_page(cx),
+            Page::Needs => self.needs_page(cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -152,13 +154,12 @@ impl Board {
             linear_color_stop(dusk.1.opacity(0.98), 0.3),
             linear_color_stop(dusk.1.opacity(0.), 1.),
         );
-        let hint: SharedString = match &self.roms {
-            Some(roms) => format!(
-                "也可以把游戏放进 EmuDeck 的文件夹，哪台主机的都行：{}",
-                roms.display()
-            )
-            .into(),
-            None => "支持 .gba、.gb、.gbc，压缩包也可以".into(),
+        let there = self.roms.clone();
+        let hint: SharedString = match &there {
+            Some(roms) => {
+                format!("哪台主机的都行，会帮你放进对的文件夹：{}", roms.display()).into()
+            }
+            None => "GBA、GB、GBC 直接在这里玩，PSP、PS2 等用你电脑上的模拟器打开".into(),
         };
         layer()
             .child(picture)
@@ -199,7 +200,18 @@ impl Board {
                             .child(
                                 other("folder", parts::grid, Some("选择文件夹…".into()), On::Game)
                                     .on_click(cx.listener(|b, _, _, cx| b.choose(true, cx))),
-                            ),
+                            )
+                            .child({
+                                let words = match there {
+                                    Some(_) => "打开游戏文件夹",
+                                    None => "建一个文件夹",
+                                };
+                                other("place", parts::folder, Some(words.into()), On::Game)
+                                    .on_click(cx.listener(move |b, _, _, cx| match &there {
+                                        Some(place) => b.open_outside(&place.to_string_lossy(), cx),
+                                        None => b.make_folder(cx),
+                                    }))
+                            }),
                     )
                     .child(
                         div()
@@ -639,7 +651,7 @@ impl Board {
             .left(px(36.))
             .bottom(px(24.))
             .flex()
-            .gap(px(10.))
+            .gap(px(6.))
             .when(begun, |d| {
                 d.child(
                     named("save", parts::save, "存下这里")
@@ -660,23 +672,27 @@ impl Board {
                     b.changed(cx);
                 })),
             )
+            .child(
+                named("over", parts::again, "从头开始")
+                    .on_click(cx.listener(|b, _, _, cx| b.start_over(cx))),
+            )
             .when(begun, |d| {
                 d.child(
                     named("cover", parts::cover, "设为封面")
                         .on_click(cx.listener(|b, _, _, cx| b.set_cover(cx))),
                 )
-            })
-            .child(
-                named("cases", parts::shell, "外壳")
-                    .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
-            );
+            });
         let right = div()
             .absolute()
             .right(px(36.))
             .bottom(px(24.))
             .flex()
-            .gap(px(10.))
+            .gap(px(6.))
             .child(self.volume(cx))
+            .child(
+                named("cases", parts::shell, "外壳")
+                    .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
+            )
             .child(
                 named("keys", parts::keys, "按键")
                     .on_click(cx.listener(|b, _, _, cx| b.open_keys(cx))),
@@ -829,7 +845,7 @@ impl Board {
         } else {
             parts::sound
         };
-        const WIDE: f32 = 104.;
+        const WIDE: f32 = 84.;
         div()
             .h(px(46.))
             .mr(px(8.))
