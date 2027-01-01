@@ -16,7 +16,7 @@ use crate::find;
 use crate::hands::Held;
 use crate::kept::Folder;
 use crate::picture::{pack, unpack, Picture};
-use crate::sound::{self, Tube};
+use crate::sound::{self, First, Tube};
 use crate::win::{stay_awake, Alarm};
 
 /// How far one can go back, in seconds.
@@ -131,6 +131,8 @@ impl Play {
             match Table::new(&order, &now, &pipe, write, hands) {
                 Ok(table) => {
                     let sound = sound::begin(pipe.clone(), table.rate);
+                    // As the thread that plays the sound: with less it has to wait on a busy computer, and there is a gap.
+                    let _first = First::game();
                     table.run(&tells);
                     pipe.end();
                     let _ = sound.join();
@@ -259,6 +261,7 @@ struct Table<'a, H> {
     game: Game,
     id: String,
     folder: Folder,
+    /// Samples a second in the tube. The game's own are made into as many.
     rate: u32,
     hands: H,
     shared: &'a Shared,
@@ -270,7 +273,11 @@ struct Table<'a, H> {
     asked: Vec<u8>,
     /// Pictures since it began, as the person saw them.
     ticks: u64,
+    /// What a picture's sound is taken into, and what is made of it for the tube.
     sound: Vec<[i16; 2]>,
+    even: Vec<[i16; 2]>,
+    /// The last that the game made.
+    last: [i16; 2],
     alarm: Alarm,
 }
 
@@ -350,7 +357,8 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             }
         }
         Ok(Table {
-            rate: game.sound_rate(),
+            // Where most games for the GBA go from the half of it, as soon as they begin.
+            rate: game.sound_rate().max(65_536),
             game,
             id: id.clone(),
             folder: folder.clone(),
@@ -368,6 +376,8 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             past: VecDeque::new(),
             ticks: 0,
             sound: Vec::new(),
+            even: Vec::new(),
+            last: [0; 2],
             alarm: Alarm::new(),
         })
     }
@@ -416,10 +426,10 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             if held.pause && !stale.pause {
                 break Next::Stand;
             }
-            self.tick(held.buttons & !stale.buttons, held.fast && !stale.fast);
+            let long = self.tick(held.buttons & !stale.buttons, held.fast && !stale.fast);
             let left = self.tube.left().map_or(hand, |l| l as f64);
             let bend = ((left - hand) / hand).clamp(-1., 1.) * BEND;
-            due += Duration::from_secs_f64((1. + bend) / RATE);
+            due += long.mul_f64(1. + bend);
             // After the computer slept, or was too busy: not all of it at once.
             due = due.max(Instant::now() - Duration::from_millis(50));
             self.alarm.wait(due);
@@ -437,16 +447,21 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         next
     }
 
-    /// One picture for the person.
-    fn tick(&mut self, buttons: u16, fast: bool) {
-        for _ in 0..if fast { FAST } else { 1 } {
+    /// One picture for the person, and how long it is to be seen: as long as its sound. A GB makes a longer one when it
+    /// switches its screen on.
+    fn tick(&mut self, buttons: u16, fast: bool) -> Duration {
+        let times = if fast { FAST } else { 1 };
+        for _ in 0..times {
             self.game.frame(buttons);
             self.game.take_sound(&mut self.sound);
+            // Asked each time: a game for the GBA sets it, and may do so again.
+            let rate = self.game.sound_rate() * times as u32;
+            let (even, last) = (&mut self.even, &mut self.last);
+            sound::convert(&self.sound, rate, even, self.rate, last);
+            self.sound.clear();
         }
-        let every = if fast { FAST } else { 1 };
-        let sound = self.sound.iter().step_by(every).copied();
-        self.tube.put(sound, self.rate as usize / 4);
-        self.sound.clear();
+        let long = self.even.len() as f64 / f64::from(self.rate);
+        self.tube.put(self.even.drain(..), self.rate as usize / 4);
         self.ticks += 1;
         let picture = Arc::new(Picture::of(&self.game));
         {
@@ -465,6 +480,8 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             40 if self.ticks % WRITES == 40 => self.write_left(),
             _ => {}
         }
+        // Never none at all, or it would not rest.
+        Duration::from_secs_f64(long.max(0.5 / RATE))
     }
 
     fn remember(&mut self) {
@@ -618,6 +635,27 @@ mod tests {
         let rate = (last - first) as f64 / began.elapsed().as_secs_f64();
         // The busy computers of the tests are given some room.
         assert!((50.0..64.).contains(&rate), "{rate}");
+    }
+
+    #[test]
+    fn its_sound_is_as_long_as_its_pictures() {
+        let test = Test::new();
+        let order = Order {
+            path: test.own.0.join("Game.gba"),
+            id: test.id(),
+            from: From::Start,
+            folder: test.folder(),
+        };
+        let (shared, tube) = (Shared::default(), Tube::default());
+        let (write, _writes) = channel();
+        let mut table = Table::new(&order, &shared, &tube, write, || None).unwrap();
+        let first = table.game.sound_rate();
+        for fast in [false, true] {
+            let long: Duration = (0..60).map(|_| table.tick(0, fast)).sum();
+            assert!((long.as_secs_f64() * RATE - 60.).abs() < 1.5, "{long:?}");
+        }
+        // The game made another rate of it meanwhile, as those that are sold do.
+        assert_ne!(table.game.sound_rate(), first);
     }
 
     #[test]

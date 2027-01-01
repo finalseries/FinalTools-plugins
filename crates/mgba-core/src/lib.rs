@@ -28,8 +28,8 @@ pub const LARGEST: usize = 32 << 20;
 /// How long a row of [`Game::pixels`] is. A GB with a border around its picture would need all of it.
 const STRIDE: usize = 256;
 const ROWS: usize = 224;
-/// How much sound mGBA keeps for whoever takes it late.
-const KEPT: usize = 4096;
+/// How much sound mGBA keeps for whoever takes it late. At the highest rate a picture of a GBA has 4,400 samples.
+const KEPT: usize = 0x4000;
 
 #[repr(C)]
 struct Raw {
@@ -137,7 +137,7 @@ impl Game {
         unsafe { game_is_gba(self.raw) != 0 }
     }
 
-    /// How many samples of sound a second has.
+    /// How many samples of sound a second has now. A game for the GBA sets it, mostly as it begins: ask after each picture.
     pub fn sound_rate(&self) -> u32 {
         // SAFETY: only asks.
         unsafe { game_rate(self.raw) }
