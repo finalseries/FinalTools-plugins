@@ -547,6 +547,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdi-rules"
+version = "0.0.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1005,6 +1012,7 @@ dependencies = [
 name = "disk-health"
 version = "0.1.0"
 dependencies = [
+ "cdi-rules",
  "disk-smart",
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -1023,6 +1031,7 @@ dependencies = [
 name = "disk-smart"
 version = "0.1.0"
 dependencies = [
+ "cdi-rules",
  "ft-plugin-guest",
  "ft-plugin-run",
  "serde",
@@ -4432,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "retro"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "ft-plugin-guest",
