@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use proc_macro2::{Delimiter, LineColumn, Span, TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
@@ -504,32 +505,40 @@ fn no_text_is_in_chinese_alone() {
         .canonicalize()
         .unwrap();
     let only = std::env::var("LANG_CRATE").ok();
-    let (mut said, mut seen) = (String::new(), Vec::new());
+    let mut folders = Vec::new();
     for group in ["plugins", "crates"] {
-        let mut folders: Vec<PathBuf> = std::fs::read_dir(root.join(group))
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        folders.sort();
-        for folder in folders {
-            let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        for folder in std::fs::read_dir(root.join(group)).unwrap().flatten() {
+            let name = folder.file_name().to_string_lossy().into_owned();
             // This one's own are the two words between texts.
-            if name == "lang" || only.as_ref().is_some_and(|o| *o != name) {
-                continue;
-            }
-            seen.push(name.clone());
-            let must = only.is_some() || must(group, &name);
-            for fault in look(of_crate(&folder), must) {
-                writeln!(said, "{}", fault.trim_start_matches(r"\\?\")).unwrap();
+            if name != "lang" && only.as_ref().is_none_or(|o| *o == name) {
+                let must = only.is_some() || must(group, &name);
+                folders.push((folder.path(), must));
             }
         }
     }
-    assert!(!only.is_some_and(|o| !seen.contains(&o)), "no such crate");
+    assert!(!folders.is_empty(), "no such crate");
+    let (next, found) = (Mutex::new(folders.into_iter()), Mutex::new(Vec::new()));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let folder = next.lock().unwrap().next();
+                let Some((folder, must)) = folder else { break };
+                let faults = look(of_crate(&folder), must);
+                found.lock().unwrap().extend(faults);
+            });
+        }
+    });
+    let mut found = found.into_inner().unwrap();
+    found.sort();
+    let mut said = String::new();
+    for fault in &found {
+        writeln!(said, "{}", fault.trim_start_matches(r"\\?\")).unwrap();
+    }
     assert!(
-        said.is_empty(),
+        found.is_empty(),
         "{} texts in one language:\n{said}",
-        said.lines().count()
+        found.len()
     );
 }
 
