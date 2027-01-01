@@ -329,11 +329,16 @@ impl Graph {
 
     /// Why the one cannot go into the other.
     pub fn refuses(&self, from: Id, to: Id) -> Option<&'static str> {
+        self.check_link(Link { from, to }, true)
+    }
+
+    fn check_link(&self, link: Link, check_cycle: bool) -> Option<&'static str> {
+        let Link { from, to } = link;
         if self.node(from).is_none() || self.draw(to).is_none() {
             Some("只能接到「生成」节点")
-        } else if self.links.contains(&Link { from, to }) {
+        } else if self.links.contains(&link) {
             Some("已经连着了")
-        } else if self.leads(to, from) {
+        } else if check_cycle && self.leads(to, from) {
             Some("这样会绕成一圈，永远画不完")
         } else if !self.is_words(from) && self.references(to).len() >= MAX_REFERENCES {
             Some("一张图最多用 4 张参考图")
@@ -343,10 +348,14 @@ impl Graph {
     }
 
     pub fn link(&mut self, from: Id, to: Id) -> Result<(), &'static str> {
-        match self.refuses(from, to) {
+        self.try_link(Link { from, to }, true)
+    }
+
+    fn try_link(&mut self, link: Link, check_cycle: bool) -> Result<(), &'static str> {
+        match self.check_link(link, check_cycle) {
             Some(why) => Err(why),
             None => {
-                self.links.push(Link { from, to });
+                self.links.push(link);
                 Ok(())
             }
         }
@@ -473,8 +482,11 @@ impl Graph {
             new
         });
         self.number_from(seen.into_iter().max().unwrap_or(0));
-        for link in std::mem::take(&mut self.links) {
-            let _ = self.link(link.from, link.to);
+        let links = std::mem::take(&mut self.links);
+        // If every saved link increases the ID, no path can return to its start.
+        let check_cycle = links.iter().any(|l| l.from >= l.to);
+        for link in links {
+            let _ = self.try_link(link, check_cycle);
         }
     }
 
@@ -736,6 +748,46 @@ pub mod tests {
         g.remove(&[a]);
         assert!(g.links.iter().all(|l| l.from != a && l.to != a));
         assert!(g.add(0., 0., words("")) > *new.last().unwrap());
+    }
+
+    #[test]
+    fn mending_forward_links_keeps_input_order_and_limits() {
+        let mut g = Graph::default();
+        let first = g.add(0., 0., words("一"));
+        let second = g.add(0., 0., words("二"));
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|f| g.add(0., 0., picture(f)));
+        let to = g.add(0., 0., draw(""));
+        g.raise(first);
+        g.links = [0, c, second, c, a, d, b, e, first]
+            .map(|from| Link { from, to })
+            .into();
+        g.links.push(Link { from: first, to: a });
+        g.links.push(Link { from: a, to: 99 });
+
+        g.mend();
+        assert_eq!(
+            g.links,
+            [c, second, a, d, b, first].map(|from| Link { from, to })
+        );
+        assert_eq!(g.references(to), [c, a, d, b]);
+        assert_eq!(g.prompt(to), "二\n一");
+    }
+
+    #[test]
+    fn a_saved_back_edge_can_make_a_later_forward_link_a_cycle() {
+        let mut g = Graph::default();
+        let [a, b, c] = ["a", "b", "c"].map(|text| g.add(0., 0., draw(text)));
+        let back = Link { from: c, to: a };
+        let next = Link { from: a, to: b };
+        g.links = vec![back, next, Link { from: b, to: c }];
+        g.mend();
+        assert_eq!(g.links, [back, next]);
+        assert!(g.refuses(b, c).is_some());
+        assert!(g.link(b, c).is_err());
+
+        g.links = vec![next, Link { from: c, to: c }];
+        g.mend();
+        assert_eq!(g.links, [next]);
     }
 
     #[test]
