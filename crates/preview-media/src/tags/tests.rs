@@ -174,6 +174,25 @@ fn encoded(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn picture_text_stops_at_the_first_padding_byte() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    for n in 0..=bytes.len() {
+        let text = encoded(&bytes[..n]);
+        for input in [text.as_str(), text.trim_end_matches('=')] {
+            assert_eq!(sixty_four(input.as_bytes()).as_deref(), Some(&bytes[..n]));
+        }
+    }
+    for text in ["Zm9vZ", "Zm9v=!!!", "Zm9vZ=!!"] {
+        assert_eq!(sixty_four(text.as_bytes()), Some(b"foo".to_vec()));
+    }
+    assert_eq!(sixty_four(b"Zm9vZh=!"), Some(b"foof".to_vec()));
+    for text in [b"!m9v", b"Z 9v", b"Zm\n=", b"Zm9\xff"] {
+        assert_eq!(sixty_four(text), None);
+    }
+    assert_eq!(sixty_four(b"Zm9vZ!"), None);
+}
+
+#[test]
 fn flac_and_ogg_have_the_same_words() {
     let mut flac = b"fLaC".to_vec();
     for (kind, body) in [

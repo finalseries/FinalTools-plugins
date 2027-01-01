@@ -396,21 +396,37 @@ fn comments(block: &[u8], tags: &mut Tags) {
 }
 
 /// <https://www.rfc-editor.org/rfc/rfc4648>
-fn sixty_four(text: &[u8]) -> Option<Vec<u8>> {
+fn sixty_four(mut text: &[u8]) -> Option<Vec<u8>> {
+    const SIX: [u8; 256] = {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut table = [u8::MAX; 256];
+        let mut i = 0;
+        while i < alphabet.len() {
+            table[alphabet[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
+    };
     if text.len() > PICTURE / 3 * 4 + 1_024 {
         return None;
     }
     let mut to = Vec::with_capacity(text.len() / 4 * 3);
+    while let Some((four, rest)) = text.split_first_chunk::<4>() {
+        let [a, b, c, d] = four.map(|byte| SIX[byte as usize]);
+        if a | b | c | d == u8::MAX {
+            break;
+        }
+        to.extend_from_slice(&[a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);
+        text = rest;
+    }
+
+    // A short group or one with padding or an invalid byte. Only bytes before the first '=' count.
     let (mut bits, mut count) = (0_u32, 0);
-    for byte in text.iter().take_while(|b| **b != b'=') {
-        let six = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
+    for &byte in text.iter().take_while(|b| **b != b'=') {
+        let six = SIX[byte as usize];
+        if six == u8::MAX {
+            return None;
+        }
         bits = bits << 6 | u32::from(six);
         count += 6;
         if count >= 8 {
