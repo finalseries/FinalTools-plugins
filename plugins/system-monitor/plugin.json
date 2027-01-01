@@ -2,10 +2,10 @@
   "api": 2,
   "id": "system-monitor",
   "name": "系统监控",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": "FinalTools",
-  "description": "在自己的窗口里查看这台电脑的进程：分组、列表与树状，搜索、排序与详细资料，也可以结束进程，每次都先确认；查看处理器、内存、磁盘、网络与显卡的效能曲线；查看登录 Windows 时自动执行的程序，并停用或重新启用；查看、启动和停止 Windows 服务；查看网络连接和每条连接的网速；也可以每分钟记一笔概况，回头看某个时间在忙什么，默认关闭。可以选择关闭窗口后留在后台，用任务栏图标或快捷键打开，两者默认关闭。不联网，数据只留在这台电脑上。默认用管理员身份读取，第一次打开时先说明，可以关掉；改动服务、所有用户的启动项或结束系统的进程时，Windows 每次都会再问。",
-  "keywords": ["系统监控", "xitong", "jiankong", "任务管理器", "进程", "monitor"],
+  "description": "系统概览列出电脑的配置，可以整理成一份 Markdown 贴给别人或 AI 看，也可以存成一张图片。在自己的窗口里查看这台电脑的进程：分组、列表与树状，搜索、排序与详细资料，也可以结束进程，每次都先确认；查看处理器、内存、磁盘、网络与显卡的效能曲线；查看登录 Windows 时自动执行的程序，并停用或重新启用；查看、启动和停止 Windows 服务；查看网络连接和每条连接的网速；也可以每分钟记一笔概况，回头看某个时间在忙什么，默认关闭。可以选择关闭窗口后留在后台，用任务栏图标或快捷键打开，两者默认关闭。不联网，数据只留在这台电脑上。默认用管理员身份读取，第一次打开时先说明，可以关掉；改动服务、所有用户的启动项或结束系统的进程时，Windows 每次都会再问。",
+  "keywords": ["系统监控", "xitong", "jiankong", "任务管理器", "进程", "monitor", "电脑配置", "fastfetch"],
   "entry": "system-monitor.exe",
   "icon": "icon.png",
   "panel": false,
@@ -14,7 +14,7 @@
   "removal": "由系统监控停用的启动项，移除之后会维持停用；这里没能列出是哪些。仍然存在的，可以在 Windows 设置里“应用”的“启动”页面重新启用。系统监控的数据会留在 %LOCALAPPDATA%\\SystemMonitor，不会一起删除。如果装了读取服务或处理器温度的驱动，它们也会留下，可以在 Windows 设置的“应用”里移除“系统监控的读取服务”（在英文界面安装的叫“System Monitor Reading Service”）。",
   "en": {
     "name": "System Monitor",
-    "description": "A window of its own for what this PC is doing. Browse, search, and end processes, with a confirmation each time. See graphs of CPU, memory, disks, network, and GPU, and the speed of each connection. Turn startup apps on or off, and start or stop services. A record every minute and staying in the background are off by default. It never goes online and keeps its data on this PC. It reads as administrator by default, tells you so first, and can be turned off. For changes that need it, Windows asks each time.",
+    "description": "Lists your PC’s specs, to share as Markdown or an image. Browse, search, and end processes, with a confirmation each time. See graphs of CPU, memory, disks, network, and GPU, and the speed of each connection. Turn startup apps on or off, and start or stop services. A record every minute and staying in the background are off by default. It never goes online and keeps its data on this PC. It reads as administrator by default, which you can turn off. For changes that need it, Windows asks each time.",
     "removal": "Startup apps that System Monitor turned off stay off after you remove it. They couldn’t be listed here. You can turn on those that still exist under Apps > Startup in Windows Settings. System Monitor’s data stays in %LOCALAPPDATA%\\SystemMonitor and isn’t deleted with it. If you installed the reading service or the driver for the CPU temperature, they stay too. You can remove “System Monitor Reading Service” (“系统监控的读取服务” if it was installed in Chinese) under Apps in Windows Settings."
   }
 }

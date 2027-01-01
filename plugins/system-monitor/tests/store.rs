@@ -502,6 +502,7 @@ fn the_pages_are_shown() {
         ("links", 5),
         ("history", 5),
         ("performance", 64),
+        ("overview", 12),
     ];
     std::thread::scope(|threads| {
         for (page, wait) in pages {
@@ -578,7 +579,11 @@ fn pages_are_looked_at() {
                 let frame = json!({"area": area, "maximized": false, "page": page});
                 place.put("window.json", frame.to_string().as_bytes());
                 place.wish("as-released");
-                place.wish_with("processes.json", &processes().to_string());
+                // Of this very computer, and not for others.
+                let is_real = parts.contains(&"real");
+                if !is_real {
+                    place.wish_with("processes.json", &processes().to_string());
+                }
                 place.wish_with("links.json", &links().to_string());
                 if !parts.contains(&"as-person") {
                     place.wish_with("flows.json", &flows().to_string());
@@ -594,7 +599,9 @@ fn pages_are_looked_at() {
                     let volumes = made["volumes"].as_array_mut().unwrap();
                     volumes.push(json!({"letter": "D", "on": [1]}));
                 }
-                place.wish_with("made-up.json", &made.to_string());
+                if !is_real {
+                    place.wish_with("made-up.json", &made.to_string());
+                }
                 for wish in &parts[1..] {
                     if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=~".contains(c)) {
                         match wish.split_once(':') {

@@ -198,6 +198,7 @@ impl Computer {
             let space = Space {
                 size: Shown::Value(1 << 40),
                 free: Shown::Value(1 << 39),
+                format: Some("NTFS"),
             };
             let on = on
                 .as_ref()
@@ -217,6 +218,8 @@ impl Computer {
             }
             let name = self.names.get(of.plugged.since as usize);
             let disk = Disk {
+                bus: Some(17),
+                revision: None,
                 number: Shown::Value(0),
                 name: match name {
                     Some(name) => Shown::Value(outside(name)),

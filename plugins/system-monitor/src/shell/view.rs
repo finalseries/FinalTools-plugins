@@ -144,6 +144,7 @@ fn room(wide: f32, name: &str, beside: f32, pages: &[Page]) -> Room {
 /// The picture of a page on its own colour.
 pub(super) fn tile(page: Page, size: f32) -> gpui::Div {
     let (name, from, to) = match page {
+        Page::Overview => (icons::overview, 0x7f97ff, 0x4d4bd6),
         Page::Processes => (icons::processes, 0x4aa8ff, 0x0a6cff),
         Page::Performance => (icons::performance, 0x5fe07f, 0x17a647),
         Page::History => (icons::history, 0xffb84d, 0xf27a00),
@@ -543,7 +544,7 @@ impl Shell {
                 d.overflow_y_scroll().track_scroll(&self.page_scroll)
             })
             .map(|d| match page {
-                Page::Performance if is_split => d.child(made),
+                Page::Performance | Page::Overview if is_split => d.child(made),
                 // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
                 Page::Processes | Page::Startup | Page::Services | Page::Links => d
                     .px(rems(PAGE))
@@ -552,12 +553,15 @@ impl Shell {
                 _ => d
                     .px(rems(PAGE))
                     .pb_4()
-                    // The history has its items beside what is shown of one.
+                    // History needs extra room for its details.
                     .child(
                         div()
                             .w_full()
                             .when(page != Page::History, |d| d.mx_auto())
-                            .max_w(rems(if page == Page::History { 76. } else { 46. }))
+                            .max_w(rems(match page {
+                                Page::History => 76.,
+                                _ => 46.,
+                            }))
                             .flex()
                             .flex_col()
                             .gap_4()
@@ -573,6 +577,7 @@ impl Shell {
             #[cfg(feature = "trial")]
             Page::All => self.all_page(cx),
             Page::Processes => self.processes_page(window, cx),
+            Page::Overview => self.overview_page(window, cx),
             Page::Performance => self.performance_page(window, cx),
             Page::Startup => self.listed_page::<OfStartup>(window, cx),
             Page::Services => self.listed_page::<OfServices>(window, cx),

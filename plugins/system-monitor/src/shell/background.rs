@@ -189,6 +189,7 @@ impl Shell {
         }
         self.history.in_another_language();
         self.processes_in_another_language(cx);
+        self.overview_in_another_language(cx);
         self.info_in_another_language();
         if self.heard {
             // The same news in other words are none.

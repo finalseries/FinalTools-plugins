@@ -84,6 +84,11 @@ struct Made {
     cards: Vec<Device>,
 }
 
+/// Whether there is a computer that is made up. What is not in it is not to come from the real one.
+pub fn is_there() -> bool {
+    made().is_some()
+}
+
 fn made() -> Option<Arc<Made>> {
     static LAST: Mutex<Option<(SystemTime, Arc<Made>)>> = Mutex::new(None);
     let path = place()?.join("made-up.json");
@@ -307,6 +312,8 @@ pub fn disk(of: &Plugged) -> Option<Result<Disk, Lack>> {
     let device = made.disks.get(n)?;
     let [active, read, written] = made.read(&device.now);
     Some(Ok(Disk {
+        bus: Some(17),
+        revision: None,
         number: Shown::Value(n as u32),
         name: Shown::Value(Outside::new(&device.name, SHORT)),
         own: Shown::Value(Outside::default()),
@@ -330,6 +337,7 @@ pub fn volume(of: &str) -> Option<(Space, Option<Vec<Plugged>>)> {
     let space = Space {
         size: Shown::Value(1 << 40),
         free: Shown::Value(1 << 39),
+        format: Some("NTFS"),
     };
     let on = |on: &Vec<usize>| on.iter().map(|n| plugged(DISK, *n)).collect();
     Some((space, volume.on.as_ref().map(on)))
@@ -356,6 +364,8 @@ pub fn card(of: &Plugged) -> Option<Result<Load, Lack>> {
     // Those in the processor measure nothing.
     let sensors = usage.map(|share| match is_separate {
         true => Sensors {
+            fan: Some(1200),
+            memory_clock: Some(1_500_000_000),
             temperature: Some((45. + share * 30.).round()),
             hottest: Some(88.),
             clock: Some(1_400_000_000 + (share * 1e9) as u64),

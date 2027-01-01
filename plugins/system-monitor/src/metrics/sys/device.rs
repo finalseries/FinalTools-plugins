@@ -172,7 +172,7 @@ impl Device {
 
     /// The maker's name and its own, as the device writes them, and the number it has to itself, which is empty when it
     /// says none. The number is only ever used to tell it from others, and is neither shown nor kept.
-    pub fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
+    pub fn name(&self) -> Result<Descriptor, Lack> {
         let (out, long) = self.ask(Query::Name, &[])?;
         let of = bytes(&out, long);
         let number = text_in(
@@ -181,7 +181,24 @@ impl Device {
         );
         let number = number.unwrap_or_default().iter().map(|b| u16::from(*b));
         let name = name_in(of).ok_or(Lack::Unreasonable)?;
-        Ok((name, number.collect()))
+        let at = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+        let bus = of
+            .get(at..at + 4)
+            .and_then(|b| b.first_chunk())
+            .map(|b| u32::from_le_bytes(*b));
+        Ok(Descriptor {
+            name,
+            number: number.collect(),
+            bus,
+            revision: text_in(
+                of,
+                offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductRevisionOffset),
+            )
+            .unwrap_or_default()
+            .iter()
+            .map(|b| u16::from(*b))
+            .collect(),
+        })
     }
 
     pub fn seeks(&self) -> Result<bool, Lack> {
@@ -283,6 +300,15 @@ pub struct Performance {
     pub idle: u64,
 }
 
+/// All from the same device descriptor, without another request.
+#[derive(Debug)]
+pub struct Descriptor {
+    pub name: Vec<u16>,
+    pub number: Vec<u16>,
+    pub bus: Option<u32>,
+    pub revision: Vec<u16>,
+}
+
 /// In degrees Celsius.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Temperature {
@@ -324,6 +350,24 @@ pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
         return Err(Lack::Unreasonable);
     }
     Ok((size, free))
+}
+
+/// How files are kept on that volume. Only of the kinds Windows itself knows.
+pub fn format(volume: &str, on: &[Device]) -> Result<&'static str, Lack> {
+    if on.is_empty() {
+        return Err(Lack::SleepUnknown);
+    }
+    on.iter().try_for_each(|disk| disk.power().is_on())?;
+    let mut name = [0_u16; 64];
+    let root = HSTRING::from(format!(r"\\?\GLOBALROOT{volume}\"));
+    // SAFETY: all outlive the call, and the buffer is as long as it says.
+    unsafe { GetVolumeInformationW(&root, None, None, None, None, Some(&mut name)) }
+        .map_err(|e| lack(e.code()))?;
+    let name = String::from_utf16_lossy(name.split(|u| *u == 0).next().unwrap_or_default());
+    ["NTFS", "ReFS", "exFAT", "FAT32", "FAT", "UDF", "CDFS"]
+        .into_iter()
+        .find(|known| *known == name)
+        .ok_or(Lack::Unknown)
 }
 
 /// What a file takes there is a multiple of this. `folder` need not be there yet, only one that it is to be in.
@@ -416,11 +460,10 @@ mod tests {
     /// The ways to ask a device there are in Windows' libraries, and ways to have something else ask one.
     #[test]
     fn devices_are_asked_nowhere_else() {
-        const NEVER: [&str; 12] = [
+        const NEVER: [&str; 11] = [
             "NtDeviceIoControlFile",
             "SHGetFileInfo",
             "SHGetStockIconInfo",
-            "GetVolumeInformation",
             "GetDriveType",
             "GetVolumePathName",
             "PdhOpen",
@@ -430,7 +473,12 @@ mod tests {
             "ReadDirectoryChanges",
             "nvml",
         ];
-        const HERE: [&str; 3] = ["DeviceIoControl", "GetDiskFreeSpace", "GetDevicePowerState"];
+        const HERE: [&str; 4] = [
+            "DeviceIoControl",
+            "GetDiskFreeSpace",
+            "GetVolumeInformation",
+            "GetDevicePowerState",
+        ];
         fn look(folder: &std::path::Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();

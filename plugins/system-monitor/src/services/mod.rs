@@ -270,6 +270,28 @@ pub fn host_now(key: &Key) -> Host {
     of.map_or(Host::Unsure(0, Doubt::Unread), |of| of.host.clone())
 }
 
+/// Those that run now. None when Windows does not say.
+pub fn running() -> Option<HashSet<Key>> {
+    let all = list(&sys::Manager::open().ok()?).ok()?;
+    let all = all.iter().filter(|of| Is::of(of.state) == Is::Running);
+    Some(all.map(|of| key(&of.name)).collect())
+}
+
+/// One of them, with how it is set where that is known.
+pub type Known = (Arc<Service>, Option<Arc<Config>>);
+
+/// All of them as they are now, each with how it is set. For whoever does not look at them for longer.
+pub fn once() -> Result<Vec<Known>, Lack> {
+    let mut manager = None;
+    let all = states(&mut manager)?;
+    let configs = configs(&mut manager)?;
+    let with = |of: Arc<Service>| {
+        let config = configs.get(&of.key).cloned();
+        (of, config)
+    };
+    Ok(all.all.into_iter().map(with).collect())
+}
+
 /// What is written of each that is there now.
 pub type Configs = HashMap<Key, Arc<Config>>;
 

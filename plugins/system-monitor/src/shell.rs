@@ -13,6 +13,7 @@ mod history;
 pub mod icons;
 mod links;
 mod listed;
+mod overview;
 mod pages;
 mod performance;
 mod processes;
@@ -168,6 +169,7 @@ pub enum Page {
     All,
     Processes,
     Performance,
+    Overview,
     Startup,
     Services,
     Links,
@@ -183,6 +185,7 @@ pub const PAGES: &[Page] = &[
     Page::Trial,
     #[cfg(feature = "trial")]
     Page::All,
+    Page::Overview,
     Page::Processes,
     Page::Performance,
     Page::History,
@@ -202,6 +205,7 @@ impl Page {
             #[cfg(feature = "trial")]
             Page::All => words::trial::ALL_VALUES,
             Page::Processes => words::PROCESSES,
+            Page::Overview => words::OVERVIEW,
             Page::Performance => words::PERFORMANCE,
             Page::Startup => words::STARTUP,
             Page::Services => words::SERVICES,
@@ -221,6 +225,7 @@ impl Page {
             #[cfg(feature = "trial")]
             Page::All => "page-all",
             Page::Processes => "page-processes",
+            Page::Overview => "page-overview",
             Page::Performance => "page-performance",
             Page::Startup => "page-startup",
             Page::Services => "page-services",
@@ -382,6 +387,7 @@ pub struct Shell {
     reader: Reader,
     processes: Processes,
     performance: Performance,
+    overview: overview::Overview,
     startup: startup::Startup,
     services: Services,
     links: Links,
@@ -514,7 +520,9 @@ impl Shell {
         let links = Links::new(order, &processes.colors, window, cx);
 
         let before = start.frame.as_ref().map(|f| f.page.as_str());
-        let page = PAGES.iter().find(|p| Some(p.key()) == before);
+        let page = PAGES.iter().copied().find(|p| Some(p.key()) == before);
+        #[cfg(feature = "trial")]
+        let page = page.or(Some(Page::Trial));
         let mut shell = Shell {
             settings: start.settings,
             ending: start.ending,
@@ -527,11 +535,12 @@ impl Shell {
             build: start.build,
             shown_as: start.shown_as,
             private: start.private,
-            page: *page.unwrap_or(&PAGES[0]),
+            page: page.unwrap_or(Page::Processes),
             minimized: false,
             reader: Reader::default(),
             processes,
             performance: Performance::default(),
+            overview: overview::Overview::new(),
             startup,
             services,
             links,
@@ -622,6 +631,7 @@ impl Shell {
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
             self.performance.word = Saying::default();
+            self.overview.word = Saying::default();
             self.placed(window);
             if page == Page::Settings {
                 self.read_log();
@@ -1297,6 +1307,7 @@ impl Shell {
         match region {
             Region::Notices => Some(&self.notices_scroll),
             Region::Page => Some(&self.page_scroll),
+            Region::Items if self.page == Page::Overview => Some(self.overview.scroll()),
             Region::Items => Some(self.items_scroll()),
             Region::Popup => Some(&self.processes.popup_scroll),
             // Only the text is; the answers stay below it.

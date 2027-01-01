@@ -310,7 +310,7 @@ impl Shell {
     /// and what is old by then is not shown again (SM-REQ-325).
     pub(super) fn begin_or_end_looking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let has_popups = on_pane!(self.page, _P => true, _ => self.page == Page::Processes);
+        let has_popups = on_pane!(self.page, _P => true, _ => matches!(self.page, Page::Processes | Page::Overview));
         if !has_popups || self.minimized {
             self.close_popup(window, cx);
         } else if self.page == Page::Processes {
@@ -336,6 +336,7 @@ impl Shell {
         self.begin_or_end_services(window, cx);
         self.begin_or_end_links(window, cx);
         self.begin_or_end_history(cx);
+        self.begin_or_end_overview(cx);
         if self.is_looking_at_computer() {
             // What was noted meanwhile is there at once.
             self.show_computer(now, cx);
@@ -419,6 +420,7 @@ impl Shell {
         }
         match page {
             Page::Performance => self.performance.word = word,
+            Page::Overview => self.overview.word = word,
             Page::History => self.history.word = word,
             _ => on_pane!(page, P => P::of_mut(self).word = word, _ => self.processes.word = word),
         }
