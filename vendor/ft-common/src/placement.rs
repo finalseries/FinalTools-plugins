@@ -329,12 +329,23 @@ pub fn dragged(s: SurfaceSpec, top_left: PointPx, monitor: usize, monitors: &[Mo
     Placement { surface: s, monitor: index, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, centred: false, new_remembered: None }
 }
 
-/// The remembered position `at` of a window that was as large as `from` and is as large as `to` from now on: moved as little as it
-/// takes to be wholly visible still. One that was not before stays as it is, for the next summon to replace (WIN-07).
+/// The placement of a window that is as large as `s` from now on and was let go somewhere on `monitor`: in the middle of the work
+/// area across, for one that grows or shrinks at its right side alone looks crooked, and as high as it was put.
+pub fn centred_across(s: SurfaceSpec, top_left: PointPx, monitor: usize, monitors: &[MonitorInfo]) -> Placement {
+    let index = monitor.min(monitors.len() - 1);
+    Placement { x: centred(s, index, &monitors[index]).x, ..dragged(s, top_left, index, monitors) }
+}
+
+/// The remembered position `at` of a window that was as large as `from` and is as large as `to` from now on, as
+/// [`centred_across`] has it. One that was not wholly visible before stays as it is, for the next summon to replace (WIN-07).
 pub fn remembered_for(from: SurfaceSpec, to: SurfaceSpec, at: PointPx, monitors: &[MonitorInfo]) -> PointPx {
     let nowhere = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
     let was = place(from, SummonPosition::Remembered, nowhere, Some(at), monitors);
-    if was.new_remembered.is_some() { at } else { clamp_drag(to, at, was.monitor, monitors) }
+    if was.new_remembered.is_some() {
+        return at;
+    }
+    let now = centred_across(to, at, was.monitor, monitors);
+    PointPx { x: now.x, y: now.y }
 }
 
 /// The height of a window at this placement that shows `lines` result lines: at least one line, so a status

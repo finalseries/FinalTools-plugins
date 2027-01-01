@@ -19,6 +19,7 @@ cargo test -p <crate> --lib
 ```
 
 - 上例適用於只需單元測試的函式庫。改到訊息、請求、宿主或整合測試，或套件沒有函式庫（如 `ft-store`）時，直接跑一次 `cargo test -p <crate>`，它已包含單元測試。插件的 `tests/host.rs` 會編譯發行版程式（LTO，約一分鐘），再用 `vendor/` 裡 FinalTools 自己的宿主執行。全部測試與 `cargo deny check` 交給雲端 CI。
+- 發插件新版、上架新插件，或改 `store/store.json`、`store/front.json` 時，照 `.agents/skills/store-news/SKILL.md` 寫商店內容。
 - 每次 commit、rebase、cherry-pick 均用 `git -c user.name=yohaneowo -c user.email=74855079+yohaneowo@users.noreply.github.com <子命令> ...`。推送前核對 `git log --format='%h %ae %ce %s' origin/main..HEAD` 的作者和提交者信箱。不得自行合併至 `main`。
 
 ## 公開庫審查（babysit-pr）

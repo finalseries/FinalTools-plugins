@@ -1,8 +1,9 @@
-//! `ft-store`: the store's build tool. Three commands, no options file:
+//! `ft-store`: the store's build tool. Four commands, no options file:
 //!
 //!     ft-store pack  --plugin <folder with plugin.json> --exe <built .exe> [--icon <png>] [--extra <file>]... --out <dir>
 //!     ft-store verify <zip>...
-//!     ft-store index --out <index.json> [--store <plugins folder> --images <folder>] <zip>...
+//!     ft-store index --out <index.json> [--store <plugins folder> --images <folder> [--front <folder>]] <zip>...
+//!     ft-store check [<plug-in's id>]...
 //!
 //! `pack` writes `<id>-<version>.zip` into `--out` with every file at the zip's root (`plugin.json`, the `.exe`
 //! under the manifest's `entry` name, the icon, the extras), stored or deflated, nothing else; `verify` reads a zip
@@ -10,13 +11,21 @@
 //! `index` reads each zip's `plugin.json`, hashes the zip and writes `index.json` with the download address each
 //! package will have on this repository's Releases, refusing an index whose written bytes are over the limit. With
 //! `--store`, what `<plugins folder>/<id>/store/store.json` says becomes the entry's `page`, and its screenshots are
-//! written into `--images` under the names the index gives them ([`Told`]).
+//! written into `--images` under the names the index gives them ([`Told`]). `--front` is the folder of `front.json`, with
+//! the news of FinalTools itself and the collections ([`cards`]); it is for an index of every plug-in, which the
+//! collections may name any of. `check` looks at what the store would show of those in `plugins`, without packages;
+//! without an id, at all of them and at `store/front.json`. It is run in the repository's folder.
 //! Signing (`index.json.sig`) is the release script's with the release key, which this tool never touches.
 //!
 //! The formats are `docs/store.md`'s.
 
 #![forbid(unsafe_code)]
 
+mod cards;
+/// The very rules FinalTools holds a card and a collection to; `page` names this one, and this one it.
+#[allow(dead_code)]
+#[path = "../../../vendor/ft-plugin-store/news.rs"]
+mod news;
 /// The very rules FinalTools holds a page to.
 #[allow(dead_code)]
 #[path = "../../../vendor/ft-plugin-store/page.rs"]
@@ -35,8 +44,10 @@ use std::process::ExitCode;
 pub use self::zip::is_plain_name as is_entry_name;
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, ZipWriter};
+use cards::{Exact, Pictures};
 use ft_plugin_core::manifest::{self, Plugin};
-use page::{Image, Page, Shot};
+use news::{Collection, News};
+use page::{Category, Image, Page, Shot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -68,6 +79,11 @@ pub struct Index {
     /// Unix seconds.
     pub generated: u64,
     pub plugins: Vec<Entry>,
+    /// What is new in FinalTools itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<News>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<Collection>,
 }
 
 /// One plug-in in the index. Every field but `api`, `icon` and `package` is the package's `plugin.json` field,
@@ -105,8 +121,16 @@ struct Told {
     version: String,
     released: String,
     summary: String,
+    #[serde(default, deserialize_with = "cards::said_word")]
+    category: Option<Category>,
+    /// Whether it connects to anything, the local network too. Left out while that is not known.
+    #[serde(default, deserialize_with = "cards::said")]
+    online: Option<bool>,
     features: Vec<String>,
     changes: Vec<String>,
+    /// Its card on the store's first page, with file names where the index has pictures ([`cards::card`]).
+    #[serde(default, deserialize_with = "cards::said")]
+    news: Option<Exact>,
     #[serde(default)]
     needs: String,
     #[serde(default)]
@@ -132,6 +156,8 @@ struct ToldShot {
 /// The Release that holds the index, and the screenshots with it.
 const INDEX_TAG: &str = "store-index";
 const STORE_FILE: &str = "store.json";
+/// The file that keeps a plug-in from people, in its folder.
+const UNRELEASED: &str = "UNRELEASED";
 /// The longest side of a picture FinalTools decodes for the store (`ft-ui`, `SENT_SIDE`).
 const MAX_SHOT_SIDE: u32 = 4096;
 
@@ -202,7 +228,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("index") => {
-            let (mut out, mut store, mut images) = (None, None, None);
+            let (mut out, mut store, mut images, mut front) = (None, None, None, None);
             let mut zips = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -210,6 +236,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--out" => &mut out,
                     "--store" => &mut store,
                     "--images" => &mut images,
+                    "--front" => &mut front,
                     _ => {
                         zips.push(PathBuf::from(&args[i]));
                         i += 1;
@@ -228,13 +255,31 @@ fn run(args: &[String]) -> Result<(), String> {
                 (None, None) => None,
                 _ => return Err("--store and --images go together".into()),
             };
-            let index = index(&zips, now(), pages)?;
+            let mut index = index(&zips, now(), pages)?;
+            if let Some(front) = front {
+                let images = images.ok_or("--front needs --store and --images")?;
+                add_front(&mut index, &front, &images)?;
+            }
             let text = render(&index)?;
             std::fs::write(&out, text).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("{}: {} plug-in(s)", out.display(), index.plugins.len());
             Ok(())
         }
-        _ => Err("usage: ft-store pack --plugin <dir> --exe <file> [--icon <png>] [--extra <file>]... --out <dir> | ft-store verify <zip>... | ft-store index --out <index.json> [--store <dir> --images <dir>] <zip>...".into()),
+        Some("check") => {
+            let all = check(Path::new("plugins"), Path::new("store"), &args[1..])?;
+            let off = all.iter().filter(|one| one.is_err()).count();
+            for one in all {
+                match one {
+                    Ok(good) => println!("{good}"),
+                    Err(e) => eprintln!("OFF {e}"),
+                }
+            }
+            if off > 0 {
+                return Err(format!("{off} off"));
+            }
+            Ok(())
+        }
+        _ => Err("usage: ft-store pack --plugin <dir> --exe <file> [--icon <png>] [--extra <file>]... --out <dir> | ft-store verify <zip>... | ft-store index --out <index.json> [--store <dir> --images <dir> [--front <dir>]] <zip>... | ft-store check [<id>]...".into()),
     }
 }
 
@@ -732,6 +777,8 @@ pub fn index(
         v: INDEX_VERSION,
         generated,
         plugins,
+        news: Vec::new(),
+        collections: Vec::new(),
     };
     render(&index)?;
     if let Some((store, images)) = pages {
@@ -747,9 +794,8 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Gives each plug-in of `index` that has a `store.json` under `store` its page, and writes the screenshots into `images`
-/// under the names their addresses end with. A name holds the picture's hash, so a new picture never takes the place of
-/// one an index still names.
+/// Gives each plug-in of `index` that has a `store.json` under `store` its page, and writes the pictures into `images`
+/// under the names their addresses end with.
 fn add_pages(
     index: &mut Index,
     mut icons: BTreeMap<String, Image>,
@@ -759,77 +805,145 @@ fn add_pages(
     std::fs::create_dir_all(images).map_err(|e| format!("{}: {e}", images.display()))?;
     for entry in &mut index.plugins {
         let folder = store.join(&entry.id).join("store");
-        let file = folder.join(STORE_FILE);
-        let text = match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{}: {e}", file.display())),
-        };
-        let told: Told =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
-        if told.version != entry.version {
-            return Err(format!(
-                "{} is about {}, and the package is {}: say what is new",
-                file.display(),
-                told.version,
-                entry.version
-            ));
+        if let Some(mut page) = page_of(&folder, &entry.id, &entry.version, Some(images))? {
+            page.icon = icons.remove(&entry.id);
+            page.check(&is_asset)
+                .map_err(|e| format!("{}: {e}", folder.join(STORE_FILE).display()))?;
+            entry.page = Some(page);
         }
-        let mut shots = Vec::new();
-        for shot in &told.shots {
-            let path = folder.join(&shot.file);
-            let stem = shot
-                .file
-                .strip_suffix(".png")
-                .filter(|_| is_entry_name(&shot.file))
-                .ok_or_else(|| {
-                    format!(
-                        "{}: {:?} is not the name of a .png beside it",
-                        file.display(),
-                        shot.file
-                    )
-                })?;
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            whole_png(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            let sha256 = sha256(&bytes);
-            let name = format!("{}-{stem}-{}.png", entry.id, &sha256[..12]);
-            std::fs::write(images.join(&name), &bytes)
-                .map_err(|e| format!("{}: {e}", images.join(&name).display()))?;
-            shots.push(Shot {
-                title: shot.title.clone(),
-                image: Image {
-                    url: format!("{RELEASES}/{INDEX_TAG}/{name}"),
-                    size: bytes.len() as u64,
-                    sha256,
-                },
-            });
-        }
-        let page = Page {
-            summary: told.summary,
-            features: told.features,
-            changes: told.changes,
-            released: told.released,
-            needs: told.needs,
-            network: told.network,
-            running: told.running,
-            cost: told.cost,
-            note: told.note,
-            icon: icons.remove(&entry.id),
-            shots,
-        };
-        page.check(&|url| {
-            url.strip_prefix(RELEASES)
-                .and_then(|rest| rest.strip_prefix('/')?.split_once('/'))
-                .is_some_and(|(tag, name)| is_entry_name(tag) && is_entry_name(name))
-        })
-        .map_err(|e| format!("{}: {e}", file.display()))?;
-        entry.page = Some(page);
     }
     Ok(())
 }
 
-/// That FinalTools can show this screenshot: all of a PNG, no side longer than [`MAX_SHOT_SIDE`].
-fn whole_png(bytes: &[u8]) -> Result<(), String> {
+/// Gives `index` what `front` has for the store's first page.
+fn add_front(index: &mut Index, front: &Path, images: &Path) -> Result<(), String> {
+    let listed = |id: &str| index.plugins.iter().any(|p| p.id == id);
+    (index.news, index.collections) = cards::front(front, Some(images), &listed)?;
+    Ok(())
+}
+
+/// What `folder` tells of plug-in `id` at `version`, without its icon: that is the package's. None when it has no
+/// `store.json`. The pictures are written into `images`, when there is one.
+fn page_of(
+    folder: &Path,
+    id: &str,
+    version: &str,
+    images: Option<&Path>,
+) -> Result<Option<Page>, String> {
+    let file = folder.join(STORE_FILE);
+    let off = |e: String| format!("{}: {e}", file.display());
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(off(e.to_string())),
+    };
+    let told: Told = cards::parse(&text).map_err(off)?;
+    if told.version != version {
+        return Err(off(format!(
+            "it is about {}, and the package is {version}: say what is new",
+            told.version
+        )));
+    }
+    let pictures = Pictures {
+        folder,
+        of: id,
+        out: images,
+    };
+    let mut shots = Vec::new();
+    for shot in told.shots {
+        let (image, _) = pictures.take(&shot.file).map_err(off)?;
+        shots.push(Shot {
+            title: shot.title,
+            image,
+        });
+    }
+    let news = told
+        .news
+        .map(|written| cards::card(written, &pictures, Some(version)))
+        .transpose()
+        .map_err(|e| off(format!("news.{e}")))?;
+    let page = Page {
+        summary: told.summary,
+        features: told.features,
+        changes: told.changes,
+        released: told.released,
+        needs: told.needs,
+        network: told.network,
+        running: told.running,
+        cost: told.cost,
+        note: told.note,
+        icon: None,
+        shots,
+        news,
+        category: told.category,
+        online: told.online,
+        en: None,
+    };
+    page.check(&is_asset).map_err(|e| off(e.to_string()))?;
+    Ok(Some(page))
+}
+
+/// Whether `url` is a file on this repository's Releases.
+fn is_asset(url: &str) -> bool {
+    url.strip_prefix(RELEASES)
+        .and_then(|rest| rest.strip_prefix('/')?.split_once('/'))
+        .is_some_and(|(tag, name)| is_entry_name(tag) && is_entry_name(name))
+}
+
+/// What the store would show of the plug-ins `ids` in `plugins`, a line for each: the card it has, or what is off. Without
+/// ids, of all that are for people, and of the first page in `front`.
+fn check(
+    plugins: &Path,
+    front: &Path,
+    ids: &[String],
+) -> Result<Vec<Result<String, String>>, String> {
+    let version = |id: &str| -> Result<String, String> {
+        let file = plugins.join(id).join(manifest::FILE);
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let plugin = manifest::decode(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(plugin.version.to_string())
+    };
+    let page = |id: &String| {
+        let page = page_of(&plugins.join(id).join("store"), id, &version(id)?, None)?;
+        let page = page.ok_or_else(|| format!("{id} has no {STORE_FILE}"))?;
+        Ok(match page.news {
+            Some(news) => format!("OK {id}: {:?} of {}, {}", news.kind, news.since, news.title),
+            None => format!("OK {id}: no news"),
+        })
+    };
+    if !ids.is_empty() {
+        return Ok(ids.iter().map(page).collect());
+    }
+    let mut all = Vec::new();
+    for folder in std::fs::read_dir(plugins).map_err(|e| format!("{}: {e}", plugins.display()))? {
+        let folder = folder.map_err(|e| e.to_string())?;
+        let for_people =
+            folder.path().join(manifest::FILE).exists() && !folder.path().join(UNRELEASED).exists();
+        all.extend(folder.file_name().into_string().ok().filter(|_| for_people));
+    }
+    all.sort();
+    let mut told: Vec<_> = all.iter().map(page).collect();
+    let listed = |id: &str| all.iter().any(|one| one == id);
+    told.push(cards::front(front, None, &listed).map(|(news, together)| {
+        let titles = news.iter().map(|n| &n.title);
+        let titles: Vec<&str> = titles
+            .chain(together.iter().map(|c| &c.title))
+            .map(String::as_str)
+            .collect();
+        format!(
+            "OK {}: {} of FinalTools itself, {} collections: {}",
+            front.display(),
+            news.len(),
+            together.len(),
+            titles.join(" / ")
+        )
+    }));
+    Ok(told)
+}
+
+/// That FinalTools can show this picture: all of a PNG, no side longer than [`MAX_SHOT_SIDE`]. Its width and its height.
+fn whole_png(bytes: &[u8]) -> Result<(u32, u32), String> {
     let off = |e: png::DecodingError| format!("not a whole PNG: {e}");
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
         .read_info()
@@ -842,7 +956,8 @@ fn whole_png(bytes: &[u8]) -> Result<(), String> {
     }
     // Validate every scanline, including interlaced passes, without retaining the pixels.
     while reader.next_row().map_err(off)?.is_some() {}
-    reader.finish().map_err(off)
+    reader.finish().map_err(off)?;
+    Ok((width, height))
 }
 
 /// `index.json` as it is written: indented, a newline at the end. FinalTools reads at most [`MAX_INDEX_BYTES`] of
@@ -1252,11 +1367,53 @@ mod tests {
             ("main.png", "no-end.png", "not a whole PNG"),
             ("main.png", "wide.png", "on a side"),
             ("cost", "price", "unknown field"),
+            (
+                r#""cost""#,
+                r#""category": "games", "cost""#,
+                "category: unknown variant",
+            ),
+            (
+                r#""cost""#,
+                r#""category": null, "cost""#,
+                "category: invalid type",
+            ),
+            (
+                r#""cost""#,
+                r#""online": "no", "cost""#,
+                "online: invalid type",
+            ),
+            (
+                r#""cost""#,
+                r#""online": null, "cost""#,
+                "online: invalid type",
+            ),
+            (r#""cost""#, r#""news": null, "cost""#, "news"),
+            (r#""cost""#, r#""news": { "kind": "new" }, "cost""#, "news."),
         ] {
             say(&good.replacen(from, to, 1));
             let e = made().unwrap_err();
             assert!(e.contains(why), "{to}: {e}");
         }
+        say(&good.replacen(
+            r#""cost""#,
+            r#""category": "ask", "online": false, "cost""#,
+            1,
+        ));
+        let page = made().unwrap().plugins.remove(0).page.unwrap();
+        assert_eq!(
+            (page.category, page.online),
+            (Some(Category::Ask), Some(false))
+        );
+    }
+
+    #[test]
+    fn check_tells_of_each_plug_in_and_of_the_first_page() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (plugins, front) = (root.join("plugins"), root.join("store"));
+        let all = check(&plugins, &front, &[]).unwrap();
+        assert!(all.iter().all(Result::is_ok), "{all:?}");
+        let some = check(&plugins, &front, &["roon".into(), "nothing".into()]).unwrap();
+        assert!(some[0].is_ok() && some[1].is_err() && some.len() == 2);
     }
 
     /// The store data of this repository's own plug-ins is whole and about the versions they are at.
@@ -1268,7 +1425,7 @@ mod tests {
         let mut zips = Vec::new();
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
-            if folder.join("UNRELEASED").exists() {
+            if folder.join(UNRELEASED).exists() {
                 continue;
             }
             let text = std::fs::read_to_string(folder.join(manifest::FILE)).unwrap();
@@ -1285,7 +1442,9 @@ mod tests {
             zips.push(zip);
         }
         zips.sort_by(|a, b| b.cmp(a));
-        let index = index(&zips, 1, Some((&plugins, &s.path("images")))).unwrap();
+        let mut index = index(&zips, 1, Some((&plugins, &s.path("images")))).unwrap();
+        add_front(&mut index, &plugins.join("../store"), &s.path("images")).unwrap();
+        render(&index).unwrap();
         assert!(!index.plugins.is_empty());
         assert!(index.plugins.is_sorted_by(|a, b| a.id < b.id));
         for entry in index.plugins {
@@ -1376,6 +1535,8 @@ mod tests {
             v: 1,
             generated: 1,
             plugins: (0..3).map(|i| entry(i, "x".into())).collect(),
+            news: vec![],
+            collections: vec![],
         };
         assert_eq!(
             render(&small).unwrap().len(),
@@ -1388,6 +1549,8 @@ mod tests {
                 v: 1,
                 generated: 1,
                 plugins: (0..MAX_PLUGINS).map(|i| entry(i, "字".repeat(n))).collect(),
+                news: vec![],
+                collections: vec![],
             };
             let pretty = serde_json::to_string_pretty(&index).unwrap().len() + 1;
             let compact = serde_json::to_string(&index).unwrap().len();

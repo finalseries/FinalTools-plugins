@@ -18,8 +18,10 @@ done
 # The package reader FinalTools installs with.
 mkdir "$new/ft-plugin-store"
 take crates/ft-plugin-store/src/zip.rs | tar -x -O > "$new/ft-plugin-store/zip.rs"
-# The rules it holds a plug-in's page in the store to.
-take crates/ft-plugin-store/src/page.rs | tar -x -O > "$new/ft-plugin-store/page.rs"
+# The rules it holds a plug-in's page in the store to, and the news and collections beside it. Each names the other.
+for rules in page news; do
+    take "crates/ft-plugin-store/src/$rules.rs" | tar -x -O > "$new/ft-plugin-store/$rules.rs"
+done
 
 cat > "$new/SOURCE.md" <<END
 # Source
@@ -28,7 +30,7 @@ Copied unchanged by \`tools/vendor.sh\` from FinalTools (<https://github.com/fin
 \`$commit\` ($(git -C "$from" show -s --format=%cs "$commit")):
 
 $(printf -- '- `crates/%s`: `Cargo.toml` and `src/`.\n' "${crates[@]}")
-- \`crates/ft-plugin-store/src/zip.rs\` and \`page.rs\`, for \`ft-store\`.
+- \`crates/ft-plugin-store/src/zip.rs\`, \`page.rs\` and \`news.rs\`, for \`ft-store\`.
 
 A plug-in depends on \`ft-plugin-guest\`, and through it on \`ft-plugin-core\`. \`ft-plugin-host\`, \`ft-common\` and \`ft-win-common\` run the
 plug-ins in tests; nothing that ships has them in it.

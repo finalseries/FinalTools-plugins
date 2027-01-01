@@ -445,7 +445,7 @@ pub fn clear(data_dir: &Path) -> bool {
         let run = file_of(&folder, run);
         // While they are held, nobody can open one so that it cannot be removed.
         let mut held = Vec::new();
-        let last: Vec<&PathBuf> = match patiently_until(until, || judged(&run, notes, false)) {
+        let last: Vec<&PathBuf> = match patiently_until(until, || judged(&run, notes, false, &HashSet::new())) {
             Ok(judged) => judged.iter().filter(|j| j.last).map(|j| j.path).collect(),
             // Which is to go last is not known, but a later version may still tell: either all go or none.
             Err(e) if [ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) && notes.iter().all(|p| patiently_until(until, || may_go(p)).map(|h| held.push(h)).is_ok()) => {
@@ -528,11 +528,15 @@ pub struct Note {
 /// cannot be read. That one comes after the others of its run: whoever takes and forgets them in this order, and stops
 /// anywhere, never leaves another to be taken for it.
 pub fn collect(data_dir: &Path) -> Vec<Note> {
-    found_notes(&data_dir.join(FOLDER)).unwrap_or_default()
+    collect_for_retry(data_dir, &[])
 }
 
-fn found_notes(folder: &Path) -> std::io::Result<Vec<Note>> {
-    Ok(runs(folder)?.iter().filter_map(|(run, (lives, notes))| of_run(&file_of(folder, run), *lives, notes)).flatten().collect())
+/// Like [`collect`], but may omit whole runs already counted. The caller still checks each returned name against `taken`.
+pub fn collect_for_retry(data_dir: &Path, taken: &[String]) -> Vec<Note> {
+    let folder = data_dir.join(FOLDER);
+    let Ok(runs) = runs(&folder) else { return Vec::new() };
+    let taken = taken.iter().map(String::as_str).collect();
+    runs.iter().filter_map(|(run, (lives, notes))| of_run(&file_of(&folder, run), *lives, notes, &taken)).flatten().collect()
 }
 
 /// The runs there are, by the first two numbers of their names: whether each lives, and its notes.
@@ -634,10 +638,17 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
 
 /// The notes of one run that this version knows. An error while something of it cannot be read, but for single notes if
 /// `passes`.
-fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
+fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool, taken: &HashSet<&str>) -> std::io::Result<Vec<Judged<'a>>> {
     let wanted = notes.iter().filter_map(|p| Some(numbers(p)?[3])).collect();
     // A later version's says nothing to this one.
     let Some(Said { told, well, ended, beyond, mut kept }) = said(run, &wanted)? else { return Err(ErrorKind::Unsupported.into()) };
+    // A finished run may still have notes to remove. None can be beyond the limit if every number was
+    // explicitly kept and none marked beyond. Only then can a retry skip reading all its counted notes.
+    if !passes && !taken.is_empty() && beyond.is_empty() && wanted.is_subset(&told)
+        && notes.iter().all(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|name| taken.contains(name)))
+    {
+        return Ok(Vec::new());
+    }
     let (mut all, mut open) = (Vec::new(), Vec::new());
     for path in notes {
         let crash = match read(path) {
@@ -668,7 +679,7 @@ fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result
 }
 
 /// None while something of it cannot be read, or removed.
-fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
+fn of_run(run: &Path, lives: bool, notes: &[PathBuf], taken: &HashSet<&str>) -> Option<Vec<Note>> {
     if notes.is_empty() {
         if !lives {
             removed(run);
@@ -676,7 +687,7 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
         return None;
     }
     let mut found = Vec::new();
-    for j in judged(run, notes, lives).ok()? {
+    for j in judged(run, notes, lives, taken).ok()? {
         let ended = j.last && !lives;
         if lives && !j.caught {
             continue;
