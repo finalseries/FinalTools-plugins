@@ -697,29 +697,47 @@ impl Incoming {
         // Even for an empty file, read to the end of the body to catch extra bytes.
         let size = self.info.size.clamp(1, PIECE as u64) as usize;
         let (mut piece, mut drawn) = (vec![0; size], Instant::now());
+        let mut first = true;
         loop {
             // TLS gives little at a time, and the disk wants more.
             let mut length = 0;
+            let mut reported = 0;
             while length < piece.len() {
                 match body.read(&mut piece[length..])? {
                     0 => break,
                     more => length += more,
                 }
+                // On a slow connection show the first bytes received before a disk write
+                // is due. Count them in `here` too so even a read error rolls them back.
+                if first
+                    && length < piece.len()
+                    && drawn.elapsed() >= FRAME
+                    && (length as u64) < self.info.size - *here
+                {
+                    reported = length as u64;
+                    *here += reported;
+                    self.moved.fetch_add(reported, Ordering::Relaxed);
+                    first = false;
+                    drawn = Instant::now();
+                    hub.change(|_| ());
+                }
             }
             if length == 0 {
                 break;
             }
-            *here += length as u64;
-            self.moved.fetch_add(length as u64, Ordering::Relaxed);
+            let rest = length as u64 - reported;
             // More than was said, and agreed to.
-            if *here > self.info.size {
+            if rest > self.info.size - *here {
                 return Ok(Came::Lost);
             }
             coming.write(&piece[..length])?;
+            *here += rest;
+            self.moved.fetch_add(rest, Ordering::Relaxed);
             if let Some(sum) = &mut sum {
                 sum.update(&piece[..length]);
             }
             if drawn.elapsed() >= FRAME {
+                first = false;
                 drawn = Instant::now();
                 hub.change(|_| ());
             }
