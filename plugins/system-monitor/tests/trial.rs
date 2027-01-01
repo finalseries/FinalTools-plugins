@@ -68,6 +68,10 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
     assert_eq!(person.hears(), "");
     for page in [words::PRIVACY, words::ABOUT, words::SETTINGS] {
         person.presses(&t(page));
+        // That one is no tab, and what is on its page is waited for below.
+        if page == words::SETTINGS {
+            break;
+        }
         until("page", LONG, || {
             let things = person.things();
             things
@@ -77,6 +81,7 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         });
     }
     // The defaults, and what there is to choose from.
+    person.waits_for(&t(words::APPEARANCE_SYSTEM), LONG);
     let things = person.things();
     let chosen: Vec<_> = things
         .iter()
@@ -785,7 +790,9 @@ fn in_the_language_for_tests_every_word_is_marked() {
     ] {
         // This process has the texts without the marks.
         let marked = |t: &person::Thing| {
-            t.kind == UIA_TabItemControlTypeId && t.name.contains(&*page.text())
+            // The settings are beside the list of pages, and no tab of it.
+            let kinds = [UIA_TabItemControlTypeId, UIA_ButtonControlTypeId];
+            kinds.contains(&t.kind) && t.name.contains(&*page.text())
         };
         let tab = until("page", LONG, || person.things().into_iter().find(marked));
         person.presses(&tab.name);

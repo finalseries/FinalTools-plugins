@@ -1,0 +1,12 @@
+[package]
+name = "cdi-rules"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+# Ours, and CrystalDiskInfo's own in `upstream` (UPSTREAM.md).
+license = "Apache-2.0 AND MIT"
+publish = false
+description = "CrystalDiskInfo's rules, unchanged, as a library: which maker's SSD it is, and what its SMART attributes mean."
+
+[build-dependencies]
+cc = "1.15"

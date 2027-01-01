@@ -5,10 +5,15 @@
 //!
 //! - `bare`: takes away what is noted about a picture;
 //! - `picture`: decodes and encodes with Windows' own codecs, a few rows at a time;
+//! - `still`: writes pictures of a few other kinds;
+//! - `cut`: takes a background of one colour away;
+//! - `read`: what is written in a picture, by Windows' own recognizers;
 //! - `render`: the pages of a PDF as pictures, drawn by Windows;
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
 //! - `media`: sound and moving pictures, by FFmpeg;
 //! - `words`: Word, Markdown and text files;
+//! - [`seen`]: a picture's dots, for a window that shows it;
+//! - [`photo`]: one picture as dots, for a program that changes them;
 //! - [`kit`]: where FFmpeg is, or is fetched from;
 //! - `place`: where a result goes. No file that is there is ever replaced, and one that is not whole never has its name.
 //!
@@ -19,23 +24,30 @@
 
 mod bare;
 mod book;
+mod cut;
 #[allow(unsafe_code)]
 mod job;
 #[allow(unsafe_code)]
 pub mod kit;
 mod media;
+pub mod photo;
 #[allow(unsafe_code)]
 mod picture;
 #[allow(unsafe_code)]
 mod place;
 #[allow(unsafe_code)]
+mod read;
+#[allow(unsafe_code)]
 mod render;
+mod still;
 mod words;
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 /// More of a file than this is not taken into memory.
 const MAX_BYTES: u64 = 1 << 30;
@@ -90,7 +102,7 @@ pub fn kind(path: &Path) -> Option<Kind> {
     all.into_iter().find(of)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum To {
     /// Each file, or each page of it.
     Png,
@@ -114,14 +126,41 @@ pub enum To {
     /// A web page that is one file.
     Html,
     Text,
-    /// A picture of the same kind in fewer bytes, and in no more than so many megabytes.
-    Smaller(Option<u8>),
-    /// A picture in so many hundredths of its width and height.
-    Scaled(u8),
-    /// A picture turned to the right, by so many degrees.
+    Mov,
+    Mkv,
+    Avi,
+    Flv,
+    Aac,
+    Ogg,
+    Wma,
+    Aiff,
+    /// A picture, for which FFmpeg is needed.
+    Webp,
+    Avif,
+    /// A picture, for which Windows needs an extension.
+    Heic,
+    /// A picture in all sizes Windows asks for.
+    Ico,
+    /// One that does not move, of a picture.
+    GifPicture,
+    Bmp,
+    /// The picture in a frame for programs that draw.
+    Svg,
+    /// A picture of the same kind or a film in fewer bytes, and in no more than so many kilobytes.
+    Smaller(Option<u32>),
+    /// A picture or a film in so many hundredths of its width and height.
+    Scaled(u16),
+    /// A picture or a film as large as it can be in this width and height, as wide for its height as it was. If this is false, one that
+    /// is no larger already stays as it is.
+    Sized(u32, u32, bool),
+    /// A picture or a film turned to the right, by so many degrees.
     Turned(u16),
     /// A picture without what is noted about it. Its dots are not touched.
     Bare,
+    /// What is written in a picture, as a text.
+    Read,
+    /// A picture of which the background was taken away, which was of one colour. If this is true, of what is inside too.
+    Cut(bool),
 }
 
 /// The kinds of pictures these are for: of others there is no smaller one, or nothing is known of their notes.
@@ -131,10 +170,20 @@ pub const BARE: [&str; 9] = [
 ];
 
 impl To {
-    /// Whether FFmpeg does it.
-    pub fn takes_ffmpeg(self) -> bool {
+    /// Whether FFmpeg does it, with one of these files at least.
+    pub fn takes_ffmpeg(self, files: &[PathBuf]) -> bool {
         use To::*;
-        matches!(self, Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac)
+        match self {
+            Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac | Webp | Avif => true,
+            Mov | Mkv | Avi | Flv | Aac | Ogg | Wma | Aiff => true,
+            _ => self.changes_film() && files.iter().any(|f| kind(f) == Some(Kind::Video)),
+        }
+    }
+
+    /// Whether a film is still one after it.
+    fn changes_film(self) -> bool {
+        use To::*;
+        matches!(self, Smaller(_) | Scaled(_) | Sized(..) | Turned(_))
     }
 
     fn extension(self) -> &'static str {
@@ -149,12 +198,28 @@ impl To {
             To::M4a => "m4a",
             To::Wav => "wav",
             To::Flac => "flac",
+            To::Mov => "mov",
+            To::Mkv => "mkv",
+            To::Avi => "avi",
+            To::Flv => "flv",
+            To::Aac => "aac",
+            To::Ogg => "ogg",
+            To::Wma => "wma",
+            To::Aiff => "aiff",
             To::Word => "docx",
             To::Markdown => "md",
             To::Html => "html",
-            To::Text => "txt",
+            To::Text | To::Read => "txt",
+            To::Webp => "webp",
+            To::Avif => "avif",
+            To::Heic => "heic",
+            To::Ico => "ico",
+            To::GifPicture => "gif",
+            To::Bmp => "bmp",
+            To::Svg => "svg",
             // That of its original.
-            To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => "",
+            To::Smaller(_) | To::Scaled(_) | To::Sized(..) | To::Turned(_) | To::Bare => "",
+            To::Cut(_) => "png",
         }
     }
 }
@@ -231,6 +296,16 @@ pub enum Failed {
     Unknown,
     /// Part of it is missing or makes no sense.
     Damaged,
+    /// Windows has nothing here that reads what is written in a picture.
+    NoReader,
+    /// Nothing is written there.
+    NoWords,
+    /// What is around is not of one colour, or nothing else is there.
+    NotPlain,
+    /// Nothing is around it already.
+    NoBackground,
+    /// Windows has nothing here that makes a HEIC.
+    NoHeif,
     /// It has more dots or bytes than are taken.
     TooLarge,
     /// This is not done with files of its kind.
@@ -264,6 +339,11 @@ impl fmt::Display for Failed {
         match self {
             Failed::Unknown => write!(f, "not a kind of file that can be read here"),
             Failed::Damaged => write!(f, "damaged"),
+            Failed::NoReader => write!(f, "no recognizer for what is written"),
+            Failed::NoWords => write!(f, "nothing is written there"),
+            Failed::NotPlain => write!(f, "no background of one colour"),
+            Failed::NoBackground => write!(f, "has no background"),
+            Failed::NoHeif => write!(f, "no encoder for HEIC"),
             Failed::TooLarge => write!(f, "too large"),
             Failed::Unfit => write!(f, "not for files of this kind"),
             Failed::Moves => write!(f, "moves"),
@@ -293,7 +373,7 @@ impl From<io::Error> for Failed {
 type Result<T> = std::result::Result<T, Failed>;
 
 /// What became of a file. The result is the file that was made, or the folder when there are several. One that is as small as it
-/// gets is its own result for [`To::Smaller`].
+/// gets is its own result for [`To::Smaller`], and one that is small enough for [`To::Sized`].
 #[derive(Debug)]
 pub struct Done {
     /// Its number among those given. For [`To::OnePdf`] there is one of these, of the first file or of the one it failed at.
@@ -351,9 +431,22 @@ pub fn convert(
             files.get(n).map(|f| (n, f))
         } {
             let part = |part| tell(Told::Part(file, part));
-            let result = go.on().and_then(|()| match (to.takes_ffmpeg(), ffmpeg) {
+            let takes = to.takes_ffmpeg(std::slice::from_ref(path));
+            let result = go.on().and_then(|()| match (takes, ffmpeg) {
                 (false, _) => each(path, to, &go),
                 (_, None) => Err(Failed::NoFfmpeg),
+                (_, Some(program)) if matches!(to, To::Webp | To::Avif) => {
+                    if kind(path) != Some(Kind::Picture) {
+                        return Err(Failed::Unfit);
+                    }
+                    let from = picture::read(path)?;
+                    place::several(path, to.extension(), from.count(), &go, |n, out| {
+                        media::picture(program, &from.open(n)?, to, out, &go)
+                    })
+                }
+                (_, Some(program)) if to.changes_film() => {
+                    media::change(program, path, to, &go, &part)
+                }
                 (_, Some(program)) => place::file(&[path], to.extension(), &go, |out| {
                     media::make(program, path, to, out, &go, &part)
                 }),
@@ -364,9 +457,11 @@ pub fn convert(
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
     // One film takes all of the computer that there is.
     let at_once = match to {
-        To::Mp4 | To::Webm | To::Gif => 1,
+        To::Mp4 | To::Webm | To::Gif | To::Mov | To::Mkv | To::Avi | To::Flv => 1,
+        _ if to.changes_film() && to.takes_ffmpeg(files) => 1,
         // All of a picture is in memory, more than once.
-        To::Smaller(_) | To::Turned(_) => 2,
+        To::Smaller(_) | To::Turned(_) | To::Webp | To::Avif => 2,
+        To::GifPicture | To::Bmp | To::Ico | To::Cut(_) => 2,
         _ => AT_ONCE,
     };
     let threads = cores.clamp(1, at_once).min(files.len());
@@ -385,6 +480,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
             let more = format!("-{percent}%");
             changed(path, &more, go, |one| one.scaled(percent))
         }
+        (Kind::Picture, To::Sized(wide, high, grows)) => sized(path, (wide, high), grows, go),
         (Kind::Picture, To::Turned(degrees)) => {
             let more = format!("-{degrees}°");
             changed(path, &more, go, |one| one.turned(degrees))
@@ -395,8 +491,31 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
                 Ok(std::fs::write(to, &made)?)
             })
         }
-        (_, To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare) => Err(Failed::Unfit),
-        (Kind::Picture, To::Png | To::Jpg) => pictures(path, to, go),
+
+        (Kind::Picture, To::Cut(inside)) => cut(path, inside, go),
+        (Kind::Picture, To::Read) => read(path, go),
+        (Kind::Picture, To::Png | To::Jpg | To::Heic) => pictures(path, to, go),
+        (Kind::Picture, To::Ico | To::GifPicture | To::Bmp | To::Svg) => {
+            let from = picture::read(path)?;
+            place::several(path, to.extension(), from.count(), go, |n, out| {
+                still::save(from.open(n)?, to, out)
+            })
+        }
+        (
+            _,
+            To::Smaller(_)
+            | To::Scaled(_)
+            | To::Sized(..)
+            | To::Turned(_)
+            | To::Bare
+            | To::Read
+            | To::Cut(_)
+            | To::Heic
+            | To::Ico
+            | To::GifPicture
+            | To::Bmp
+            | To::Svg,
+        ) => Err(Failed::Unfit),
         (Kind::Picture, _) => {
             let mut book = book::Book::new();
             picture::read(path)?.each(go, |one| book.picture(one))?;
@@ -422,11 +541,11 @@ fn own(path: &Path) -> &str {
     extension.unwrap_or_default()
 }
 
-fn smaller(path: &Path, most: Option<u8>, go: &Go) -> Result<PathBuf> {
+fn smaller(path: &Path, most: Option<u32>, go: &Go) -> Result<PathBuf> {
     use tinyimg_core::{compress_up_to, Error, Options, Outcome, Unsupported};
     /// What a phone takes at its best. Four bytes each are 240 MB, a few times.
     const DOTS: u64 = 60_000_000;
-    let max_bytes = most.map(|n| u64::from(n) << 20);
+    let max_bytes = most.map(|n| u64::from(n) << 10);
     let options = Options {
         max_bytes,
         ..Options::default()
@@ -452,6 +571,71 @@ fn smaller(path: &Path, most: Option<u8>, go: &Go) -> Result<PathBuf> {
     })
 }
 
+fn sized(path: &Path, room: (u32, u32), grows: bool, go: &Go) -> Result<PathBuf> {
+    let from = picture::read(path)?;
+    if from.count() > 1 {
+        return Err(Failed::Unfit);
+    }
+    let one = from.open(0)?;
+    if !grows && one.size.0 <= room.0 && one.size.1 <= room.1 {
+        return Ok(path.into());
+    }
+    let size = within(one.size, room);
+    let more = format!("-{}×{}", size.0, size.1);
+    save_changed(path, &more, go, one, |one| one.sized(size))
+}
+
+/// The largest size in `room` of the same shape as `size`.
+pub fn within(size: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+    let wide = (room.0, beside(room.0, size.1, size.0));
+    let high = (beside(room.1, size.0, size.1), room.1);
+    // Both may fit where a side was rounded.
+    if wide.1 > room.1 || (high.0 == wide.0 && high.1 > wide.1) {
+        return high;
+    }
+    wide
+}
+
+/// The side that goes with `side`, where `of` and `to` are the same two of the original: `to` for `of`.
+pub fn beside(side: u32, to: u32, of: u32) -> u32 {
+    let (side, to, of) = (u64::from(side), u64::from(to), u64::from(of.max(1)));
+    ((side * to + of / 2) / of).clamp(1, u32::MAX.into()) as u32
+}
+
+/// The dots of a picture in the colours of a screen: red, green, blue and how much is seen of it.
+pub struct Dots {
+    pub size: (u32, u32),
+    pub rgba: Vec<u8>,
+}
+
+/// The size of a picture, the right way up, and its dots: all of them, or so few that neither side has more than `most`. Of a
+/// file with more than one it is the first.
+pub fn seen(path: &Path, most: Option<u32>) -> Result<((u32, u32), Dots)> {
+    /// Four bytes each are 600 MB.
+    const ALL: u64 = 150_000_000;
+    let mut one = picture::read(path)?.open(0)?;
+    let size = one.size;
+    match most {
+        Some(most) if size.0.max(size.1) > most => one = one.sized(within(size, (most, most)))?,
+        None if u64::from(size.0) * u64::from(size.1) > ALL => return Err(Failed::TooLarge),
+        _ => {}
+    }
+    let (size_now, rgba) = (one.size, one.rgba()?);
+    let dots = Dots {
+        size: size_now,
+        rgba,
+    };
+    Ok((size, dots))
+}
+
+/// The same of a film: its size as it is seen, and one of its pictures, small.
+pub fn film_seen(program: &Path, path: &Path, most: u32) -> Result<((u32, u32), Dots)> {
+    media::seen(program, path, most, &Go(&AtomicBool::new(false)))
+}
+
+/// What a side of a film may have, and a size as a film can have it.
+pub use media::{even, SIDE as FILM_SIDE};
+
 /// A JPEG is made of a JPEG. Of others a PNG, unless they lost something already and nothing can be seen through.
 fn changed(
     path: &Path,
@@ -463,7 +647,16 @@ fn changed(
     if from.count() > 1 {
         return Err(Failed::Unfit);
     }
-    let one = from.open(0)?;
+    save_changed(path, more, go, from.open(0)?, change)
+}
+
+fn save_changed(
+    path: &Path,
+    more: &str,
+    go: &Go,
+    one: picture::Picture,
+    change: impl Fn(picture::Picture) -> Result<picture::Picture>,
+) -> Result<PathBuf> {
     let to = match one.is_lossy && !one.clear {
         true => To::Jpg,
         false => To::Png,
@@ -486,6 +679,40 @@ fn pages(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     place::several(path, to.extension(), from.count(), go, |n, out| {
         let png = from.draw(n)?;
         picture::of_bytes(png)?.open(0)?.save(to, out, go)
+    })
+}
+
+fn cut(path: &Path, inside: bool, go: &Go) -> Result<PathBuf> {
+    let from = picture::read(path)?;
+    if from.count() > 1 {
+        return Err(Failed::Unfit);
+    }
+    let one = from.open(0)?;
+    let (mut dots, size) = (one.rgba()?, one.size);
+    cut::background(&mut dots, size.0 as usize, one.is_lossy, inside)?;
+    go.on()?;
+    let made = one.on_screen(&dots, size, true)?;
+    place::named(&[path], "-去背景", To::Png.extension(), go, |out| {
+        made.save(To::Png, out, go)
+    })
+}
+
+/// Of all pages into one, with a line between them.
+fn read(path: &Path, go: &Go) -> Result<PathBuf> {
+    let readers = read::Readers::new()?;
+    let from = picture::read(path)?;
+    let mut texts = Vec::new();
+    for n in 0..from.count() {
+        go.on()?;
+        texts.push(readers.read(from.open(n)?, go)?);
+    }
+    texts.retain(|t| !t.is_empty());
+    if texts.is_empty() {
+        return Err(Failed::NoWords);
+    }
+    let text = texts.join("\n\n") + "\n";
+    place::file(&[path], To::Read.extension(), go, |out| {
+        Ok(std::fs::write(out, text.replace('\n', "\r\n"))?)
     })
 }
 
@@ -527,6 +754,19 @@ mod tests {
 
     fn of(names: &[&str]) -> Vec<To> {
         offers(&names.iter().map(PathBuf::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_side_that_was_rounded_goes_back_to_the_same_size() {
+        for size in [(4032, 3024), (10_000, 11), (11, 10_000), (1001, 667)] {
+            for side in [1, 7, 500, 4000] {
+                let high = beside(side, size.1, size.0);
+                assert_eq!(within(size, (side, high)), (side, high), "{size:?}");
+                let wide = beside(side, size.0, size.1);
+                assert_eq!(within(size, (wide, side)), (wide, side), "{size:?}");
+            }
+        }
+        assert_eq!(within((4032, 3024), (1920, 1080)), (1440, 1080));
     }
 
     #[test]

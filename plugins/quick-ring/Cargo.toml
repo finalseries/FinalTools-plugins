@@ -1,0 +1,46 @@
+[package]
+name = "quick-ring"
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "快捷圆环, the FinalTools plug-in: hold a key and flick the mouse to open a program, or drag files with Ctrl held onto the same ring."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `quick-ring.exe`.
+[[bin]]
+name = "quick-ring-plugin"
+path = "src/main.rs"
+
+[dependencies]
+drag-ring = { path = "../../crates/drag-ring", version = "0.1.0" }
+ring-link = { path = "../../crates/ring-link", version = "0.1.0" }
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# How FinalTools finds names, by their pinyin too.
+ft-common = { path = "../../vendor/ft-common", version = "0.0.0" }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

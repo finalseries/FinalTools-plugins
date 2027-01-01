@@ -1,5 +1,5 @@
-"""Makes the store's pictures of 格式转换's ring (`docs/store.md`): the ring as the program draws it, over a window of files that
-is drawn here from `samples/`, so that nobody's files are in them. Needs Pillow and Windows' own fonts.
+"""Makes the store's pictures of the rings of 格式转换 and 快捷圆环 (`docs/store.md`): the ring as the program draws it, over a
+window of files that is drawn here from `samples/`, or over nothing, so that nobody's files are in them. Needs Pillow and Windows' own fonts.
 
     cargo run --release -p drag-ring --example looks -- <folder>
     python tools/shots/ring.py <folder>
@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLES = os.path.join(ROOT, "tools", "shots", "samples")
 STORE = os.path.join(ROOT, "plugins", "convert", "store")
+OPENS = os.path.join(ROOT, "plugins", "quick-ring", "store")
 WIDE, HIGH = 1680, 1050
 WINDOW = (150, 78, WIDE - 150, HIGH - 78)
 ACROSS, EACH, TALL = 4, 306, 392
@@ -106,6 +107,7 @@ def pointer(on: Image.Image, x: int, y: int) -> None:
 def main() -> None:
     drawn = sys.argv[1]
     os.makedirs(STORE, exist_ok=True)
+    os.makedirs(OPENS, exist_ok=True)
     middle = (WIDE // 2, HIGH // 2 + 39)
     for name, kind, ring, tip in [
         ("ring", "heic", "2-light-01.png", (38, -138)),
@@ -118,6 +120,14 @@ def main() -> None:
         if tip:
             pointer(page, middle[0] + tip[0], middle[1] + tip[1])
         page.save(os.path.join(STORE, f"{name}.png"), optimize=True)
+        if name == "ring":
+            page.save(os.path.join(OPENS, "files.png"), optimize=True)
+    # What is opened: the ring for as long as the key is held, towards the right.
+    page = backdrop()
+    picture = Image.open(os.path.join(drawn, "2-open-03.png")).convert("RGBA")
+    page.paste(picture, ((WIDE - picture.width) // 2, (HIGH - picture.height) // 2), picture)
+    pointer(page, WIDE // 2 + 150, HIGH // 2 + 6)
+    page.save(os.path.join(OPENS, "ring.png"), optimize=True)
 
 
 if __name__ == "__main__":

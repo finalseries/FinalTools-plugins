@@ -8,6 +8,7 @@ mod controls;
 pub mod farewell;
 mod going;
 mod history;
+pub mod icons;
 mod links;
 mod listed;
 mod pages;
@@ -160,10 +161,10 @@ pub const PAGES: &[Page] = &[
     Page::All,
     Page::Processes,
     Page::Performance,
+    Page::History,
     Page::Startup,
     Page::Services,
     Page::Links,
-    Page::History,
     Page::Settings,
     Page::Privacy,
     Page::About,

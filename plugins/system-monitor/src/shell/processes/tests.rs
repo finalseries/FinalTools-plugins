@@ -10,6 +10,7 @@ use super::super::{controls, Question};
 use super::*;
 use crate::frame::Frame;
 use crate::metrics::outside::Outside;
+use crate::processes::field::COLUMNS;
 use crate::processes::tests::{details, entry, id, outside, snapshot};
 use crate::settings::COLUMN;
 use crate::source::Lack;
@@ -175,6 +176,8 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     key(cx, "escape");
     assert_eq!(at(&shell, cx), LIST);
 
+    let seen = |s: &mut Shell, window: &mut gpui::Window| s.name_width(window);
+    let was = shell.update_in(cx, |s, window, _| seen(s, window));
     press(&shell, cx, "processes-columns");
     assert_eq!(at(&shell, cx), "column-name");
     key(cx, "right");
@@ -184,7 +187,12 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(at(&shell, cx), "processes-columns");
     let columns = shell.update(cx, |s, _| s.settings.columns());
     assert!(!columns.contains(&Field::Pid) && columns.contains(&Field::Name));
-    assert_eq!(shell.update(cx, |s, _| s.processes.width(Field::Name)), 19.);
+    // By one from what it was, which is more than the least when there is room.
+    let width = shell.update(cx, |s, _| s.processes.width(Field::Name));
+    assert!(
+        was > 14. && (width - (was + 1.).min(60.)).abs() < 0.01,
+        "{was} {width}"
+    );
 
     press(&shell, cx, "processes-pause");
     assert!(shell.update(cx, |s, _| s.paused().is_some()));
@@ -364,8 +372,7 @@ fn whoever_gets_the_number_next_gets_nothing_else(cx: &mut TestAppContext) {
         // What it was is still there, and nothing of what it had now.
         let cells = shell.update(cx, |s, _| {
             let closer = s.processes.closer.as_ref().unwrap();
-            [Field::Path, Field::Private]
-                .map(|f| crate::shell::values::spoken(&closer.cell(f, &[])))
+            [Field::Path, Field::Private].map(|f| crate::shell::values::spoken(&closer.cell(f, 1)))
         });
         assert_eq!(cells, [r"C:\Apps\a.exe".to_owned(), "已结束".to_owned()]);
         shell.update(cx, |s, _| s.processes.closer = None);
@@ -420,7 +427,7 @@ fn a_row_is_copied_without_what_is_the_persons_own(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx, taken) = open(&stage, cx, secret());
     shell.update(cx, |s, cx| {
-        for n in 0..14 {
+        for n in 0..COLUMNS.len() - 1 {
             s.show_by([(COLUMN + n, 0)], cx);
         }
         // What is said beside the name is not copied (it was found by its command line).
@@ -448,13 +455,13 @@ fn a_row_is_copied_without_what_is_the_persons_own(cx: &mut TestAppContext) {
         .map(|l| l.split('\t').collect())
         .collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!((lines[0].len(), lines[1].len()), (13, 13));
+    assert_eq!((lines[0].len(), lines[1].len()), (17, 17));
     assert_eq!(lines[1][0], "tool[U+202E].exe");
     assert_eq!(lines[1][3], "无法取得");
-    assert_eq!(lines[1][8], r"<用户文件夹>\tool.exe");
+    assert_eq!(lines[1][10], r"<用户文件夹>\tool.exe");
     let word = word(&shell, cx);
     assert!(
-        word.contains("1 处换成了代称") && word.contains("账号、窗口标题"),
+        word.contains("1 处换成了代称") && word.contains("窗口标题、账号"),
         "{word}"
     );
 }
@@ -466,8 +473,8 @@ fn each_field_is_copied_or_it_is_said_why_not(cx: &mut TestAppContext) {
     tab_to(&shell, cx, LIST);
     key(cx, "home");
     key(cx, "enter");
-    for field in crate::processes::field::ALL {
-        let now = shell.update(cx, |s, _| s.processes.closer.as_ref().unwrap().field());
+    for field in super::closer::Closer::fields(1) {
+        let now = shell.update(cx, |s, _| s.processes.closer.as_ref().unwrap().field(1));
         assert_eq!(now, field);
         key(cx, "ctrl-c");
         if field.is_private() {
@@ -639,7 +646,7 @@ fn what_is_old_is_not_shown_again(cx: &mut TestAppContext) {
     assert!(shown(&shell, cx).is_empty());
     let cell = shell.update(cx, |s, _| {
         let closer = s.processes.closer.as_ref().unwrap();
-        crate::shell::values::spoken(&closer.cell(Field::Private, &[]))
+        crate::shell::values::spoken(&closer.cell(Field::Private, 1))
     });
     assert_eq!(cell, words::READING_WHY.text());
     give(&shell, cx, few());
@@ -697,9 +704,7 @@ fn what_is_copied_last_stays(cx: &mut TestAppContext) {
 fn a_wide_column_is_shown_from_its_name_on(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx, _) = open(&stage, cx, few());
-    let path = crate::processes::field::COLUMNS
-        .iter()
-        .position(|f| *f == Field::Path);
+    let path = COLUMNS.iter().position(|f| *f == Field::Path);
     shell.update_in(cx, |s, window, cx| {
         s.show_by([(COLUMN + path.unwrap() - 1, 0)], cx);
         s.widen(Field::Path, 60., window, cx);
@@ -768,7 +773,8 @@ fn how_it_is_shown_is_kept_and_the_rest_is_not(cx: &mut TestAppContext) {
     let (shell, cx, _) = open(&stage, cx, few());
     in_order(&shell, cx);
     shell.update_in(cx, |s, window, cx| {
-        s.show_by([(COLUMN + 7, 0)], cx);
+        let path = COLUMNS.iter().position(|c| *c == Field::Path);
+        s.show_by([(COLUMN + path.unwrap() - 1, 0)], cx);
         s.widen(Field::Path, 33., window, cx);
         s.search_commands(cx);
         s.processes.search.update(cx, |f, cx| f.set("a", cx));

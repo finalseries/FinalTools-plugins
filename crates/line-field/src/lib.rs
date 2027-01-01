@@ -158,6 +158,11 @@ impl Field {
         cx.notify();
     }
 
+    /// Nothing is selected, and what is typed goes on from the end.
+    pub fn go_on(&mut self, cx: &mut Context<Self>) {
+        self.go(self.text.len(), false, cx);
+    }
+
     /// The word is done: `text` is in place of `range` of what is to be seen, or else of what is composed or selected.
     fn done(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
         let (shown, composed) = self.shown();

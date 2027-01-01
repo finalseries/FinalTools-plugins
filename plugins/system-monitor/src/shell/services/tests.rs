@@ -124,7 +124,7 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     press(&shell, cx, "services-only-running");
     settle(cx);
     assert_eq!(names(&shell, cx), ["alpha", "beta", "gamma"]);
-    press(&shell, cx, "services-only-running");
+    press(&shell, cx, "services-only-all");
     settle(cx);
 
     tab_to(&shell, cx, LIST);
@@ -179,6 +179,8 @@ fn nothing_is_there_that_changes_a_service(cx: &mut TestAppContext) {
             "",
             "search",
             "fields",
+            "only-all",
+            "look",
             "only-running",
             "only-stopped",
             "process",

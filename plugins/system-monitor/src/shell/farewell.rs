@@ -18,7 +18,7 @@ use gpui::{
     WindowOptions,
 };
 
-use super::controls::{as_chosen, faced, Kind};
+use super::controls::{as_chosen, faced, round, Kind};
 use super::values::full;
 use super::view::words_of;
 use super::{presses, scroll_by, Armed, Down, Next, PageDown, PageUp, Previous, Up, READY};
@@ -32,7 +32,7 @@ use crate::processes::field::Part;
 use crate::startup::left::{All, Left};
 use crate::startup::table::place_name;
 use crate::system::{self, Look, News};
-use crate::theme::{color, palette, Palette};
+use crate::theme::{color, display, font, palette, Palette};
 use crate::words::{self, Word};
 
 /// What cannot be deleted is named, up to so many.
@@ -318,8 +318,8 @@ impl Farewell {
             .track_focus(&handle.tab_stop(true))
             .relative()
             .max_w_full()
-            .p(rems(0.1))
-            .rounded_lg()
+            .p(rems(0.06))
+            .rounded(rems(0.7))
             .border_2()
             .border_color(gpui::transparent_black())
             .focus(|d| d.border_color(color(colors.focus)))
@@ -341,7 +341,17 @@ impl Farewell {
             .on_click(cx.listener(move |this, _, window, cx| does(this, window, cx)))
             .on_a11y_action(Action::Click, move |_, window, cx| pressed(&(), window, cx))
             .on_a11y_action(Action::Focus, move |_, window, cx| window.focus(&to, cx))
-            .child(faced(label.text(), kind, colors))
+            .child(match kind {
+                Kind::Choice(is_chosen) => div()
+                    .px(rems(0.3))
+                    .py(rems(0.15))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(round(is_chosen, colors))
+                    .child(label.text()),
+                _ => faced(label.text(), kind, colors),
+            })
             .when_some(as_chosen(kind), |d, chosen| d.aria_toggled(chosen.into()))
     }
 
@@ -351,8 +361,14 @@ impl Farewell {
             .role(Role::Heading)
             .aria_level(1)
             .aria_label(words.clone())
-            .text_base()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .map(|d| match name {
+                "title" => d
+                    .font(display())
+                    .text_size(rems(1.25))
+                    .line_height(relative(1.35)),
+                _ => d.pt_2(),
+            })
+            .font_weight(gpui::FontWeight::BOLD)
             .child(words)
             .into_any_element()
     }
@@ -406,10 +422,12 @@ impl Farewell {
                 .role(Role::List)
                 .aria_label(words::REMOVE_LIST.text())
                 .flex_none()
-                .rounded_md()
-                .border_1()
-                .border_color(color(colors.line))
+                .px_2()
+                .rounded(rems(0.875))
                 .bg(color(colors.card))
+                .when(colors.contrast, |d| {
+                    d.border_1().border_color(color(colors.line))
+                })
                 .children(rows.collect::<Vec<_>>());
             all.push(list.into_any_element());
         }
@@ -434,7 +452,7 @@ impl Farewell {
                 cx.notify();
             });
             let what_of = div()
-                .pl_4()
+                .pl(rems(1.9))
                 .text_xs()
                 .text_color(color(colors.faint))
                 .child(words_of(
@@ -528,7 +546,12 @@ impl Render for Farewell {
                     |this, window, _| this.say(false, window),
                 );
                 let is_known = self.found.is_some();
-                let kind = if is_known { Kind::Button } else { Kind::Off };
+                // It is what the person came for, and where the keyboard is: Enter keeps the data (SM-REQ-133).
+                let kind = match (is_known, self.deletes) {
+                    (false, _) => Kind::Off,
+                    (true, false) => Kind::Main,
+                    (true, true) => Kind::Ends,
+                };
                 let remove = self.control(REMOVE, words::REMOVE, kind, cx, Farewell::remove);
                 let remove = match is_known {
                     true => remove,
@@ -542,7 +565,7 @@ impl Render for Farewell {
                 Vec::new(),
             ),
             Step::Left(left) => {
-                let done = self.control(DONE, words::DONE, Kind::Button, cx, |this, window, _| {
+                let done = self.control(DONE, words::DONE, Kind::Main, cx, |this, window, _| {
                     this.say(true, window)
                 });
                 (self.told_what_is_left(&left), vec![done])
@@ -559,8 +582,8 @@ impl Render for Farewell {
             .flex_col()
             .bg(color(colors.paper))
             .text_color(color(colors.text))
-            .font_family("Microsoft YaHei UI")
-            .text_sm()
+            .font(font())
+            .text_size(rems(0.8125))
             .line_height(relative(1.5))
             .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &Previous, window, cx| window.focus_prev(cx)))
@@ -580,7 +603,7 @@ impl Render for Farewell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .p_4()
+                    .p_5()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -589,10 +612,10 @@ impl Render for Farewell {
             .child(
                 div()
                     .flex_none()
-                    .p_2()
+                    .px_5()
+                    .py_3()
                     .border_t_1()
                     .border_color(color(colors.line))
-                    .bg(color(colors.side))
                     .flex()
                     .flex_wrap()
                     .justify_end()

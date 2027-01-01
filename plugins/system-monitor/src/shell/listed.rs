@@ -23,6 +23,7 @@ use crate::listing::{Listable, Listed, Lost, Table};
 use crate::processes::copy;
 use crate::processes::field::{Cell, State};
 use crate::processes::table::Go;
+use crate::processes::Entry;
 use crate::services::Service;
 use crate::theme::Palette;
 use crate::words::{self, Word};
@@ -73,6 +74,8 @@ pub(super) fn fate<R>(of: &Listed<R>) -> Fate {
 /// The words of one page.
 pub struct Words {
     pub title: Word,
+    /// What is in the box to search in, and all that is to be said of it.
+    pub short: Word,
     pub hint: Word,
     /// How many there are, and how many were found of them.
     pub count: Word,
@@ -135,6 +138,14 @@ pub trait Pane: Sized + 'static {
     const FIELDS: &'static str;
     const WORDS: Words;
     const COLUMNS: &'static [Self::Field];
+    /// The same as they are on the screen, from the left. What a setting or a copy counts by is the order above.
+    const SHOWN: &'static [Self::Field];
+    /// The one that is below the first, in smaller letters.
+    const UNDER: Option<Self::Field>;
+    /// How high a row is where there is room for the columns, in lengths of the text.
+    const ROW: f32;
+    /// The room for what is at the end of a row.
+    const END: f32 = 0.;
     /// Of one that is looked at closer.
     const ALL: &'static [Self::Field];
     /// Where there is little room each row has two lines. The last of each takes what is left.
@@ -152,7 +163,35 @@ pub trait Pane: Sized + 'static {
     /// What a row is called, wherever it is spoken of.
     fn name(row: &Self::Row) -> String;
     fn cell(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Cell;
+    /// The same as short as it is in a list.
+    fn short(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Cell {
+        Self::cell(shell, row, field, fate)
+    }
     fn beside(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Vec<Beside>;
+    /// A picture before a value, and what is at the end of a row. Neither says anything that is not said in words, too.
+    fn mark(_: &Shell, _: &Self::Row, _: Self::Field, _: Fate, _: Palette) -> Option<AnyElement> {
+        None
+    }
+    fn end(_: &Shell, _: &Self::Row, _: Palette, _: &mut Context<Shell>) -> Option<AnyElement> {
+        None
+    }
+    /// What stands above the rest of one that is looked at closer, and its picture there.
+    const HEAD: Self::Field = Self::ALL[0];
+    fn picture(_: &Shell, _: &Self::Row, _: Palette) -> Option<AnyElement> {
+        None
+    }
+    /// The process it is of, for its name as people know it.
+    fn program<'a>(_: &'a Shell, _: &Self::Row) -> Option<&'a Entry> {
+        None
+    }
+    /// It belongs to the one above it, whose first value is not written once more.
+    fn is_joined(_: &Self::Row, _: &Self::Row) -> bool {
+        false
+    }
+    /// How many belong together, where that is said.
+    fn joined(_: usize) -> Option<SharedString> {
+        None
+    }
     fn wide(of: Div, field: Self::Field) -> Div;
 
     fn query(shell: &Shell, cx: &gpui::App) -> Option<QueryOf<Self>>;
@@ -171,8 +210,17 @@ pub trait Pane: Sized + 'static {
         cx: &mut Context<Shell>,
     );
 
-    /// What is above and below the list, and in its place when there is nothing in it.
+    /// What all of it comes to, and what there is to know first.
+    fn headline(shell: &Shell) -> SharedString;
+    fn remark() -> Word;
+    /// What is beside that.
+    fn beside_headline(_: &Shell, _: &mut Context<Shell>) -> Vec<AnyElement> {
+        Vec::new()
+    }
+    /// What is above the list: by what it is shown, and what is done with the one that is chosen.
     fn above(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement>;
+    fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement>;
+    /// What is below it, and in its place when there is nothing in it.
     fn below(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement>;
     fn nothing(shell: &Shell) -> Word;
     /// Of what is looked at closer: what is beside its name, what there is to be said of it, and what can be done.
@@ -226,7 +274,14 @@ impl<P: Pane> List<P> {
             table: Table::new(order.0, order.1),
             still: None,
             list: UniformListScrollHandle::new(),
-            search: search_box(hint, colors, Shell::typed_in::<P>, window, cx),
+            search: search_box(
+                P::WORDS.short.text(),
+                hint,
+                colors,
+                Shell::typed_in::<P>,
+                window,
+                cx,
+            ),
             counting: None,
             closer: None,
             fields: ScrollHandle::new(),
@@ -403,6 +458,17 @@ impl Shell {
         P::looked(self);
         if by_keyboard {
             self.focus_on(P::FIELDS, window, cx);
+        }
+    }
+
+    /// The same button again closes it.
+    pub(super) fn look_or_not_in<P: Pane>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if P::of(self).closer.is_some() {
+            return self.close_listed::<P>(window, cx);
+        }
+        match self.chosen_in::<P>().map(|row| row.key().clone()) {
+            Ok(key) => self.open_listed::<P>(&key, false, window, cx),
+            Err(why) => self.say(why, cx),
         }
     }
 

@@ -702,10 +702,12 @@ fn can_end_trees(person: &Person, pid: u32) -> bool {
         return true;
     }
     chooses(person, pid);
+    person.key(MENU);
     person.waits_for(&words::END_NO_NUMBERS.text(), LONG);
     person.tries_to_press(&t(words::END_TREE));
     pause(500);
     assert!(!is_asked(person));
+    person.key(ESCAPE);
     false
 }
 
@@ -847,7 +849,7 @@ fn the_window_and_its_host_are_not_ended() {
                 continue;
             }
             chooses(&person, pid);
-            person.presses(&t(what));
+            does(&person, what);
             if what.text() == words::END_TREE.text() {
                 // All of them are in it, and each has its reason.
                 person.waits_for(&words::NOT_ENDED_MANY.with(&[&below.to_string()]), LONG);

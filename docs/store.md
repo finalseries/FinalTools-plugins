@@ -6,7 +6,7 @@ FinalTools 的安装器（FinalTools 仓库的 `ft-plugin-store`）定下的索�
 
 - 文件名 `<id>-<version>.zip`，附在 tag 为 `<id>-v<version>` 的 Release 上。
 - 条目只在 zip 根目录：没有文件夹条目，名称里没有 `/` 或 `\`。名称 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头；不分大小写不重复。
-- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去，文件说明就是 `plugin.json` 的 `name`）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等。
+- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去，文件说明就是 `plugin.json` 的 `name`）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等；有右键菜单的插件（用 `file-menu`）还带 `file_menu_shell.dll`，由 `tools/pack.sh` 一起编出来。
 - 压缩方法只有 stored（0）和 deflate（8）；不加密、不用 zip64、不分卷。CRC-32 会被验证；解压后的大小必须等于中央目录宣告的大小。
 - 上限：32 个条目，单个条目解压后 64 MiB，总共 96 MiB，解压比超过 100 倍拒收；整个包 1 字节到 64 MiB。
 
@@ -99,7 +99,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools 
 
 系统监控有自己的窗口：它的测试 `store` 用虚构的电脑、进程、连接和历史打开每一页，再由 `tools/shots/window.py` 拍下来，用法写在 `plugins/system-monitor/tests/store.rs` 开头。
 
-格式转换的圆环不在面板里：`drag-ring` 的例子 `looks` 用程序自己的画法把它写成图，`tools/shots/ring.py` 再把它放到虚构的文件窗口上，用法写在文件里。
+格式转换和快捷圆环的圆环不在面板里：`drag-ring` 的例子 `looks` 用程序自己的画法把它写成图，`tools/shots/ring.py` 再把它放到虚构的文件窗口或空白的底色上，用法写在文件里。
 
 ## index.json.sig
 
@@ -148,6 +148,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Run <编�
 - 两轮发布同时启动会互相取消（同一个组）：有一轮还没跑完时 `-Start` 会拒绝；等它跑完，直接 `-Run` 它。在 Actions 页面重跑旧运行同样会取消正在跑的那轮。
 - `-Run <编号>` 先核对那次运行：属于本仓库、工作流是 `.github/workflows/ci.yml`、分支 `main`、由 push 或手动触发、结论 success、提交等于 `main` 或是 `main` 的祖先，有一项不符就停。之后 Release 的 target、商店页面与截图、索引用的 `store/` 都用那次运行的提交，不和 `main` 最新提交混用；每个包的来源证明除了原有的检查，还必须写着这个提交（`gh attestation verify --source-digest`）。
 - 指定的运行比商店旧时（任何插件的版本会变低，或商店里有的插件这轮没有包），`-Run` 停下并列出哪些，不发布。
+- `main` 上有插件的新版本还不能给人用，又要发别的插件时，每一步都加 `-Keep <插件>`（几个就用逗号隔开）：它的新版本不建 Release，索引里仍是商店现有的那个包、页面和截图，页面取自那个包的来源证明写着的提交。没有合并进 `main` 就不需要它；长期不发的用 `UNRELEASED`。
 
 想在本机看打包结果：
 

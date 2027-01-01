@@ -1,0 +1,325 @@
+use std::time::Duration;
+
+use ft_plugin_guest::core::protocol::FileId;
+use ft_plugin_guest::core::ui::{DroppedFile, Kind, ListRow};
+
+use super::*;
+use crate::store::tests::Folder;
+
+/// Without a ring: a FinalTools this computer has in use may have the keys.
+fn hub(folder: &Folder) -> (Hub, Receiver<Word>) {
+    let (words, heard) = channel();
+    let mut hub = Hub::new(&folder.0, words);
+    hub.show();
+    (hub, heard)
+}
+
+fn drops(hub: &mut Hub, path: &Path) {
+    let file = DroppedFile {
+        file: FileId(1),
+        name: name_of(path),
+        size: 0,
+        path: Some(path.to_str().unwrap().into()),
+    };
+    hub.hear(Word::Event(Event::Dropped {
+        id: panel::DROP.into(),
+        files: vec![file],
+    }));
+    hub.draw();
+}
+
+fn rows<'a>(hub: &'a Hub, id: &str) -> &'a [ListRow] {
+    let tree = hub.panel.as_ref().unwrap().drawn.as_ref().unwrap();
+    match tree.find(id).map(|n| &n.kind) {
+        Some(Kind::List { rows }) => rows,
+        _ => &[],
+    }
+}
+
+fn notepad() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap();
+    PathBuf::from(root).join("System32").join("notepad.exe")
+}
+
+#[test]
+fn what_is_dropped_is_on_the_ring() {
+    let folder = Folder::new("hub");
+    let _com = win::begin();
+    let (mut hub, heard) = hub(&folder);
+    let (done, _done) = channel();
+    hub.hear(Word::Open(Remote::default(), done));
+    assert!(rows(&hub, panel::ITEMS).is_empty());
+    drops(&mut hub, &notepad());
+    assert_eq!(rows(&hub, panel::ITEMS)[0].title, "notepad");
+    assert_eq!(rows(&hub, panel::ITEMS)[0].right, "往上");
+    assert!(rows(&hub, panel::ITEMS)[0].icon.is_some());
+    let part = hub.now.lock().unwrap().parts[0].clone();
+    assert!(part.icon.is_some() && (part.id, part.way) == (0, 0));
+    // Twice is told.
+    drops(&mut hub, &notepad());
+    assert!(hub.trouble.as_ref().unwrap().contains("已经在"));
+
+    // A name that is typed, and Enter.
+    let Ok(Word::Found(all)) = heard.recv_timeout(Duration::from_secs(20)) else {
+        panic!("Windows did not say");
+    };
+    let first = all[0].name.clone();
+    hub.hear(Word::Found(all));
+    hub.hear(Word::Input(first.clone()));
+    hub.draw();
+    assert!(rows(&hub, panel::ITEMS).is_empty());
+    hub.hear(Word::Event(Event::Entered { text: first }));
+    assert_eq!(hub.trouble, None);
+    assert_eq!(hub.now.lock().unwrap().parts.len(), 2);
+
+    // What is on the ring is passed over the next time, and a row that is pressed twice is still the same.
+    hub.hear(Word::Input(String::new()));
+    let typed: String = hub.now.lock().unwrap().parts[1]
+        .name
+        .chars()
+        .take(1)
+        .collect();
+    let panel = hub.panel.as_ref().unwrap();
+    let found = hub.found(panel, &typed);
+    if let Some(next) = found.iter().find(|a| !hub.store.now.has(&a.path)).cloned() {
+        hub.hear(Word::Event(Event::Entered { text: typed }));
+        assert_eq!(hub.trouble, None);
+        assert_eq!(hub.now.lock().unwrap().parts[2].name, next.name);
+        hub.set("remove2", &Value::Pressed).unwrap();
+    }
+    hub.draw();
+    let first = rows(&hub, panel::MORE).first().cloned();
+    if let Some(row) = first {
+        for _ in 0..2 {
+            hub.hear(Word::Event(Event::RowClicked {
+                list: panel::MORE.into(),
+                row: row.id.clone(),
+            }));
+            hub.draw();
+        }
+        assert_eq!(hub.now.lock().unwrap().parts[2].name, row.title);
+        assert_eq!(hub.now.lock().unwrap().parts.len(), 3);
+        let number = hub.store.now.items[2].as_ref().unwrap().number;
+        hub.set(&format!("remove{number}"), &Value::Pressed)
+            .unwrap();
+    }
+
+    // The settings are what FinalTools takes, with a picture of it.
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let mut page = answered.recv().unwrap();
+    let lengths: Vec<u32> = page.pictures.iter().map(|p| p.len() as u32).collect();
+    assert_eq!(lengths.len(), 1);
+    page.images = lengths;
+    page.check(page.images[0] as usize).unwrap();
+
+    // Another way, and off it.
+    hub.set("way0", &Value::Chosen("2".into())).unwrap();
+    assert_eq!(hub.now.lock().unwrap().parts[1].way, 180);
+    hub.set("name0", &Value::Text("记事本".into())).unwrap();
+    assert_eq!(hub.now.lock().unwrap().parts[1].name, "记事本");
+    hub.set("remove0", &Value::Pressed).unwrap();
+    hub.set("remove1", &Value::Pressed).unwrap();
+    assert!(hub.now.lock().unwrap().parts.is_empty());
+    hub.hear(Word::Close);
+    assert!(hub.pictures.is_empty());
+}
+
+#[test]
+fn what_is_set_wrong_is_told_and_not_kept() {
+    let folder = Folder::new("set");
+    let (mut hub, _heard) = hub(&folder);
+    let mut wrong = |id: &str, value: Value| hub.set(id, &value).unwrap_err();
+    assert!(wrong("keys", Value::Text("ctrl+c".into())).contains("Alt"));
+    assert!(wrong("keys", Value::Text(String::new())).contains("要有一个键"));
+    assert!(wrong("not7", Value::On(true)).contains("没有找到"));
+    assert_eq!(hub.store.now.keys, keys::TWICE);
+    hub.set("keys", &Value::Text("win+f2".into())).unwrap();
+    hub.set("files", &Value::On(false)).unwrap();
+    // Whoever asked and gave up said that it was not kept.
+    let (claim, (answer, answered)) = (Claim::default(), channel());
+    assert!(claim.is_first());
+    hub.hear(Word::Set("full".into(), Value::On(true), claim, answer));
+    assert!(answered.recv().is_err() && !hub.store.now.full);
+    hub.set("launch", &Value::On(false)).unwrap();
+    let now = Store::open(&folder.0).now;
+    assert_eq!(
+        (now.keys.as_str(), now.files, now.launch),
+        ("win+f2", false, false)
+    );
+    assert!(!hub.now.lock().unwrap().files);
+}
+
+/// One test after another has the keys.
+static KEYS: Mutex<()> = Mutex::new(());
+
+fn quiet() -> Ring {
+    let ear = Ear {
+        words: channel().0,
+        now: Arc::default(),
+        held: Mutex::default(),
+    };
+    Ring::quiet(ear).unwrap()
+}
+
+/// Rings that have all of those keys, but for what other programs have, and the first that none of those has.
+fn all_taken() -> (Vec<Ring>, String) {
+    let mut first = String::new();
+    let all = keys::TOGETHER.iter().map(|typed| {
+        let ring = quiet();
+        let is_free = ring.hold(keys::read(typed).ok(), true, Vec::new());
+        if is_free && first.is_empty() {
+            first = (*typed).into();
+        }
+        ring
+    });
+    (all.collect(), first)
+}
+
+#[test]
+fn the_keys_are_what_was_chosen() {
+    let _mine = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let free = all_taken().1;
+    let folder = Folder::new("keys");
+    // 0.1.0 had others, which nobody chose, and those somebody did.
+    for (was, is_chosen, keys) in [("alt+w", false, keys::TWICE), ("alt+w", true, "alt+w")] {
+        let was = format!("{{\"keys\": \"{was}\", \"is_chosen\": {is_chosen}}}");
+        std::fs::write(folder.0.join("settings.json"), was).unwrap();
+        assert_eq!(Store::open(&folder.0).now.keys, keys);
+    }
+    let (mut hub, _heard) = hub(&folder);
+    let press = |hub: &mut Hub, which: &str| {
+        hub.set(page::PRESS, &Value::Chosen(which.into())).unwrap();
+        Store::open(&folder.0).now.keys
+    };
+    // What is there already stays.
+    assert_eq!(press(&mut hub, page::TOGETHER), "alt+w");
+    assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
+    assert_eq!(press(&mut hub, page::TOGETHER), "");
+    hub.ring = Some(quiet());
+    hub.set(page::LAUNCH, &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, free);
+
+    // While there is no ring nobody knows which are free: it is found out when there is one.
+    assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
+    hub.set(page::LAUNCH, &Value::On(false)).unwrap();
+    assert_eq!(press(&mut hub, page::TOGETHER), "");
+    hub.set(page::LAUNCH, &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, free);
+
+    // A program stays on the list while it is not open, under the same number.
+    let game = Program {
+        file: "no such game.exe".into(),
+        name: "Game".into(),
+    };
+    hub.programs.push(game.clone());
+    hub.set("not0", &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.not_in, [game]);
+    assert_eq!(hub.programs()[0], 0);
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let page = answered.recv().unwrap();
+    assert!(page.row("not0").is_some() && page.row("keys").is_some());
+    hub.set("not0", &Value::On(false)).unwrap();
+    assert!(hub.store.now.not_in.is_empty() && !hub.programs().contains(&0));
+}
+
+/// Others have all of those: the person can still say which.
+#[test]
+fn keys_that_others_have_are_passed_over() {
+    let _mine = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = Folder::new("taken");
+    let (mut hub, _heard) = hub(&folder);
+    let (others, free) = all_taken();
+    hub.ring = Some(quiet());
+    let together = Value::Chosen(page::TOGETHER.into());
+    hub.set(page::PRESS, &together).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, "");
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let row = answered.recv().unwrap().row(page::KEYS).cloned().unwrap();
+    assert!(row.detail.contains("占用") && !row.off);
+    let taken = Value::Text(keys::TOGETHER[0].into());
+    assert!(hub.set(page::KEYS, &taken).unwrap_err().contains("占用"));
+    assert_eq!(hub.store.now.keys, "");
+    // As soon as there is one it is that, once it is kept: here a folder is in the way of the file.
+    drop(others);
+    let way = folder.0.join("settings.json.new");
+    std::fs::create_dir(&way).unwrap();
+    assert_eq!(hub.holds().is_err(), !free.is_empty());
+    assert_eq!(hub.store.now.keys, "");
+    assert!(free.is_empty() || quiet().hold(keys::read(&free).ok(), true, Vec::new()));
+    std::fs::remove_dir(&way).unwrap();
+    hub.holds().unwrap();
+    assert_eq!(hub.store.now.keys, free);
+    assert_eq!(Store::open(&folder.0).now.keys, free);
+}
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    let Some(mut shots) = ft_plugin_run::shots::Shots::of("quick-ring") else {
+        return;
+    };
+    // The plug-ins' own pictures stand for programs.
+    let app = |(name, id): (&str, &str)| App {
+        name: name.into(),
+        path: ft_plugin_run::workspace().join(format!("plugins/{id}/icon.png")),
+    };
+    let item = |(number, app): (usize, App)| Item {
+        number: number as u32,
+        name: app.name,
+        path: app.path,
+        copy: None,
+    };
+    let on_it = [
+        ("手柄检测", "input-check"),
+        ("音乐", "roon"),
+        ("系统监控", "system-monitor"),
+        ("AI 生图", "imagegen"),
+        ("复古游戏", "retro"),
+    ];
+    let mut settings = crate::store::Settings::default();
+    for (n, app) in on_it.map(app).into_iter().enumerate() {
+        settings.items[n] = Some(item((n, app)));
+    }
+    let more = [("磁盘空间", "disk-space"), ("文件编辑器", "editor")].map(app);
+    let mut sent = Vec::new();
+    let look = Look {
+        settings: &settings,
+        typed: "",
+        more: &more.iter().enumerate().collect::<Vec<_>>(),
+        is_looking: false,
+        trouble: None,
+        has_files: true,
+    };
+    let tree = panel::of(&look, |path| {
+        let picture = PictureId(sent.len() as u32);
+        let bytes = std::fs::read(path).unwrap();
+        sent.push((FromPlugin::Picture { picture }, bytes));
+        Some(picture)
+    });
+    shots.take(sent);
+    shots.take([(FromPlugin::Ui { tree }, vec![])]);
+    shots.save("panel", "");
+}
+
+#[test]
+fn the_ring_opens_what_it_showed() {
+    let folder = Folder::new("held");
+    let _com = win::begin();
+    let (mut hub, heard) = hub(&folder);
+    let ear = Ear {
+        words: hub.words.clone(),
+        now: hub.now.clone(),
+        held: Mutex::default(),
+    };
+    assert!(ear.held().is_empty() && matches!(heard.recv(), Ok(Word::Nothing)));
+    hub.add("a", &notepad()).unwrap();
+    hub.add("b", &folder.0).unwrap();
+    assert_eq!(ear.held().len(), 2);
+    // They change their places while it is open.
+    hub.set("way0", &Value::Chosen("1".into())).unwrap();
+    ear.opens(0);
+    assert!(matches!(heard.recv(), Ok(Word::Opens(item)) if item.name == "a"));
+}

@@ -1,6 +1,7 @@
 //! What the panel shows: a place to drop files on, what they can become, and what became of the last ones.
 
 use convert_core::To;
+use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::settings::{Group, Kind as Set, Page, Row};
 use ft_plugin_guest::core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Tree};
 
@@ -40,6 +41,8 @@ pub struct Look<'a> {
     pub settings: Settings,
     /// Whether these can be set elsewhere.
     pub has_page: bool,
+    /// Whether 快捷圆环 has the ring.
+    pub is_elsewhere: bool,
     /// Why there is no ring or no menu though there should be, or something is not kept.
     pub trouble: Option<&'a str>,
 }
@@ -77,7 +80,7 @@ pub fn of(look: &Look) -> Tree {
     }
     if look.asks > 0 {
         let what = format!(
-            "这是免费的开源程序，视频和音频由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
+            "这是免费的开源程序，视频、音频、WebP 和 AVIF 由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
         );
         let children = vec![
             button(FETCH, "下载并开始转", true),
@@ -112,6 +115,9 @@ pub fn of(look: &Look) -> Tree {
         }
     }
     let how = match look.settings.ring {
+        _ if look.is_elsewhere => {
+            "圆环现在由「快捷圆环」显示：先按住 Ctrl 再拖文件，拖到要的格式上放开。"
+        }
         true => HOW,
         false => "圆环已关闭，可以在「管理中心 › 我的扩展」里打开。",
     };
@@ -182,17 +188,30 @@ fn job_of(job: &Job, waiting: usize) -> Vec<Node> {
 }
 
 /// 我的扩展's.
-pub fn page(settings: Settings) -> Page {
+pub fn page(settings: Settings, is_elsewhere: bool) -> Page {
     let mut page = Page::new();
+    let ring = match is_elsewhere {
+        true => Row {
+            id: RING.into(),
+            title: "拖放圆环".into(),
+            detail: "装了「快捷圆环」，由它来显示。在它的设置里开关".into(),
+            off: false,
+            kind: Set::Info {
+                value: "快捷圆环".into(),
+                level: Level::Info,
+            },
+        },
+        false => Row {
+            id: RING.into(),
+            title: "拖放圆环".into(),
+            detail: "先按住 Ctrl 再拖文件，鼠标旁出现圆环，选一个格式就转".into(),
+            off: false,
+            kind: Set::Switch { on: settings.ring },
+        },
+    };
     page.groups.push(Group {
         rows: vec![
-            Row {
-                id: RING.into(),
-                title: "拖放圆环".into(),
-                detail: "先按住 Ctrl 再拖文件，鼠标旁出现圆环，选一个格式就转".into(),
-                off: false,
-                kind: Set::Switch { on: settings.ring },
-            },
+            ring,
             Row {
                 id: MENU.into(),
                 title: "右键菜单".into(),
@@ -203,8 +222,7 @@ pub fn page(settings: Settings) -> Page {
         ],
         note: "在关闭面板后也要用，请保持「在后台运行」开启。\
             拖到一半才按 Ctrl，还是原来的复制；以管理员身份运行的窗口里没有作用。\
-            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。\
-            一次选了超过 100 个文件时，Windows 不显示这个右键菜单，请用圆环。"
+            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。"
             .into(),
         ..Group::default()
     });

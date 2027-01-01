@@ -133,8 +133,9 @@ fn the_keys_of_the_input_box_play_and_choose(cx: &mut TestAppContext) {
     // From the words to what plays next.
     press("tab", &board, cx);
     press("down down enter up up enter", &board, cx);
+    // Its words are there then, and have no rows.
     assert_eq!(t.ordered(), [play_from(9), control("pause")]);
-    press("pagedown enter", &board, cx);
+    press("tab pagedown enter", &board, cx);
     assert_eq!(t.ordered(), [play_from(8)]);
     stood();
     press("ctrl-w", &board, cx);
@@ -450,12 +451,13 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
     click("sites", cx);
     click("meaning", cx);
     assert!(cx.debug_bounds("under-1").is_none());
+    click("site-library", cx);
     click("site-amll", cx);
     click("site-lrclib", cx);
     assert_eq!(lock(&t.player).sung(), None, "nobody is asked");
     click("site-lrclib", cx);
     let look = lock(&t.player).look();
-    assert!(look.lrclib && !look.amll && !look.meaning);
+    assert!(look.lrclib && !look.library && !look.amll && !look.meaning);
     assert!(lock(&t.player).words().is_none(), "they were of the other");
     lock(&t.player).set_look(Look::default());
     board.update(cx, |b, cx| {

@@ -4,26 +4,30 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
-    div, px, rems, AnyElement, Bounds, Context, FontWeight, HighlightStyle, KeyDownEvent,
+    div, px, relative, rems, AnyElement, Bounds, Context, FontWeight, HighlightStyle, KeyDownEvent,
     MouseButton, Pixels, Role, ScrollHandle, SharedString, StyledText, Window,
 };
 
 use super::super::controls::Region;
+use super::super::icons;
+use super::super::performance::curves::{small, Look};
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{scroll_by, Down, End, Home, PageDown, PageUp, Shell, Up};
 use super::{name_of_process, time_of};
 use crate::metrics::outside::{mark, Outside};
-use crate::processes::field::{cell, Cell, Field, Part, State, ALL};
+use crate::performance::series::{Point, Series, Why};
+use crate::processes::field::{card_name, cell, percent, Cell, Field, Part, State, ALL};
 use crate::processes::table::Of;
 use crate::processes::{Entry, Found, Snapshot};
 use crate::services::Key;
-use crate::source::{Lack, Shown};
-use crate::theme::color;
+use crate::source::{Lack, Read, Shown};
+use crate::theme::{color, display};
 use crate::words::{self, Word};
 
 /// How the names of the controls here begin.
@@ -46,6 +50,8 @@ pub struct Closer {
     /// The field the keyboard is at.
     pub at: usize,
     scroll: ScrollHandle,
+    /// How much of the processor it had since it is looked at.
+    lately: Series,
     /// The one of its services the keyboard is at.
     pub service: RefCell<Option<Key>>,
     pub services: ScrollHandle,
@@ -57,6 +63,7 @@ impl Closer {
             of,
             fate: Fate::Here,
             at: 0,
+            lately: Series::new(Instant::now()),
             scroll: ScrollHandle::new(),
             service: RefCell::default(),
             services: ScrollHandle::new(),
@@ -72,18 +79,40 @@ impl Closer {
             Found::There(of) => {
                 self.of = of.clone();
                 self.fate = Fate::Here;
+                let point = match self.of.of.processor {
+                    Shown::Value(share) => Ok(share),
+                    Shown::Unavailable(lack) => Err(Why::Lack(lack)),
+                    Shown::Reading => Err(Why::Reading),
+                };
+                self.note(snapshot.read, point);
             }
             Found::Gone => self.fate = Fate::Ended(snapshot.clock),
-            Found::Unsure(_) if self.fate == Fate::Here => {
-                self.of = Arc::new(self.of.without_now(Some(Lack::Unknown)));
-                self.fate = Fate::Unsure(snapshot.clock);
+            Found::Unsure(_) => {
+                // Each time, so that what comes after it does not stand for all of that.
+                self.note(snapshot.read, Err(Why::Lack(Lack::Unknown)));
+                if self.fate == Fate::Here {
+                    self.of = Arc::new(self.of.without_now(Some(Lack::Unknown)));
+                    self.fate = Fate::Unsure(snapshot.clock);
+                }
             }
-            Found::Unsure(_) => {}
+        }
+    }
+
+    fn note(&mut self, read: Read, point: Point) {
+        if self.lately.last().is_none_or(|last| read.at > last) {
+            self.lately.push(read, vec![point], 0);
         }
     }
 
     /// Nothing is known of any process, because of `lack` or since it is still to come.
-    pub fn wait(&mut self, lack: Option<Lack>) {
+    pub fn wait(&mut self, lack: Option<Lack>, last: Option<Read>, now: Instant) {
+        // What comes after it does not stand for the time until then.
+        if let (Some(lack), Some(last), false) = (lack, last, self.has_ended()) {
+            // Of an answer that does not come there is no reading of its own: it is missing up to now.
+            let is_new = self.lately.last().is_none_or(|known| last.at > known);
+            let at = if is_new { last.at } else { now };
+            self.note(Read { at, ..last }, Err(Why::Lack(lack)));
+        }
         self.of = Arc::new(self.of.without_now(lack));
     }
 
@@ -91,7 +120,7 @@ impl Closer {
         matches!(self.fate, Fate::Ended(_))
     }
 
-    pub fn cell(&self, field: Field, cards: &[Outside]) -> Cell {
+    pub fn cell(&self, field: Field, cards: usize) -> Cell {
         cell(&self.of, field, cards, self.has_ended())
     }
 
@@ -100,13 +129,21 @@ impl Closer {
         place_in(self.at, &self.scroll)
     }
 
-    pub fn field(&self) -> Field {
-        ALL[self.at]
+    /// What is known of it, and of each card where there are several.
+    pub fn fields(cards: usize) -> impl Iterator<Item = Field> {
+        ALL.into_iter().filter(move |field| match field {
+            Field::OfCard(n) => cards > 1 && usize::from(*n) < cards,
+            _ => true,
+        })
+    }
+
+    pub fn field(&self, cards: usize) -> Field {
+        Closer::fields(cards).nth(self.at).unwrap_or(Field::Name)
     }
 }
 
 /// How high all that is known of one thing is at least.
-pub const ROOM: f32 = 12.;
+pub const ROOM: f32 = 9.;
 
 /// What Enter does with one of them.
 type Enter = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
@@ -143,7 +180,7 @@ const LISTED: FieldList = FieldList {
     least: ROOM,
     name: FIELDS,
     title: words::DETAILS,
-    count: |_| ALL.len(),
+    count: |this| Closer::fields(this.cards()).count(),
     at: |this| {
         let closer = this.processes.closer.as_ref()?;
         Some((closer.at, &closer.scroll))
@@ -191,14 +228,14 @@ fn lacking(of: Shown<&Outside>, has_ended: bool) -> Option<SharedString> {
 }
 
 impl Shell {
-    fn cards(&self) -> &[Outside] {
+    fn cards(&self) -> usize {
         let snapshot = self.processes.table.snapshot();
-        snapshot.map_or(&[], |s| &s.cards)
+        snapshot.map_or(0, |s| s.cards.len())
     }
 
     pub(super) fn closer_cell(&self) -> Option<(Field, Cell)> {
         let closer = self.processes.closer.as_ref()?;
-        let field = closer.field();
+        let field = closer.field(self.cards());
         Some((field, closer.cell(field, self.cards())))
     }
 
@@ -236,7 +273,7 @@ impl Shell {
     ) -> Option<AnyElement> {
         let closer = self.processes.closer.as_ref()?;
         let colors = self.colors();
-        let created = cell(&closer.of, Field::Created, &[], false);
+        let created = cell(&closer.of, Field::Created, 0, false);
         let fate = match closer.fate {
             Fate::Here => None,
             Fate::Ended(at) => Some(words::HAS_ENDED.with(&[&time_of(at)])),
@@ -253,46 +290,176 @@ impl Shell {
                 .child(words_of("closer-fate", fate))
         });
         let name = name_of_process(&closer.of);
+        let (said, file) = closer.of.title();
+        let pid = words::NUMBER_IS.with(&[&closer.of.id().pid.to_string()]);
         let title = div()
             .id("closer-title")
             .role(Role::Heading)
             .aria_level(1)
             .aria_label(format!("{}{}{}", name, words::AND.text(), spoken(&created)))
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(
-                self.in_full(&vec![
-                    Part::Outside(closer.of.of.name.as_ref().clone()),
-                    Part::Own(words::NUMBER_IS.with(&[&closer.of.id().pid.to_string()])),
-                ])
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD),
+                self.in_full(&vec![Part::Outside(said.clone())])
+                    .font(display())
+                    .text_base()
+                    .line_height(relative(1.3))
+                    .font_weight(FontWeight::BOLD),
             )
             .child(
-                self.in_full(&created)
-                    .text_xs()
-                    .text_color(color(colors.faint)),
+                self.in_full(&vec![
+                    Part::Outside(file.unwrap_or(said).clone()),
+                    Part::Own(pid),
+                ])
+                .text_xs()
+                .text_color(color(colors.faint)),
             );
+        let close = self.tool(
+            "closer-close",
+            words::CLOSE.text(),
+            icons::close,
+            false,
+            cx,
+            |this, window, cx| this.close_closer(window, cx),
+        );
+        let head = div()
+            .flex_none()
+            .flex()
+            .items_start()
+            .gap(rems(0.7))
+            .child(self.face(&closer.of, 2.75, colors))
+            .child(title)
+            .child(close);
         Some(
-            div()
+            self.ground()
                 .id("closer")
                 .role(Role::Group)
                 .aria_label(words::DETAILS.text())
                 .flex_1()
-                .p_2()
+                .p(rems(0.875))
                 .flex()
                 .flex_col()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(color(colors.line))
-                .bg(color(colors.card))
-                .child(title)
+                .gap(rems(0.625))
+                .child(head)
                 .children(fate)
-                .child(self.closer_buttons(cx))
+                .children(self.lately_view(closer))
+                .children(self.of_each_card(closer))
                 .children(self.fields_view(window, cx))
+                .child(self.closer_buttons(cx))
                 .children(self.services_view(window, cx))
                 .into_any_element(),
+        )
+    }
+
+    /// How much of the processor it had since it is looked at. All of it is said among the fields.
+    fn lately_view(&self, closer: &Closer) -> Option<impl IntoElement> {
+        const RANGE: Duration = Duration::from_secs(60);
+        let colors = self.colors();
+        let at = closer.lately.last()?;
+        let curve = closer.lately.stretches(0, RANGE, at, None);
+        let most = curve.iter().filter_map(|s| s.what.ok());
+        let most = most.fold(0.05, |most: f64, v| most.max(v.value * 1.15));
+        let now = closer.cell(Field::Processor, self.cards());
+        let shade = color(colors.of.processor);
+        let look = Look {
+            shade,
+            is_filled: !colors.contrast,
+            gap: None,
+        };
+        let curve = small(curve, RANGE, at, most, look);
+        Some(
+            div()
+                .flex_none()
+                .rounded(rems(0.6))
+                .overflow_hidden()
+                .map(|d| match colors.contrast {
+                    true => d.border_1().border_color(color(colors.line)),
+                    false => d.bg(color(colors.hover)),
+                })
+                .child(
+                    div()
+                        .px(rems(0.7))
+                        .pt(rems(0.45))
+                        .flex()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(color(colors.faint))
+                                .child(words::PROCESSOR.text()),
+                        )
+                        .child(self.in_full(&now).font_weight(FontWeight::SEMIBOLD)),
+                )
+                .child(div().h(rems(2.6)).child(curve)),
+        )
+    }
+
+    /// What it uses of each card, where there are several.
+    fn of_each_card(&self, closer: &Closer) -> Option<impl IntoElement> {
+        let colors = self.colors();
+        let snapshot = self.processes.table.snapshot()?;
+        if snapshot.cards.len() < 2 || closer.has_ended() {
+            return None;
+        }
+        let shade = color(colors.of.card);
+        let lines = snapshot.cards.iter().zip(&closer.of.had).enumerate();
+        let lines = lines.map(|(n, (card, had))| {
+            let kind = card.is_separate.map(|is| match is {
+                true => words::CARD_SEPARATE.text(),
+                false => words::CARD_BUILT_IN.text(),
+            });
+            let share = had.usage.map(|(share, _)| share);
+            let part = share.value().unwrap_or(0.).clamp(0., 1.) as f32;
+            let value = match share {
+                Shown::Value(share) => percent(share),
+                Shown::Reading => State::Reading.text(),
+                Shown::Unavailable(lack) => State::Unavailable(lack).text(),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(rems(0.5))
+                .text_xs()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap(rems(0.25))
+                        .text_color(color(colors.faint))
+                        .child(card_name(n))
+                        .children(kind),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(shade.opacity(0.18))
+                        .children((part > 0.).then(|| {
+                            let full = div().h_full().rounded_full().bg(shade);
+                            full.w(relative(part)).min_w(px(3.))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(rems(2.6))
+                        .flex()
+                        .justify_end()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+        });
+        let lines: Vec<_> = lines.collect();
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(rems(0.35))
+                .children(lines),
         )
     }
 
@@ -306,12 +473,14 @@ impl Shell {
             .is_some_and(|c| c.has_ended());
         let mut buttons = Vec::new();
         let mut reasons = Vec::new();
+        let mut ends = Vec::new();
         let command = of.as_ref().map(|of| of.text(|d| &d.command));
         match command.and_then(|of| lacking(of, has_ended)) {
-            None => buttons.push(self.button(
+            None => buttons.push(self.tool(
                 "closer-command",
                 words::COPY_COMMAND.text(),
-                Region::Page,
+                icons::command,
+                false,
                 cx,
                 |this, window, cx| this.ask_or_copy_command(window, cx),
             )),
@@ -319,10 +488,11 @@ impl Shell {
         }
         let path = of.as_ref().map(|of| of.text(|d| &d.path));
         match path.and_then(|of| lacking(of, has_ended)) {
-            None => buttons.push(self.button(
+            None => buttons.push(self.tool(
                 "closer-place",
                 words::OPEN_PLACE.text(),
-                Region::Page,
+                icons::folder,
+                false,
                 cx,
                 |this, _, cx| {
                     let of = this.processes.closer.as_ref().map(|c| c.of.clone());
@@ -334,10 +504,11 @@ impl Shell {
             Some(why) => reasons.push(words::OPEN_PLACE_NOT.with(&[&why])),
         }
         match self.parent() {
-            Some(_) => buttons.push(self.button(
+            Some(_) => buttons.push(self.tool(
                 "closer-parent",
                 words::GO_TO_PARENT.text(),
-                Region::Page,
+                icons::above,
+                false,
                 cx,
                 |this, window, cx| this.go_to_parent(window, cx),
             )),
@@ -348,21 +519,15 @@ impl Shell {
         }
         if let Some(of) = of {
             let of = Of::Process(of);
-            buttons.extend(self.end_buttons("closer", &of, has_ended, cx));
+            ends = self.end_buttons("closer", &of, has_ended, cx);
         }
-        buttons.push(self.button(
+        buttons.push(self.tool(
             "closer-copy",
             words::COPY_FIELD.text(),
-            Region::Page,
+            icons::copy,
+            false,
             cx,
             |this, _, cx| this.copy_field(cx),
-        ));
-        buttons.push(self.button(
-            "closer-close",
-            words::CLOSE.text(),
-            Region::Page,
-            cx,
-            |this, window, cx| this.close_closer(window, cx),
         ));
         let faint = color(self.colors().faint);
         let reasons = reasons.into_iter().enumerate().map(|(n, why)| {
@@ -374,21 +539,29 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().flex().flex_wrap().gap_1().children(buttons))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rems(0.15))
+                    .children(ends)
+                    .children(buttons),
+            )
             .children(reasons)
     }
 
     fn fields_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let closer = self.processes.closer.as_ref()?;
-        let fields = ALL.iter().map(|field| OneField {
+        let fields = Closer::fields(self.cards()).map(|field| OneField {
             key: field.key().into(),
             name: field.name().text(),
             what: match matches!(field, Field::Description | Field::Company | Field::Version) {
                 true => Some(words::CLAIMED),
                 false => field.what(),
             },
-            value: closer.cell(*field, self.cards()),
-            is_long: *field == Field::Command,
+            value: closer.cell(field, self.cards()),
+            is_long: field == Field::Command,
         });
         self.fields_of(LISTED, fields.collect(), window, cx)
     }
@@ -402,7 +575,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let (at, scroll) = (of.at)(self)?;
-        let colors = self.colors();
         let (handle, mark) = self.controls.borrow_mut().part_in_page(of.name, cx);
         let handle = handle.tab_stop(self.is_reached(Some(Region::Page)));
         let is_focused = handle.is_focused(window);
@@ -460,9 +632,6 @@ impl Shell {
                                 enter(this, at, window, cx);
                             }
                         }))
-                        .border_1()
-                        .border_color(color(colors.line))
-                        .rounded_md()
                         .children(fields),
                 ),
         )
@@ -484,6 +653,10 @@ impl Shell {
         let what = *what;
         let name = field.name.clone();
         let said = words::IS.with(&[&name, &spoken(value)]);
+        // That nobody has verified it is always to be seen; what a number is, where the pointer is.
+        let claimed = what.filter(|what| *what == words::CLAIMED);
+        let tip = what.filter(|_| claimed.is_none());
+        let tip = tip.map(|what| self.tip(move || div().child(what.text()).into_any_element()));
         let come_to = cx.listener(move |this, _: &(), window, cx| {
             if this.is_reached(Some(Region::Page)) {
                 this.focus_on(of.name, window, cx);
@@ -514,25 +687,37 @@ impl Shell {
                 }),
             )
             .flex_none()
-            .px_2()
-            .py(rems(0.2))
+            .px(rems(0.2))
+            .py(rems(0.12))
             .border_2()
-            .rounded_sm()
+            .rounded(rems(0.35))
             .border_color(match is_focused {
                 true => color(colors.focus),
                 false => gpui::transparent_black(),
             })
+            .when_some(tip, |d, tip| d.tooltip(tip))
+            .flex()
+            .flex_wrap()
+            .gap_x(rems(0.6))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x_2()
-                    .text_xs()
+                    .flex_none()
+                    .w(rems(4.6))
                     .text_color(color(colors.faint))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .children(what.map(|what| div().min_w_0().child(what.text()))),
+                    .child(name),
             )
-            .child(shown)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(7.))
+                    .child(shown)
+                    .children(claimed.map(|what| {
+                        div()
+                            .text_xs()
+                            .text_color(color(colors.faint))
+                            .child(what.text())
+                    })),
+            )
             .into_any_element()
     }
 
@@ -556,5 +741,62 @@ impl Shell {
             .when(of.is_cut(), |d| {
                 d.children(self.in_line(&cut, true, colors))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::processes::tests::{entry, snapshot};
+
+    /// What was not known meanwhile stays a gap, and is no part of what was read after it.
+    #[test]
+    fn what_was_not_known_is_a_gap_in_its_curve() {
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_secs(n);
+        let read = |n| Read {
+            at: at(n),
+            slept: 0,
+            gap: Duration::from_secs(15),
+        };
+        let seen = |n, is_sure: bool| {
+            let mut of = entry(7, "a.exe", 0);
+            if !is_sure {
+                of.of.id.created = None;
+            }
+            let mut all = snapshot(vec![of]);
+            let own = Arc::get_mut(&mut all).unwrap();
+            (own.at, own.read) = (at(n), read(n));
+            all
+        };
+        let known = |closer: &Closer, n| {
+            let all = closer
+                .lately
+                .stretches(0, Duration::from_secs(60), at(n), None);
+            let of = all.iter().filter(|s| s.what.is_ok());
+            of.map(|s| (s.from, s.to)).collect::<Vec<_>>()
+        };
+        let mut closer = Closer::new(Arc::new(entry(7, "a.exe", 0)));
+        for n in 1..=2 {
+            closer.follow(&seen(n, true));
+        }
+        for n in 3..=5 {
+            closer.follow(&seen(n, false));
+        }
+        closer.follow(&seen(6, true));
+        let last = known(&closer, 6).pop();
+        assert_eq!(last, Some((at(5), at(6))), "not sure of it");
+
+        // Refused, and then no answer at all.
+        let denied = Some(Lack::Denied);
+        closer.wait(denied, Some(read(7)), at(7));
+        for n in 8..=10 {
+            closer.wait(Some(Lack::NoAnswer), Some(read(7)), at(n));
+        }
+        closer.follow(&seen(11, true));
+        let last = known(&closer, 11).pop();
+        assert_eq!(last, Some((at(10), at(11))), "not read");
     }
 }

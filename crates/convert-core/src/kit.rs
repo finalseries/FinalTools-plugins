@@ -38,12 +38,15 @@ const LICENSE: Piece = Piece {
     hash: "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
 };
 /// What it has to be built with.
-const PARTS: [&str; 5] = [
+const PARTS: [&str; 8] = [
     "--enable-libx264",
     "--enable-libvpx",
     "--enable-libopus",
     "--enable-libmp3lame",
+    "--enable-libvorbis",
     "--enable-libzimg",
+    "--enable-libwebp",
+    "--enable-libaom",
 ];
 /// Milliseconds for finding the server, for a connection to it, and for the next bytes.
 const WAIT: i32 = 15_000;
@@ -98,12 +101,19 @@ fn will_do(program: &Path) -> bool {
             String::from_utf8_lossy(&s.stdout).into_owned()
         })
     };
-    has_all(&says(&["-version"])) && is_new(&says(&["-hide_banner", "-h", "long"]))
+    has_all(&says(&["-version"]))
+        && is_new(&says(&["-hide_banner", "-h", "long"]))
+        && writes_avif(&says(&["-hide_banner", "-h", "muxer=avif"]))
 }
 
 /// By the newest of what it is told: that came with version 4.4.
 fn is_new(help: &str) -> bool {
     help.lines().any(|l| l.starts_with("-stats_period"))
+}
+
+/// That came with version 5.1.
+fn writes_avif(help: &str) -> bool {
+    help.trim_start().starts_with("Muxer avif")
 }
 
 fn has_all(said: &str) -> bool {

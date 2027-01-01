@@ -640,13 +640,20 @@ impl Board {
             turn("ruby", "显示注音", look.ruby, |l| &mut l.ruby),
             turn("roman", "显示罗马拼音", look.roman, |l| &mut l.roman),
             turn("duet", "对唱分左右", look.duet, |l| &mut l.duet),
-            says("told-extra", "只有部分 AMLL 歌词有。长条上不显示"),
+            says("told-extra", "只有部分歌词有。长条上不显示"),
             turn("effects", "歌词特效", look.effects, |l| &mut l.effects),
             says(
                 "told-effects",
                 "长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来",
             ),
             rule().id("rule-sites"),
+            turn("site-library", "FinalLyrics", look.library, |l| {
+                &mut l.library
+            }),
+            says(
+                "told-library",
+                "最先查，有就不再问别的。翻译和注音多半由 AI 补上。歌名、歌手、专辑和时长会发给它",
+            ),
             turn("site-amll", "AMLL", look.amll, |l| &mut l.amll),
             says(
                 "told-amll",

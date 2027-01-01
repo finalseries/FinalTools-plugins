@@ -99,9 +99,8 @@ fn it_can_be_said_which_of_them_are_shown(cx: &mut TestAppContext) {
         ("links-only-tcp", vec![2, 3]),
         ("links-only-listening", vec![3]),
         ("links-only-connected", vec![2]),
-        ("links-only-udp", vec![]),
-        ("links-only-connected", vec![4]),
-        ("links-only-udp", vec![2, 3, 4]),
+        ("links-only-udp", vec![4]),
+        ("links-only-all", vec![2, 3, 4]),
     ] {
         press(&shell, cx, check);
         settle(cx);

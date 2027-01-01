@@ -1,0 +1,37 @@
+[package]
+name = "disk-smart"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "What a disk says of its own health, asked without administrator rights and without writing to it, by a process of its own that is ended when it takes too long."
+
+[lib]
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+cdi-rules = { path = "../cdi-rules", version = "0.0.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+]
+
+[target.'cfg(windows)'.dev-dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# FinalTools' own host, for `tests/host.rs`.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

@@ -3,18 +3,23 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
+use ft_plugin_guest::core::settings::Kind as Set;
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, workspace, Run};
+use ring_link::Taken;
 
 /// The program, built once per test run.
 fn program() -> &'static Path {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
     EXE.get_or_init(|| build("convert"))
 }
+
+/// Only one program at a time is asked by another ring: the test of that has none beside it.
+static ALONE: RwLock<()> = RwLock::new(());
 
 /// Without the menu: a FinalTools this computer has in use may have it, and there is only one.
 fn open(program: &Path) -> Run {
@@ -103,6 +108,7 @@ fn made(run: &mut Run, files: Vec<Dropped>, button: &str) -> Tree {
 
 #[test]
 fn files_on_the_panel_become_what_was_asked_for() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("panel");
     let mut run = open(program());
     let quiet = run.memory();
@@ -181,6 +187,7 @@ fn tone(folder: &Folder, name: &str) -> Dropped {
 
 #[test]
 fn nothing_is_fetched_without_a_yes() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("asks");
     let mut run = without_ffmpeg();
     let seen = run.tell(|h| h.drop_files("files", vec![tone(&folder, "a.wav")]));
@@ -197,6 +204,7 @@ fn nothing_is_fetched_without_a_yes() {
 #[test]
 #[ignore = "fetches 37 MB from GitHub"]
 fn after_a_yes_it_is_fetched_and_done() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("fetches");
     let mut run = without_ffmpeg();
     let seen = run.tell(|h| h.drop_files("files", vec![tone(&folder, "a.wav")]));
@@ -231,6 +239,7 @@ fn sixty(folder: &Folder) -> (Run, Vec<Action>) {
 
 #[test]
 fn ending_in_the_middle_leaves_nothing_half_done() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("ended");
     let (mut run, seen) = sixty(&folder);
     tree(&mut run, seen, |t| {
@@ -249,6 +258,7 @@ fn ending_in_the_middle_leaves_nothing_half_done() {
 
 #[test]
 fn cancelled_from_the_panel() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("cancelled");
     let (mut run, seen) = sixty(&folder);
     tree(&mut run, seen, |t| t.find("cancel").is_some());
@@ -261,6 +271,7 @@ fn cancelled_from_the_panel() {
 
 #[test]
 fn documents_become_each_other() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("documents");
     let mut run = open(program());
     let notes = folder.0.join("笔记.md");
@@ -285,6 +296,48 @@ fn documents_become_each_other() {
     run.quit();
 }
 
+/// What the last settings say of the ring: whether it can be switched here.
+fn has_switch(seen: &[Action]) -> bool {
+    let page = seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(page),
+        _ => None,
+    });
+    let ring = page.expect("the settings").row("ring").unwrap();
+    matches!(ring.kind, Set::Switch { .. })
+}
+
+#[test]
+fn another_ring_hands_over_what_is_dropped_on_it() {
+    let _here = ALONE.write().unwrap_or_else(PoisonError::into_inner);
+    if std::env::var_os("CI").is_none() {
+        return println!("not beside a FinalTools that is in use: set CI to try it");
+    }
+    let folder = Folder::new("link");
+    let mut run = open(program());
+    let photo = folder.copy("photo.webp", "照片.webp").path;
+    let seen = run.tell(|h| h.open_settings(1, None));
+    assert!(has_switch(&seen));
+    run.tell(|h| h.close_settings());
+
+    // This stands in for 快捷圆环.
+    let here = ring_link::here().unwrap();
+    let seen = run.tell(|h| h.open_settings(2, None));
+    assert!(!has_switch(&seen));
+    let files = [photo];
+    let offers = ring_link::offers(ring_link::CONVERT, &files);
+    println!("{offers:?}");
+    let jpg = offers.iter().find(|o| o.name == "JPG").unwrap();
+    let take = |id| ring_link::take(ring_link::CONVERT, &files, id, (0, 0));
+    assert_eq!((take(200), take(jpg.id)), (Taken::No, Taken::Yes));
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while folder.names() != ["照片.jpg", "照片.webp"] {
+        assert!(std::time::Instant::now() < until, "{:?}", folder.names());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(here);
+    run.quit();
+}
+
 /// Whether it is in this person's part of the registry.
 fn is_there(key: &str) -> bool {
     let key = format!(r"HKCU\Software\Classes\{key}");
@@ -299,13 +352,15 @@ fn is_there(key: &str) -> bool {
 
 #[test]
 fn the_menu_is_there_for_as_long_as_it_runs() {
+    let _here = ALONE.read().unwrap_or_else(PoisonError::into_inner);
     if std::env::var_os("CI").is_none() {
         return println!("not beside a FinalTools that is in use: set CI to try it");
     }
+    let dll = ft_plugin_run::build_dll("file-menu-shell");
+    assert_eq!(dll.parent(), program().parent());
     let keys = [
-        "FinalTools.Files",
-        r"SystemFileAssociations\.jpg\shell\FinalTools.Files",
-        r"SystemFileAssociations\.mkv\shell\FinalTools.Files",
+        r"CLSID\{7c3e9d52-41b8-4f0a-9a6d-d2b05e8f1c34}\InprocServer32",
+        r"*\shellex\ContextMenuHandlers\FinalTools.Files",
     ];
     let run = Run::open(program(), Record::Empty).0;
     assert!(keys.iter().all(|k| is_there(k)));
