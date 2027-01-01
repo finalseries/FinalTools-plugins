@@ -587,19 +587,28 @@ impl Desk {
                 )
             }
             Card::Lose(next) => {
-                let says = match next {
-                    Next::Close => "关掉以后，刚才改的就没有了。",
-                    Next::Open(_) => "换一张以后，刚才改的就没有了。",
+                let work = self.work.as_ref()?;
+                let copied = if work.is_copied() {
+                    "它只复制过。"
+                } else {
+                    ""
                 };
-                let lose = match next {
-                    Next::Close => "不要了，关掉",
-                    Next::Open(_) => "不要了，换一张",
+                let place = if work.pasted {
+                    "「图片」文件夹"
+                } else {
+                    "原图旁边"
                 };
-                let stay = self.main("stay", "继续改", cx, |d, _, _| d.card = None);
+                let (then, lose, export) = match next {
+                    Next::Close => ("关掉", "不要了", "导出并关掉"),
+                    Next::Open(_) => ("换一张", "不要了", "导出再换"),
+                };
+                let says = format!("{copied}{then}以后，改过的就没有了。导出的图会放在{place}。");
+                let export = self.main("first", export, cx, |d, w, cx| d.export_first(w, cx));
+                let stay = self.pill("stay", "继续改", cx, |d, _, _| d.card = None);
                 let lose = self
                     .pill("lose", lose, cx, |d, w, cx| d.lose(w, cx))
                     .text_color(theme::danger());
-                let card = card.relative().w(px(320.)).p(px(20.));
+                let card = card.relative().w(px(360.)).p(px(20.));
                 let card = card
                     .child(
                         div()
@@ -620,7 +629,8 @@ impl Desk {
                             .justify_end()
                             .gap(px(6.))
                             .child(lose)
-                            .child(stay),
+                            .child(stay)
+                            .child(export),
                     );
                 let behind = div()
                     .occlude()

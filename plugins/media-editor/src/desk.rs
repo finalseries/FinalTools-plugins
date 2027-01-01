@@ -129,15 +129,14 @@ pub struct Desk {
     /// Where a picture goes that has no file to lie beside.
     pictures: Option<PathBuf>,
     work: Option<Work>,
-    /// The one before, if that was only copied. It can be had again until the next one is replaced. Who closes the window is not
-    /// asked about it: it was said when it was replaced, and is in the chat it was copied for.
+    /// The one before, if that was only copied. It can be had again until the next one is replaced.
     before: Option<Work>,
-    /// The next one, once the one before is there again.
+    /// The next one, once the one before is there again. Never are there both.
     after: Option<Work>,
     opening: Option<Task<()>>,
     saving: Option<Task<()>>,
-    /// The window is to be closed once that is done.
-    closes: bool,
+    /// What is to be done once that is.
+    next: Option<Next>,
     tool: Option<Tool>,
     color: usize,
     width: f32,
@@ -166,8 +165,9 @@ impl Desk {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let me = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            me.update(cx, |d, cx| d.may_close(cx)).unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            me.update(cx, |d, cx| d.may_close(window, cx))
+                .unwrap_or(true)
         });
         // The keys go to the picture again when what they were for is gone, such as words that were typed.
         cx.on_focus_lost(window, |desk, window, cx| window.focus(&desk.focus, cx))
@@ -192,7 +192,7 @@ impl Desk {
             after: None,
             opening: None,
             saving: None,
-            closes: false,
+            next: None,
             tool: None,
             color: 0,
             width: 6.,
@@ -368,20 +368,28 @@ impl Desk {
         }
     }
 
-    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.saving.is_some() {
             // The program ends with its window, and would leave half a file.
-            self.closes = true;
+            self.next = Some(Next::Close);
             return false;
         }
         self.settle(cx);
         // What was copied is nowhere once something else is on the clipboard.
-        let gone = self.work.as_ref().is_some_and(|w| {
-            let there = w.copied.as_ref().is_some_and(|c| c.1 == number(cx));
-            !w.is_filed() && !there
-        });
-        if !self.is_new() && !gone {
-            return true;
+        let number = number(cx);
+        let gone = |w: &Option<Work>| {
+            w.as_ref().is_some_and(|w| {
+                let there = w.copied.as_ref().is_some_and(|c| c.1 == number);
+                !w.is_filed() && !(w.is_copied() && there)
+            })
+        };
+        if !gone(&self.work) {
+            let on = gone(&self.after);
+            if !on && !gone(&self.before) {
+                return true;
+            }
+            // Whoever is asked about it is to see it.
+            self.go(on, window, cx);
         }
         self.card = Some(Card::Lose(Next::Close));
         cx.notify();
@@ -394,12 +402,38 @@ impl Desk {
             return;
         };
         match next {
-            Next::Close => window.remove_window(),
+            Next::Close => {
+                self.work = None;
+                if self.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }
             Next::Open(what) => {
                 self.typing = None;
                 self.begin(what, window, cx);
             }
         }
+    }
+
+    /// It is wanted after all, as a file, and then it goes on.
+    fn export_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Card::Lose(next)) = self.card.take() else {
+            return;
+        };
+        self.save(window, cx);
+        self.next = self.saving.is_some().then_some(next);
+    }
+
+    /// To the picture before, or to the next one again.
+    fn go(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (next, last) = match on {
+            true => (self.after.take(), &mut self.before),
+            false => (self.before.take(), &mut self.after),
+        };
+        *last = std::mem::replace(&mut self.work, next);
+        self.view = View::default();
+        self.note = None;
+        self.pick(None, window, cx);
     }
 
     fn pick(&mut self, tool: Option<Tool>, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,14 +505,7 @@ impl Desk {
             self.can_go_back()
         };
         if goes && self.opening.is_none() {
-            let (next, last) = match on {
-                true => (self.after.take(), &mut self.before),
-                false => (self.before.take(), &mut self.after),
-            };
-            *last = std::mem::replace(&mut self.work, next);
-            self.view = View::default();
-            self.note = None;
-            return self.pick(None, window, cx);
+            return self.go(on, window, cx);
         }
         if let Some(work) = self.stays() {
             let done = if on {
@@ -720,18 +747,19 @@ impl Desk {
                     }
                     Err(why) => desk.warn(cannot_save(&why), cx),
                 }
-                desk.close_after(window, cx);
+                desk.go_on(window, cx);
             });
         }));
         cx.notify();
     }
 
-    /// Goes on with closing the window, if that waited for a file.
-    fn close_after(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let closes = std::mem::take(&mut self.closes);
+    /// Goes on with what waited for a file, if there is one now.
+    fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let failed = self.note.as_ref().is_some_and(|n| n.bad);
-        if closes && !failed && self.may_close(cx) {
-            window.remove_window();
+        match self.next.take().filter(|_| !failed) {
+            Some(Next::Close) if self.may_close(window, cx) => window.remove_window(),
+            Some(Next::Open(what)) => self.open(what, window, cx),
+            _ => {}
         }
     }
 
@@ -771,7 +799,7 @@ impl Desk {
                     }
                     Err(why) => desk.warn(why, cx),
                 }
-                desk.close_after(window, cx);
+                desk.go_on(window, cx);
             });
         }));
         cx.notify();
@@ -797,11 +825,13 @@ impl Desk {
             return;
         }
         if let Some(Card::Lose(_)) = self.card {
-            if k.key == "escape" {
-                self.card = None;
-                cx.notify();
+            match k.key.as_str() {
+                "escape" => self.card = None,
+                "enter" => self.export_first(window, cx),
+                _ => return,
             }
-            return;
+            cx.stop_propagation();
+            return cx.notify();
         }
         // While the hand does something, only it does.
         if self.hold.is_some() && k.key != "escape" {

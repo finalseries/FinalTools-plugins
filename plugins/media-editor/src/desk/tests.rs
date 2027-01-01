@@ -527,6 +527,56 @@ fn what_was_only_copied_can_be_had_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_would_be_lost_is_exported_from_the_question(cx: &mut TestAppContext) {
+    let folder = Folder::new("first");
+    let (desk, cx) = with(&folder, cx);
+    let other = folder.picture("b.png");
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    // Before another one is opened.
+    take(&desk, What::File(other.clone()), cx);
+    assert!(desk.update(cx, |d, _| d.card.is_some()));
+    cx.simulate_keystrokes("enter");
+    until(&desk, cx, |d| {
+        d.saving.is_none() && d.opening.is_none() && d.work.as_ref().unwrap().path == other
+    });
+    assert_eq!(folder.names(), ["a-编辑.png", "a.png", "b.png"]);
+
+    // And before the window is closed: this one, and the one before, which was only copied.
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    cx.simulate_keystrokes("ctrl-c");
+    until(&desk, cx, |d| d.saving.is_none());
+    take(&desk, What::File(folder.0.join("a.png")), cx);
+    assert!(cx.simulate_close());
+    cx.write_to_clipboard(ClipboardItem::new_string("words".into()));
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    assert!(!cx.simulate_close());
+    cx.simulate_keystrokes("enter");
+    until(&desk, cx, |d| d.saving.is_none() && d.card.is_some());
+    assert!(desk.update(cx, |d, _| d.work.as_ref().unwrap().path == other));
+    assert_eq!(look(&desk, cx).marks.len(), 1);
+    cx.simulate_keystrokes("enter");
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.windows().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cx.windows().is_empty());
+    let made = [
+        "a-编辑 (1).png",
+        "a-编辑.png",
+        "a.png",
+        "b-编辑.png",
+        "b.png",
+    ];
+    assert_eq!(folder.names(), made);
+}
+
+#[gpui::test]
 fn without_a_folder_for_pictures_nothing_is_written(cx: &mut TestAppContext) {
     let folder = Folder::new("nowhere");
     let (desk, cx) = open(&folder, cx);
