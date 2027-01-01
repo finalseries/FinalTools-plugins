@@ -716,10 +716,17 @@ dependencies = [
  "file-menu",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "line-field",
+ "own-window",
  "program-about",
+ "raw-window-handle",
  "ring-link",
  "serde",
  "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -734,6 +741,7 @@ dependencies = [
  "jpeg-encoder",
  "lopdf",
  "png 0.18.1",
+ "serde",
  "tinyimg-core",
  "windows 0.101.0",
 ]
@@ -994,9 +1002,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-health"
+version = "0.1.0"
+dependencies = [
+ "disk-smart",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "disk-scan"
 version = "0.1.0"
 dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "disk-smart"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
  "windows 0.101.0",
 ]
 
@@ -4008,7 +4038,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-ring"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "drag-ring",
  "ft-common",
@@ -4384,7 +4414,7 @@ dependencies = [
 
 [[package]]
 name = "retro"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "ft-plugin-guest",

@@ -750,12 +750,17 @@ impl Picture {
     }
 
     /// In so many hundredths of its width and height.
-    pub fn scaled(mut self, percent: u16) -> Result<Picture> {
+    pub fn scaled(self, percent: u16) -> Result<Picture> {
         let part = |side: u32| {
             let side = (u64::from(side) * u64::from(percent) + 50) / 100;
             side.clamp(1, u32::MAX.into()) as u32
         };
         let size = (part(self.size.0), part(self.size.1));
+        self.sized(size)
+    }
+
+    pub fn sized(mut self, size: (u32, u32)) -> Result<Picture> {
+        room(size.0, size.1)?;
         // SAFETY: only calls to Windows.
         let made = unsafe {
             self.held_dots()

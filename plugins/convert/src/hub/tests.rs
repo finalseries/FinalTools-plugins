@@ -93,6 +93,14 @@ fn it_says_what_was_done_to_what_stays_of_its_kind() {
     let says = |to, results| job(to, results, true).says();
     assert_eq!(says(To::Turned(90), vec![made()]), "已向右转 90°");
     assert_eq!(says(To::Scaled(50), vec![made()]), "已缩小到 50%");
+    assert_eq!(says(To::Scaled(33), vec![made()]), "已缩小到 33%");
+    assert_eq!(says(To::Scaled(150), vec![made()]), "已放大到 150%");
+    let sized = To::Sized(1920, 1080, true);
+    assert_eq!(says(sized, vec![made()]), "已调整到 1920 × 1080");
+    let within = To::Sized(1920, 1080, false);
+    assert_eq!(says(within, vec![made()]), "已缩小到 1920 × 1080 以内");
+    let limit = To::Smaller(Some(1536));
+    assert_eq!(says(limit, vec![made()]), "已压缩");
     assert_eq!(says(To::Bare, vec![made(), failed()]), "有 1 个没有做成");
     let going = job(To::Scaled(50), vec![made(), None], false);
     assert_eq!(going.says(), "正在缩小到 50% 1 / 2");
@@ -126,6 +134,27 @@ fn what_is_chosen_in_the_menu_is_done() {
     );
     hub.hear(Word::Menu(one(), u8::MAX));
     assert!(hub.waiting.is_empty());
+}
+
+#[test]
+fn what_is_asked_first_is_done_when_it_is_answered() {
+    let (mut hub, _heard) = hub();
+    let one = || vec![PathBuf::from("C:/none/a.png")];
+    let asked = |hub: &mut Hub| hub.hear(Word::Menu(one(), Ask::Size.number()));
+    asked(&mut hub);
+    assert!(hub.job.is_none() && hub.question.is_some());
+    // Another question is asked, and what was said to the one before is not meant for it.
+    asked(&mut hub);
+    let to = To::Scaled(33);
+    hub.hear(Word::Asked(1, Some(to)));
+    assert!(hub.job.is_none() && hub.question.is_some());
+    hub.hear(Word::Asked(2, Some(to)));
+    assert!(hub.question.is_none());
+    let job = hub.job.as_ref().unwrap();
+    assert_eq!((job.to, &job.files), (to, &one()));
+    asked(&mut hub);
+    hub.hear(Word::Asked(3, None));
+    assert!(hub.question.is_none() && hub.waiting.is_empty());
 }
 
 #[test]
