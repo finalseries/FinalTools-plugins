@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "For a plug-in with a window of its own, beside its panel or in it: how the two find each other, how it stands in the panel, the colours and the title bar."
 
+[dependencies]
+lang = { path = "../lang", version = "0.1.0" }
+
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 # For the colours of its text box.

@@ -131,6 +131,17 @@ impl Field {
         self
     }
 
+    /// It is called something else now, as in another language. What is typed and selected stays.
+    pub fn rename(
+        &mut self,
+        hint: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.hint, self.name) = (hint.into(), Some(name.into()));
+        cx.notify();
+    }
+
     /// Another size of text.
     pub fn resize(&mut self, size: f32, cx: &mut Context<Self>) {
         self.size = size;
@@ -664,6 +675,28 @@ mod tests {
             f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
             f.replace_text_in_range(Some(2..3), "们", w, cx);
             assert_eq!(f.text(), "a你们b");
+        });
+    }
+
+    #[gpui::test]
+    fn another_name_changes_nothing_that_is_typed_or_selected(cx: &mut gpui::TestAppContext) {
+        let colors = || {
+            let [text, hint, selection, caret] = [gpui::black(); 4];
+            Colors {
+                text,
+                hint,
+                selection,
+                caret,
+            }
+        };
+        let (field, cx) =
+            cx.add_window_view(|_, cx| Field::new("abcd", "找", 13., colors, cx).named("找什么"));
+        field.update_in(cx, |f, w, cx| {
+            (f.anchor, f.caret) = (1, 3);
+            f.rename("Find", "Find what", cx);
+            assert_eq!((&*f.hint, f.name.as_deref()), ("Find", Some("Find what")));
+            f.replace_text_in_range(None, "x", w, cx);
+            assert_eq!(f.text(), "axd");
         });
     }
 

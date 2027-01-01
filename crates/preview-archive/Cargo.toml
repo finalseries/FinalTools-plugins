@@ -19,6 +19,7 @@ test = false
 [dependencies]
 crc32fast = "1"
 flate2 = "1"
+lang = { path = "../lang", version = "0.1.0" }
 # Only what unpacks: nothing else comes with it, and none of it is unsafe.
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 preview-text = { path = "../preview-text", version = "0.1.0" }

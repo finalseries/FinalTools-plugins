@@ -13,6 +13,7 @@ doctest = false
 [dependencies]
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+lang = { path = "../lang", version = "0.1.0" }
 pulldown-cmark = { version = "0.13", default-features = false }
 saphyr-parser = "0.5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

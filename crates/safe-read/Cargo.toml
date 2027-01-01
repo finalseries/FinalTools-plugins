@@ -19,6 +19,7 @@ test = false
 [dependencies]
 # Frames on a pipe, as between FinalTools and a plug-in.
 ft-plugin-core = { path = "../../vendor/ft-plugin-core", version = "0.0.0" }
+lang = { path = "../lang", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies.windows]

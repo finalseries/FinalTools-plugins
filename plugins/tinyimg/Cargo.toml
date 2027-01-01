@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+lang = { path = "../../crates/lang", version = "0.1.0" }
 tinyimg-core = { path = "../../crates/tinyimg-core", version = "0.1.0" }
 # The settings the host keeps, and Tinify's error message.
 serde = { version = "1", features = ["derive"] }

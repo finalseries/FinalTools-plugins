@@ -16,6 +16,7 @@ path = "src/main.rs"
 convert-core = { path = "../../crates/convert-core", version = "0.1.0" }
 drag-ring = { path = "../../crates/drag-ring", version = "0.1.0" }
 file-menu = { path = "../../crates/file-menu", version = "0.1.0" }
+lang = { path = "../../crates/lang", version = "0.1.0" }
 ring-link = { path = "../../crates/ring-link", version = "0.1.0" }
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 serde = { version = "1", features = ["derive"] }

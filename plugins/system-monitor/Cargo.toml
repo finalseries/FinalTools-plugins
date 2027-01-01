@@ -106,6 +106,9 @@ required-features = ["trial"]
 name = "restorable"
 required-features = ["trial"]
 
+[dependencies]
+lang = { path = "../../crates/lang", version = "0.1.0" }
+
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 line-field = { path = "../../crates/line-field", version = "0.1.0" }

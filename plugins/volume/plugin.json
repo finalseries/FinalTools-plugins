@@ -2,10 +2,14 @@
   "api": 2,
   "id": "volume",
   "name": "音量",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "author": "FinalTools",
   "description": "分别调整播放设备和每个应用的音量，一键静音，看得出是谁在发出声音。不联网，不录音，不读取正在播放的内容。",
   "keywords": ["音量", "volume", "yl"],
   "entry": "volume.exe",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "Volume",
+    "description": "Set the volume of each output device and each app, mute in one click, and see what’s making sound. It doesn’t go online, record audio, or read what’s playing."
+  }
 }

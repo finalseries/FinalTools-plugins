@@ -45,7 +45,7 @@ pub use self::zip::is_plain_name as is_entry_name;
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, ZipWriter};
 use cards::{Exact, Pictures};
-use ft_plugin_core::manifest::{self, Plugin};
+use ft_plugin_core::manifest::{self, English, Plugin};
 use news::{Collection, News};
 use page::{Category, Image, Page, Shot};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,12 @@ pub struct Entry {
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "manifest::object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub en: Option<English>,
     /// What the store's page of it shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Page>,
@@ -143,6 +149,46 @@ struct Told {
     note: String,
     #[serde(default)]
     shots: Vec<ToldShot>,
+    /// The same in English. Its screenshots are those of the English interface; without any, the ones above are shown.
+    #[serde(default, deserialize_with = "manifest::object")]
+    en: Option<ToldInEnglish>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToldInEnglish {
+    summary: String,
+    features: Vec<String>,
+    changes: Vec<String>,
+    #[serde(default)]
+    needs: String,
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    running: String,
+    #[serde(default)]
+    cost: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    shots: Vec<ToldShot>,
+}
+
+impl ToldInEnglish {
+    /// Whether it says each thing the Chinese says, and nothing else: a line that was added to one alone is told.
+    fn is_all_of(&self, told: &Told) -> bool {
+        let lines = [
+            (&self.needs, &told.needs),
+            (&self.network, &told.network),
+            (&self.running, &told.running),
+            (&self.cost, &told.cost),
+            (&self.note, &told.note),
+        ];
+        self.features.len() == told.features.len()
+            && self.changes.len() == told.changes.len()
+            && (self.shots.is_empty() || self.shots.len() == told.shots.len())
+            && lines.iter().all(|(en, zh)| en.is_empty() == zh.is_empty())
+    }
 }
 
 /// A `.png` beside `store.json`.
@@ -316,11 +362,16 @@ pub fn pack(
     if let Some(dll) = dlls.iter().find(|d| d.starts_with(RUNTIME)) {
         return Err(format!("{} needs {dll}, which is not on every computer; build it in this repository, whose .cargo/config.toml links the C runtime in", exe.display()));
     }
-    if described(&program).as_deref() != Some(plugin.name.as_str()) {
+    if !is_called(&program, &plugin) {
+        let en = plugin
+            .en
+            .as_ref()
+            .map(|en| format!(", {} in English", en.name));
         return Err(format!(
-            "{} does not tell Windows that it is {}: call program_about::embed in the plug-in's build.rs",
+            "{} does not tell Windows that it is {}{}: call program_about::embed in the plug-in's build.rs",
             exe.display(),
-            plugin.name
+            plugin.name,
+            en.unwrap_or_default()
         ));
     }
     let mut files: Vec<(String, Vec<u8>)> = vec![
@@ -519,32 +570,72 @@ fn long(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(four.try_into().ok()?)).ok()
 }
 
-/// The `FileDescription` in a program's version information: what the volume plug-in, Windows' own mixer and the task
-/// manager show for it. None when it has that in several languages, of which Windows would choose.
+/// Whether Windows shows this program under the plug-in's name: its one name, or where it has another in English, each in a
+/// Windows of that language.
+fn is_called(program: &[u8], plugin: &Plugin) -> bool {
+    let Some(told) = described(program) else {
+        return false;
+    };
+    let name = plugin.name.as_str();
+    let Some(en) = plugin
+        .en
+        .as_ref()
+        .map(|en| &en.name)
+        .filter(|en| *en != name)
+    else {
+        return matches!(&told[..], [(_, only)] if only == name);
+    };
+    // The language without the country.
+    let in_language = |wanted: u16| told.iter().filter(move |(l, _)| l & 0x3ff == wanted);
+    // The ones of the two that people have most: with that of another country alone Windows may show either.
+    let has = |language: u16| told.iter().any(|(l, _)| *l == language);
+    has(0x804)
+        && has(0x409)
+        && in_language(4).count() + in_language(9).count() == told.len()
+        && in_language(4).all(|(_, n)| n == name)
+        && in_language(9).all(|(_, n)| n == en)
+}
+
+/// The `FileDescription` in a program's version information for each language of Windows it has one for: what the volume
+/// plug-in, Windows' own mixer and the task manager show for it. None when one of those says it is in several.
 /// <https://learn.microsoft.com/en-us/windows/win32/menurc/vs-versioninfo>
-fn described(program: &[u8]) -> Option<String> {
+fn described(program: &[u8]) -> Option<Vec<(u16, String)>> {
     let layout = Layout::of(program)?;
     let resources = layout.at(Some(layout.directory(2)?).filter(|rva| *rva != 0)?)?;
-    /// `RT_VERSION`, and `VS_VERSION_INFO`.
-    const VERSION: [Option<usize>; 3] = [Some(16), Some(1), None];
     const DEEPER: usize = 1 << 31;
-    let mut at = 0;
-    for (level, wanted) in VERSION.into_iter().enumerate() {
-        let entries = word(resources, at + 12)? + word(resources, at + 14)?;
-        if wanted.is_none() && entries != 1 {
-            return None;
-        }
-        let entry = (0..entries)
-            .map(|n| at + 16 + n * 8)
-            .find(|e| wanted.is_none() || long(resources, *e) == wanted)?;
-        let next = long(resources, entry + 4)?;
-        if (next & DEEPER != 0) != (level < 2) {
-            return None;
-        }
-        at = next & !DEEPER;
-    }
-    let version = layout.at(long(resources, at)?)?;
-    let version = version.get(..long(resources, at + 4)?)?;
+    // What a directory has by number, and where each leads. What it has by name comes before those.
+    let listed = |at: usize| -> Option<Vec<(usize, usize)>> {
+        let named = word(resources, at + 12)?;
+        let entries = named..named + word(resources, at + 14)?;
+        let entry = |n| {
+            let e = at + 16 + n * 8;
+            Some((long(resources, e)?, long(resources, e + 4)?))
+        };
+        let all: Vec<_> = entries.map(entry).collect::<Option<_>>()?;
+        // Windows looks one up as in a sorted list, and would miss one that is out of place.
+        all.is_sorted_by(|(a, _), (b, _)| a < b).then_some(all)
+    };
+    let within = |at: usize, wanted: usize| {
+        let (_, next) = listed(at)?.into_iter().find(|(n, _)| *n == wanted)?;
+        (next & DEEPER != 0).then_some(next & !DEEPER)
+    };
+    // `RT_VERSION`, and `VS_VERSION_INFO`.
+    let of_languages = within(within(0, 16)?, 1)?;
+    // A language has no name.
+    let of_languages =
+        listed(of_languages).filter(|_| word(resources, of_languages + 12) == Some(0))?;
+    let one = |(language, at): (usize, usize)| {
+        let at = Some(at).filter(|at| at & DEEPER == 0)?;
+        let version = layout.at(long(resources, at)?)?;
+        let version = version.get(..long(resources, at + 4)?)?;
+        // A larger one is of no language.
+        Some((u16::try_from(language).ok()?, description(version)?))
+    };
+    of_languages.into_iter().map(one).collect()
+}
+
+/// The `FileDescription` of one version information, in the one language it says it has.
+fn description(version: &[u8]) -> Option<String> {
     let parts = &blocks(version).into_iter().next()?.within;
     let part = |name: &str| blocks(parts).into_iter().find(|b| b.key == name);
     let languages = part("VarFileInfo")?;
@@ -764,6 +855,7 @@ pub fn index(
             panel: plugin.panel,
             background: plugin.background,
             icon,
+            en: plugin.en,
             page: None,
             package: Package {
                 url: format!("{RELEASES}/{tag}/{file}"),
@@ -840,19 +932,36 @@ fn page_of(
             told.version
         )));
     }
+    if told.en.as_ref().is_some_and(|en| !en.is_all_of(&told)) {
+        return Err(off("the English says more or less than the Chinese".into()));
+    }
     let pictures = Pictures {
         folder,
         of: id,
         out: images,
     };
-    let mut shots = Vec::new();
-    for shot in told.shots {
-        let (image, _) = pictures.take(&shot.file).map_err(off)?;
-        shots.push(Shot {
-            title: shot.title,
-            image,
-        });
-    }
+    let take = |shots: Vec<ToldShot>| -> Result<Vec<Shot>, String> {
+        let one = |shot: ToldShot| {
+            let (image, _) = pictures.take(&shot.file).map_err(off)?;
+            let title = shot.title;
+            Ok(Shot { title, image })
+        };
+        shots.into_iter().map(one).collect()
+    };
+    let shots = take(told.shots)?;
+    let en = told.en.map(|en| {
+        Ok::<_, String>(page::English {
+            shots: take(en.shots)?,
+            summary: en.summary,
+            features: en.features,
+            changes: en.changes,
+            needs: en.needs,
+            network: en.network,
+            running: en.running,
+            cost: en.cost,
+            note: en.note,
+        })
+    });
     let news = told
         .news
         .map(|written| cards::card(written, &pictures, Some(version)))
@@ -873,7 +982,7 @@ fn page_of(
         news,
         category: told.category,
         online: told.online,
-        en: None,
+        en: en.transpose()?,
     };
     page.check(&is_asset).map_err(|e| off(e.to_string()))?;
     Ok(Some(page))
@@ -1094,23 +1203,30 @@ mod tests {
 
     /// A program that says it speaks `language` and is `name` in 080404b0, as Windows' resource compiler writes it.
     fn program_named(name: &str, language: &[u8]) -> Vec<u8> {
+        program_for(&[(0x409, name)], language)
+    }
+
+    /// The same with several names, each for a Windows in that language.
+    fn program_for(names: &[(u32, &str)], language: &[u8]) -> Vec<u8> {
         let utf16 = |t: &str| -> Vec<u8> {
             t.encode_utf16()
                 .chain([0])
                 .flat_map(u16::to_le_bytes)
                 .collect()
         };
-        let strings = [
-            part("CompanyName", 1, &utf16("x"), &[]),
-            part("FileDescription", 1, &utf16(name), &[]),
-        ];
-        let table = part("080404b0", 1, &[], &strings);
-        let translation = part("Translation", 0, language, &[]);
-        let parts = [
-            part("StringFileInfo", 1, &[], &[table]),
-            part("VarFileInfo", 1, &[], &[translation]),
-        ];
-        let version = part("VS_VERSION_INFO", 0, &[7; 52], &parts);
+        let version = |name: &str| {
+            let strings = [
+                part("CompanyName", 1, &utf16("x"), &[]),
+                part("FileDescription", 1, &utf16(name), &[]),
+            ];
+            let table = part("080404b0", 1, &[], &strings);
+            let translation = part("Translation", 0, language, &[]);
+            let parts = [
+                part("StringFileInfo", 1, &[], &[table]),
+                part("VarFileInfo", 1, &[], &[translation]),
+            ];
+            part("VS_VERSION_INFO", 0, &[7; 52], &parts)
+        };
         let mut b = program_with(&["KERNEL32.dll"], &[]);
         let rva = 0x1c00u32;
         b[0x58 + 112 + 16..][..4].copy_from_slice(&rva.to_le_bytes());
@@ -1123,22 +1239,33 @@ mod tests {
         for (at, value) in [
             (12, 2 << 16),
             (16, 3),
-            (20, deeper | 0x90),
+            (20, deeper | 0xf0),
             (24, 16),
             (28, deeper | 0x30),
             (0x30 + 12, 1 << 16),
             (0x30 + 16, 1),
             (0x30 + 20, deeper | 0x50),
-            (0x50 + 12, 1 << 16),
-            (0x50 + 16, 0x409),
-            (0x50 + 20, 0x70),
-            (0x70, rva + 0x100),
-            (0x74, version.len() as u32),
+            (0x50 + 12, (names.len() as u32) << 16),
         ] {
             put(at, value);
         }
+        let mut versions = Vec::new();
+        for (n, (language, name)) in names.iter().enumerate() {
+            let (entry, data) = (0x50 + 16 + n * 8, 0x90 + n * 16);
+            let version = version(name);
+            put(entry, *language);
+            put(entry + 4, data as u32);
+            put(data, rva + 0x100 + versions.len() as u32);
+            put(data + 4, version.len() as u32);
+            versions.extend(version);
+            versions.resize(versions.len().next_multiple_of(4), 0);
+        }
+        b.resize(b.len().max(0xf00 + versions.len()), 0);
+        // The section is as long as it has to be.
+        let length = (b.len() - 0x200) as u32;
+        b[0x58 + 240 + 16..][..4].copy_from_slice(&length.to_le_bytes());
         b[0xe00..0xf00].copy_from_slice(&tree);
-        b[0xf00..][..version.len()].copy_from_slice(&version);
+        b[0xf00..][..versions.len()].copy_from_slice(&versions);
         b
     }
 
@@ -1148,6 +1275,10 @@ mod tests {
     fn a_program_is_called_what_its_version_information_says() {
         let program = program_named("音乐", CHINESE);
         assert!(is_program(&program));
+        let described = |program: &[u8]| match &described(program)?[..] {
+            [(_, only)] => Some(only.clone()),
+            _ => None,
+        };
         assert_eq!(described(&program).as_deref(), Some("音乐"));
         assert_eq!(dlls(&program).unwrap(), ["kernel32.dll"]);
         // Windows looks in the language it says it has.
@@ -1155,9 +1286,15 @@ mod tests {
         // In several it may say several things.
         let both = [CHINESE, &[9, 4, 0xb0, 4]].concat();
         assert_eq!(described(&program_named("音乐", &both)), None);
+        // An entry too many leads nowhere.
         let mut two = program.clone();
         two[0xe00 + 0x50 + 14] = 2;
-        assert_eq!(described(&two), None);
+        assert_eq!(super::described(&two), None);
+        // By a name that is a number too, which Windows does not look at.
+        let mut named = program_for(&[(0x409, "Music"), (0x804, "音乐")], CHINESE);
+        assert_eq!(super::described(&named).unwrap().len(), 2);
+        (named[0xe00 + 0x50 + 12], named[0xe00 + 0x50 + 14]) = (1, 1);
+        assert_eq!(super::described(&named), None);
         // Its section ends in the middle of it, and the file goes on.
         let mut short = program.clone();
         short[0x58 + 240 + 16..][..4].copy_from_slice(&0xd80u32.to_le_bytes());
@@ -1178,6 +1315,48 @@ mod tests {
         let system = std::env::var("SystemRoot").unwrap();
         let real = std::fs::read(format!(r"{system}\explorer.exe")).unwrap();
         assert!(described(&real).is_some_and(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn a_program_with_an_english_name_has_both_each_for_its_windows() {
+        let named = |en: Option<&str>| {
+            let mut m: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+            m["name"] = "音乐".into();
+            if let Some(en) = en {
+                m["en"] = serde_json::json!({ "name": en, "description": "For tests." });
+            }
+            manifest::decode(&m.to_string()).unwrap()
+        };
+        let (alone, same, both) = (named(None), named(Some("音乐")), named(Some("Music")));
+        let (cn, tw, us, uk) = (0x804, 0x404, 0x409, 0x809);
+        let one = program_for(&[(us, "音乐")], CHINESE);
+        assert!(is_called(&one, &alone) && is_called(&one, &same));
+        assert!(!is_called(&one, &both), "no English");
+        for good in [
+            &[(us, "Music"), (cn, "音乐")][..],
+            &[(tw, "音乐"), (us, "Music"), (cn, "音乐"), (uk, "Music")],
+        ] {
+            let program = program_for(good, CHINESE);
+            assert!(is_called(&program, &both), "{good:?}");
+            assert!(!is_called(&program, &alone), "{good:?}");
+        }
+        for bad in [
+            &[(us, "Music")][..],
+            &[(us, "音乐"), (cn, "Music")],
+            &[(us, "Song"), (cn, "音乐")],
+            &[(tw, "roon"), (us, "Music"), (cn, "音乐")],
+            &[(us, "Music"), (0x411, "Music"), (cn, "音乐")],
+            &[(cn, "音乐"), (uk, "Music")],
+            &[(tw, "音乐"), (us, "Music")],
+            // By a name instead of a number, and by one that is too large.
+            &[(us, "Music"), (0x8000_0000 | cn, "音乐")],
+            &[(cn, "音乐"), (0x1_0000 | us, "Music")],
+            // Out of order, where Windows does not find them, and one twice.
+            &[(cn, "音乐"), (us, "Music")],
+            &[(us, "Music"), (us, "Music"), (cn, "音乐")],
+        ] {
+            assert!(!is_called(&program_for(bad, CHINESE), &both), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1368,6 +1547,50 @@ mod tests {
         assert_eq!(std::fs::read(images.join(name)).unwrap(), shot);
         let back: Index = serde_json::from_str(&render(&index).unwrap()).unwrap();
         assert_eq!(back, index);
+        let mut list: serde_json::Value = serde_json::from_str(&render(&index).unwrap()).unwrap();
+        list["plugins"][0]["en"] = serde_json::json!(["Echo", "Says it again."]);
+        assert!(serde_json::from_value::<Index>(list).is_err());
+        assert_eq!(page.en, None);
+        let said = |en: &str| {
+            good.replace(
+                r#""cost": "免费""#,
+                &format!(r#""cost": "免费", "en": {en}"#),
+            )
+        };
+        let english = r#"{ "summary": "Say it once", "features": ["Listens"], "changes": ["New"], "cost": "Free", "shots": [{ "file": "main.png", "title": "Main screen" }] }"#;
+        say(&said(english));
+        let both = made().unwrap().plugins.remove(0).page.unwrap();
+        let en = both.en.unwrap();
+        assert_eq!(
+            (en.summary.as_str(), en.cost.as_str()),
+            ("Say it once", "Free")
+        );
+        assert_eq!(
+            (en.shots[0].title.as_str(), &en.shots[0].image),
+            ("Main screen", &page.shots[0].image)
+        );
+        for (from, to, why) in [
+            (r#", "cost": "Free""#, "", "more or less"),
+            (r#"["Listens"]"#, r#"["Listens", "Talks"]"#, "more or less"),
+            (r#"["New"]"#, "[]", "more or less"),
+            (
+                r#""title": "Main screen" }"#,
+                r#""title": "Main screen" }, { "file": "main.png", "title": "Again" }"#,
+                "more or less",
+            ),
+            ("Say it once", "", "English"),
+            ("main.png", "gone.png", "gone.png"),
+            ("cost", "price", "unknown field"),
+        ] {
+            say(&said(&english.replacen(from, to, 1)));
+            let e = made().unwrap_err();
+            assert!(e.contains(why), "{to}: {e}");
+        }
+        // By the order of its fields alone.
+        say(&said(
+            r#"["Say it once", ["Listens"], ["New"], "", "", "", "Free"]"#,
+        ));
+        assert!(made().unwrap_err().contains("not an object"));
         for (from, to, why) in [
             ("0.2.0", "0.1.0", "say what is new"),
             ("说一遍", "", "summary"),
@@ -1455,21 +1678,26 @@ mod tests {
         assert!(off.ends_with("its id is echo, not other"), "{off}");
     }
 
-    /// The store data of this repository's own plug-ins is whole and about the versions they are at.
+    /// The store data of this repository's own plug-ins is whole, in both languages, and about the versions they are at.
     /// One that is not for people yet (`UNRELEASED`, as in tools/pack.sh) has none.
     #[test]
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         let s = Scratch::new("pages");
-        let mut zips = Vec::new();
+        let (mut zips, mut in_english) = (Vec::new(), BTreeSet::new());
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
             if folder.join(UNRELEASED).exists() {
                 continue;
             }
             let text = std::fs::read_to_string(folder.join(manifest::FILE)).unwrap();
-            let name = manifest::decode(&text).unwrap().name;
-            std::fs::write(s.path("p.exe"), program_named(&name, CHINESE)).unwrap();
+            let plugin = manifest::decode(&text).unwrap();
+            // Those that are in Chinese alone get their English one by one; one that has it, has all of it.
+            let en = plugin.en.as_ref().map_or(&plugin.name, |en| &en.name);
+            in_english.extend(plugin.en.as_ref().map(|_| plugin.id.clone()));
+            let names = [(0x409, en.as_str()), (0x804, plugin.name.as_str())];
+            let names = &names[..if *en == plugin.name { 1 } else { 2 }];
+            std::fs::write(s.path("p.exe"), program_for(names, CHINESE)).unwrap();
             let zip = pack(
                 &folder,
                 &s.path("p.exe"),
@@ -1492,6 +1720,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} has no store.json", entry.id));
             let bytes = std::fs::read(plugins.join(&entry.id).join("icon.png")).unwrap();
             assert_eq!(page.icon.unwrap().sha256, sha256(&bytes), "{}", entry.id);
+            let told = page.en.as_ref().map(|en| en.shots.len());
+            let wanted = in_english.contains(&entry.id).then_some(page.shots.len());
+            assert_eq!(
+                told, wanted,
+                "the English in the store.json of {}",
+                entry.id
+            );
             assert!(page.category.is_some(), "{} has no category", entry.id);
         }
     }
@@ -1564,6 +1799,7 @@ mod tests {
             panel: false,
             background: true,
             icon: Some(format!("{RELEASES}/plugin-{i:03}-v1.0.0/icon.png")),
+            en: None,
             page: None,
             package: Package {
                 url: format!("{RELEASES}/plugin-{i:03}-v1.0.0/plugin-{i:03}-1.0.0.zip"),

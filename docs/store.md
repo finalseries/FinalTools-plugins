@@ -6,7 +6,7 @@ FinalTools 的安装器（FinalTools 仓库的 `ft-plugin-store`）定下的索�
 
 - 文件名 `<id>-<version>.zip`，附在 tag 为 `<id>-v<version>` 的 Release 上。
 - 条目只在 zip 根目录：没有文件夹条目，名称里没有 `/` 或 `\`。名称 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头；不分大小写不重复。
-- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去，文件说明就是 `plugin.json` 的 `name`）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等；有右键菜单的插件（用 `file-menu`）还带 `file_menu_shell.dll`，由 `tools/pack.sh` 一起编出来。
+- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去，文件说明就是 `plugin.json` 的 `name`，英文名另有一份，由 Windows 按自己的语言选）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等；有右键菜单的插件（用 `file-menu`）还带 `file_menu_shell.dll`，由 `tools/pack.sh` 一起编出来。
 - 压缩方法只有 stored（0）和 deflate（8）；不加密、不用 zip64、不分卷。CRC-32 会被验证；解压后的大小必须等于中央目录宣告的大小。
 - 上限：32 个条目，单个条目解压后 64 MiB，总共 96 MiB，解压比超过 100 倍拒收；整个包 1 字节到 64 MiB。
 
@@ -35,6 +35,7 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
       "api": 2,
       "keywords": ["tinyimg", "压缩图片"],
       "icon": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.2.0/icon.png",
+      "en": { "name": "TinyImg", "description": "…" },
       "package": {
         "url": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.2.0/tinyimg-0.2.0.zip",
         "size": 863117,
@@ -49,7 +50,8 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
         "icon": { "url": "……/tinyimg-v0.2.0/icon.png", "size": 36061, "sha256": "628636b8…" },
         "shots": [
           { "title": "拖进来就压好", "url": "……/store-index/tinyimg-done-66af1ffd5873.png", "size": 499115, "sha256": "66af1ffd…" }
-        ]
+        ],
+        "en": { "summary": "…", "features": ["…"], "changes": ["…"], "shots": [{ "title": "…", "url": "……", "size": 499115, "sha256": "66af1ffd…" }] }
       }
     }
   ]
@@ -57,11 +59,12 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 ```
 
 - `generated` 是 Unix 秒整数。
-- `id`、`name`、`version`、`author`、`description`（可省）、`keywords`、`panel`（省略即 `true`）、`background`（省略即 `false`）的规则同 `plugin.json`（`ft_plugin_core::manifest`），而且**必须和包内 `plugin.json` 逐字相等**，否则 FinalTools 拒装。`api` 是该 `plugin.json` 的 `api`。`id` 不可重复。未知字段忽略。
+- `id`、`name`、`version`、`author`、`description`（可省）、`keywords`、`panel`（省略即 `true`）、`background`（省略即 `false`）、`en`（英文的 `name`、`description` 和 `removal`）的规则同 `plugin.json`（`ft_plugin_core::manifest`），而且**必须和包内 `plugin.json` 逐字相等**，否则 FinalTools 拒装。`api` 是该 `plugin.json` 的 `api`。`id` 不可重复。未知字段忽略。
 - `package.url` 与 `icon` 必须是 `https://github.com/finalseries/FinalTools-plugins/releases/download/<tag>/<file>`，恰好两段，每段 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头，没有查询串或片段。`size` 1 字节到 64 MiB；`sha256` 是 zip 的 SHA-256，64 位小写十六进制。
 
 - 最外层还可以有 `news`（FinalTools 自己的新功能，至多 5 项）和 `collections`（专题，至多 4 项），见下面的「首页的大图和专题」。
 - `page` 是商店页面上要显示的内容，可省，规则见 `vendor/ft-plugin-store/page.rs`，其中 `news` 的规则在同目录的 `news.rs`。它不影响装什么、跑什么：不合规则时 FinalTools 只略过这一段，插件照样列出；FinalTools 0.8.1 和更早的版本不认识它，会忽略。图标至多 1 MiB，截图至多 2 MiB，大小和 SHA-256 不符就不显示。
+- 两处 `en` 是同样的内容的英文，FinalTools 的界面不是中文时显示它。不认识它的旧版会忽略，照旧显示中文。
 
 ## 商店页面的内容
 
@@ -78,6 +81,9 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 | `news` | 商店首页的大图，见下一节。可省 |
 | `needs`、`network`、`running`、`cost`、`note` | 需要什么、会连到哪里、关掉面板之后、费用、其他要说的。可省，每条至多 100 字 |
 | `shots` | 至多 5 张，`{ "file", "title" }`：`store/` 里完整的 PNG（至多 2 MiB，每边至多 4096 像素）和至多 24 字的标题 |
+| `en` | 以上各栏（`version`、`released` 除外）的英文，每个插件都要有。中文有几条，英文就有几条。`summary` 至多 80 个字符，标题至多 48 个，其余每条至多 200 个。`shots` 放英文界面的截图；还没有时写同一个文件，配英文标题 |
+
+`plugin.json` 的 `en` 是英文的 `name`、`description` 和（中文有时才有的）`removal`。怎么写英文见 [`languages.md`](languages.md)。
 
 截图放在 Release `store-index` 上，文件名带内容的 SHA-256 前 12 位，所以换了图就是另一个文件，旧索引指的那张不会变。
 

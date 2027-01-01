@@ -151,6 +151,19 @@ mod plugin {
             }
         }
 
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
+        fn language(&mut self, language: &str, _: &mut Host) {
+            lang::told(language);
+            if let Some(open) = &self.open {
+                open.panel().draw();
+                // What Windows has no name for is named as it is read.
+                let _ = open.orders.send(Order::Look);
+            }
+        }
+
         fn quit(&mut self, _: &mut Host) {
             self.close();
             if let Some(last) = &self.last {

@@ -17,6 +17,7 @@ ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+lang = { path = "../../crates/lang", version = "0.1.0" }
 raw-window-handle = "0.6"
 serde_json = "1"
 # The outlines of the system's own font, for the words on a page that is copied.
