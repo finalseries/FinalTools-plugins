@@ -379,6 +379,10 @@ impl Pane for OfLinks {
         format!("{}{remark}", word.with(&[&count_of(all)])).into()
     }
 
+    fn beside_headline(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        shell.reader_note(cx).into_iter().collect()
+    }
+
     fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
         vec![shell.go_button::<OfLinks>("links-", false, cx)]
     }
@@ -405,7 +409,6 @@ impl Pane for OfLinks {
         let by = shell.one_of_view::<OfLinks>("by", words::LINKS_BY, by.into(), cx);
         let mut all: Vec<AnyElement> = vec![by, only];
         all.push(shell.pause_button::<OfLinks>(Shell::pause_links, cx));
-        all.extend(shell.reader_note(cx));
         let paused = shell.paused_in::<OfLinks>();
         all.extend(paused.map(|p| shell.band("links-paused", p).into_any_element()));
         all

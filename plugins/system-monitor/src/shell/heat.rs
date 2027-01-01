@@ -385,10 +385,16 @@ impl Shell {
             };
             let label = words::READER_ON.text();
             let open = self.button("reader-open", label, Region::Page, cx, does);
-            self.band("reader-note", words::READER_NOTE.text())
+            let colors = self.colors();
+            self.ground()
+                .pl(rems(0.9))
+                .pr(rems(0.4))
+                .py(rems(0.35))
                 .flex()
                 .items_center()
                 .gap_2()
+                .child(icon(icons::shield, 1.1, color(colors.faint)).flex_none())
+                .child(words_of("reader-note", words::READER_NOTE.text()))
                 .child(open)
                 .into_any_element()
         })

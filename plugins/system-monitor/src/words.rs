@@ -1254,7 +1254,7 @@ words! {
     READER_LINKS_WHAT = "谁在下载、谁在上传、连到哪里";
     READER_ONLY = "只读取，不改动";
     READER_ONLY_WHAT = "由一个小服务读取，只在系统监控开着时运行，不接受任何指令";
-    READER_HEAT_WHAT = "会另外装上开源的 PawnIO 驱动。不要的话可以关掉这一项";
+    READER_HEAT_WHAT = "会另外装上开源的 PawnIO 驱动，可以不装";
     READER_ONCE = "接下来 Windows 会问一次，发布者显示为“未知”。之后打开不再问，设置里随时可以关掉。";
     READER_GO = "继续";
     READER_LATER = "先不用";
