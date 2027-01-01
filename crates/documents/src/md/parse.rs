@@ -1,6 +1,6 @@
 //! Markdown to blocks. What this program has no way to show stays source: nothing of a file is left out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use pulldown_cmark::{
@@ -59,7 +59,8 @@ impl Source {
     pub fn new(text: &str) -> Source {
         let links = definitions(text);
         let mut reader = Reader::new(text, &links);
-        let blocks = noted(canon(reader.top()), &links.notes);
+        let mut blocks = canon(reader.top());
+        apply_notes(&mut blocks, &mut Notes::file(&links.notes));
         let (count, spelled) = (reader.count, reader.spelled);
         Source {
             text: text.into(),
@@ -78,13 +79,91 @@ pub fn parse(text: &str, links: &Links) -> Vec<Block> {
 
 /// Text that is the number of a footnote becomes one, as it does in the file.
 pub fn noted(mut blocks: Vec<Block>, notes: &[String]) -> Vec<Block> {
-    for block in &mut blocks {
+    apply_notes(&mut blocks, &mut Notes::list(notes));
+    blocks
+}
+
+struct Notes<'a> {
+    names: &'a [String],
+    index: Option<HashSet<&'a str>>,
+    before_index: usize,
+}
+
+impl<'a> Notes<'a> {
+    fn list(names: &'a [String]) -> Self {
+        Self {
+            names,
+            index: None,
+            before_index: 0,
+        }
+    }
+
+    fn file(names: &'a [String]) -> Self {
+        // Avoid building a set for small files or for mostly unused definitions.
+        let mut notes = Self::list(names);
+        if names.len() >= 64 {
+            notes.before_index = 8;
+        }
+        notes
+    }
+
+    fn lookup(&mut self) -> Option<&HashSet<&'a str>> {
+        if self.before_index > 0 {
+            self.before_index -= 1;
+            // Only definitions() supplies these [^name] strings. With brackets inside
+            // a name, matches can overlap and we need the original ordering below.
+            if self.before_index == 0
+                && self
+                    .names
+                    .iter()
+                    .all(|n| !n[2..n.len() - 1].contains(['[', ']']))
+            {
+                self.index = Some(self.names.iter().map(String::as_str).collect());
+            }
+        }
+        self.index.as_ref()
+    }
+
+    fn contains(&mut self, name: &str) -> bool {
+        match self.lookup() {
+            Some(index) => index.contains(name),
+            None => self.names.iter().any(|n| n == name),
+        }
+    }
+
+    fn find(&mut self, text: &str) -> Option<(usize, usize)> {
+        let Some(index) = self.lookup() else {
+            return self
+                .names
+                .iter()
+                .filter_map(|n| Some((text.find(n)?, n.len())))
+                .min();
+        };
+        // Only the last opener before each closing bracket can match. Scan each
+        // part once even when many openers have no closing bracket.
+        let mut start = 0;
+        for (end, _) in text.match_indices(']') {
+            let part = &text[start..=end];
+            if let Some(at) = part.rfind("[^") {
+                let name = &part[at..];
+                if index.contains(name) {
+                    return Some((start + at, name.len()));
+                }
+            }
+            start = end + 1;
+        }
+        None
+    }
+}
+
+fn apply_notes(blocks: &mut [Block], notes: &mut Notes<'_>) {
+    for block in blocks {
         match &mut block.kind {
             Kind::Paragraph(runs) | Kind::Heading(_, runs) => note(runs, notes),
-            Kind::Quote(blocks) => *blocks = noted(std::mem::take(blocks), notes),
+            Kind::Quote(blocks) => apply_notes(blocks, notes),
             Kind::List(list) => {
                 for item in &mut list.items {
-                    item.blocks = noted(std::mem::take(&mut item.blocks), notes);
+                    apply_notes(&mut item.blocks, notes);
                 }
             }
             Kind::Table(table) => {
@@ -94,16 +173,14 @@ pub fn noted(mut blocks: Vec<Block>, notes: &[String]) -> Vec<Block> {
             Kind::Code { .. } | Kind::Raw(_) | Kind::Rule => {}
         }
     }
-    blocks
 }
 
-fn note(runs: &mut Vec<Inline>, notes: &[String]) {
+fn note(runs: &mut Vec<Inline>, notes: &mut Notes<'_>) {
     let mut gone = false;
     for run in runs.iter_mut() {
         if let What::Raw(name) = &mut run.what {
             // In a link it is text.
-            let text = run.marks.link.is_some() || !notes.contains(name);
-            if name.starts_with("[^") && text {
+            if name.starts_with("[^") && (run.marks.link.is_some() || !notes.contains(name)) {
                 run.what = What::Text(std::mem::take(name));
                 gone = true;
             }
@@ -122,8 +199,7 @@ fn note(runs: &mut Vec<Inline>, notes: &[String]) {
         if run.marks.code || run.marks.link.is_some() || !text.contains("[^") {
             continue;
         }
-        let found = notes.iter().filter_map(|n| Some((text.find(n)?, n.len())));
-        let Some((at, len)) = found.min() else {
+        let Some((at, len)) = notes.find(text) else {
             continue;
         };
         let marks = run.marks.clone();
@@ -987,5 +1063,65 @@ fn inline(event: &Event) -> bool {
         ),
         Event::End(_) | Event::Rule | Event::Html(_) => false,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_notes_match_the_same_text_as_a_list() {
+        let mut names: Vec<_> = (1..=80).map(|n| format!("[^{}]", "字".repeat(n))).collect();
+        names.push("[^A]".into());
+        let mut file = Notes::file(&names);
+        assert!(file.contains("[^A]"));
+        assert!(file.index.is_none());
+        for name in &names {
+            assert!(file.contains(name));
+        }
+        assert!(file.index.is_some());
+        assert!(!file.contains("[^a]"));
+        let mut list = Notes::list(&names);
+        for text in [
+            "甲[^a]乙[^字]丙[^A]".to_owned(),
+            format!("{}[^A][^字]", "[^".repeat(4096)),
+            format!("{}{}", "[^".repeat(4096), names[79]),
+            "[^".repeat(4096),
+        ] {
+            assert_eq!(file.find(&text), list.find(&text));
+        }
+    }
+
+    #[test]
+    fn bracketed_names_keep_the_leftmost_shortest_match() {
+        let mut names = vec!["[^a]b]".into(), "[^a]".into(), "[^x[^a]".into()];
+        names.extend((0..80).map(|n| format!("[^{n}]")));
+        let mut file = Notes::file(&names);
+        for _ in 0..16 {
+            assert_eq!(file.find("[^a]b]"), Some((0, 4)));
+            assert_eq!(file.find("[^x[^a]"), Some((0, 7)));
+        }
+        assert!(file.index.is_none());
+    }
+
+    #[test]
+    fn resolving_a_file_agrees_with_resolving_its_parts() {
+        let defs: String = (0..80).map(|n| format!("[^n{n}]: note\n\n")).collect();
+        let text = format!(
+            "{}\n\n> [^N2] **[^n3]**\n\n- [^missing] [^n4]\n- [[^n5]](/link)\n\n\
+             | a | b |\n|---|---|\n| `[^n6]` | [^n7] |\n\n{defs}",
+            "[^n1] ".repeat(16)
+        );
+        let source = Source::new(&text);
+        assert_eq!(source.blocks, parse(&text, &source.links));
+
+        let mut links = source.links;
+        links.notes.push("custom".into());
+        let blocks = parse("custom [^missing]", &links);
+        let Kind::Paragraph(runs) = &blocks[0].kind else {
+            panic!()
+        };
+        assert_eq!(runs[0].what, What::Raw("custom".into()));
     }
 }
