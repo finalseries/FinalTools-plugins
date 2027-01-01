@@ -48,7 +48,7 @@ pub(crate) struct Edit {
     pub id: String,
     pub title: String,
     pub when: String,
-    /// What stood in the second one at first, and what it meant.
+    /// What was put into the second one, and what it means.
     pub was: (String, Due),
 }
 
@@ -76,6 +76,20 @@ impl Edit {
         // 明天或后天 is not all said with 明天.
         let rest = when::without(when, &found);
         (!found.repeats && !rest.chars().any(char::is_alphanumeric)).then(|| (&found).into())
+    }
+
+    /// Another day, with the time that is there; or none at all. What it means is known, and not read from the field: 今天 10:00 once
+    /// that is gone is read as 22:00.
+    fn set_day(&mut self, day: Option<Day>, now: Moment) {
+        let due = match day {
+            None => Due::default(),
+            day => Due {
+                day,
+                ..self.due(now).unwrap_or_default()
+            },
+        };
+        self.when = due.said(now.day);
+        self.was = (self.when.clone(), due);
     }
 }
 
@@ -281,7 +295,7 @@ impl Desk {
                 _ => {
                     if let Page::Edit(edit) = &mut self.page {
                         if let Some(day) = view::quick_day(&id, now.wall.day) {
-                            edit.when = with_day(edit.due(now.wall), day, now.wall.day);
+                            edit.set_day(day, now.wall);
                         }
                     }
                 }
@@ -479,15 +493,6 @@ fn tomorrow(due: &Due, today: Day) -> Due {
     Due {
         day: Some(today.plus(1)),
         ..*due
-    }
-}
-
-/// What the field for the time says for `day`, with the time that is there.
-fn with_day(due: Option<Due>, day: Option<Day>, today: Day) -> String {
-    let due = due.unwrap_or_default();
-    match day {
-        None => String::new(),
-        day => Due { day, ..due }.said(today),
     }
 }
 

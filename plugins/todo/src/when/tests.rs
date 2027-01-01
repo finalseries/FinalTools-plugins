@@ -211,6 +211,19 @@ fn a_weekend_is_the_next_saturday() {
         minute: 600,
     };
     assert_eq!(find("这周末洗车", sunday).unwrap().day, day("2026-12-13"));
+    // The time is gone: the next weekend begins on Saturday. On a Saturday it is a week until then.
+    let first = |now| find("每周末早上9点跑步", now).unwrap().day;
+    assert_eq!(first(sunday), day("2026-12-19"));
+    let saturday = Moment {
+        day: day("2026-12-12"),
+        ..sunday
+    };
+    assert_eq!(first(saturday), day("2026-12-19"));
+    let early = Moment {
+        minute: 480,
+        ..sunday
+    };
+    assert_eq!(first(early), day("2026-12-13"));
 }
 
 #[test]

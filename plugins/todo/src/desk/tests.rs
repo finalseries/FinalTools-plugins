@@ -338,6 +338,42 @@ fn one_of_a_day_before_keeps_its_time_until_it_is_changed() {
 }
 
 #[test]
+fn a_button_for_the_day_keeps_a_time_that_is_gone_by_today() {
+    for (minute, until, says) in [
+        (10 * 60, None, "今天 10:00"),
+        (12 * 60, None, "今天 12:00"),
+        (10 * 60, Some(11 * 60), "今天 10:00–11:00"),
+    ] {
+        let mut p = Person::new();
+        p.open(None);
+        p.add("做饭");
+        let now = at(15, 0);
+        p.clock(15, 0);
+        let due = Due {
+            day: Some(now.wall.day.plus(-1)),
+            minute: Some(minute),
+            until,
+        };
+        let id = p.rows("some")[0].id.clone();
+        p.desk.book.set_due(&id, due, now);
+        p.write("");
+        p.row("late", Some(view::EDIT));
+        p.press("day.today");
+        assert!(p.reads("means").starts_with(says), "{}", p.reads("means"));
+        p.act(view::SAVE);
+        let today = Due {
+            day: Some(now.wall.day),
+            ..due
+        };
+        assert_eq!(p.kept().tasks[0].due, today);
+        p.row("today", Some(view::EDIT));
+        p.press("day.none");
+        p.act(view::SAVE);
+        assert_eq!(p.kept().tasks[0].due, Due::default());
+    }
+}
+
+#[test]
 fn a_card_comes_up_when_it_is_due_and_the_buttons_do_what_they_say() {
     let mut p = Person::new();
     p.open(None);

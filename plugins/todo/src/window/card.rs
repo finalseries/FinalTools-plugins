@@ -44,11 +44,7 @@ impl Cards {
     }
 
     pub fn told(&mut self, scene: Scene, cx: &mut Context<Self>) {
-        let there = |c: &Card| self.scene.cards.iter().any(|old| old.id == c.id);
-        // One that only came up from behind the others, as one was seen to, is not news.
-        let count = |s: &Scene| s.cards.len() + s.more;
-        let new = scene.cards.iter().any(|c| !there(c)) && count(&scene) > count(&self.scene);
-        if new && scene.sound {
+        if scene.sound && scene.is_news(&self.scene) {
             win::ring();
         }
         self.scene = scene;

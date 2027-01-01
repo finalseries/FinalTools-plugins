@@ -1052,7 +1052,9 @@ fn read_at(text: &str, i: usize, now: Moment, today: Date) -> Read {
     let mut day = date.plus(i32::from(late));
     // The first time gone by today, the next: that of a day of the week.
     if every.is_some() && passed && day == today {
-        day = day.plus(7);
+        // 周末 on a Sunday is that day, and the next one begins on Saturday.
+        let sunday = today.weekday() == 0 && at(&ZH_WEEKEND, text, start).is_some();
+        day = day.plus(if sunday { 6 } else { 7 });
     }
     // In English with the word that leads to it.
     let mut from = i;
