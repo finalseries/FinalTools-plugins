@@ -17,8 +17,9 @@ const COMPARES: u32 = 60;
 /// How long a wait is before it is said, and how long at a time.
 const LONG: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_millis(8);
-/// How long whoever stops waits until the other one knows. Its link says so at once, whatever the game does there, so after this
-/// the two do not reach each other, and nothing could bring them to the same picture.
+/// How long whoever stops waits until the other one knows, and until the two were compared for the last time. The other's link says
+/// so at once, whatever the game does there. After this the two do not reach each other, and nothing could bring them to the same
+/// picture, or the game there hangs, and gets there by itself.
 const GIVES: Duration = Duration::from_secs(2);
 /// How much longer a picture is seen for each that this computer is ahead, so that the other need not be waited for, and at most.
 const EASE: f64 = 0.01;
@@ -119,6 +120,8 @@ pub struct Linked {
     told: u32,
     /// What this person had held, for the pictures that are still to come.
     own: std::collections::VecDeque<u16>,
+    /// Since when it is to be left where both are at the same picture.
+    settles: Option<Instant>,
     /// What the other console is heard as. Nobody hears it.
     unheard: Vec<[i16; 2]>,
 }
@@ -162,6 +165,7 @@ impl Linked {
             at: 0,
             told: 0,
             own: Default::default(),
+            settles: None,
             unheard: Vec::new(),
         };
         // Nobody had anything held before it began.
@@ -225,12 +229,14 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
     }
 
     /// This one stands. Until it is sure that the other one gets to the same picture, also when it is left alone now.
-    fn settles(&mut self) {
-        let began = Instant::now();
+    /// Whether anything was played for that.
+    fn settles(&mut self) -> bool {
+        let began = *self.linked().settles.get_or_insert_with(Instant::now);
+        let mut any = false;
         loop {
-            self.catches_up();
+            any |= self.catches_up();
             if self.linked().link.settled() || began.elapsed() > GIVES {
-                return;
+                return any;
             }
             std::thread::sleep(WAIT);
         }
@@ -238,6 +244,7 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
 
     pub(super) fn goes_linked(&mut self, tells: &Receiver<Tell>) -> Next {
         let mut stale = self.begins();
+        self.linked().settles = None;
         self.linked().link.stand(false);
         let mut due = Instant::now();
         let mut since = None;
@@ -280,10 +287,14 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
         self.linked().link.stand(true);
         self.settles();
         self.apart();
-        // Nobody goes back in a game for two: the other would have to as well.
+        self.rests_linked();
+        next
+    }
+
+    /// All of it is written down as it is now. Nobody goes back in a game for two: the other would have to as well.
+    fn rests_linked(&mut self) {
         self.past.clear();
         self.rests();
-        next
     }
 
     /// Says why it has ended, if it has.
@@ -297,14 +308,15 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
         loop {
             // The other one may have got further before it heard of it.
             if self.catches_up() {
-                self.past.clear();
-                self.rests();
+                self.rests_linked();
             }
             self.apart();
             match tells.recv_timeout(Duration::from_millis(50)) {
                 Err(RecvTimeoutError::Timeout) | Ok(Tell::Stand) => {}
                 Err(RecvTimeoutError::Disconnected) | Ok(Tell::End) => {
-                    self.settles();
+                    if self.settles() {
+                        self.rests_linked();
+                    }
                     return Next::End;
                 }
                 Ok(Tell::Go(_)) => return Next::Go,

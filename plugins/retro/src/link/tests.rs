@@ -716,10 +716,67 @@ fn the_clock_goes_on_while_a_room_waits() {
 }
 
 #[test]
-fn an_address_is_found_also_when_nothing_leads_out() {
+fn all_addresses_are_found_also_when_nothing_leads_out() {
+    let all = all_here(&[]);
+    assert!(!all.iter().any(|ip| ip.is_loopback() || ip.is_multicast()));
+    assert!(all.iter().enumerate().all(|(n, ip)| !all[..n].contains(ip)));
     // A computer without any network has none.
-    if here(WAYS[0].into()).is_some() {
-        let own = here(WAYS[1].into()).unwrap();
-        assert!(!own.is_loopback() && !own.is_multicast());
+    if let Some(first) = here(WAYS[0].into()) {
+        assert_eq!(all[0], first);
+        assert!(all.contains(&here(WAYS[1].into()).unwrap()));
     }
+}
+
+#[test]
+fn every_address_is_in_the_code() {
+    let game = tiny::gba();
+    let mine = offer(&game, Vec::new(), &[(&game, "here")]);
+    let room = Link::new(mine, [5; 16], true, Vec::new(), Servers::Test(Vec::new())).unwrap();
+    waits(&room);
+    let own = |n: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 4000);
+    let code = |seen, here: Vec<_>| {
+        let mut state = room.0.lock();
+        (state.seen, state.here) = (seen, here);
+        room.0.show_code(&mut state);
+        drop(state);
+        match Code::find(&waits(&room)) {
+            Some(Code::Invitation { places, .. }) => places,
+            _ => panic!("no invitation"),
+        }
+    };
+    assert_eq!(code(None, vec![own(1), own(2)]), [own(1), own(2)]);
+    // Where others see it comes first, and nothing is there twice.
+    let places = code(Some(own(2)), vec![own(1), own(2), own(3)]);
+    assert_eq!(places, [own(2), own(1), own(3)]);
+    assert_eq!(code(Some(own(0)), (1..20).map(own).collect()).len(), 6);
+}
+
+#[test]
+fn the_last_time_they_are_compared_counts_too() {
+    for leaves in [false, true] {
+        let links = same_game(|place| place);
+        links.iter().for_each(|l| drop(deal(l)));
+        // One is at the picture before the other is.
+        links[0].mark(60, 1);
+        links[0].stand(true);
+        until(|| (links[0].0.lock().flow.other_saw == 1).then_some(()));
+        assert!(!links[0].settled());
+        until(|| links[1].0.lock().flow.other_mark);
+        if leaves {
+            links[0].leaves();
+            assert_eq!(until(|| links[1].ends()), End::Left);
+        }
+        links[1].mark(60, 2);
+        assert_eq!(links[1].ends(), Some(End::Apart));
+        if !leaves {
+            assert_eq!(until(|| links[0].ends()), End::Apart);
+        }
+    }
+    let links = same_game(|place| place);
+    links.iter().for_each(|l| drop(deal(l)));
+    links[0].mark(60, 1);
+    links[0].stand(true);
+    links[1].mark(60, 1);
+    until(|| links[0].settled().then_some(()));
+    assert_eq!(links[0].ends(), None);
 }

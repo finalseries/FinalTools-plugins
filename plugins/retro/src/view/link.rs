@@ -129,6 +129,7 @@ impl Board {
             game: order.id,
             save,
             files,
+            // As it is now. The link adds how long the room waits until both are there.
             clock: when::on_the_wall(when::now()),
             late,
         })

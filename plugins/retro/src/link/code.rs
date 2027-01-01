@@ -11,7 +11,7 @@ const LETTERS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 /// Of how these words are made. Another one is not understood.
 const KIND: u8 = 1;
 /// How many places a computer may be reached at.
-pub const PLACES: usize = 4;
+pub const PLACES: usize = 6;
 
 pub type Secret = [u8; 16];
 

@@ -155,7 +155,10 @@ struct Flow {
     other_when: Instant,
     /// The other one plays too.
     begun: bool,
+    /// What this one's game was known by, the other's last one, and the last that both had.
     marks: VecDeque<(u32, u64)>,
+    other_mark: Option<(u32, u64)>,
+    compared: Option<u32>,
 }
 
 impl Flow {
@@ -164,6 +167,18 @@ impl Flow {
     fn goes(&self) -> bool {
         let stands = (self.turn | self.other_turn) % 2 == 1;
         !stands || self.theirs_first < self.other_at
+    }
+
+    /// Whether the two are not the same any more. Either may be the first to get to a picture.
+    fn apart(&mut self) -> bool {
+        let Some((at, other)) = self.other_mark else {
+            return false;
+        };
+        let own = self.marks.iter().find(|(own, _)| *own == at);
+        if own.is_some() {
+            self.compared = Some(at);
+        }
+        own.is_some_and(|(_, own)| *own != other)
     }
 }
 
@@ -197,7 +212,7 @@ struct State {
     /// What the servers were asked, and where this computer is by them and by its own network.
     asked: Option<stun::Id>,
     seen: Option<SocketAddrV4>,
-    here: Option<SocketAddrV4>,
+    here: Vec<SocketAddrV4>,
 }
 
 struct Inside {
@@ -255,6 +270,30 @@ fn here(place: SocketAddr) -> Option<Ipv4Addr> {
         }
         _ => None,
     }
+}
+
+/// This computer's own addresses, the likeliest first. It may have more than one network, and the one that leads out may be one
+/// where nobody else is reached.
+fn all_here(servers: &[SocketAddrV4]) -> Vec<Ipv4Addr> {
+    let ways = servers.iter().take(1).chain(&WAYS);
+    let mut all: Vec<_> = ways.filter_map(|way| here((*way).into())).collect();
+    // Windows knows its own name without asking anybody.
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let named = (name.as_str(), 0).to_socket_addrs().ok();
+    for place in named.into_iter().flatten() {
+        if let SocketAddr::V4(place) = place {
+            all.push(*place.ip());
+        }
+    }
+    let mut once = Vec::new();
+    for ip in all {
+        if !ip.is_loopback() && !ip.is_unspecified() && !once.contains(&ip) {
+            once.push(ip);
+        }
+    }
+    // What a network has when nobody gives out addresses in it, or when it is not plugged in.
+    once.sort_by_key(Ipv4Addr::is_link_local);
+    once
 }
 
 impl Link {
@@ -323,11 +362,13 @@ impl Link {
                 other_when: now,
                 begun: false,
                 marks: VecDeque::new(),
+                other_mark: None,
+                compared: None,
             },
             said: now,
             asked: None,
             seen: None,
-            here: None,
+            here: Vec::new(),
         };
         let inside = Arc::new(Inside {
             socket,
@@ -441,12 +482,14 @@ impl Link {
     }
 
     /// Whether this one, who stands, may leave: it is at the last picture that there is, and the other one knows that, and has
-    /// all that it needs to get there. Also when it has ended: then there is nobody to wait for.
+    /// all that it needs to get there. And the last time that the two are compared is over. Also when it has ended: then there is
+    /// nobody to wait for.
     pub fn settled(&self) -> bool {
         let state = self.0.lock();
         let flow = &state.flow;
         let there = flow.other_at <= flow.theirs_first && flow.mine_first >= flow.theirs_first;
-        state.is_over() || flow.other_saw == flow.turn && there
+        let last = flow.marks.back().map(|(at, _)| *at);
+        state.is_over() || flow.other_saw == flow.turn && there && flow.compared >= last
     }
 
     pub fn friend(&self) -> Friend {
@@ -470,6 +513,14 @@ impl Link {
             state.flow.marks.pop_front();
         }
         state.flow.marks.push_back((at, mark));
+        if state.flow.apart() {
+            if state.is_over() {
+                // The other one left before this one got there.
+                state.phase = Phase::Ends(End::Apart);
+            }
+            return self.0.end(&mut state, End::Apart, Some(Bye::Apart));
+        }
+        self.0.say_keys(&mut state);
     }
 }
 
@@ -850,12 +901,8 @@ impl Inside {
                 flow.theirs.push_back(down & 0x3ff);
             }
         }
-        let other = keys.mark;
-        let apart = other.is_some_and(|(at, mark)| {
-            let own = flow.marks.iter().find(|(own, _)| *own == at);
-            own.is_some_and(|(_, own)| *own != mark)
-        });
-        if apart {
+        flow.other_mark = keys.mark.or(flow.other_mark);
+        if flow.apart() {
             return self.end(state, End::Apart, Some(Bye::Apart));
         }
         if turns {
@@ -870,12 +917,12 @@ impl Inside {
     fn goes(&self, servers: Servers) {
         let servers = servers.find();
         if let Ok(own) = self.socket.local_addr() {
-            let mut ways = servers.iter().take(1).chain(&WAYS);
-            let ip = match own {
-                SocketAddr::V4(own) if !own.ip().is_unspecified() => Some(*own.ip()),
-                _ => ways.find_map(|way| here((*way).into())),
+            let all = match own {
+                SocketAddr::V4(own) if !own.ip().is_unspecified() => vec![*own.ip()],
+                _ => all_here(&servers),
             };
-            self.lock().here = ip.map(|ip| SocketAddrV4::new(ip, own.port()));
+            let all = all.iter().map(|ip| SocketAddrV4::new(*ip, own.port()));
+            self.lock().here = all.collect();
         }
         let began = Instant::now();
         let mut asks = began;
@@ -920,8 +967,12 @@ impl Inside {
         if !matches!(state.phase, Phase::Opens | Phase::Waits { .. }) {
             return;
         }
-        let mut places: Vec<_> = state.seen.into_iter().chain(state.here).collect();
-        places.dedup();
+        let mut places = state.here.clone();
+        if let Some(seen) = state.seen {
+            places.retain(|place| *place != seen);
+            places.insert(0, seen);
+        }
+        places.truncate(code::PLACES);
         if places.is_empty() {
             return self.end(state, End::Offline, None);
         }
