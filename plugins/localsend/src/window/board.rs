@@ -20,10 +20,13 @@ use gpui::{
     Window, WindowControlArea,
 };
 
+use lang::{tr, trf, Text};
+
 use super::field::{Field, Said};
 use super::parts::*;
 use super::pictures::{Picture, Pictures};
 use super::{theme, Queue, Say};
+use crate::hub::files;
 use crate::proto::size;
 use crate::scene::{Act, Board, Meeting, Peer, PeerState, Pick};
 use panel::{Panel, Place, TOO_LONG};
@@ -56,6 +59,12 @@ const STAYS: Duration = Duration::from_millis(900);
 const GOES: Duration = Duration::from_millis(250);
 /// How long the row takes to the next devices.
 const GLIDE: Duration = Duration::from_millis(260);
+/// What the boxes say while nothing is in them.
+const WORDS: Text = Text::new("拖入文件，或输入文字", "Drop files here or type text");
+const ADDRESS: Text = Text::new("例如 192.168.1.20", "Such as 192.168.1.20");
+const NAME: Text = Text::new("电脑的名称", "PC name");
+const CODE: Text = Text::new("输入 PIN", "Enter PIN");
+const BY_ADDRESS: Text = Text::new("通过 IP 添加设备", "Add Device by IP Address");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -138,7 +147,7 @@ pub struct BoardView {
     /// The transfer the PIN is typed for.
     pin_of: Option<u64>,
     /// What the window itself has to say.
-    pub(super) own_note: Option<&'static str>,
+    pub(super) own_note: Option<Text>,
     pictures: Pictures,
     row: ScrollHandle,
     glide: Option<Glide>,
@@ -171,10 +180,20 @@ fn small(size: f32, line: f32) -> Div {
         .text_color(theme::ink2())
 }
 
+/// What a press on a device among others does, and how it goes with it.
+fn to(device: &str, state: &str) -> String {
+    match state {
+        "" => trf!(zh: ("发送到{device}，"), en: ("Send to {device}")),
+        _ => trf!("发送到{device}，{state}", "Send to {device}, {state}"),
+    }
+}
+
 /// `42 个项目 · 181 MB`
 fn about(pick: &Pick) -> String {
     match pick.files {
-        Some(files) => format!("{files} 个项目 · {}", size(pick.size)),
+        Some(files) => {
+            trf!(zh: ("{files} 个项目 · {}", size(pick.size)), en: ("{} · {}", lang::count(files, "item", "items"), size(pick.size)))
+        }
         None => size(pick.size),
     }
 }
@@ -194,10 +213,10 @@ impl BoardView {
             None => (WIDE, HIGH),
         };
         let panel = place.map(|place| Panel::new(place, &board, say.clone(), cx));
-        let words = cx.new(|cx| Field::new("拖入文件，或输入文字", 17., Some(26.), cx));
-        let address = cx.new(|cx| Field::new("例如 192.168.1.20", 15., None, cx));
-        let name = cx.new(|cx| Field::new("电脑的名称", 13., None, cx));
-        let pin = cx.new(|cx| Field::new("输入 PIN", 15., None, cx));
+        let words = cx.new(|cx| Field::new(WORDS.s(), 17., Some(26.), cx));
+        let address = cx.new(|cx| Field::new(ADDRESS.s(), 15., None, cx));
+        let name = cx.new(|cx| Field::new(NAME.s(), 13., None, cx));
+        let pin = cx.new(|cx| Field::new(CODE.s(), 15., None, cx));
         words.update(cx, |f, cx| f.set(&board.words.1, cx));
         if panel.is_none() {
             name.update(cx, |f, cx| f.set(&board.alias, cx));
@@ -294,6 +313,15 @@ impl BoardView {
     }
 
     pub fn told(&mut self, board: Board, window: &mut Window, cx: &mut Context<Self>) {
+        // The language may be another.
+        for (field, hint) in [
+            (&self.words, WORDS),
+            (&self.address, ADDRESS),
+            (&self.name, NAME),
+            (&self.pin, CODE),
+        ] {
+            field.update(cx, |f, _| f.hint(hint.s()));
+        }
         let old = std::mem::replace(&mut self.board, board);
         if old.words.0 != self.board.words.0 {
             let words = self.board.words.1.clone();
@@ -561,7 +589,7 @@ impl BoardView {
             .items_center()
             .gap(px(4.))
             .when(!main, |d| {
-                let icon = self.icon("back", super::parts::BACK, "返回");
+                let icon = self.icon("back", super::parts::BACK, tr!("返回", "Back"));
                 d.child(icon.on_click(cx.listener(move |view, _, window, cx| {
                     view.turn(back, window, cx);
                 })))
@@ -576,7 +604,7 @@ impl BoardView {
             )
             .when(main, |d| d.children(self.tools(cx)))
             .child(
-                self.icon("close", CLOSE, "关闭")
+                self.icon("close", CLOSE, tr!("关闭", "Close"))
                     .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
             )
     }
@@ -589,11 +617,11 @@ impl BoardView {
                 place.child(Searching).into_any_element()
             }
             false => self
-                .icon("look", AGAIN, "重新搜索")
+                .icon("look", AGAIN, tr!("重新搜索", "Search Again"))
                 .on_click(self.act(Act::Look))
                 .into_any_element(),
         };
-        let settings = self.icon("settings", SETTINGS, "设置");
+        let settings = self.icon("settings", SETTINGS, tr!("设置", "Settings"));
         let settings = settings
             .on_click(cx.listener(|view, _, window, cx| view.turn(Page::Settings, window, cx)));
         [again, settings.into_any_element()]
@@ -601,12 +629,12 @@ impl BoardView {
 
     /// A line under the title, when there is something to be said.
     fn note(&self) -> Option<Div> {
-        let deaf = "没有打开网络端口，现在不能收发。请关掉窗口再打开一次。";
+        let deaf = tr!("没有打开网络端口，现在不能收发。请关掉窗口再打开一次。", "Couldn’t open the network port, so nothing can be sent or received. Close the window and open it again.");
         let words: SharedString = match (&self.board.note, self.own_note) {
             _ if self.board.deaf => deaf.into(),
             (Some(note), _) => note.clone().into(),
-            (None, Some(own)) => own.into(),
-            _ if self.board.reading => "正在读取文件夹……".into(),
+            (None, Some(own)) => own.s().into(),
+            _ if self.board.reading => tr!("正在读取文件夹……", "Reading folders…").into(),
             _ => return None,
         };
         let panel = self.panel.is_some();
@@ -675,7 +703,7 @@ impl BoardView {
     }
 
     fn remove(&self, pick: &Pick) -> Stateful<Div> {
-        tap(("remove", pick.id), format!("移除{}", pick.name))
+        tap(("remove", pick.id), trf!("移除{}", "Remove {}", pick.name))
             .size(px(24.))
             .flex_none()
             .flex()
@@ -801,16 +829,22 @@ impl BoardView {
                 .on_click(cx.listener(move |view, _, _, cx| view.choose(folder, cx)))
         };
         let label = if files {
-            "添加文件"
+            tr!("添加文件", "Add Files")
         } else {
-            "选择文件"
+            // All of the line under a text finds no room with more.
+            tr!("选择文件", "Add Files")
         };
         let idle = |p: &Peer| p.state == PeerState::Idle;
         let hint = match self.board.peers.as_slice() {
             _ if !files && !typed => None,
             [] => None,
-            [one] => (typed && one.state.calm()).then_some("Ctrl+Enter 发送"),
-            many => many.iter().all(idle).then_some("点上面的设备发送"),
+            [one] => {
+                (typed && one.state.calm()).then_some(tr!("Ctrl+Enter 发送", "Ctrl+Enter to send"))
+            }
+            many => many
+                .iter()
+                .all(idle)
+                .then_some(tr!("点上面的设备发送", "Click a device to send")),
         };
         let foot = div()
             .flex_none()
@@ -821,14 +855,14 @@ impl BoardView {
             .items_center()
             .gap(px(8.))
             .child(add("files", PLUS, label, false))
-            .child(add("folder", FOLDER, "文件夹", true))
+            .child(add("folder", FOLDER, tr!("文件夹", "Folder"), true))
             .child(div().flex_1())
             .when_some(hint, |d, hint| {
                 d.child(small(12., 16.).text_color(theme::ink3()).child(hint))
             })
             .when(typed, |d| {
                 d.child(
-                    link("empty", "清空")
+                    link("empty", tr!("清空", "Clear"))
                         .text_color(theme::ink2())
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.words.update(cx, |f, cx| f.set("", cx));
@@ -863,10 +897,10 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(bold(15., 20.).child(format!("{count} 个文件")))
+            .child(bold(15., 20.).child(files(count)))
             .child(small(13., 20.).flex_1().child(size(sum)))
             .child(
-                link("clear", "清空")
+                link("clear", tr!("清空", "Clear"))
                     .text_color(theme::ink2())
                     .on_click(self.act(Act::Clear)),
             );
@@ -1141,9 +1175,8 @@ impl BoardView {
             PeerState::Moving { part, .. } => Some(still(*part, theme::blue())),
             PeerState::Pin { .. } => Some(still(1., theme::blue())),
             PeerState::Done => Some(still(1., theme::green())),
-            PeerState::Failed { short, .. } => {
-                let some = short.contains("个失败");
-                let color = if some { theme::amber() } else { theme::red() };
+            PeerState::Failed { some, .. } => {
+                let color = if *some { theme::amber() } else { theme::red() };
                 Some(still(1., color))
             }
         };
@@ -1176,25 +1209,25 @@ impl BoardView {
     }
 
     /// How it goes with it: the words, their colour, and all there is to say.
-    fn state(&self, peer: &Peer, wide: bool) -> (String, gpui::Hsla, Option<String>) {
+    pub(super) fn state(&self, peer: &Peer, wide: bool) -> (String, gpui::Hsla, Option<String>) {
         let quiet = theme::ink2();
         match &peer.state {
             PeerState::Idle => (String::new(), quiet, None),
-            PeerState::Waiting(_) => ("等待接收…".into(), quiet, None),
+            PeerState::Waiting(_) => (tr!("等待接收…", "Waiting…").into(), quiet, None),
             PeerState::Moving { at, part: p, .. } => {
                 let of = match at {
                     (_, 0 | 1) => String::new(),
                     (at, all) => format!("{at}/{all} · "),
                 };
                 let words = match wide {
-                    true if of.is_empty() => format!("正在发送 · {}", part(*p)),
-                    true => format!("正在发送 {of}{}", part(*p)),
+                    true if of.is_empty() => trf!("正在发送 · {}", "Sending · {}", part(*p)),
+                    true => trf!("正在发送 {of}{}", "Sending {of}{}", part(*p)),
                     false => format!("{of}{}", part(*p)),
                 };
                 (words, quiet, None)
             }
-            PeerState::Pin { .. } => ("需要 PIN".into(), quiet, None),
-            PeerState::Done => ("已发送".into(), theme::green(), None),
+            PeerState::Pin { .. } => (tr!("需要 PIN", "PIN required").into(), quiet, None),
+            PeerState::Done => (tr!("已发送", "Sent").into(), theme::green(), None),
             PeerState::Failed { short, why, .. } => {
                 let words = if wide { why } else { short };
                 (words.clone(), theme::red(), Some(why.clone()))
@@ -1208,7 +1241,7 @@ impl BoardView {
             .flex_none()
             .text_color(theme::amber())
             .font_weight(FontWeight::SEMIBOLD)
-            .child("未加密");
+            .child(tr!("未加密", "Not encrypted"));
         let model = (!peer.model.is_empty()).then(|| peer.model.clone());
         let both = wide || peer.secure;
         div()
@@ -1229,13 +1262,15 @@ impl BoardView {
         let (label, weight) = match &peer.state {
             // What is to be sent is asked for below.
             PeerState::Idle | PeerState::Done if !ready && self.panel.is_some() => {
-                ("发送", Weight::Plain)
+                (tr!("发送", "Send"), Weight::Plain)
             }
-            PeerState::Idle | PeerState::Done if !ready => ("选择文件", Weight::Plain),
-            PeerState::Idle => ("发送", Weight::Strong),
-            PeerState::Done => ("再发一次", Weight::Plain),
-            PeerState::Failed { .. } => ("重试", Weight::Strong),
-            _ => ("取消", Weight::Plain),
+            PeerState::Idle | PeerState::Done if !ready => {
+                (tr!("选择文件", "Choose Files"), Weight::Plain)
+            }
+            PeerState::Idle => (tr!("发送", "Send"), Weight::Strong),
+            PeerState::Done => (tr!("再发一次", "Send Again"), Weight::Plain),
+            PeerState::Failed { .. } => (tr!("重试", "Retry"), Weight::Strong),
+            _ => (tr!("取消", "Cancel"), Weight::Plain),
         };
         let panel = self.panel.is_some();
         let does = button("go", label, weight)
@@ -1289,10 +1324,13 @@ impl BoardView {
     fn peer(&self, peer: &Peer, cx: &mut Context<Self>) -> Stateful<Div> {
         let (words, color, why) = self.state(peer, false);
         let id = peer.id;
-        let open = if peer.secure { "" } else { "，未加密" };
+        let open = match peer.secure {
+            true => "",
+            false => tr!("，未加密", ", not encrypted"),
+        };
         let all = format!("{}{open}", peer.name);
         let picked = self.panel.as_ref().is_some_and(|p| p.picked == Some(id));
-        tap(("peer", id), format!("发送到{all}，{words}"))
+        tap(("peer", id), to(&all, &words))
             .debug_selector(|| format!("peer-{id}"))
             .group("peer")
             .flex_none()
@@ -1344,10 +1382,19 @@ impl BoardView {
         match peers.as_slice() {
             [] => {
                 let (first, then) = match self.board.looking {
-                    true => ("正在寻找附近的设备…", "在对方设备上打开 LocalSend"),
+                    true => (
+                        tr!("正在寻找附近的设备…", "Looking for nearby devices…"),
+                        tr!(
+                            "在对方设备上打开 LocalSend",
+                            "Open LocalSend on the other device"
+                        ),
+                    ),
                     false => (
-                        "没有找到附近的设备",
-                        "对方要打开 LocalSend，并连着同一个网络",
+                        tr!("没有找到附近的设备", "No devices found nearby"),
+                        tr!(
+                            "对方要打开 LocalSend，并连着同一个网络",
+                            "The other device needs LocalSend open and must be on the same network"
+                        ),
                     ),
                 };
                 let sign = div()
@@ -1379,7 +1426,7 @@ impl BoardView {
                                 .child(bold(15., 20.).child(first))
                                 .child(small(12., 16.).child(then)),
                         )
-                        .child(link("by-address", "输入 IP…").on_click(
+                        .child(link("by-address", tr!("输入 IP…", "Enter IP…")).on_click(
                             cx.listener(|view, _, window, cx| view.turn(Page::Address, window, cx)),
                         )),
                 )
@@ -1407,8 +1454,8 @@ impl BoardView {
                     let (from, to) = (theme::window(), theme::window().opacity(0.));
                     let (from, to) = (linear_color_stop(from, 0.35), linear_color_stop(to, 1.));
                     let (id, sign, words) = match on {
-                        true => ("on", ON, "后面的设备"),
-                        false => ("before", BACK, "前面的设备"),
+                        true => ("on", ON, tr!("后面的设备", "Next Devices")),
+                        false => ("before", BACK, tr!("前面的设备", "Previous Devices")),
                     };
                     let does = tap(id, words)
                         .size(px(28.))
@@ -1562,7 +1609,7 @@ impl BoardView {
             (None, _) => HEAD + 119.,
         };
         let pin = match self.panel {
-            Some(_) => self.shown(&self.pin, "在上面输入 PIN", cx),
+            Some(_) => self.shown(&self.pin, tr!("在上面输入 PIN", "Enter the PIN above"), cx),
             None => self.pin.clone().into_any_element(),
         };
         let tail = canvas(
@@ -1581,7 +1628,7 @@ impl BoardView {
         let edge = if wrong { theme::red() } else { theme::blue() };
         let go = button(
             "give",
-            "确认",
+            tr!("确认", "OK"),
             if typed { Weight::Strong } else { Weight::Plain },
         );
         Some(
@@ -1602,7 +1649,7 @@ impl BoardView {
                                 .text_size(px(13.))
                                 .line_height(px(18.))
                                 .line_clamp(2)
-                                .child(format!("输入「{}」的 PIN", peer.name)),
+                                .child(trf!("输入「{}」的 PIN", "Enter the PIN for {}", peer.name)),
                         )
                         .child(
                             div()
@@ -1620,7 +1667,7 @@ impl BoardView {
                                 small(12., 16.)
                                     .mt(px(6.))
                                     .text_color(theme::red())
-                                    .child("PIN 不正确，请重试"),
+                                    .child(tr!("PIN 不正确，请重试", "Incorrect PIN. Try again")),
                             )
                         })
                         .child(
@@ -1629,7 +1676,7 @@ impl BoardView {
                                 .flex()
                                 .gap(px(8.))
                                 .child(
-                                    button("no-pin", "取消", Weight::Plain)
+                                    button("no-pin", tr!("取消", "Cancel"), Weight::Plain)
                                         .flex_1()
                                         .h(px(32.))
                                         .text_size(px(13.))
@@ -1688,7 +1735,7 @@ impl BoardView {
                 .text_size(px(13.))
                 .text_color(theme::ink2())
         };
-        let receive = tap("receive", "接收")
+        let receive = tap("receive", tr!("接收", "Receive"))
             .role(Role::Switch)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .flex_none()
@@ -1710,11 +1757,11 @@ impl BoardView {
             )
             .on_click(self.act(Act::Receive(!on)));
         let about = match on {
-            true if self.panel.is_some() => "关闭面板后仍可接收；除自动接收的设备外，都会先询问",
-            true => "关闭窗口后仍可接收；除自动接收的设备外，都会先询问",
-            false => "当前不会接收任何文件和文字",
+            true if self.panel.is_some() => tr!("关闭面板后仍可接收；除自动接收的设备外，都会先询问", "Works even when the panel is closed. You’re asked first, except for trusted devices"),
+            true => tr!("关闭窗口后仍可接收；除自动接收的设备外，都会先询问", "Works even when the window is closed. You’re asked first, except for trusted devices"),
+            false => tr!("当前不会接收任何文件和文字", "Files and text aren’t received"),
         };
-        let name = line().child(div().flex_none().child("名称"));
+        let name = line().child(div().flex_none().child(tr!("名称", "Name")));
         let name = match self.panel {
             Some(_) => name.child(self.name_in_panel(cx)),
             None => name.child(div().flex_1()).child(
@@ -1727,21 +1774,25 @@ impl BoardView {
                     .child(self.name.clone()),
             ),
         };
-        let place = tap("place", format!("保存到 {}，更改", board.folder))
-            .child(
-                line()
-                    .child(div().flex_none().child("保存到"))
-                    .child(
-                        value(div())
-                            .text_right()
-                            .truncate()
-                            .child(board.folder.clone()),
-                    )
-                    .child(next()),
-            )
-            .hover(|d| d.bg(theme::fill()))
-            .on_click(cx.listener(|view, _, _, cx| view.choose_place(cx)));
-        let usual = link("usual", "改回「下载」文件夹").on_click(self.act(Act::Folder(None)));
+        let place = tap(
+            "place",
+            trf!("保存到 {}，更改", "Save to {}, change", board.folder),
+        )
+        .child(
+            line()
+                .child(div().flex_none().child(tr!("保存到", "Save to")))
+                .child(
+                    value(div())
+                        .text_right()
+                        .truncate()
+                        .child(board.folder.clone()),
+                )
+                .child(next()),
+        )
+        .hover(|d| d.bg(theme::fill()))
+        .on_click(cx.listener(|view, _, _, cx| view.choose_place(cx)));
+        let usual = link("usual", tr!("改回「下载」文件夹", "Use Downloads Folder"))
+            .on_click(self.act(Act::Folder(None)));
         let friends = board.trusted.iter().enumerate().map(|(at, friend)| {
             let forget = Act::Forget(friend.fingerprint.clone());
             line()
@@ -1753,15 +1804,15 @@ impl BoardView {
                         .truncate()
                         .child(friend.alias.clone()),
                 )
-                .child(link(("forget", at), "移除").on_click(self.act(forget)))
+                .child(link(("forget", at), tr!("移除", "Remove")).on_click(self.act(forget)))
         });
-        let none = line().child(small(13., 18.).child("暂无设备"));
+        let none = line().child(small(13., 18.).child(tr!("暂无设备", "No devices")));
         let friends: Vec<Div> = friends.collect();
-        let address = tap("address", "通过 IP 添加设备")
+        let address = tap("address", BY_ADDRESS.s())
             .debug_selector(|| "address".into())
             .child(
                 line()
-                    .child(div().flex_1().child("通过 IP 添加设备"))
+                    .child(div().flex_1().child(BY_ADDRESS.s()))
                     .child(next()),
             )
             .hover(|d| d.bg(theme::fill()))
@@ -1776,7 +1827,7 @@ impl BoardView {
             .pt(px(4.))
             .pb(px(20.));
         if board.apart {
-            let at = "名称、接收、保存位置和自动接收的设备，在「管理中心 › 我的扩展 › LocalSend 互传」里设置。";
+            let at = tr!("名称、接收、保存位置和自动接收的设备，在「管理中心 › 我的扩展 › LocalSend 互传」里设置。", "Choose the name, where files are saved, trusted devices, and whether to receive in Management Center › My Extensions › LocalSend Transfer.");
             let at = small(12., 17.).mt(px(9.)).px(px(12.)).child(at);
             return page.child(group().child(address)).child(at);
         }
@@ -1790,7 +1841,7 @@ impl BoardView {
                         .child(
                             div()
                                 .flex_1()
-                                .child("接收")
+                                .child(tr!("接收", "Receive"))
                                 .child(small(12., 17.).child(about)),
                         )
                         .child(receive),
@@ -1806,9 +1857,9 @@ impl BoardView {
         .when(!board.usual, |d| {
             d.child(div().mt(px(4.)).px(px(4.)).flex().child(usual))
         })
-        .child(title("设备"))
+        .child(title(tr!("设备", "Devices")))
         .child(group().child(address))
-        .child(title("自动接收"))
+        .child(title(tr!("自动接收", "Trusted devices")))
         .child(
             group()
                 .when(!on, |d| d.opacity(0.5))
@@ -1821,7 +1872,7 @@ impl BoardView {
             small(12., 17.)
                 .mt(px(7.))
                 .px(px(12.))
-                .child("这些设备发来的文件会直接保存，不再询问。仅支持加密连接。"),
+                .child(tr!("这些设备发来的文件会直接保存，不再询问。仅支持加密连接。", "Files from these devices are saved without asking. Works only with encrypted connections.")),
         )
     }
 
@@ -1830,20 +1881,27 @@ impl BoardView {
         let typed = !self.address.read(cx).text().trim().is_empty();
         let can = typed && !asking;
         let (words, color) = match &self.board.meeting {
-            Meeting::Failed(why) => (why.clone(), theme::red()),
-            Meeting::Asking => ("正在连接…".into(), theme::ink2()),
+            Meeting::Failed(why) => (why.to_string(), theme::red()),
+            Meeting::Asking => (tr!("正在连接…", "Connecting…").into(), theme::ink2()),
             _ => (
-                "在对方的 LocalSend 里能看到 IP 地址。两台设备要连着同一个网络。".into(),
+                tr!("在对方的 LocalSend 里能看到 IP 地址。两台设备要连着同一个网络。", "You can find the IP address in LocalSend on the other device. Both devices must be on the same network.").into(),
                 theme::ink2(),
             ),
         };
         let add = button(
             "add",
-            "添加",
+            tr!("添加", "Add"),
             if can { Weight::Strong } else { Weight::Plain },
         );
         let address = match self.panel {
-            Some(_) => self.shown(&self.address, "在上面输入 IP 地址，例如 192.168.1.20", cx),
+            Some(_) => self.shown(
+                &self.address,
+                tr!(
+                    "在上面输入 IP 地址，例如 192.168.1.20",
+                    "Enter the IP address above, such as 192.168.1.20"
+                ),
+                cx,
+            ),
             None => self.address.clone().into_any_element(),
         };
         div()
@@ -1882,8 +1940,8 @@ impl BoardView {
     /// Over all of it while files from elsewhere are above the window.
     fn drop_here(&self) -> Div {
         let words = match self.picks.is_empty() {
-            true => "松开以添加",
-            false => "松开以添加到列表",
+            true => tr!("松开以添加", "Release to add"),
+            false => tr!("松开以添加到列表", "Release to add to the list"),
         };
         div()
             .absolute()
@@ -1926,9 +1984,9 @@ impl Render for BoardView {
             return self.in_panel(window, cx);
         }
         let title = match self.page {
-            Page::Main => "发送给",
-            Page::Settings => "设置",
-            Page::Address => "通过 IP 添加设备",
+            Page::Main => tr!("发送给", "Send To"),
+            Page::Settings => tr!("设置", "Settings"),
+            Page::Address => BY_ADDRESS.s(),
         };
         let base = div()
             .id("window")

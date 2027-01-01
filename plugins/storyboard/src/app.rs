@@ -12,6 +12,7 @@ use gpui::{
     px, size, App, Application, AsyncApp, Bounds, Global, QuitMode, TitlebarOptions, Window,
     WindowBounds, WindowHandle, WindowOptions,
 };
+use lang::tr;
 
 use crate::desk::Desk;
 use crate::mail::Mail;
@@ -23,6 +24,8 @@ enum Ask {
     /// The plug-in was chosen. Its folder comes with it.
     Show(PathBuf, bool),
     Theme(bool),
+    /// The language is another one now.
+    Language,
     /// True only if all that was drawn is saved.
     Keep(mpsc::Sender<bool>),
 }
@@ -42,6 +45,10 @@ impl Guest {
 }
 
 impl Plugin for Guest {
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         // A `close` comes before another `open`: the window stays.
         if let ToPlugin::Open { .. } = message {
@@ -53,14 +60,31 @@ impl Plugin for Guest {
         Guest::send(Ask::Theme(dark));
     }
 
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        Guest::send(Ask::Language);
+    }
+
     fn quit(&mut self, _: &mut Host) {
         let (tx, rx) = mpsc::channel();
         Guest::send(Ask::Keep(tx));
         // FinalTools waits two seconds.
         match rx.recv_timeout(Duration::from_millis(1700)) {
             Ok(true) => {}
-            Ok(false) => eprintln!("退出时分镜没有存下来"),
-            Err(_) => eprintln!("退出时未能确认分镜是否存下来"),
+            Ok(false) => eprintln!(
+                "{}",
+                tr!(
+                    "退出时分镜没有存下来",
+                    "The board wasn’t saved before quitting"
+                )
+            ),
+            Err(_) => eprintln!(
+                "{}",
+                tr!(
+                    "退出时未能确认分镜是否存下来",
+                    "Couldn’t confirm that the board was saved before quitting"
+                )
+            ),
         }
     }
 }
@@ -130,6 +154,14 @@ fn answer(ask: Ask, cx: &mut AsyncApp) {
                     });
                 }
             }
+            Ask::Language => {
+                if let Some(desk) = shown {
+                    let _ = desk.update(cx, |desk, window, cx| {
+                        window.set_window_title(title());
+                        desk.spoken(cx);
+                    });
+                }
+            }
             Ask::Keep(done) => {
                 let kept = shown.is_none_or(|desk| {
                     let kept = desk.update(cx, |desk, _, cx| desk.keep_now(cx));
@@ -139,6 +171,10 @@ fn answer(ask: Ask, cx: &mut AsyncApp) {
             }
         }
     });
+}
+
+fn title() -> &'static str {
+    tr!("分镜速写板", "Storyboard")
 }
 
 /// Opens the window. One that is not `front` leaves the foreground to whoever has it.
@@ -157,7 +193,7 @@ fn open(folder: &Path, front: bool, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size_, cx))),
         window_min_size: Some(size(px(1000.), px(640.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("分镜速写板".into()),
+            title: Some(title().into()),
             ..Default::default()
         }),
         focus: front,

@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::protocol::{AccountState, Gauge, Level, PassOutcome, RequestId, Ring};
 use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 
 use crate::desktop::Desktop;
 use crate::files::{self, Found, Item};
 use crate::job::{After, Job, Kept, Next, Task, Why};
 use crate::kept;
-use crate::panel;
+use crate::panel::{self, Fixed};
 use crate::site::{Limits, Listed, New, NewFile, No, Site};
 
 /// Parts on their way at the same time.
@@ -24,6 +25,10 @@ const SPARE: Duration = Duration::from_secs(60);
 /// How often the panel hears how far it is, and the disk at most.
 const TICK: Duration = Duration::from_millis(300);
 const SAVE: Duration = Duration::from_secs(2);
+const CLIPBOARD: Text = Text::new(
+    "剪贴板正被占用，请再按一次",
+    "The clipboard is in use. Try again.",
+);
 const ICON: &[u8] = include_bytes!("../gauge.png");
 
 /// A credential: no `Debug`, and nowhere but in memory.
@@ -60,6 +65,51 @@ struct Order {
     warned: bool,
 }
 
+/// What went wrong with a ticket.
+#[derive(Clone, Debug)]
+pub enum Said {
+    /// FinalTools gave no pass.
+    NoPass(PassOutcome),
+    No(No),
+    /// This file is not where it was.
+    Missing(String),
+    /// This one is not what it was when it was handed over.
+    Other(String),
+    /// Nor is this one, and a part of it was sent.
+    OtherSince(String),
+    /// The site has nothing of it any more.
+    Cleared,
+}
+
+impl Said {
+    pub fn words(&self, limits: Limits) -> String {
+        match self {
+            Said::NoPass(outcome) => no_pass(*outcome).into(),
+            Said::No(no) => says(*no, limits),
+            Said::Missing(name) => trf!(
+                "找不到「{}」，它可能被移走了",
+                "Couldn’t find “{}”. It may have been moved.",
+                panel::called(name)
+            ),
+            Said::Other(name) => trf!(
+                "「{}」刚被改过，再按一次就发现在的内容",
+                "“{}” was just changed. Click again to send it as it is now.",
+                panel::called(name)
+            ),
+            Said::OtherSince(name) => trf!(
+                "「{}」在传的时候被改了，要重新生成链接",
+                "“{}” changed while it was being sent. Create the link again.",
+                panel::called(name)
+            ),
+            Said::Cleared => tr!(
+                "之前传的已经被清掉了，要重新生成链接",
+                "What was already sent is no longer there. Create the link again."
+            )
+            .into(),
+        }
+    }
+}
+
 /// The last link, until the person begins another.
 pub struct Done {
     pub id: String,
@@ -88,7 +138,7 @@ pub struct State {
     pub making: bool,
     pub job: Option<Job>,
     /// The options of that job, for the panel: they are fixed.
-    pub fixed: Vec<String>,
+    pub fixed: Option<Fixed>,
     pub done: Option<Done>,
     pub listed: Option<Listed>,
     /// Asked once more whether to call it off, or to delete this one.
@@ -96,7 +146,7 @@ pub struct State {
     pub deleting: Option<String>,
     pub all: bool,
     /// What went wrong with this ticket.
-    pub said: Option<String>,
+    pub said: Option<Said>,
     /// It was not sent, since the oldest would have gone for it unsaid; the next time it is.
     pub room: bool,
     choosing: bool,
@@ -126,7 +176,7 @@ impl State {
             password: String::new(),
             making: false,
             job: None,
-            fixed: Vec::new(),
+            fixed: None,
             done: None,
             listed: None,
             sure: false,
@@ -208,7 +258,8 @@ impl State {
                 Some((part, if held { Level::Warning } else { Level::Info }, text))
             }
             (None, Some(done)) if !done.seen => {
-                Some((100, Level::Info, "链接好了，点开复制".into()))
+                let text = tr!("链接好了，点开复制", "Link ready. Open to copy it.");
+                Some((100, Level::Info, text.into()))
             }
             _ => None,
         };
@@ -288,7 +339,7 @@ impl Hub {
         self.change(|state| {
             state.remote = remote;
             if let Some(going) = going {
-                self.begin(state, going, Vec::new());
+                self.begin(state, going, None);
             }
         });
     }
@@ -366,7 +417,7 @@ impl Hub {
         }
         state.asked = None;
         let (now, open) = (Instant::now(), state.making || !state.wants.is_empty());
-        let (said, why) = match outcome {
+        let why = match outcome {
             PassOutcome::Granted { seconds } => {
                 let good = Duration::from_secs(seconds.into()).saturating_sub(SPARE);
                 state.pass = String::from_utf8(pass.to_vec()).ok().map(|text| Pass {
@@ -386,15 +437,13 @@ impl Hub {
                 }
                 return;
             }
-            PassOutcome::Declined => ("你没有允许，所以没有发", Why::Pass),
-            PassOutcome::Out => ("请先登录", Why::Pass),
+            PassOutcome::Declined | PassOutcome::Out | PassOutcome::Refused => Why::Pass,
             PassOutcome::Again => {
                 state.again = true;
-                ("要重新登录一次，才能用账号发文件", Why::Pass)
+                Why::Pass
             }
-            PassOutcome::Refused => ("这个版本的 FinalTools 不能发链接", Why::Pass),
-            PassOutcome::Unavailable => ("发链接暂时没有开放，请稍后再试", Why::Site),
-            PassOutcome::Unreachable => ("连不上 yohaneowo.com，请检查网络后再试", Why::Net),
+            PassOutcome::Unavailable => Why::Site,
+            PassOutcome::Unreachable => Why::Net,
         };
         if let Some(job) = &mut state.job {
             job.pause(why, now);
@@ -402,12 +451,12 @@ impl Hub {
         let wants = std::mem::take(&mut state.wants);
         state.making = false;
         if open && wants.iter().any(|(w, _)| matches!(w, Want::Create(_))) {
-            self.anew(state, said.into());
+            self.anew(state, Said::NoPass(outcome));
         } else if wants
             .iter()
             .any(|(w, _)| matches!(w, Want::Keep { .. } | Want::Remove { told: true, .. }))
         {
-            state.warn(said);
+            state.warn(no_pass(outcome));
         }
     }
 
@@ -438,8 +487,7 @@ impl Hub {
                     if let Some(done) = state.done.as_mut().filter(|d| d.id == *id) {
                         done.days = *days;
                     }
-                    let left = panel::left(&until);
-                    let said = format!("好了，这条链接{left}");
+                    let said = panel::lasts(&until);
                     state.remote.notify(&said, Level::Info);
                     self.want(state, Want::List);
                 });
@@ -452,7 +500,11 @@ impl Hub {
                             listed.sends.retain(|s| s.id != *id);
                         }
                         if *told {
-                            state.remote.notify("已删除，链接不能再用了", Level::Info);
+                            let said = tr!(
+                                "已删除，链接不能再用了",
+                                "Deleted. The link no longer works."
+                            );
+                            state.remote.notify(said, Level::Info);
                         }
                         self.want(state, Want::List);
                     });
@@ -471,10 +523,11 @@ impl Hub {
                     return;
                 }
             }
-            let said = says(no, state.limits());
             match want {
-                Want::Create(_) => self.anew(state, said),
-                Want::Keep { .. } | Want::Remove { told: true, .. } => state.warn(&said),
+                Want::Create(_) => self.anew(state, Said::No(no)),
+                Want::Keep { .. } | Want::Remove { told: true, .. } => {
+                    state.warn(&says(no, state.limits()));
+                }
                 Want::List | Want::Remove { .. } => {}
             }
         });
@@ -485,7 +538,7 @@ impl Hub {
         let mut items = Vec::new();
         for item in &order.items {
             let Some(now) = item.again() else {
-                let said = format!("找不到「{}」，它可能被移走了", panel::called(&item.name));
+                let said = Said::Missing(item.name.clone());
                 self.still(era, |state| self.anew(state, said));
                 return Ok(());
             };
@@ -494,8 +547,7 @@ impl Hub {
         // What they pressed for is what goes.
         let other = items.iter().zip(&order.items).find(|(now, was)| now != was);
         if let Some((other, _)) = other {
-            let name = panel::called(&other.name);
-            let said = format!("「{name}」刚被改过，再按一次就发现在的内容");
+            let said = Said::Other(other.name.clone());
             self.still(era, |state| {
                 (state.files, state.room) = (items, false);
                 self.anew(state, said);
@@ -510,7 +562,10 @@ impl Hub {
             let goes = panel::too_much(state).is_none() && !unsaid;
             (state.making, state.room) = (goes, unsaid);
             if !goes && !state.open {
-                state.warn("还没有发出去，打开「发链接」看看");
+                state.warn(tr!(
+                    "还没有发出去，打开「发链接」看看",
+                    "Nothing was sent yet. Open Send Link to see why."
+                ));
             }
             goes
         });
@@ -541,11 +596,15 @@ impl Hub {
             (state.making, state.room) = (false, false);
             state.files.clear();
             if !made.removed.is_empty() {
-                let gone = format!("为了腾出空间，删掉了最旧的：{}", made.removed.join("、"));
+                let gone = trf!(
+                    "为了腾出空间，删掉了最旧的：{}",
+                    "To make room, your oldest links were deleted: {}",
+                    made.removed.join(lang::comma())
+                );
                 let gone: String = gone.chars().take(200).collect();
                 state.remote.notify(&gone, Level::Info);
             }
-            self.begin(state, kept, panel::fixed(&new));
+            self.begin(state, kept, Some(Fixed::of(&new)));
         });
         if begun.is_none() {
             // They signed out meanwhile. If this fails too, the site clears it up by itself.
@@ -556,7 +615,7 @@ impl Hub {
 
     // The send on its way.
 
-    fn begin(self: &Arc<Hub>, state: &mut State, kept: Kept, fixed: Vec<String>) {
+    fn begin(self: &Arc<Hub>, state: &mut State, kept: Kept, fixed: Option<Fixed>) {
         state.serial += 1;
         let serial = state.serial;
         let _ = kept::save(&self.folder(), &kept);
@@ -656,15 +715,11 @@ impl Hub {
                 if let Some(job) = self.end(&mut state) {
                     state.files = job.kept.items;
                 }
-                self.anew(&mut state, "之前传的已经被清掉了，要重新生成链接".into());
+                self.anew(&mut state, Said::Cleared);
             }
             Some(After::Changed(name)) => {
                 self.call_off(&mut state);
-                let name = panel::called(&name);
-                self.anew(
-                    &mut state,
-                    format!("「{name}」在传的时候被改了，要重新生成链接"),
-                );
+                self.anew(&mut state, Said::OtherSince(name));
                 // Said, so the ticket is for what they are by now.
                 self.aside(|hub| hub.look_again());
             }
@@ -686,10 +741,10 @@ impl Hub {
     }
 
     /// The files are on the ticket again, and this is why.
-    fn anew(&self, state: &mut State, said: String) {
+    fn anew(&self, state: &mut State, said: Said) {
         state.making = false;
         if !state.open {
-            state.warn(&said);
+            state.warn(&said.words(state.limits()));
         }
         state.said = Some(said);
         state.draw();
@@ -720,9 +775,11 @@ impl Hub {
             self.copy_done(state);
         } else {
             // The clipboard is the person's as long as they are at something else.
-            state
-                .remote
-                .notify("文件传好了，打开「发链接」就能复制链接", Level::Info);
+            let said = tr!(
+                "文件传好了，打开「发链接」就能复制链接",
+                "Your files are ready. Open Send Link to copy the link."
+            );
+            state.remote.notify(said, Level::Info);
         }
         self.want(state, Want::List);
         state.draw();
@@ -743,7 +800,10 @@ impl Hub {
                 if kept::save(&self.folder(), &job.kept).is_some() {
                     had = Some(job.kept.done.clone());
                 } else if !std::mem::replace(&mut warned, true) {
-                    state.warn("进度存不下来，硬盘可能满了。传完之前请不要关掉 FinalTools");
+                    state.warn(tr!(
+                        "进度存不下来，硬盘可能满了。传完之前请不要关掉 FinalTools",
+                        "Progress couldn’t be saved. Your drive may be full. Don’t quit FinalTools until sending is finished."
+                    ));
                 }
             }
             state.draw();
@@ -809,7 +869,14 @@ impl Hub {
         let Found { items, lost } = files::collect(&paths);
         self.change(|state| {
             if lost > 0 {
-                state.warn(&format!("有 {lost} 个文件或文件夹读不到，没有加进来"));
+                state.warn(&trf!(
+                    zh: ("有 {lost} 个文件或文件夹读不到，没有加进来"),
+                    en: (
+                        "{} couldn’t be read and {} added",
+                        lang::count(lost, "file or folder", "files or folders"),
+                        if lost == 1 { "wasn’t" } else { "weren’t" }
+                    )
+                ));
             }
             let busy = state.making || state.job.is_some() || state.done.is_some();
             let to = if busy {
@@ -866,7 +933,7 @@ impl Hub {
             let copied = hub.desktop.copy(&link);
             hub.change(|state| match state.done.as_mut().filter(|d| d.id == id) {
                 Some(done) if copied => done.copied = true,
-                Some(_) => state.warn("剪贴板正被占用，请再按一次"),
+                Some(_) => state.warn(&CLIPBOARD),
                 None => {}
             });
         });
@@ -883,9 +950,11 @@ impl Hub {
             let copied = hub.desktop.copy(&link);
             let state = hub.lock();
             if copied {
-                state.remote.notify("链接已复制", Level::Info);
+                state
+                    .remote
+                    .notify(tr!("链接已复制", "Link copied"), Level::Info);
             } else {
-                state.warn("剪贴板正被占用，请再按一次");
+                state.warn(&CLIPBOARD);
             }
         });
     }
@@ -921,19 +990,63 @@ fn merge_files(to: &mut Vec<Item>, mut items: Vec<Item>) {
     }
 }
 
+const UNREACHABLE: Text = Text::new(
+    "连不上 yohaneowo.com，请检查网络后再试",
+    "Couldn’t connect to yohaneowo.com. Check your network connection and try again.",
+);
+
+fn no_pass(outcome: PassOutcome) -> &'static str {
+    match outcome {
+        // With one there is nothing to say.
+        PassOutcome::Granted { .. } => "",
+        PassOutcome::Declined => tr!(
+            "你没有允许，所以没有发",
+            "You didn’t allow it, so nothing was sent"
+        ),
+        PassOutcome::Out => tr!("请先登录", "Sign in first"),
+        PassOutcome::Again => tr!(
+            "要重新登录一次，才能用账号发文件",
+            "Sign in again to send files with your account"
+        ),
+        PassOutcome::Refused => tr!(
+            "这个版本的 FinalTools 不能发链接",
+            "This version of FinalTools can’t send links"
+        ),
+        PassOutcome::Unavailable => tr!(
+            "发链接暂时没有开放，请稍后再试",
+            "Send Link isn’t available right now. Try again later."
+        ),
+        PassOutcome::Unreachable => UNREACHABLE.s(),
+    }
+}
+
 fn says(no: No, limits: Limits) -> String {
     match no {
-        No::Unreachable => "连不上 yohaneowo.com，请检查网络后再试".into(),
-        No::Pass => "登录失效了，请在 FinalTools 里重新登录".into(),
-        No::Gone => "它已经不在了".into(),
-        No::TooBig => format!("太大了，一次最多发 {}", panel::size(limits.bytes)),
-        No::Full => "服务器现在满了，过一会儿再试".into(),
-        No::TooMany | No::Today => "今天的次数用完了，明天再试".into(),
-        No::Slow => "太快了，过一会儿再试".into(),
-        No::Busy | No::Broken | No::Stopped | No::File | No::InUse | No::Changed => {
-            "服务器暂时没有回应，过一会儿再试".into()
-        }
+        No::Unreachable => UNREACHABLE.s(),
+        No::Pass => tr!(
+            "登录失效了，请在 FinalTools 里重新登录",
+            "Your sign-in has expired. Sign in again in FinalTools."
+        ),
+        No::Gone => tr!("它已经不在了", "It’s no longer there"),
+        No::TooBig => return panel::too_big(limits),
+        No::Full => tr!(
+            "服务器现在满了，过一会儿再试",
+            "The server is full right now. Try again later."
+        ),
+        No::TooMany | No::Today => tr!(
+            "今天的次数用完了，明天再试",
+            "You’ve reached today’s limit. Try again tomorrow."
+        ),
+        No::Slow => tr!(
+            "太快了，过一会儿再试",
+            "That was too many requests at once. Try again in a moment."
+        ),
+        No::Busy | No::Broken | No::Stopped | No::File | No::InUse | No::Changed => tr!(
+            "服务器暂时没有回应，过一会儿再试",
+            "The server isn’t responding right now. Try again later."
+        ),
     }
+    .into()
 }
 
 #[test]

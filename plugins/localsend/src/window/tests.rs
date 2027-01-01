@@ -120,6 +120,7 @@ fn a_text_is_typed_and_sent(cx: &mut TestAppContext) {
     };
     let failed = PeerState::Failed {
         id: 10,
+        some: false,
         short: "没有发送 · 重试".into(),
         why: "连接断了".into(),
     };
@@ -568,6 +569,7 @@ fn carry(cx: &mut VisualTestContext) {
 fn files_are_carried_to_a_device(cx: &mut TestAppContext) {
     let failed = PeerState::Failed {
         id: 10,
+        some: true,
         short: "1 个失败 · 重试".into(),
         why: "连接断了".into(),
     };
@@ -618,6 +620,76 @@ fn cards_that_find_no_room_are_scrolled_to(cx: &mut TestAppContext) {
         hit.extend(said(&heard));
     }
     assert!(hit.contains(&Act::Answer(1, Answer::Yes)), "{hit:?}");
+}
+
+#[gpui::test]
+fn cards_and_devices_are_said_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let with = |face| Card {
+            who: "Anna’s iPhone".into(),
+            face,
+            ..ask(true)
+        };
+        let over = |out| Face::Over {
+            what: "a.txt".into(),
+            out,
+            at: None,
+        };
+        let broken = |out| Face::Broken {
+            why: "The connection was lost".into(),
+            out,
+            at: None,
+        };
+        let coming = Face::Coming {
+            transfer: 1,
+            what: "3 files".into(),
+            part: 0.456,
+        };
+        for (face, title, about) in [
+            (
+                ask(true).face,
+                "Anna’s iPhone",
+                "Wants to send 1 file (1 B)",
+            ),
+            (coming, "Anna’s iPhone", "Receiving 3 files · 45%"),
+            (over(true), "Sent a.txt", "To Anna’s iPhone"),
+            (over(false), "Received a.txt", "From Anna’s iPhone"),
+            (
+                broken(true),
+                "Couldn’t send to Anna’s iPhone",
+                "The connection was lost",
+            ),
+            (
+                broken(false),
+                "Couldn’t receive all files from Anna’s iPhone",
+                "The connection was lost",
+            ),
+            (
+                Face::Text("7 pm".into()),
+                "Anna’s iPhone",
+                "Sent you some text",
+            ),
+        ] {
+            assert_eq!(card::says(&with(face)), (title.into(), about.into()));
+        }
+        // Every page is drawn in it.
+        let (view, _, cx) = open(board(vec![]), vec![], cx);
+        for page in [Page::Settings, Page::Address, Page::Main] {
+            view.update(cx, |v, cx| {
+                v.page = page;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        let moving = PeerState::Moving {
+            id: 1,
+            at: (2, 3),
+            part: 0.5,
+        };
+        let peer = peer(1, moving);
+        let said = view.update(cx, |v, _| (v.state(&peer, true).0, v.state(&peer, false).0));
+        assert_eq!(said, ("Sending 2/3 · 50%".into(), "2/3 · 50%".into()));
+    });
 }
 
 mod look;

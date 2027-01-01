@@ -7,7 +7,7 @@ use super::canvas::{letter, paint_piece, write, write_in};
 use super::cards::well;
 use super::*;
 use crate::board::{Depth, Light};
-use crate::marks::{aimed, gap, read, sign, whence, Grip};
+use crate::marks::{aimed, gap, read, side, sign, whence, Grip};
 use crate::{ink, theme};
 
 /// How large the ball is that shows how the light falls.
@@ -137,9 +137,30 @@ impl Desk {
 
     pub(super) fn light_card(&self, light: Light, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let depths = [
-            (Depth::Front, "正面", "光在镜头这边，照亮正面"),
-            (Depth::Side, "侧面", "光在旁边，一半亮一半暗"),
-            (Depth::Back, "逆光", "光在后面，正面暗、边缘亮"),
+            (
+                Depth::Front,
+                tr!("正面", "Front"),
+                tr!(
+                    "光在镜头这边，照亮正面",
+                    "The light is on the camera’s side and falls on the front"
+                ),
+            ),
+            (
+                Depth::Side,
+                tr!("侧面", "Side"),
+                tr!(
+                    "光在旁边，一半亮一半暗",
+                    "The light is beside the subject: one half bright, the other dark"
+                ),
+            ),
+            (
+                Depth::Back,
+                tr!("逆光", "Back"),
+                tr!(
+                    "光在后面，正面暗、边缘亮",
+                    "The light is behind the subject: a dark front with bright edges"
+                ),
+            ),
         ];
         let depths = depths.map(|(depth, name, says)| {
             let on = light.depth == depth;
@@ -148,7 +169,7 @@ impl Desk {
             })
             .tooltip(tip(says))
         });
-        let says = format!("光从{}来", whence(&light));
+        let says = trf!("光从{}来", "Light from the {}", whence(&light));
         vec![
             self.told_light(&light, says),
             div()
@@ -157,12 +178,19 @@ impl Desk {
                 .items_center()
                 .child(well().children(depths))
                 .into_any_element(),
-            self.offer("后面的格也用", light.on, cx, |desk, _, cx| {
-                desk.edit_light(cx, |light| light.on = !light.on);
+            self.offer(
+                tr!("后面的格也用", "Use in Later Shots"),
+                light.on,
+                cx,
+                |desk, _, cx| {
+                    desk.edit_light(cx, |light| light.on = !light.on);
+                },
+            )
+            .into_any_element(),
+            self.offer(tr!("删掉", "Delete"), false, cx, |desk, _, cx| {
+                desk.remove_picked(cx)
             })
             .into_any_element(),
-            self.offer("删掉", false, cx, |desk, _, cx| desk.remove_picked(cx))
-                .into_any_element(),
         ]
     }
 
@@ -178,27 +206,45 @@ impl Desk {
         };
         let mut all = vec![self.told_light(light, read(light))];
         if from.shot == self.slot.shot {
-            let same = div().px(px(12.)).flex().items_center().child("和首帧一样");
+            let same = div()
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .child(tr!("和首帧一样", "Same as the first frame"));
             all.push(same.text_color(theme::faint()).into_any_element());
             return Some((all, around));
         }
-        let says = format!("第 {} 格的光 ›", self.board.number(from.shot));
+        let says = trf!(
+            "第 {} 格的光 ›",
+            "Light from Shot {} ›",
+            self.board.number(from.shot)
+        );
         all.push(
             self.offer(says, false, cx, move |desk, _, cx| desk.go(from, cx))
                 .into_any_element(),
         );
-        let turns = light.depth != Depth::Side || whence(light).contains(['左', '右']);
+        let turns = light.depth != Depth::Side || side(light).0 != 0;
         if turns {
-            let turn = self.offer("切到对面拍", false, cx, |desk, _, cx| {
-                desk.light_from_behind(cx);
-            });
-            let says = "镜头转到对面：左右和前后都反过来，只改这一格";
+            let turn = self.offer(
+                tr!("切到对面拍", "Shoot from the Other Side"),
+                false,
+                cx,
+                |desk, _, cx| {
+                    desk.light_from_behind(cx);
+                },
+            );
+            let says = tr!("镜头转到对面：左右和前后都反过来，只改这一格", "Turns the camera around: left and right, front and back are swapped. Only this shot changes.");
             all.push(turn.tooltip(tip(says)).into_any_element());
         }
-        let ends = self.offer("从这一格起不用", false, cx, |desk, _, cx| {
-            desk.card = None;
-            desk.edit_shot(cx, |shot| shot.plain = true);
-        });
+        let ends = self.offer(
+            tr!("从这一格起不用", "Stop from This Shot On"),
+            false,
+            cx,
+            |desk, _, cx| {
+                desk.card = None;
+                desk.edit_shot(cx, |shot| shot.plain = true);
+            },
+        );
         all.push(ends.into_any_element());
         Some((all, around))
     }

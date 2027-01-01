@@ -126,9 +126,12 @@ impl Desk {
             _ => theme::pale(),
         };
         let says = if records {
-            "录好了（M）"
+            tr!("录好了（M）", "Done (M)")
         } else {
-            "这一格的对白（M 直接录）"
+            tr!(
+                "这一格的对白（M 直接录）",
+                "Dialogue for this shot (M to record)"
+            )
         };
         let mic = self.button("voice", cx, |desk, _, _, cx| {
             if desk.sounds.take.is_some() {
@@ -164,7 +167,7 @@ impl Desk {
             .rounded(px(12.))
             .when(self.sounds.mixes, |d| d.bg(theme::well()))
             .hover(|d| d.bg(theme::hover()))
-            .tooltip(tip("音效和配乐（N）"))
+            .tooltip(tip(tr!("音效和配乐（N）", "Sound effects and music (N)")))
             .child(icon(icons::NOTE, color).size(px(20.)))
     }
 
@@ -191,7 +194,7 @@ impl Desk {
                 Taken::Line(shot) => film::long(self.board.shot(shot)) as f32 / 10.,
                 Taken::Noise(_) => long,
             };
-            let done = self.act("录好了", true, cx, |desk, cx| {
+            let done = self.act(tr!("录好了", "Done"), true, cx, |desk, cx| {
                 desk.end_take(true, cx);
                 desk.card = Some(Card::Voice);
             });
@@ -203,16 +206,22 @@ impl Desk {
         let Some(cue) = &is.line else {
             all.extend(text);
             let record = self
-                .act("录这一格的对白", true, cx, |desk, cx| {
-                    desk.record_line(cx)
-                })
+                .act(
+                    tr!("录这一格的对白", "Record Dialogue for This Shot"),
+                    true,
+                    cx,
+                    |desk, cx| desk.record_line(cx),
+                )
                 .gap(px(8.))
                 .child(icon(icons::MIC, gpui::white()).size(px(18.)));
-            let file = self.act("选声音文件…", false, cx, move |desk, cx| {
-                desk.ask_sound(For::Line(shot), cx)
-            });
+            let file = self.act(
+                tr!("选声音文件…", "Choose a Sound File…"),
+                false,
+                cx,
+                move |desk, cx| desk.ask_sound(For::Line(shot), cx),
+            );
             let says =
-                "台词自己念一遍，就知道要几秒。也可以把声音文件拖进来。音效和配乐在右边的音符里。";
+                tr!("台词自己念一遍，就知道要几秒。也可以把声音文件拖进来。音效和配乐在右边的音符里。", "Read the lines aloud to hear how many seconds they need. You can also drag a sound file here. Sound effects and music are under the note on the right.");
             let says = cards::heading(says).px(px(4.)).line_height(px(18.));
             all.push(record.into_any_element());
             all.push(file.mt(px(8.)).into_any_element());
@@ -253,21 +262,23 @@ impl Desk {
                 .bg(theme::accent().opacity(0.13))
                 .text_color(theme::accent())
                 .hover(|d| d.bg(theme::accent().opacity(0.2)))
-                .child(format!("比画面长 {over:.1} 秒"))
+                .child(trf!("比画面长 {over:.1} 秒", "{over:.1} sec too long"))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .underline()
-                        .child(format!("把这一格改成 {to} 秒")),
+                        .child(trf!("把这一格改成 {to} 秒", "Make Shot {to} sec")),
                 );
             all.push(fit.into_any_element());
         }
         let place = Place::Line(shot);
-        let again = self.act("重录", false, cx, |desk, cx| desk.record_line(cx));
-        let file = self.act("换文件", false, cx, move |desk, cx| {
+        let again = self.act(tr!("重录", "Re-record"), false, cx, |desk, cx| {
+            desk.record_line(cx)
+        });
+        let file = self.act(tr!("换文件", "Replace"), false, cx, move |desk, cx| {
             desk.ask_sound(For::Line(shot), cx)
         });
-        let away = self.act("删掉", false, cx, move |desk, cx| {
+        let away = self.act(tr!("删掉", "Delete"), false, cx, move |desk, cx| {
             desk.remove_cue(place, cx)
         });
         let acts = [again, file, away].map(|a| a.flex_1());
@@ -310,7 +321,7 @@ impl Desk {
             .h(px(40.))
             .rounded(px(10.))
             .hover(|d| d.bg(theme::hover()))
-            .tooltip(tip("静音"))
+            .tooltip(tip(tr!("静音", "Mute")))
             .child(icon(data, color).size(px(20.)));
         let mut all = vec![
             listen.into_any_element(),
@@ -325,7 +336,7 @@ impl Desk {
                     let long = film::long(self.board.shot(shot)) as f32 / 10.;
                     let to = seconds(cues::need(long + over));
                     let fit = self.act(
-                        format!("这一格改成 {to} 秒"),
+                        trf!("这一格改成 {to} 秒", "Make Shot {to} sec"),
                         false,
                         cx,
                         move |desk, cx| desk.fit_line(shot, cx),
@@ -333,7 +344,7 @@ impl Desk {
                     let fit = fit.bg(theme::accent().opacity(0.14));
                     all.push(fit.text_color(theme::accent()).into_any_element());
                 }
-                let again = self.act("重录", false, cx, move |desk, cx| {
+                let again = self.act(tr!("重录", "Re-record"), false, cx, move |desk, cx| {
                     desk.film_to(shot, cx);
                     desk.record_line(cx);
                 });
@@ -342,20 +353,25 @@ impl Desk {
             _ => {
                 if place == Place::Music {
                     let on = cue.ducks;
-                    let ducks = self.act("对白时变小", false, cx, move |desk, cx| {
-                        desk.edit_cue(place, cx, |cue| cue.ducks = !on);
-                    });
+                    let ducks = self.act(
+                        tr!("对白时变小", "Duck Under Dialogue"),
+                        false,
+                        cx,
+                        move |desk, cx| {
+                            desk.edit_cue(place, cx, |cue| cue.ducks = !on);
+                        },
+                    );
                     let blue = gpui::Hsla::from(gpui::rgb(0x7b8fd6)).opacity(0.28);
                     all.push(ducks.when(on, |d| d.bg(blue)).into_any_element());
                 }
                 let tag = cue.tag;
-                let swap = self.act("换一个", false, cx, move |desk, cx| {
+                let swap = self.act(tr!("换一个", "Replace"), false, cx, move |desk, cx| {
                     desk.ask_sound(For::Swap(tag), cx)
                 });
                 all.push(swap.into_any_element());
             }
         }
-        let away = self.act("删掉", false, cx, move |desk, cx| {
+        let away = self.act(tr!("删掉", "Delete"), false, cx, move |desk, cx| {
             desk.remove_cue(place, cx)
         });
         all.push(away.into_any_element());
@@ -396,7 +412,10 @@ impl Desk {
             let on = self.tries(&sound).is_some();
             self.listen_to(on, cx, move |desk, cx| desk.try_or_stop(&sound, cx))
         };
-        let name = div().min_w_0().truncate().child(sound.name.clone());
+        let name = div()
+            .min_w_0()
+            .truncate()
+            .child(sound.called().into_owned());
         let head = div()
             .flex()
             .items_center()
@@ -416,9 +435,18 @@ impl Desk {
             .find(|t| t.shot == shot);
         let first = first.map(|t| t.from as f32 / 10.);
         let mut items = vec![
-            (format!("第 {n} 格的对白"), For::Line(shot)),
-            (format!("第 {n} 格的音效"), For::Noise(first)),
-            ("整部片的配乐".to_string(), For::Music),
+            (
+                trf!("第 {n} 格的对白", "Dialogue for Shot {n}"),
+                For::Line(shot),
+            ),
+            (
+                trf!("第 {n} 格的音效", "Sound Effect in Shot {n}"),
+                For::Noise(first),
+            ),
+            (
+                tr!("整部片的配乐", "Music for the Whole Film").to_string(),
+                For::Music,
+            ),
         ];
         if first.is_none() {
             // A noise needs a shot that is there already.

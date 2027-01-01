@@ -7,8 +7,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
+
+use crate::both::Both;
 use crate::desktop::Picks;
-use crate::hub::{Cargo, Device, Hub, Item, Stage, State, Transfer};
+use crate::hub::{self, Cargo, Device, Hub, Item, Stage, State, Transfer};
 use crate::proto::{clean, Offer, MAX_FILES, PORT};
 use crate::scene::{
     Act, Answer, Board, Card, Face, Friend, Look, Meeting, Peer, PeerState, Pick, Scene,
@@ -66,7 +69,7 @@ pub struct Desk {
     meeting: Meeting,
     /// Which address it was that was typed last.
     asked: u64,
-    note: Option<String>,
+    note: Option<Both>,
 }
 
 impl Desk {
@@ -214,12 +217,13 @@ impl State {
             Stage::Cancelled => PeerState::Idle,
             Stage::Failed(why) => PeerState::Failed {
                 id,
+                some: t.lost > 0,
                 short: match t.lost {
-                    0 if why == crate::hub::DECLINED => "没有接收 · 重试".into(),
-                    0 => "没有发送 · 重试".into(),
-                    lost => format!("{lost} 个失败 · 重试"),
+                    0 if why.is(hub::DECLINED) => tr!("没有接收 · 重试", "Declined · Retry").into(),
+                    0 => tr!("没有发送 · 重试", "Not sent · Retry").into(),
+                    lost => trf!("{lost} 个失败 · 重试", "{lost} failed · Retry"),
                 },
-                why: why.clone(),
+                why: why.to_string(),
             },
         }
     }
@@ -345,17 +349,17 @@ impl State {
             // It is about to become a transfer.
             About::Question(q, Some(_)) => Face::Coming {
                 transfer: 0,
-                what: format!("{} 个文件", q.count),
+                what: hub::files(q.count),
                 part: 0.,
             },
             About::Text(text) => Face::Text(text.to_string()),
             About::Transfer(id) => {
                 let t = self.transfers.iter().find(|t| t.id == *id)?;
-                let (what, out, at) = (t.what.clone(), t.out, t.at.clone());
+                let (what, out, at) = (t.what.to_string(), t.out, t.at.clone());
                 match &t.stage {
                     Stage::Done => Face::Over { what, out, at },
                     Stage::Failed(why) => Face::Broken {
-                        why: why.clone(),
+                        why: why.to_string(),
                         out,
                         at,
                     },
@@ -378,7 +382,12 @@ impl State {
     }
 }
 
+/// All of it is in one language, though another may be chosen meanwhile.
 pub fn scene(state: &State) -> Scene {
+    lang::with(lang::current(), || scene_in_language(state))
+}
+
+fn scene_in_language(state: &State) -> Scene {
     let settings = &state.settings;
     let mut board = state.desk.as_ref().map(|desk| Board {
         raised: desk.raised,
@@ -401,11 +410,11 @@ pub fn scene(state: &State) -> Scene {
         looking: state.looking(),
         reading: desk.reading > 0,
         deaf: state.deaf,
-        note: desk.note.clone().or_else(|| {
+        note: desk.note.as_deref().map(str::to_string).or_else(|| {
             if state.unsaved {
-                Some("设置未能保存，重新启动后可能恢复原状。".into())
+                Some(hub::UNSAVED.into())
             } else if state.temporary_identity {
-                Some("设备身份未能保存，重新启动后其他设备可能需要重新确认。".into())
+                Some(tr!("设备身份未能保存，重新启动后其他设备可能需要重新确认。", "Couldn’t save this PC’s identity. After a restart, other devices may need to confirm it again.").into())
             } else {
                 None
             }
@@ -419,6 +428,7 @@ pub fn scene(state: &State) -> Scene {
     }
     Scene {
         dark: state.dark,
+        language: lang::tag().into(),
         board,
         cards,
     }
@@ -481,7 +491,7 @@ fn collect(places: Vec<PathBuf>) -> Found {
         }
         // A drive has no name.
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let name = name.unwrap_or_else(|| "磁盘".into());
+        let name = name.unwrap_or_else(|| tr!("磁盘", "Drive").into());
         let mut items = Vec::new();
         let folder = path.is_dir();
         add(&path, name.clone(), 1, &mut items, &mut found);
@@ -494,6 +504,7 @@ fn collect(places: Vec<PathBuf>) -> Found {
 
 /// An address as a person types it, with a port or without.
 fn typed_address(text: &str) -> Option<(std::net::IpAddr, u16)> {
+    // One language: as a Chinese keyboard has them.
     let text = text.trim().replace('：', ":").replace('。', ".");
     if let Ok(at) = text.parse::<std::net::SocketAddrV4>() {
         return Some(((*at.ip()).into(), at.port()));
@@ -623,7 +634,7 @@ impl Hub {
         }
     }
 
-    fn say(&self, note: Option<String>) {
+    fn say(&self, note: Option<Both>) {
         if note.is_some() {
             self.change(|state| {
                 if let Some(desk) = &mut state.desk {
@@ -640,7 +651,7 @@ impl Hub {
             // The panel is not theirs.
             if state.desk.is_some() && !state.hosted {
                 state.close_desk();
-                state.tell("互传窗口没能打开，或者中途关掉了，请再打开一次");
+                state.tell(tr!("互传窗口没能打开，或者中途关掉了，请再打开一次", "The LocalSend Transfer window didn’t open or closed unexpectedly. Open it again"));
             }
             state.notes.retain_mut(|note| {
                 note.waits = true;
@@ -716,7 +727,7 @@ impl Hub {
         let asked = self.change(State::asks);
         let meeting = move |hub: &Hub, how| hub.change(|state| state.met(asked, how));
         let Some((ip, port)) = typed_address(typed) else {
-            let why = "这不是 IP 地址。它像 192.168.1.20，在对方的 LocalSend 里能看到。";
+            let why = Text::new("这不是 IP 地址。它像 192.168.1.20，在对方的 LocalSend 里能看到。", "That isn’t an IP address. An IP address looks like 192.168.1.20. You can find it in LocalSend on the other device.");
             return meeting(self, Meeting::Failed(why.into()));
         };
         meeting(self, Meeting::Asking);
@@ -725,21 +736,24 @@ impl Hub {
             let how = match hub.add_at(ip, port) {
                 Some(true) => Meeting::Met(hub.state().number()),
                 Some(false) => {
-                    Meeting::Failed("设备未能加入，请检查是否为本机或设备列表已满。".into())
+                    Meeting::Failed(Text::new("设备未能加入，请检查是否为本机或设备列表已满。", "Couldn’t add the device. Check whether it’s this PC or the device list is full.").into())
                 }
-                None => Meeting::Failed(format!("{ip} 没有回应。请看对方有没有打开 LocalSend。")),
+                None => Meeting::Failed(Both::of(|| trf!("{ip} 没有回应。请看对方有没有打开 LocalSend。", "No response from {ip}. Make sure LocalSend is open on the other device."))),
             };
             meeting(&hub, how);
         });
     }
 
     /// Sends to the device with this number, or says why not.
-    pub fn send_to(self: &Arc<Hub>, id: u64, cargo: Cargo, batch: u64) -> Result<(), String> {
+    pub fn send_to(self: &Arc<Hub>, id: u64, cargo: Cargo, batch: u64) -> Result<(), Both> {
         let device = {
             let state = self.state();
             state.room()?;
             let device = state.devices.iter().find(|d| d.id == id).cloned();
-            device.ok_or("这台设备已经不在了，请重新搜索。")?
+            device.ok_or(Text::new(
+                "这台设备已经不在了，请重新搜索。",
+                "This device is no longer available. Search again.",
+            ))?
         };
         self.send(device, cargo, batch, None);
         Ok(())
@@ -759,7 +773,7 @@ impl Hub {
     }
 
     /// Tries it once more, with what is still to be sent.
-    fn again(self: &Arc<Hub>, id: u64) -> Result<(), String> {
+    fn again(self: &Arc<Hub>, id: u64) -> Result<(), Both> {
         let found = {
             let mut state = self.state();
             state.room()?;
@@ -800,18 +814,20 @@ impl State {
         }
         for transfer in &mut self.transfers {
             if matches!(transfer.stage, Stage::Pin(_)) {
-                transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
+                transfer.stage = Stage::Failed(hub::PIN.into());
             }
         }
     }
 
     /// Whether another transfer can begin now, or why not.
-    fn room(&self) -> Result<(), String> {
+    fn room(&self) -> Result<(), Both> {
         let count = self.transfers.iter().filter(|t| !t.stage.over()).count();
         if count < MOST {
             return Ok(());
         }
-        Err(format!("同时最多传 {MOST} 项，等其中一项结束再发。"))
+        Err(Both::of(|| {
+            trf!("同时最多传 {MOST} 项，等其中一项结束再发。", "You can have up to {MOST} transfers at a time. Wait for one to finish, then send again.")
+        }))
     }
 
     fn took(&mut self, found: Found) {
@@ -855,14 +871,22 @@ impl State {
             };
             desk.picked.push(Picked { pick, items });
         }
-        let mut note = String::new();
-        if more {
-            note += &format!("一次最多发送 {MAX_FILES} 个文件，其余的没有加进来。");
-        }
-        if left > 0 {
-            note += &format!("有 {left} 项没有加进来：读不了，是链接，或者文件夹套得太深。");
-        }
-        desk.note = (!note.is_empty()).then_some(note);
+        let most = || trf!(zh: ("一次最多发送 {MAX_FILES} 个文件，其余的没有加进来。"), en: ("You can send up to {} at a time. The rest weren’t added.", lang::count(MAX_FILES, "file", "files")));
+        let away = || match left {
+            1 => trf!(
+                "有 {left} 项没有加进来：读不了，是链接，或者文件夹套得太深。",
+                "{left} item wasn’t added. It can’t be read, is a link, or is nested too deeply."
+            ),
+            _ => {
+                trf!(zh: ("有 {left} 项没有加进来：读不了，是链接，或者文件夹套得太深。"), en: ("{} weren’t added. They can’t be read, are links, or are nested too deeply.", lang::count(left, "item", "items")))
+            }
+        };
+        desk.note = match (more, left > 0) {
+            (false, false) => None,
+            (true, false) => Some(Both::of(most)),
+            (false, true) => Some(Both::of(away)),
+            (true, true) => Some(Both::of(|| [most(), away()].join(lang::gap()))),
+        };
         // Otherwise there is nothing else to be sent than before.
         if desk.picked.len() > before {
             self.picked();

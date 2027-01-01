@@ -90,7 +90,7 @@ fn page(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Page {
 }
 
 fn note(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Option<&'static str> {
-    view.update(cx, |v, _| v.own_note)
+    view.update(cx, |v, _| v.own_note.map(lang::Text::s))
 }
 
 fn words(words: &str) -> Act {

@@ -1,22 +1,35 @@
 //! What a program that makes videos is told beside the pictures: all that is not drawn, for the pictures it gets have no words
 //! and no arrows in them.
 
+use lang::{tr, trf};
+
 use crate::board::{seconds, Board, Depth, Light, Slot};
-use crate::marks::whence;
+use crate::marks::{side, whence};
 
 /// For the pictures of one shot. Says why not when there is nothing drawn to go with it.
 pub fn prompt(board: &Board, n: usize) -> Result<String, &'static str> {
     let shot = board.shot(n);
     let frames = match (shot.first.inked(), shot.last.inked()) {
-        (true, true) => "@图1 是首帧，@图2 是尾帧。",
-        (true, false) => "@图1 是首帧。",
-        (false, true) => "@图1 是尾帧。",
-        (false, false) => return Err("这个镜头还没有线稿，没有图可以给 AI"),
+        (true, true) => tr!(
+            "@图1 是首帧，@图2 是尾帧。",
+            "@Image1 is the first frame and @Image2 is the last frame. "
+        ),
+        (true, false) => tr!("@图1 是首帧。", "@Image1 is the first frame. "),
+        (false, true) => tr!("@图1 是尾帧。", "@Image1 is the last frame. "),
+        (false, false) => {
+            return Err(tr!(
+                "这个镜头还没有线稿，没有图可以给 AI",
+                "This shot has no line art yet, so there is no image for AI"
+            ))
+        }
     };
-    let style = "只参考构图和动作，不要沿用线稿的画风。";
+    let style = tr!(
+        "只参考构图和动作，不要沿用线稿的画风。",
+        "Follow only the composition and the action, not the drawing style of the line art."
+    );
     let told = match told(board, n) {
         told if told.is_empty() => String::new(),
-        told => format!("\n镜头 {}：{told}", board.number(n)),
+        told => trf!("\n镜头 {}：{told}", "\nShot {}: {told}", board.number(n)),
     };
     Ok(format!("{frames}{style}{told}"))
 }
@@ -31,7 +44,10 @@ pub fn files(board: &Board) -> (Vec<(Slot, String)>, String) {
         let shot = board.shot(n);
         let number = format!("{:0digits$}", board.number(n));
         let two = shot.last.inked();
-        let frames = [(&shot.first, false, " 首帧"), (&shot.last, true, " 尾帧")];
+        let frames = [
+            (&shot.first, false, tr!(" 首帧", " First Frame")),
+            (&shot.last, true, tr!(" 尾帧", " Last Frame")),
+        ];
         let frames = frames.into_iter().filter(|(picture, ..)| picture.inked());
         let names: Vec<_> = frames
             .map(|(_, last, which)| {
@@ -41,11 +57,18 @@ pub fn files(board: &Board) -> (Vec<(Slot, String)>, String) {
             })
             .collect();
         match (prompt(board, n), told(board, n)) {
-            (Ok(said), _) => words.push(format!("【{}】\n{said}\n", names.join(" + "))),
+            (Ok(said), _) => words.push(trf!(
+                "【{}】\n{said}\n",
+                "[{}]\n{said}\n",
+                names.join(" + ")
+            )),
             (Err(_), told) if told.is_empty() => {}
             (Err(_), told) => {
                 let number = board.number(n);
-                words.push(format!("【没有画】\n镜头 {number}：{told}\n"));
+                words.push(trf!(
+                    "【没有画】\n镜头 {number}：{told}\n",
+                    "[Not Drawn]\nShot {number}: {told}\n"
+                ));
             }
         }
     }
@@ -55,33 +78,48 @@ pub fn files(board: &Board) -> (Vec<(Slot, String)>, String) {
 /// What is known of a shot, as sentences.
 fn told(board: &Board, n: usize) -> String {
     let shot = board.shot(n);
+    // One language: those to the left are as the files have them.
     let way = match shot.way {
         "" => "",
-        "固定" => "固定机位",
-        "推" => "镜头推近",
-        "拉" => "镜头拉远",
-        "左摇" => "镜头向左摇",
-        "右摇" => "镜头向右摇",
-        "上摇" => "镜头向上摇",
-        "下摇" => "镜头向下摇",
-        "左移" => "镜头向左移",
-        "右移" => "镜头向右移",
-        "跟" => "镜头跟随主体",
-        "升" => "镜头升高",
-        "降" => "镜头降低",
-        "环绕" => "镜头环绕主体",
-        "手持" => "手持镜头，轻微晃动",
+        "固定" => tr!("固定机位", "static camera"),
+        "推" => tr!("镜头推近", "the camera dollies in"),
+        "拉" => tr!("镜头拉远", "the camera dollies out"),
+        "左摇" => tr!("镜头向左摇", "the camera pans left"),
+        "右摇" => tr!("镜头向右摇", "the camera pans right"),
+        "上摇" => tr!("镜头向上摇", "the camera tilts up"),
+        "下摇" => tr!("镜头向下摇", "the camera tilts down"),
+        "左移" => tr!("镜头向左移", "the camera trucks left"),
+        "右移" => tr!("镜头向右移", "the camera trucks right"),
+        "跟" => tr!("镜头跟随主体", "the camera follows the subject"),
+        "升" => tr!("镜头升高", "the camera cranes up"),
+        "降" => tr!("镜头降低", "the camera cranes down"),
+        "环绕" => tr!("镜头环绕主体", "the camera orbits the subject"),
+        "手持" => tr!("手持镜头，轻微晃动", "handheld camera with a slight shake"),
         other => other,
     };
+    let size = match shot.size {
+        "大远景" => tr!("大远景", "extreme wide shot"),
+        "远景" => tr!("远景", "wide shot"),
+        "全景" => tr!("全景", "full shot"),
+        "中景" => tr!("中景", "medium shot"),
+        "近景" => tr!("近景", "medium close-up"),
+        "特写" => tr!("特写", "close-up"),
+        "大特写" => tr!("大特写", "extreme close-up"),
+        other => other,
+    };
+
     let time = match shot.time {
         0 => String::new(),
-        time => format!("{} 秒", seconds(time)),
+        time => trf!(
+            zh: ("{} 秒", seconds(time)),
+            en: ("{} {}", seconds(time), if time == 10 { "second" } else { "seconds" })
+        ),
     };
-    let first = [time.as_str(), shot.size, way];
+    let first = [time.as_str(), size, way];
     let first: Vec<_> = first.into_iter().filter(|p| !p.is_empty()).collect();
     let say = match one_line(&shot.say) {
         say if say.is_empty() => say,
-        say => format!("台词和声音：{say}"),
+        say => trf!("台词和声音：{say}", "Dialogue and sound: {say}"),
     };
     // An empty place at the end has the light of the shots before it, but there is nothing to be told about it.
     let light = if shot.blank() {
@@ -89,18 +127,20 @@ fn told(board: &Board, n: usize) -> String {
     } else {
         lit(board, n)
     };
-    let all = [first.join("，"), one_line(&shot.act), light, say];
-    all.into_iter()
-        .filter(|p| !p.is_empty())
+    let all = [first.join(tr!("，", ", ")), one_line(&shot.act), light, say];
+    let all = all.into_iter().filter(|p| !p.is_empty());
+    let all: Vec<_> = all
         .map(|p| {
+            // One language: what was typed may be in either.
             let ends = p.ends_with(['。', '！', '？', '…', '」', '”', '.', '!', '?']);
             if ends {
                 p
             } else {
-                p + "。"
+                p + tr!("。", ".")
             }
         })
-        .collect()
+        .collect();
+    all.join(lang::gap())
 }
 
 /// How the light is in a shot, and at its end when it is another one there.
@@ -110,20 +150,34 @@ fn lit(board: &Board, n: usize) -> String {
     let last = last.light().map(|l| shines(l.1));
     match (first, last) {
         (None, None) => String::new(),
-        (None, Some(last)) => format!("到结尾，{last}"),
-        (Some(first), Some(last)) if first != last => format!("{first}，到结尾变成{last}"),
-        (Some(first), _) => first,
+        (None, Some(last)) => trf!("到结尾，{last}", "Lighting at the end: {last}"),
+        (Some(first), Some(last)) if first != last => trf!(
+            "{first}，到结尾变成{last}",
+            "Lighting: {first}, changing by the end to {last}"
+        ),
+        (Some(first), _) => trf!("{first}", "Lighting: {first}"),
     }
 }
 
+/// In English it goes on after “Lighting:”.
 fn shines(light: &Light) -> String {
     let from = whence(light);
     // Beside the camera or behind somebody 「左边」 would be a place, and not a side.
-    let side = from.replace('边', "侧");
+    let side = match side(light) {
+        (1, 0) => tr!("右侧", "right"),
+        (-1, 0) => tr!("左侧", "left"),
+        _ => from,
+    };
     match light.depth {
-        Depth::Front => format!("光从镜头这边的{side}照过来，正面受光"),
-        Depth::Side => format!("光从画面{from}照过来"),
-        Depth::Back => format!("逆光，光从主体背后的{side}照过来"),
+        Depth::Front => trf!(
+            "光从镜头这边的{side}照过来，正面受光",
+            "frontal, from the {side} on the camera’s side"
+        ),
+        Depth::Side => trf!("光从画面{from}照过来", "from the {from} of the frame"),
+        Depth::Back => trf!(
+            "逆光，光从主体背后的{side}照过来",
+            "backlit, from the {side} behind the subject"
+        ),
     }
 }
 
@@ -226,5 +280,58 @@ mod tests {
         assert!(blocks[0].starts_with("【01 首帧.png + 01 尾帧.png】\n@图1 是首帧，@图2 是尾帧。"));
         assert_eq!(blocks[1], "【没有画】\n镜头 2：大特写。");
         assert!(blocks[2].starts_with("【04.png】\n@图1 是首帧。"));
+    }
+
+    #[test]
+    fn in_english_all_of_it_is_english() {
+        lang::with(lang::Lang::En, || {
+            let mut board = sample();
+            let ink = board.shot(0).first.clone();
+            board.shot_mut(3).first = ink;
+            let shot = board.shot_mut(0);
+            (shot.time, shot.act) = (30, "She opens the door".into());
+            shot.say = "“Who’s there?”".into();
+            let light = |x: f32, depth| {
+                let dot = |x, y| Dot { x, y, p: 0.5 };
+                Arc::new(Mark::Light(Light {
+                    sun: dot(500. + x, 0.),
+                    to: dot(500., 0.),
+                    depth,
+                    on: false,
+                }))
+            };
+            let mut put = |last, light| {
+                let slot = Slot { shot: 0, last };
+                board.picture_mut(slot).marks.push(light);
+            };
+            put(false, light(-100., Depth::Side));
+            put(true, light(100., Depth::Back));
+            let said = prompt(&board, 0).unwrap();
+            assert_eq!(
+                said,
+                "@Image1 is the first frame and @Image2 is the last frame. Follow only the composition and the action, \
+                 not the drawing style of the line art.\nShot 1: 3 seconds, medium close-up, the camera pans left. She \
+                 opens the door. Lighting: from the left of the frame, changing by the end to backlit, from the right \
+                 behind the subject. Dialogue and sound: “Who’s there?”"
+            );
+            let (pictures, words) = files(&board);
+            let names: Vec<_> = pictures.iter().map(|p| p.1.as_str()).collect();
+            assert_eq!(names, ["01 First Frame.png", "01 Last Frame.png", "04.png"]);
+            assert!(words.starts_with("[01 First Frame.png + 01 Last Frame.png]\n@Image1"));
+            assert!(
+                words.contains("[Not Drawn]\nShot 2: extreme close-up.\n"),
+                "{words}"
+            );
+            assert!(!lang::has_chinese(&words), "{words}");
+            for way in crate::board::WAYS {
+                board.shot_mut(0).way = way;
+                for size in crate::board::SIZES {
+                    board.shot_mut(0).size = size;
+                    let told = told(&board, 0);
+                    assert!(!lang::has_chinese(&told), "{told}");
+                }
+            }
+            assert!(!lang::has_chinese(prompt(&board, 1).unwrap_err()));
+        });
     }
 }

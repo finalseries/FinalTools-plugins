@@ -16,6 +16,7 @@ const WIDE: f32 = 176.;
 /// While the card is open it is seen this soon what was plugged in.
 const LOOK: Duration = Duration::from_secs(2);
 /// What is heard when it is louder, or comes from elsewhere.
+// One language: one of `noise::ALL`.
 const TRIED: &str = "短信声";
 
 /// The volume of it all, while it is dragged.
@@ -39,7 +40,7 @@ const REST: f32 = 178.;
 /// What the chosen one is called. It may be called something else than when it was chosen.
 fn named(chosen: Option<&Device>, there: &[Device]) -> String {
     let Some(chosen) = chosen else {
-        return "跟随系统".into();
+        return tr!("跟随系统", "System Default").into();
     };
     let now = there.iter().find(|d| d.id == chosen.id);
     now.unwrap_or(chosen).name.clone()
@@ -68,7 +69,7 @@ impl Desk {
     /// The button behind which all this is. The film goes on, for somebody may want to hear it louder.
     pub(super) fn speakers(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let on = self.card == Some(Card::Out);
-        let says = "总音量、喇叭和麦克风";
+        let says = tr!("总音量、喇叭和麦克风", "Volume, speaker, and microphone");
         self.button("out", cx, |desk, _, _, cx| {
             desk.unskim(cx);
             if desk.shut != Some(Card::Out) {
@@ -112,7 +113,7 @@ impl Desk {
             .h(px(40.))
             .rounded(px(10.))
             .hover(|d| d.bg(theme::hover()))
-            .tooltip(tip("静音"))
+            .tooltip(tip(tr!("静音", "Mute")))
             .child(self.loud_or_not());
         let slider = div()
             .id("loudness")
@@ -147,12 +148,12 @@ impl Desk {
         let outputs = kinds.map(|d| &d.outputs);
         let mics = kinds.map(|d| &d.mics);
         let mut all = vec![
-            heading("总音量").into_any_element(),
+            heading(tr!("总音量", "Volume")).into_any_element(),
             loud.child(says).into_any_element(),
             line().into_any_element(),
         ];
-        all.extend(self.devices(Which::Output, "喇叭", outputs, cx));
-        all.extend(self.devices(Which::Mic, "麦克风", mics, cx));
+        all.extend(self.devices(Which::Output, tr!("喇叭", "Speaker"), outputs, cx));
+        all.extend(self.devices(Which::Mic, tr!("麦克风", "Microphone"), mics, cx));
         all
     }
 
@@ -200,7 +201,10 @@ impl Desk {
             .child(div().flex_none().child(called))
             .child(faint(now).flex_1().text_right())
             .when(gone.is_some(), |d| {
-                let says = div().flex_none().text_size(px(12.)).child("没接上");
+                let says = div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .child(tr!("没接上", "Not connected"));
                 d.child(says.text_color(theme::accent()))
             })
             .child(icon(sign, theme::faint()).size(px(14.)));
@@ -212,7 +216,7 @@ impl Desk {
         let usual = kind.and_then(|k| k.usual.clone());
         let mut rows = vec![(None, usual.unwrap_or_default())];
         rows.extend(there.iter().map(|d| (Some(d.clone()), String::new())));
-        rows.extend(gone.map(|d| (Some(d.clone()), "没接上".into())));
+        rows.extend(gone.map(|d| (Some(d.clone()), tr!("没接上", "Not connected").into())));
         let is = chosen.as_ref().map(|d| &d.id);
         let button = self.spots.borrow().get(Card::Out.spot()).copied();
         let room = f32::from(button.unwrap_or_default().top()) - 26. - REST;
@@ -221,7 +225,7 @@ impl Desk {
             let on = device.as_ref().map(|d| &d.id) == is;
             let name = match &device {
                 Some(device) => device.name.clone(),
-                None => "跟随系统".into(),
+                None => tr!("跟随系统", "System Default").into(),
             };
             let named = div().min_w_0().truncate().child(SharedString::from(name));
             // A long name leaves room for what is beside it.

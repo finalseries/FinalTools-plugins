@@ -5,6 +5,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 
+use lang::tr;
+
 /// Of one name, in the units Windows counts, UTF-16's. It takes 255; a number and `.part` may come behind.
 const LONGEST: usize = 180;
 const ENDING: usize = 24;
@@ -23,7 +25,7 @@ pub fn parts(name: &str) -> Vec<String> {
         parts.drain(..parts.len() - DEEPEST);
     }
     if parts.is_empty() {
-        parts.push("未命名".into());
+        parts.push(tr!("未命名", "Untitled").into());
     }
     parts
 }

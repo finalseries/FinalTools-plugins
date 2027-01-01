@@ -2,6 +2,8 @@
 
 use gpui::{anchored, deferred, AnyElement, Entity, Focusable, Subscription};
 
+use lang::Text;
+
 use super::bars::{icon, tip};
 use super::cards::card_body;
 use super::words::{Field, Said};
@@ -22,7 +24,24 @@ pub(super) struct Writes {
     _told: Subscription,
 }
 
+/// What the box says as long as there is nothing in it. A number is always there.
+fn hint(what: Entry) -> Option<Text> {
+    match what {
+        Entry::Film => Some(Text::new("这部片叫什么", "Name of the film")),
+        Entry::Scene => Some(Text::new(
+            "例如 3，不写就留空",
+            "Such as 3, or leave it empty",
+        )),
+        Entry::Number(_) => None,
+    }
+}
+
 impl Desk {
+    pub(super) fn paper_hint(&self) -> Option<(Entity<Field>, Text)> {
+        let (what, field) = self.writes_on_paper()?;
+        Some((field, hint(what)?))
+    }
+
     fn entry(&self, what: Entry) -> String {
         match what {
             Entry::Film => self.board.film.clone(),
@@ -37,11 +56,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let hint = match what {
-            Entry::Film => "这部片叫什么",
-            Entry::Scene => "例如 3，不写就留空",
-            Entry::Number(_) => "",
-        };
+        let hint = hint(what).map_or("", Text::s);
         let text = self.entry(what);
         let field = cx.new(|cx| {
             let mut field = Field::new(hint, 14., None, cx);
@@ -174,9 +189,9 @@ impl Desk {
         let spots = sheet.spots.iter().map(|Spot { what, at, empty }| {
             let what = *what;
             let (id, name, says) = match what {
-                Entry::Film => (0, "＋ 作品", "改作品"),
-                Entry::Scene => (1, "＋ 场次", "改场次"),
-                Entry::Number(shot) => (shot * 2 + 2, "", "改镜号"),
+                Entry::Film => (0, tr!("＋ 作品", "+ Film"), tr!("改作品", "Change Film")),
+                Entry::Scene => (1, tr!("＋ 场次", "+ Scene"), tr!("改场次", "Change Scene")),
+                Entry::Number(shot) => (shot * 2 + 2, "", tr!("改镜号", "Change Shot Number")),
             };
             // The two pictures of a shot have one number, but two places.
             let id = ("spot", id * 4000 + at.x as usize);
@@ -235,15 +250,29 @@ impl Desk {
                         .child(icon(data, color))
                     };
                 let number = self.board.number(shot);
-                let less = step(icons::LESS, "小一号", false, number > shot + 1, cx);
-                let more = step(icons::ADD, "大一号", true, number < FIRST + shot, cx);
+                let less = step(
+                    icons::LESS,
+                    tr!("小一号", "One Lower"),
+                    false,
+                    number > shot + 1,
+                    cx,
+                );
+                let more = step(
+                    icons::ADD,
+                    tr!("大一号", "One Higher"),
+                    true,
+                    number < FIRST + shot,
+                    cx,
+                );
                 let says = div().pt(px(6.)).text_size(px(12.)).text_center();
-                let says = says.text_color(theme::faint()).child("前后的镜号跟着排");
+                let says = says
+                    .text_color(theme::faint())
+                    .child(tr!("前后的镜号跟着排", "The other shot numbers follow"));
                 let row = row.child(less).child(field(72.).text_center()).child(more);
                 div().child(row).child(says)
             }
-            Entry::Film => row.child("作品").child(field(240.)),
-            Entry::Scene => row.child("场次").child(field(240.)),
+            Entry::Film => row.child(tr!("作品", "Film")).child(field(240.)),
+            Entry::Scene => row.child(tr!("场次", "Scene")).child(field(240.)),
         };
         let card = card_body()
             .id("paper box")

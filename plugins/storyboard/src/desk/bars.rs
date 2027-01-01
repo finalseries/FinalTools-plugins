@@ -4,12 +4,13 @@ use gpui::{
     list, svg, AnyElement, AnyView, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Hsla,
     MouseButton, MouseDownEvent, Stateful,
 };
+use lang::Lang;
 
 use super::cards::card_body;
 use super::frame::LEFT;
 use super::row::told;
 use super::*;
-use crate::board::{seconds, RATIOS};
+use crate::board::{named, seconds, RATIOS};
 use crate::{film, theme};
 
 const FONT: &str = "Microsoft YaHei UI";
@@ -89,7 +90,7 @@ impl Desk {
     /// The names at the top.
     fn top(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let boards = self
-            .opener(Card::Boards, "分镜文件", cx)
+            .opener(Card::Boards, tr!("分镜文件", "Boards"), cx)
             .absolute()
             .left(px(16.))
             .top(px(12.))
@@ -106,7 +107,7 @@ impl Desk {
         // It begins where the name ends, however long that is.
         let after = self.spots.borrow().get("boards").map(|b| b.right());
         let ratios = self
-            .opener(Card::Ratios, "画面比例", cx)
+            .opener(Card::Ratios, tr!("画面比例", "Aspect Ratio"), cx)
             .absolute()
             .left(after.unwrap_or(px(100.)) + px(10.))
             .top(px(12.))
@@ -126,8 +127,11 @@ impl Desk {
             .rounded_full()
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|d| d.text_color(theme::accent()))
-            .tooltip(tip("打印、存 PDF，或者把线稿交给 AI（Ctrl+E）"))
-            .child("交付")
+            .tooltip(tip(tr!(
+                "打印、存 PDF，或者把线稿交给 AI（Ctrl+E）",
+                "Print, save a PDF, or hand the line art to AI (Ctrl+E)"
+            )))
+            .child(tr!("交付", "Export"))
             .child(over(&self.solid));
         let mut all = vec![
             lies(boards).into_any_element(),
@@ -140,34 +144,36 @@ impl Desk {
             let zoom = self
                 .button("zoom", cx, |desk, _, _, cx| desk.whole(cx))
                 .absolute()
-                .right(px(114.))
+                // Beside the button that exports, which is wider in English.
+                .right(px(match lang::current() {
+                    Lang::Zh => 114.,
+                    Lang::En => 130.,
+                }))
                 .top(px(12.))
                 .h(px(36.))
                 .px(px(14.))
                 .rounded_full()
-                .tooltip(tip("回到整格（Esc）"))
-                .child(format!("{near}%　看整格"))
+                .tooltip(tip(tr!(
+                    "回到整格（Esc）",
+                    "Back to the whole picture (Esc)"
+                )))
+                .child(trf!("{near}%　看整格", "{near}%  Fit"))
                 .child(over(&self.solid));
             all.push(lies(zoom).into_any_element());
         }
         all
     }
 
-    /// The button that opens one of the things that are known of a shot.
+    /// The button that opens one of the things that are known of a shot. Without one it has the name of what is missing.
     fn token(
         &self,
         card: Card,
         says: &'static str,
-        what: &str,
-        none: &'static str,
+        what: &'static str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let has = !what.is_empty();
-        let what: SharedString = if has {
-            what.to_string().into()
-        } else {
-            none.into()
-        };
+        let what = if has { what } else { says };
         self.opener(card, says, cx)
             .h(px(34.))
             .px(px(9.))
@@ -180,8 +186,8 @@ impl Desk {
     /// How large it is seen, how the camera moves, and how long it is.
     fn tokens(&self, shot: usize, cx: &mut Context<Self>) -> [AnyElement; 4] {
         let is = self.board.shot(shot);
-        let size = self.token(Card::Size, "景别", is.size, "景别", cx);
-        let way = self.token(Card::Way, "运镜", is.way, "运镜", cx);
+        let size = self.token(Card::Size, tr!("景别", "Shot Size"), named(is.size), cx);
+        let way = self.token(Card::Way, tr!("运镜", "Camera Move"), named(is.way), cx);
         let (long, said) = self.long(shot);
         let spots = self.spots.clone();
         // It is dragged, too, so the press is what counts.
@@ -199,7 +205,10 @@ impl Desk {
             .when(said, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(!said, |d| d.text_color(theme::pale()))
             .when(self.card != Some(Card::Time), |d| {
-                d.tooltip(tip("左右拖动改时长，点一下打字"))
+                d.tooltip(tip(tr!(
+                    "左右拖动改时长，点一下打字",
+                    "Drag left or right to change the duration, or click to type"
+                )))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -257,11 +266,11 @@ impl Desk {
                 desk.card = ((again || blank) && !shut).then_some(Card::Last);
             });
             let says = if self.slot.last {
-                "尾帧　⋯"
+                tr!("尾帧　⋯", "Last ⋯")
             } else {
-                "尾帧"
+                tr!("尾帧", "Last")
             };
-            ends.child(chosen(!self.slot.last, first).child("首帧"))
+            ends.child(chosen(!self.slot.last, first).child(tr!("首帧", "First")))
                 .child(chosen(self.slot.last, last).child(says))
         } else {
             let add = self
@@ -270,12 +279,22 @@ impl Desk {
                     desk.go(Slot { shot, last: true }, cx);
                     desk.card = Some(Card::Last);
                 })
-                .tooltip(tip("这一格结束时的画面"));
-            ends.child(chosen(false, add).child("＋ 尾帧"))
+                .tooltip(tip(tr!(
+                    "这一格结束时的画面",
+                    "The picture at the end of this shot"
+                )));
+            ends.child(chosen(false, add).child(tr!("＋ 尾帧", "+ Last Frame")))
         };
         let guides = self.store.thirds || self.store.safe;
         let eye = self
-            .opener(Card::Eye, "看什么：旁边的格、镜头表、草稿、参考线", cx)
+            .opener(
+                Card::Eye,
+                tr!(
+                    "看什么：旁边的格、镜头表、草稿、参考线",
+                    "What is shown: nearby shots, shot list, sketch, guides"
+                ),
+                cx,
+            )
             .size(px(36.))
             .rounded(px(12.))
             .child(icon(icons::EYE, theme::text()).size(px(20.)))
@@ -284,9 +303,9 @@ impl Desk {
                 d.child(dot.rounded_full().bg(theme::accent()))
             });
         let (data, says) = if self.wall {
-            (icons::ONE, "放大")
+            (icons::ONE, tr!("放大", "Enlarge"))
         } else {
-            (icons::ALL, "全部")
+            (icons::ALL, tr!("全部", "All"))
         };
         let all = self
             .button("all", cx, |desk, _, _, cx| desk.show_all(!desk.wall, cx))
@@ -297,7 +316,10 @@ impl Desk {
             .rounded(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|d| d.bg(theme::hover()))
-            .tooltip(tip("看全部，或者回到这一格（0）"))
+            .tooltip(tip(tr!(
+                "看全部，或者回到这一格（0）",
+                "See all shots, or go back to this one (0)"
+            )))
             .child(icon(data, theme::text()))
             .child(says);
         div()
@@ -338,11 +360,32 @@ impl Desk {
             .tooltip(tip(says))
             .child(icon(data, color))
         };
-        let back = step("back", icons::LEFT, "上一格（←）", can, -1, cx);
+        let back = step(
+            "back",
+            icons::LEFT,
+            tr!("上一格（←）", "Previous Shot (←)"),
+            can,
+            -1,
+            cx,
+        );
         let on = if more {
-            step("on", icons::RIGHT, "下一格（→）", true, 1, cx)
+            step(
+                "on",
+                icons::RIGHT,
+                tr!("下一格（→）", "Next Shot (→)"),
+                true,
+                1,
+                cx,
+            )
         } else {
-            step("on", icons::ADD, "加一格（→）", true, 1, cx)
+            step(
+                "on",
+                icons::ADD,
+                tr!("加一格（→）", "Add Shot (→)"),
+                true,
+                1,
+                cx,
+            )
         };
         let number = div()
             .min_w(px(22.))
@@ -355,8 +398,11 @@ impl Desk {
         let texts = [one(&is.act), one(&is.say)];
         let texts: Vec<_> = texts.into_iter().filter(|t| !t.is_empty()).collect();
         let says = match texts.is_empty() {
-            true => "写画面和声音".to_string(),
-            false => texts.join("　"),
+            true => tr!("写画面和声音", "Describe the action and the sound").to_string(),
+            false => texts.join(match lang::current() {
+                Lang::Zh => "　",
+                Lang::En => " · ",
+            }),
         };
         let color = if texts.is_empty() {
             theme::pale()
@@ -416,9 +462,9 @@ impl Desk {
     fn play_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let runs = self.player.runs();
         let (data, says) = if runs {
-            (icons::PAUSE, "暂停（空格）")
+            (icons::PAUSE, tr!("暂停（空格）", "Pause (Space)"))
         } else {
-            (icons::PLAY, "播放（空格）")
+            (icons::PLAY, tr!("播放（空格）", "Play (Space)"))
         };
         let play = self
             .button("play", cx, |desk, _, _, cx| desk.play_or_pause(cx))
@@ -440,7 +486,7 @@ impl Desk {
             let now = now.child(format!("{:.1}", (at * 10.).floor() / 10.));
             clock.child(now).child(format!(" / {whole}"))
         } else {
-            clock.child(format!("{whole} 秒"))
+            clock.child(trf!("{whole} 秒", "{whole} sec"))
         };
         div()
             .absolute()
@@ -565,7 +611,7 @@ impl Desk {
             .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
             .child(self.board.number(n).to_string())
             .when(!is.blank(), |d| {
-                d.child(format!("{} 秒", seconds(film::long(is))))
+                d.child(trf!("{} 秒", "{} sec", seconds(film::long(is))))
             });
         let text = div()
             .flex_1()
@@ -608,7 +654,11 @@ impl Desk {
                     ),
             )
             .when(on, |d| {
-                let tokens = div().flex().gap(px(2.)).children(self.tokens(n, cx));
+                let tokens = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(2.))
+                    .children(self.tokens(n, cx));
                 d.child(tokens).child(self.boxes(window, cx))
             })
             .into_any_element()
@@ -646,6 +696,15 @@ impl Desk {
     /// Says that the board is one to look at, and where one's own begins.
     fn about_example(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         (self.example && self.wall && !self.draws).then_some(())?;
+        // There are names to the left of it, and in a small window no room for all of it in English.
+        let small = f32::from(self.bounds.size.width) < 1300.;
+        let about = match lang::current() {
+            Lang::En if small => "Example. Press Space to play.",
+            _ => tr!(
+                "这是示例，按空格播放，也可以随便改",
+                "This is an example. Press Space to play it, or change anything you like."
+            ),
+        };
         let own = self
             .button("own", cx, |desk, _, _, cx| desk.begin_new(cx))
             .h(px(28.))
@@ -656,7 +715,7 @@ impl Desk {
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .hover(|d| d.opacity(0.9))
-            .child("新建我的分镜");
+            .child(tr!("新建我的分镜", "Start My Own"));
         let says = div()
             .id("example")
             .flex()
@@ -667,7 +726,7 @@ impl Desk {
             .pr(px(4.))
             .rounded(px(12.))
             .whitespace_nowrap()
-            .child("这是示例，按空格播放，也可以随便改")
+            .child(about)
             .child(own)
             .child(over(&self.solid));
         let line = div()
@@ -727,20 +786,20 @@ impl Desk {
         let maker = self.warns.filter(|_| !self.draws)?;
         let (whose, how) = match maker {
             Maker::Wacom => (
-                "检测到 Wacom 数位板",
-                "打开「Wacom 数位板属性」，选中你的笔，在「映射」页勾上「使用 Windows Ink」。",
+                tr!("检测到 Wacom 数位板", "Wacom tablet detected"),
+                tr!("打开「Wacom 数位板属性」，选中你的笔，在「映射」页勾上「使用 Windows Ink」。", "Open Wacom Tablet Properties, select your pen and turn on “Use Windows Ink” on the Mapping tab."),
             ),
             Maker::Huion => (
-                "检测到绘王或高漫的数位板",
-                "打开数位板的驱动，在笔的设置里打开「Windows Ink」那一项，再重开驱动。",
+                tr!("检测到绘王或高漫的数位板", "Huion or Gaomon tablet detected"),
+                tr!("打开数位板的驱动，在笔的设置里打开「Windows Ink」那一项，再重开驱动。", "Open the tablet’s driver, turn on “Windows Ink” in the pen settings, and restart the driver."),
             ),
             Maker::XpPen => (
-                "检测到 XPPen 数位板",
-                "打开 XPPen 的驱动，在笔的设置里打开「Windows Ink」那一项。",
+                tr!("检测到 XPPen 数位板", "XPPen tablet detected"),
+                tr!("打开 XPPen 的驱动，在笔的设置里打开「Windows Ink」那一项。", "Open the XPPen driver and turn on “Windows Ink” in the pen settings."),
             ),
             Maker::Other => (
-                "检测到数位板",
-                "打开数位板的驱动，在笔的设置里找到写着「Windows Ink」的那一项，打开它。",
+                tr!("检测到数位板", "Tablet detected"),
+                tr!("打开数位板的驱动，在笔的设置里找到写着「Windows Ink」的那一项，打开它。", "Open the tablet’s driver, find “Windows Ink” in the pen settings, and turn it on."),
             ),
         };
         let mut button = |id, says, act: fn(&mut Desk)| {
@@ -755,24 +814,25 @@ impl Desk {
             .hover(|d| d.bg(theme::line()))
             .child(says)
         };
-        let never = button("knows", "不再提醒", |desk| {
+        let never = button("knows", tr!("不再提醒", "Don’t Remind Me"), |desk| {
             desk.store.knows = true;
             desk.store.keep();
         });
-        let title = div()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(format!("{whose}，但笔没有压感"));
+        let title = div().font_weight(FontWeight::SEMIBOLD).child(trf!(
+            "{whose}，但笔没有压感",
+            "{whose}, but its pen has no pressure"
+        ));
         let then = div()
             .text_color(theme::faint())
             .text_size(px(13.))
-            .child("改好后用笔画一下，收到压感会告诉你。没反应就重新打开分镜速写板。");
+            .child(tr!("改好后用笔画一下，收到压感会告诉你。没反应就重新打开分镜速写板。", "Then draw something with the pen. Storyboard tells you once it feels the pressure. If nothing happens, open Storyboard again."));
         let buttons = div()
             .flex()
             .justify_end()
             .gap(px(8.))
             .mt(px(6.))
             .child(never)
-            .child(button("later", "知道了", |_| {}));
+            .child(button("later", tr!("知道了", "OK"), |_| {}));
         let card = card_body()
             .w(px(470.))
             .p(px(16.))

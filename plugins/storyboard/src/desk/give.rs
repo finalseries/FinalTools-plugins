@@ -51,11 +51,22 @@ impl Taken {
 
     fn name(self, board: &Board) -> String {
         let number = |slot: Slot| board.number(slot.shot);
-        let end = |slot: Slot| if slot.last { " 尾帧" } else { "" };
+        let end = |slot: Slot| {
+            if slot.last {
+                tr!(" 尾帧", " Last Frame")
+            } else {
+                ""
+            }
+        };
         match self {
-            Taken::Picture(slot) => format!("镜头 {}{}", number(slot), end(slot)),
-            Taken::Plain(slot) => format!("镜头 {}{} 线稿", number(slot), end(slot)),
-            Taken::Page(page) => format!("第 {} 页", page + 1),
+            Taken::Picture(slot) => trf!("镜头 {}{}", "Shot {}{}", number(slot), end(slot)),
+            Taken::Plain(slot) => trf!(
+                "镜头 {}{} 线稿",
+                "Shot {}{} Line Art",
+                number(slot),
+                end(slot)
+            ),
+            Taken::Page(page) => trf!("第 {} 页", "Page {}", page + 1),
         }
     }
 }
@@ -146,20 +157,22 @@ impl Desk {
     pub(super) fn copy(&mut self, what: Taken, cx: &mut Context<Self>) {
         self.settle(cx);
         let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
-        let named = what.name(&board);
         let made = cx.background_spawn(async move {
             let made = what.made(&board, show, lines);
-            made.png().map(|png| (png, made))
+            made.png().map(|png| (png, made, board))
         });
         let window = self.own;
-        self.say("正在复制…", cx);
+        self.say(tr!("正在复制…", "Copying…"), cx);
         cx.spawn(async move |this, cx| {
             let made = made.await;
             let _ = window.update(cx, |_, window, cx| {
-                let done = made.and_then(|(png, made)| put(&png, &made, window, cx));
+                let done = made.and_then(|(png, made, board)| {
+                    put(&png, &made, window, cx)?;
+                    Ok(what.name(&board))
+                });
                 let _ = this.update(cx, |desk, cx| match done {
-                    Ok(()) => desk.say(format!("已复制{named}"), cx),
-                    Err(e) => desk.say(e, cx),
+                    Ok(named) => desk.say(trf!("已复制{named}", "Copied {named}"), cx),
+                    Err(e) => desk.warn(e, cx),
                 });
             });
         })
@@ -171,19 +184,31 @@ impl Desk {
         match prompt::prompt(&self.board, shot) {
             Ok(text) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                self.say("提示词已复制，和图片一起交给 AI", cx);
+                self.say(
+                    tr!(
+                        "提示词已复制，和图片一起交给 AI",
+                        "The prompt was copied. Give it to AI together with the images."
+                    ),
+                    cx,
+                );
             }
-            Err(why) => self.say(why, cx),
+            Err(why) => self.warn(why, cx),
         }
     }
 
     fn copy_prompts(&mut self, cx: &mut Context<Self>) {
         let (_, text) = prompt::files(&self.board);
         if text.is_empty() {
-            return self.say("还没有画东西，没有提示词可以复制", cx);
+            return self.say(
+                tr!(
+                    "还没有画东西，没有提示词可以复制",
+                    "Nothing is drawn yet, so there are no prompts to copy"
+                ),
+                cx,
+            );
         }
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.say("全部提示词已复制", cx);
+        self.say(tr!("全部提示词已复制", "All prompts were copied"), cx);
     }
 
     /// Asks where something is to be saved, and does it there. `done` says what is said then.
@@ -205,12 +230,12 @@ impl Desk {
                 // The dialog has not asked about this one.
                 path = file::free(&path.with_extension(end));
             }
-            let _ = this.update(cx, |desk, cx| desk.say("正在存…", cx));
+            let _ = this.update(cx, |desk, cx| desk.say(tr!("正在存…", "Saving…"), cx));
             let to = path.clone();
             let made = cx.background_spawn(async move { make(&to) }).await;
             let _ = this.update(cx, |desk, cx| match made {
                 Ok(made) => desk.say(done(made, name(&path)), cx),
-                Err(e) => desk.say(e, cx),
+                Err(e) => desk.warn(e, cx),
             });
         })
         .detach();
@@ -222,9 +247,10 @@ impl Desk {
         let named = format!("{} {}", name(&self.path), what.name(&board));
         let make = move |to: &Path| {
             let png = what.made(&board, show, lines).png()?;
-            file::write(to, &png).map_err(|e| format!("图片没有存下来：{e}"))
+            file::write(to, &png)
+                .map_err(|e| trf!("图片没有存下来：{e}", "Couldn’t save the image: {e}"))
         };
-        let done = |(), name| format!("已存成「{name}」");
+        let done = |(), name| trf!("已存成「{name}」", "Saved as “{name}”");
         self.ask_save(named, "png", make, done, cx);
     }
 
@@ -232,16 +258,28 @@ impl Desk {
     pub(super) fn ask_save_pdf(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         if self.board.used() == 0 {
-            return self.say("还没有画东西，先画一格再存 PDF", cx);
+            return self.say(
+                tr!(
+                    "还没有画东西，先画一格再存 PDF",
+                    "Nothing is drawn yet. Draw a shot first, then save a PDF."
+                ),
+                cx,
+            );
         }
         let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
         let make = move |to: &Path| {
             let pages = export::pages(&board, show, lines)?;
             let made = pdf::file(&pages)?;
-            file::write(to, &made).map_err(|e| format!("PDF 没有存下来：{e}"))?;
+            file::write(to, &made)
+                .map_err(|e| trf!("PDF 没有存下来：{e}", "Couldn’t save the PDF: {e}"))?;
             Ok(pages.len())
         };
-        let done = |pages, name| format!("已存成「{name}」，共 {pages} 页");
+        let done = |pages, name| {
+            trf!(
+                zh: ("已存成「{name}」，共 {pages} 页"),
+                en: ("Saved as “{name}”, {}", lang::count(pages, "page", "pages"))
+            )
+        };
         self.ask_save(name(&self.path), "pdf", make, done, cx);
     }
 
@@ -249,15 +287,26 @@ impl Desk {
     fn ask_print(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         if self.board.used() == 0 {
-            return self.say("还没有画东西，先画一格再打印", cx);
+            return self.say(
+                tr!(
+                    "还没有画东西，先画一格再打印",
+                    "Nothing is drawn yet. Draw a shot first, then print."
+                ),
+                cx,
+            );
         }
         if self.prints_now {
-            return self.say("打印窗口已经开着", cx);
+            return self.say(
+                tr!("打印窗口已经开着", "The Print window is already open"),
+                cx,
+            );
         }
         let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
         let named = name(&self.path);
         let (owner, ask) = (self.own, self.printer);
         self.prints_now = true;
+        // The printer takes one page after the other, and all are in one language.
+        let lang = lang::current();
         cx.spawn(async move |this, cx| {
             let owner = owner.update(cx, |_, window, _| pen::handle(window));
             let owner = owner.ok().flatten().map_or(0, |w| w.0 as isize);
@@ -269,20 +318,26 @@ impl Desk {
                         name: &named,
                         pages: sheet::pages(&board),
                         wide: sheet.w > sheet.h,
-                        page: &|n| export::page(&board, n, show, lines),
+                        page: &|n| lang::with(lang, || export::page(&board, n, show, lines)),
                     };
                     ask(owner, &job)
                 });
                 let done = print.join();
-                done.unwrap_or_else(|_| Err("打印没有做完".into()))
+                done.unwrap_or_else(|_| Err(tr!("打印没有做完", "Printing didn’t finish").into()))
             });
             let done = done.await;
             let _ = this.update(cx, |desk, cx| {
                 desk.prints_now = false;
                 match done {
-                    Ok(Some(pages)) => desk.say(format!("已交给打印机，共 {pages} 页"), cx),
+                    Ok(Some(pages)) => desk.say(
+                        trf!(
+                            zh: ("已交给打印机，共 {pages} 页"),
+                            en: ("Sent {} to the printer", lang::count(pages, "page", "pages"))
+                        ),
+                        cx,
+                    ),
                     Ok(None) => {}
-                    Err(e) => desk.say(e, cx),
+                    Err(e) => desk.warn(e, cx),
                 }
             });
         })
@@ -293,15 +348,21 @@ impl Desk {
     fn ask_files(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         if prompt::files(&self.board).0.is_empty() {
-            return self.say("线稿层还没有画，没有图可以给 AI", cx);
+            return self.say(
+                tr!(
+                    "线稿层还没有画，没有图可以给 AI",
+                    "Nothing is drawn in ink yet, so there are no images for AI"
+                ),
+                cx,
+            );
         }
         let asked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("存到这里".into()),
+            prompt: Some(tr!("存到这里", "Save Here").into()),
         });
-        let named = format!("{} 给 AI", name(&self.path));
+        let named = trf!("{} 给 AI", "{} for AI", name(&self.path));
         let board = self.board.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = asked.await else {
@@ -312,7 +373,7 @@ impl Desk {
             };
             // Another time it is another folder, so nothing in one is lost.
             let to = file::free(&folder.join(named));
-            let _ = this.update(cx, |desk, cx| desk.say("正在存…", cx));
+            let _ = this.update(cx, |desk, cx| desk.say(tr!("正在存…", "Saving…"), cx));
             let done = cx.background_spawn({
                 let to = to.clone();
                 async move { export::files(&board, &to) }
@@ -321,10 +382,16 @@ impl Desk {
             let _ = this.update(cx, |desk, cx| match done {
                 Ok(n) => {
                     let folder = to.file_name().unwrap_or_default().to_string_lossy();
-                    let said = format!("已存下 {n} 张图和提示词，在「{folder}」文件夹里");
+                    let said = trf!(
+                        zh: ("已存下 {n} 张图和提示词，在「{folder}」文件夹里"),
+                        en: (
+                            "{} and the prompts are in the folder “{folder}”",
+                            lang::count(n, "image", "images")
+                        )
+                    );
                     desk.say(said, cx);
                 }
-                Err(e) => desk.say(e, cx),
+                Err(e) => desk.warn(e, cx),
             });
         })
         .detach();
@@ -359,7 +426,11 @@ impl Desk {
             return div().into_any_element();
         };
         let page = page.min(self.pages() - 1);
-        let to = [("给人看", false), ("给 AI", true)].map(|(name, to)| {
+        let to = [
+            (tr!("给人看", "For People"), false),
+            (tr!("给 AI", "For AI"), true),
+        ]
+        .map(|(name, to)| {
             self.choice(name, "to", to == ai, cx, move |desk, cx| {
                 desk.hand_over(to, cx)
             })
@@ -377,7 +448,7 @@ impl Desk {
             .hover(|d| d.bg(theme::hover()))
             .tooltip(tip("Esc"))
             .child(icon(icons::LEFT, theme::text()))
-            .child("继续画");
+            .child(tr!("继续画", "Keep Drawing"));
         let programs = ai.then(|| {
             div()
                 .absolute()
@@ -385,17 +456,19 @@ impl Desk {
                 .flex()
                 .gap(px(8.))
                 .child(self.wide_button(
-                    "复制全部提示词",
+                    tr!("复制全部提示词", "Copy All Prompts"),
                     "Ctrl+C",
                     false,
                     cx,
                     |desk, cx| desk.copy_prompts(cx),
                 ))
-                .child(
-                    self.wide_button("存成文件夹…", "Ctrl+S", true, cx, |desk, cx| {
-                        desk.ask_files(cx)
-                    }),
-                )
+                .child(self.wide_button(
+                    tr!("存成文件夹…", "Save to Folder…"),
+                    "Ctrl+S",
+                    true,
+                    cx,
+                    |desk, cx| desk.ask_files(cx),
+                ))
         });
         let top = div()
             .relative()
@@ -449,14 +522,30 @@ impl Desk {
     }
 
     fn for_people(&mut self, page: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        const LAYOUTS: [(Layout, &str, &str); 4] = [
-            (Layout::Japanese, "日式直式", "一页 5 格"),
-            (Layout::Grid, "横式多格", "一页 6 格"),
-            (Layout::Thumbs, "缩图", "一页 15 格"),
-            (Layout::Pairs, "首尾帧", "一页 2 对"),
+        let layouts = [
+            (
+                Layout::Japanese,
+                tr!("日式直式", "Japanese"),
+                tr!("一页 5 格", "5 per page"),
+            ),
+            (
+                Layout::Grid,
+                tr!("横式多格", "Grid"),
+                tr!("一页 6 格", "6 per page"),
+            ),
+            (
+                Layout::Thumbs,
+                tr!("缩图", "Thumbnails"),
+                tr!("一页 15 格", "15 per page"),
+            ),
+            (
+                Layout::Pairs,
+                tr!("首尾帧", "Frame Pairs"),
+                tr!("一页 2 对", "2 pairs per page"),
+            ),
         ];
         let scale = window.scale_factor();
-        let layouts: Vec<_> = LAYOUTS
+        let layouts: Vec<_> = layouts
             .into_iter()
             .map(|(layout, called, says)| {
                 let board = Board {
@@ -519,7 +608,7 @@ impl Desk {
                 .w(px(a.w * k))
                 .h(px(a.h * k))
                 .hover(|d| d.bg(theme::accent().opacity(0.08)))
-                .tooltip(tip("回去改这一格"));
+                .tooltip(tip(tr!("回去改这一格", "Go back and change this shot")));
             (slot.shot < used).then_some(cell)
         });
         let cells: Vec<_> = cells.collect();
@@ -560,30 +649,47 @@ impl Desk {
                 .child(turn("page after", icons::RIGHT, page + 1 < pages, 1, cx))
         });
         let acts = [
-            self.wide_button("存成 PDF…", "", true, cx, |desk, cx| {
-                desk.ask_save_pdf(cx)
-            }),
-            self.wide_button("复制这一页", "Ctrl+C", false, cx, move |desk, cx| {
-                desk.copy(Taken::Page(page), cx)
-            }),
             self.wide_button(
-                "存这一页的图…",
+                tr!("存成 PDF…", "Save as PDF…"),
+                "",
+                true,
+                cx,
+                |desk, cx| desk.ask_save_pdf(cx),
+            ),
+            self.wide_button(
+                tr!("复制这一页", "Copy Page"),
+                "Ctrl+C",
+                false,
+                cx,
+                move |desk, cx| desk.copy(Taken::Page(page), cx),
+            ),
+            self.wide_button(
+                tr!("存这一页的图…", "Save as Image…"),
                 "Ctrl+S",
                 false,
                 cx,
                 move |desk, cx| desk.ask_save_picture(Taken::Page(page), cx),
             ),
         ];
-        let print = self.wide_button("打印…", "Ctrl+P", false, cx, |desk, cx| {
-            desk.ask_print(cx)
-        });
+        let print = self.wide_button(
+            tr!("打印…", "Print…"),
+            "Ctrl+P",
+            false,
+            cx,
+            |desk, cx| desk.ask_print(cx),
+        );
         // Thumbnails have no room to write.
         let lines = (self.board.layout != Layout::Thumbs).then(|| {
             let on = self.store.lines;
-            self.switch("手写横线", on, cx, move |desk, _| {
-                desk.store.lines = !on;
-                desk.store.keep();
-            })
+            self.switch(
+                tr!("手写横线", "Writing Lines"),
+                on,
+                cx,
+                move |desk, _| {
+                    desk.store.lines = !on;
+                    desk.store.keep();
+                },
+            )
         });
         let column = || div().w(px(SIDE)).flex_none().flex().flex_col();
         div()
@@ -694,16 +800,30 @@ impl Desk {
             !shot.first.inked() && !shot.last.inked()
         });
         let without = match without.count() {
-            _ if used == 0 => Some("还没有画东西，先画一格。".to_string()),
+            _ if used == 0 => Some(
+                tr!(
+                    "还没有画东西，先画一格。",
+                    "Nothing is drawn yet. Draw a shot first."
+                )
+                .to_string(),
+            ),
             0 => None,
-            n => Some(format!("{n} 格还没有线稿。")),
+            n => Some(trf!(
+                zh: ("{n} 格还没有线稿。"),
+                en: ("{} no line art yet.", lang::count(n, "shot has", "shots have"))
+            )),
         };
         let lead = div()
             .flex()
             .flex_none()
             .pb(px(12.))
+            // Two sentences.
+            .when(lang::current() == lang::Lang::En, |d| d.gap(px(5.)))
             .text_color(theme::faint())
-            .child("AI 收到的就是这些：只有线稿，没有字、箭头和草稿。")
+            .child(tr!(
+                "AI 收到的就是这些：只有线稿，没有字、箭头和草稿。",
+                "This is all that AI gets: the line art, without text, arrows, or sketches."
+            ))
             .children(without.map(|says| {
                 let says = div().text_color(theme::accent()).child(says);
                 says.font_weight(FontWeight::SEMIBOLD)
@@ -767,15 +887,15 @@ impl Desk {
                 .rounded(px(8.))
                 .overflow_hidden()
                 .bg(gpui::white())
-                .tooltip(tip("回去改这一格"))
+                .tooltip(tip(tr!("回去改这一格", "Go back and change this shot")))
                 .when_some(image, |d, image| {
                     let image = img(image).size_full();
                     d.child(image.object_fit(ObjectFit::Fill))
                 });
             let which = match (two, last) {
                 (false, _) => "",
-                (_, false) => " 首帧",
-                (_, true) => " 尾帧",
+                (_, false) => tr!(" 首帧", " First"),
+                (_, true) => tr!(" 尾帧", " Last"),
             };
             let copy = self
                 .button(
@@ -788,7 +908,7 @@ impl Desk {
                 .rounded(px(8.))
                 .bg(theme::well())
                 .hover(|d| d.bg(theme::line()))
-                .child("复制图");
+                .child(tr!("复制图", "Copy"));
             let below = div()
                 .pt(px(6.))
                 .flex()
@@ -814,7 +934,7 @@ impl Desk {
             .bg(theme::well())
             .hover(|d| d.bg(theme::line()))
             .text_size(px(12.))
-            .child("复制提示词");
+            .child(tr!("复制提示词", "Copy Prompt"));
         let row = div()
             .w_full()
             .p(px(14.))
@@ -852,6 +972,6 @@ fn put(png: &[u8], made: &Made, window: &Window, cx: &mut App) -> Result<(), Str
         cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
         return Ok(());
     }
-    let window = pen::handle(window).ok_or("剪贴板用不了")?;
+    let window = pen::handle(window).ok_or(tr!("剪贴板用不了", "Couldn’t use the clipboard"))?;
     crate::clip::put(window, png, &made.dib())
 }

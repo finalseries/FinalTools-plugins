@@ -7,6 +7,7 @@ mod theme {
 mod field;
 
 use gpui::{Entity, Focusable, Subscription};
+use lang::Text;
 
 use super::*;
 use crate::board::{seconds, tenths, Note};
@@ -22,6 +23,12 @@ pub(super) enum What {
     Act,
     Say,
 }
+
+/// What the empty boxes say.
+const ACT: Text = Text::new("这一格里发生什么", "What happens in this shot");
+const SAY: Text = Text::new("谁说了什么，有什么声音", "Who says what, and what is heard");
+
+const NOTE_HINT: Text = Text::new("写在画面上", "Write on the picture");
 
 const ALL: [What; 3] = [What::Time, What::Act, What::Say];
 
@@ -50,8 +57,8 @@ impl Fields {
         };
         Fields {
             time: make(What::Time, "2", None),
-            act: make(What::Act, "这一格里发生什么", Some(20.)),
-            say: make(What::Say, "谁说了什么，有什么声音", Some(20.)),
+            act: make(What::Act, ACT.s(), Some(20.)),
+            say: make(What::Say, SAY.s(), Some(20.)),
         }
     }
 
@@ -82,6 +89,29 @@ impl Writing {
 }
 
 impl Desk {
+    /// The language is another one now. What was written in a board stays as it is.
+    pub fn spoken(&mut self, cx: &mut Context<Self>) {
+        for (field, hint) in self.hints() {
+            field.update(cx, |f, _| f.hint(hint.s()));
+        }
+        // What was said a while ago goes, but not why something does not work.
+        if !self.grave {
+            (self.said, self.hush) = (SharedString::default(), None);
+        }
+        // Some of what is in the list takes more room, or less.
+        self.list.remeasure();
+        cx.notify();
+    }
+
+    /// What each box says in which there is nothing, of those that are there.
+    pub(super) fn hints(&self) -> Vec<(Entity<Field>, Text)> {
+        let Fields { act, say, .. } = &self.fields;
+        let mut all = vec![(act.clone(), ACT), (say.clone(), SAY)];
+        all.extend(self.note.as_ref().map(|n| (n.field.clone(), NOTE_HINT)));
+        all.extend(self.paper_hint());
+        all
+    }
+
     // The shot.
 
     /// The boxes have what is known of the shot. Those that have it already are left alone, with their carets.
@@ -115,7 +145,7 @@ impl Desk {
                 }
                 return;
             }
-            Said::Full => return self.say("太长了，放不下", cx),
+            Said::Full => return self.say(tr!("太长了，放不下", "This is too long to fit"), cx),
         }
         let n = self.slot.shot;
         let text = self.fields.of(what).read(cx).text().to_string();
@@ -218,7 +248,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.settle(cx);
-        let field = cx.new(|cx| Field::new("写在画面上", 15., None, cx));
+        let field = cx.new(|cx| Field::new(NOTE_HINT.s(), 15., None, cx));
         let mark = old.and_then(|n| self.board.picture(slot).marks.get(n));
         let at = match mark.map(|m| &**m) {
             Some(Mark::Words(note)) => {

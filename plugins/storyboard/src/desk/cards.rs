@@ -3,12 +3,13 @@
 use gpui::{
     anchored, svg, Anchor, AnyElement, BoxShadow, Div, Entity, FontWeight, SharedString, Stateful,
 };
+use lang::Lang;
 
 use super::bars::{icon, over, tip};
 use super::row::told;
 use super::words::Field;
 use super::*;
-use crate::board::{seconds, LONGEST, RATIOS, SIZES};
+use crate::board::{named, seconds, LONGEST, RATIOS, SIZES};
 use crate::hand::REACH;
 use crate::{film, icons, theme};
 
@@ -363,27 +364,49 @@ impl Desk {
 
     fn boards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let items: [(&str, &str, Act); 5] = [
-            ("新建", "Ctrl+N", |desk, cx| desk.begin_new(cx)),
-            ("打开…", "Ctrl+O", |desk, cx| desk.ask_open(cx)),
-            ("看示例", "", |desk, cx| desk.show_example(cx)),
-            ("另存为…", "Ctrl+Shift+S", |desk, cx| {
-                desk.ask_save_as(cx)
+            (tr!("新建", "New"), "Ctrl+N", |desk, cx| {
+                desk.begin_new(cx)
             }),
-            ("打开所在的文件夹", "", |desk, cx| {
-                let folder = desk.path.parent().unwrap_or(&desk.store.folder);
-                if folder.is_dir() {
-                    cx.open_with_system(folder);
-                } else {
-                    desk.say("还没有存过分镜，画一笔就会有", cx);
-                }
+            (tr!("打开…", "Open…"), "Ctrl+O", |desk, cx| {
+                desk.ask_open(cx)
             }),
+            (tr!("看示例", "Show Example"), "", |desk, cx| {
+                desk.show_example(cx)
+            }),
+            (
+                tr!("另存为…", "Save As…"),
+                "Ctrl+Shift+S",
+                |desk, cx| desk.ask_save_as(cx),
+            ),
+            (
+                tr!("打开所在的文件夹", "Show in Folder"),
+                "",
+                |desk, cx| {
+                    let folder = desk.path.parent().unwrap_or(&desk.store.folder);
+                    if folder.is_dir() {
+                        cx.open_with_system(folder);
+                    } else {
+                        desk.say(
+                            tr!(
+                                "还没有存过分镜，画一笔就会有",
+                                "No board has been saved yet. Draw something and one will be."
+                            ),
+                            cx,
+                        );
+                    }
+                },
+            ),
         ];
         let items = items.map(|(says, keys, act)| self.item(says, keys, false, cx, act));
         let mut all: Vec<_> = items.into_iter().map(|i| i.into_any_element()).collect();
         let recent = file::list(&self.store.folder);
         if !recent.is_empty() {
             all.push(line().into_any_element());
-            all.push(heading("最近的分镜").px(px(12.)).into_any_element());
+            all.push(
+                heading(tr!("最近的分镜", "Recent Boards"))
+                    .px(px(12.))
+                    .into_any_element(),
+            );
         }
         for (n, path) in recent.into_iter().take(6).enumerate() {
             let on = path == self.path;
@@ -396,10 +419,12 @@ impl Desk {
             all.push(div().id(("recent", n)).child(item).into_any_element());
         }
         let kept = match () {
-            () if self.alarm => "没有存下来",
-            () if self.changes != self.saved => "正在保存…",
-            () if self.store.last.as_ref() == Some(&self.path) => "已自动保存",
-            () => "画了就会自动保存",
+            () if self.alarm => tr!("没有存下来", "Not saved"),
+            () if self.changes != self.saved => tr!("正在保存…", "Saving…"),
+            () if self.store.last.as_ref() == Some(&self.path) => {
+                tr!("已自动保存", "Saved automatically")
+            }
+            () => tr!("画了就会自动保存", "Saves automatically once you draw"),
         };
         let kept = heading(kept).px(px(12.));
         let kept = kept.when(self.alarm, |d| d.text_color(theme::danger()));
@@ -446,6 +471,8 @@ impl Desk {
 
     fn sizes(&self, slim: bool, cx: &mut Context<Self>) -> Div {
         let shot = self.board.shot(self.slot.shot);
+        // All as wide as the longest name there.
+        let english = lang::current() == Lang::En;
         let all = SIZES.into_iter().zip(icons::PEOPLE);
         let all = all.map(|(name, picture)| {
             let on = shot.size == name;
@@ -470,10 +497,14 @@ impl Desk {
                     .bg(theme::well())
                     .child(picture.text_color(color)),
             )
-            .child(name)
+            .when(english, |d| d.w(px(106.)).text_center())
+            // A long one has two lines, and is not divided at its hyphen.
+            .child(named(name).replace(" Close", "\nClose"))
         });
         let sizes = div().flex().children(all);
-        sizes.when(slim, |d| d.flex_wrap().w(px(258.)))
+        // Three next to each other.
+        let wide = if english { 318. } else { 258. };
+        sizes.when(slim, |d| d.flex_wrap().w(px(wide)))
     }
 
     /// The mouse on one of them shows it in the picture.
@@ -494,13 +525,20 @@ impl Desk {
     }
 
     fn ways(&self, slim: bool, cx: &mut Context<Self>) -> Div {
+        // The names are longer in English.
+        let wide = match lang::current() {
+            Lang::Zh => 56.,
+            Lang::En => 78.,
+        };
+        // One language: each is one of `WAYS`.
         let plain = ["固定", "推", "拉", "跟", "环绕", "手持"].map(|name| {
             self.way(name, cx)
-                .w(px(56.))
+                .w(px(wide))
                 .h(px(42.))
                 .text_size(px(13.))
-                .child(name)
+                .child(named(name))
         });
+
         let plain = div().flex().flex_wrap().gap(px(4.)).children(plain);
         // Where each of them points to, and where it stands.
         let signs = [icons::UP, icons::BACK, icons::ON, icons::FALL];
@@ -516,7 +554,7 @@ impl Desk {
                     .top(px(y))
                     .w(px(44.))
                     .h(px(41.))
-                    .tooltip(tip(name))
+                    .tooltip(tip(named(name)))
                     .child(icon(sign, color).size(px(20.)))
             });
             let called = div()
@@ -539,14 +577,18 @@ impl Desk {
                 .child(called)
                 .children(ways)
         };
-        let turns = pad("摇", ["上摇", "左摇", "右摇", "下摇"]);
-        let goes = pad("移", ["升", "左移", "右移", "降"]);
+        let (turn, go) = (tr!("摇", "Turn"), tr!("移", "Move"));
+
+        // One language: each is one of `WAYS`.
+        let turns = pad(turn, ["上摇", "左摇", "右摇", "下摇"]);
+        let goes = pad(go, ["升", "左移", "右移", "降"]);
+
         let all = div().flex().gap(px(18.));
         if slim {
             let pads = div().flex().gap(px(12.)).child(turns).child(goes);
             all.flex_col().w(px(292.)).child(plain).child(pads)
         } else {
-            let plain = plain.w(px(116.)).flex_none();
+            let plain = plain.w(px(wide * 2. + 4.)).flex_none();
             all.child(plain).child(turns).child(goes)
         }
     }
@@ -569,14 +611,24 @@ impl Desk {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(step(icons::LESS, "少半秒", less, cx))
+            .child(step(
+                icons::LESS,
+                tr!("少半秒", "Half a Second Less"),
+                less,
+                cx,
+            ))
             .child(
                 self.field(&self.fields.time, 36., window, cx)
                     .w(px(64.))
                     .text_center(),
             )
-            .child(div().text_color(theme::faint()).child("秒"))
-            .child(step(icons::ADD, "多半秒", more, cx))
+            .child(div().text_color(theme::faint()).child(tr!("秒", "sec")))
+            .child(step(
+                icons::ADD,
+                tr!("多半秒", "Half a Second More"),
+                more,
+                cx,
+            ))
     }
 
     /// A box for text.
@@ -602,7 +654,10 @@ impl Desk {
     pub(super) fn boxes(&self, window: &Window, cx: &App) -> Div {
         let one = |name: &'static str, field: &Entity<Field>| {
             let name = div()
-                .w(px(28.))
+                .w(px(match lang::current() {
+                    Lang::Zh => 28.,
+                    Lang::En => 40.,
+                }))
                 .flex_none()
                 .pt(px(9.))
                 .text_size(px(12.))
@@ -615,25 +670,35 @@ impl Desk {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(one("画面", &self.fields.act))
-            .child(one("声音", &self.fields.say))
+            .child(one(tr!("画面", "Action"), &self.fields.act))
+            .child(one(tr!("声音", "Sound"), &self.fields.say))
     }
 
     fn shot_card(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let items: [(&str, &str, Act); 5] = [
-            ("后面加一格", "Ctrl+Enter", |desk, cx| {
-                desk.insert_shot(cx)
+            (
+                tr!("后面加一格", "Add Shot After"),
+                "Ctrl+Enter",
+                |desk, cx| desk.insert_shot(cx),
+            ),
+            (tr!("再来一份", "Duplicate"), "Ctrl+D", |desk, cx| {
+                desk.double_shot(cx)
             }),
-            ("再来一份", "Ctrl+D", |desk, cx| desk.double_shot(cx)),
-            ("复制这张图", "Ctrl+C", |desk, cx| {
-                desk.copy(give::Taken::Picture(desk.slot), cx)
-            }),
-            ("把这张图存下来…", "Ctrl+S", |desk, cx| {
-                desk.ask_save_picture(give::Taken::Picture(desk.slot), cx)
-            }),
-            ("删掉这一格", "Ctrl+Delete", |desk, cx| {
-                desk.remove_shot(cx)
-            }),
+            (
+                tr!("复制这张图", "Copy Image"),
+                "Ctrl+C",
+                |desk, cx| desk.copy(give::Taken::Picture(desk.slot), cx),
+            ),
+            (
+                tr!("把这张图存下来…", "Save Image…"),
+                "Ctrl+S",
+                |desk, cx| desk.ask_save_picture(give::Taken::Picture(desk.slot), cx),
+            ),
+            (
+                tr!("删掉这一格", "Delete Shot"),
+                "Ctrl+Delete",
+                |desk, cx| desk.remove_shot(cx),
+            ),
         ];
         let items = items.map(|(says, keys, act)| self.item(says, keys, false, cx, act));
         items.into_iter().map(|i| i.into_any_element()).collect()
@@ -664,19 +729,24 @@ impl Desk {
 
     fn last_card(&self, cx: &mut Context<Self>) -> [Stateful<Div>; 2] {
         let copy = if self.board.shot(self.slot.shot).last.blank() {
-            "把首帧复制过来改"
+            tr!("把首帧复制过来改", "Start from the First Frame")
         } else {
-            "用首帧盖过来"
+            tr!("用首帧盖过来", "Replace with the First Frame")
         };
         [
             self.offer(copy, false, cx, |desk, _, cx| {
                 desk.card = None;
                 desk.last_from_first(cx);
             }),
-            self.offer("不要尾帧", false, cx, |desk, _, cx| {
-                desk.card = None;
-                desk.no_last(cx);
-            }),
+            self.offer(
+                tr!("不要尾帧", "Remove Last Frame"),
+                false,
+                cx,
+                |desk, _, cx| {
+                    desk.card = None;
+                    desk.no_last(cx);
+                },
+            ),
         ]
     }
 
@@ -691,18 +761,25 @@ impl Desk {
             .flatten()
         {
             let on = self.board.shot(slot.shot).way == name;
-            all.push(self.offer(name, on, cx, move |desk, _, cx| {
+            all.push(self.offer(named(name), on, cx, move |desk, _, cx| {
                 desk.edit_shot(cx, |shot| shot.way = name);
             }));
         }
         if let Mark::Words(note) = mark {
             let at = note.at;
-            all.push(self.offer("改字", false, cx, move |desk, window, cx| {
-                let old = desk.picked.map(|p| p.1);
-                desk.write_note(slot, at, old, window, cx);
-            }));
+            all.push(self.offer(
+                tr!("改字", "Edit Text"),
+                false,
+                cx,
+                move |desk, window, cx| {
+                    let old = desk.picked.map(|p| p.1);
+                    desk.write_note(slot, at, old, window, cx);
+                },
+            ));
         }
-        all.push(self.offer("删掉", false, cx, |desk, _, cx| desk.remove_picked(cx)));
+        all.push(self.offer(tr!("删掉", "Delete"), false, cx, |desk, _, cx| {
+            desk.remove_picked(cx)
+        }));
         all.into_iter().map(|o| o.into_any_element()).collect()
     }
 
@@ -712,12 +789,12 @@ impl Desk {
         let mut all = Vec::new();
         if self.tool.marks() {
             let kinds = [
-                (Tool::Hand, "选和移动", "V"),
-                (Tool::Camera, "镜头怎么动", "A"),
-                (Tool::Frame, "推到哪里", "R"),
-                (Tool::Subject, "人怎么走", "S"),
-                (Tool::Light, "光从哪来", "G"),
-                (Tool::Words, "写字", "T"),
+                (Tool::Hand, tr!("选和移动", "Select"), "V"),
+                (Tool::Camera, tr!("镜头怎么动", "Camera"), "A"),
+                (Tool::Frame, tr!("推到哪里", "Frame"), "R"),
+                (Tool::Subject, tr!("人怎么走", "Subject"), "S"),
+                (Tool::Light, tr!("光从哪来", "Light"), "G"),
+                (Tool::Words, tr!("写字", "Text"), "T"),
             ];
             let kinds = kinds.map(|(tool, name, key)| {
                 let on = self.tool == tool;
@@ -734,7 +811,7 @@ impl Desk {
                 .text_size(px(12.))
                 .text_color(color)
                 .hover(|d| d.bg(theme::hover()))
-                .tooltip(tip(format!("{name}（{key}）")))
+                .tooltip(tip(trf!("{name}（{key}）", "{name} ({key})")))
                 .child(icon(tool.sign(), color).size(px(24.)))
                 .child(name)
             });
@@ -752,7 +829,10 @@ impl Desk {
                 .rounded(px(10.))
                 .when(on, |d| d.bg(theme::well()))
                 .hover(|d| d.bg(theme::hover()))
-                .tooltip(tip("[ 和 ] 调小调大"))
+                .tooltip(tip(tr!(
+                    "[ 和 ] 调小调大",
+                    "[ and ] make it smaller and larger"
+                )))
                 .child(div().size(px(dot)).rounded_full().bg(if on {
                     theme::accent()
                 } else {
@@ -768,28 +848,29 @@ impl Desk {
         if self.tool == Tool::Pen {
             let steady = REACH.iter().enumerate().map(|(n, (name, _))| {
                 let on = self.store.steady == n;
-                self.choice(name, "steady", on, cx, move |desk, _| {
+                self.choice(name.s(), "steady", on, cx, move |desk, _| {
                     desk.store.steady = n;
                     desk.store.keep();
                 })
             });
             let steady = well().children(steady);
-            all.push(option("防抖", steady).into_any_element());
+            all.push(option(tr!("防抖", "Stabilizer"), steady).into_any_element());
         }
         if self.tool == Tool::Pen && self.layer == Layer::Draft {
-            let seen = [("显示", true), ("藏起来", false)].map(|(name, on)| {
-                self.choice(name, "draft", self.show.draft == on, cx, move |desk, _| {
-                    desk.show_part(|show| &mut show.draft, on);
-                })
-            });
+            let seen =
+                [(tr!("显示", "Show"), true), (tr!("藏起来", "Hide"), false)].map(|(name, on)| {
+                    self.choice(name, "draft", self.show.draft == on, cx, move |desk, _| {
+                        desk.show_part(|show| &mut show.draft, on);
+                    })
+                });
             let seen = well().children(seen);
-            all.push(option("草稿", seen).into_any_element());
+            all.push(option(tr!("草稿", "Sketch"), seen).into_any_element());
         }
         if self.tool == Tool::Eraser {
             let rubs = [
-                ("刚才那支笔的", None),
-                ("线稿", Some(Layer::Ink)),
-                ("草稿", Some(Layer::Draft)),
+                (tr!("刚才那支笔的", "Last Pen"), None),
+                (tr!("线稿", "Ink"), Some(Layer::Ink)),
+                (tr!("草稿", "Sketch"), Some(Layer::Draft)),
             ];
             let rubs = rubs.map(|(name, layer)| {
                 self.choice(name, "rubs", self.rubs == layer, cx, move |desk, _| {
@@ -797,7 +878,7 @@ impl Desk {
                 })
             });
             let rubs = well().children(rubs);
-            all.push(option("擦掉", rubs).into_any_element());
+            all.push(option(tr!("擦掉", "Erase"), rubs).into_any_element());
         }
         all
     }
@@ -829,8 +910,14 @@ impl Desk {
     fn eye(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut all = Vec::new();
         if !self.wall {
-            all.push(heading("画面旁边").into_any_element());
-            let sides = [("上一格和下一格", Beside::Near), ("镜头表", Beside::List)];
+            all.push(heading(tr!("画面旁边", "Beside the Picture")).into_any_element());
+            let sides = [
+                (
+                    tr!("上一格和下一格", "Previous and Next Shot"),
+                    Beside::Near,
+                ),
+                (tr!("镜头表", "Shot List"), Beside::List),
+            ];
             for (name, beside) in sides {
                 let on = self.store.beside == beside;
                 let to = if on { Beside::Nothing } else { beside };
@@ -838,24 +925,32 @@ impl Desk {
                 all.push(switch.into_any_element());
             }
             all.push(line().into_any_element());
-            all.push(heading("画面上").into_any_element());
+            all.push(heading(tr!("画面上", "In the Picture")).into_any_element());
         }
         type Which = fn(&mut Show) -> &mut bool;
         let shows: [(&str, bool, Which); 3] = [
-            ("草稿", self.show.draft, |s| &mut s.draft),
-            ("线稿", self.show.ink, |s| &mut s.ink),
-            ("箭头、画框和字", self.show.marks, |s| &mut s.marks),
+            (tr!("草稿", "Sketch"), self.show.draft, |s| &mut s.draft),
+            (tr!("线稿", "Ink"), self.show.ink, |s| &mut s.ink),
+            (
+                tr!("箭头、画框和字", "Arrows, Frames, and Text"),
+                self.show.marks,
+                |s| &mut s.marks,
+            ),
         ];
         for (name, on, which) in shows {
             let switch = self.switch(name, on, cx, move |desk, _| desk.show_part(which, !on));
             all.push(switch.into_any_element());
         }
         all.push(line().into_any_element());
-        all.push(heading("构图参考，不会交付").into_any_element());
+        all.push(heading(tr!("构图参考，不会交付", "Guides, not exported")).into_any_element());
         type Guide = fn(&mut Store) -> &mut bool;
         let guides: [(&str, bool, Guide); 2] = [
-            ("三分线", self.store.thirds, |s| &mut s.thirds),
-            ("安全框", self.store.safe, |s| &mut s.safe),
+            (tr!("三分线", "Rule of Thirds"), self.store.thirds, |s| {
+                &mut s.thirds
+            }),
+            (tr!("安全框", "Safe Area"), self.store.safe, |s| {
+                &mut s.safe
+            }),
         ];
         let guides = guides.map(|(name, on, which)| {
             let (back, color) = if on {
@@ -879,7 +974,7 @@ impl Desk {
         all.push(line().into_any_element());
         let picture = self.board.picture(self.slot);
         if picture.reference.is_none() {
-            let says = "参考图：拖进画面，或者按 Ctrl+V 粘贴。它不会交给 AI。";
+            let says = tr!("参考图：拖进画面，或者按 Ctrl+V 粘贴。它不会交给 AI。", "Reference image: drag one into the picture, or press Ctrl+V to paste it. It isn’t given to AI.");
             let says = heading(says).w(px(236.)).line_height(px(18.));
             all.push(says.into_any_element());
             return all;
@@ -894,11 +989,17 @@ impl Desk {
             .px(px(8.))
         });
         let steps = well().children(steps);
-        all.push(heading("参考图").into_any_element());
+        all.push(heading(tr!("参考图", "Reference Image")).into_any_element());
         all.push(div().px(px(8.)).flex().child(steps).into_any_element());
-        let away = self.item("拿掉参考图", "", false, cx, |desk, cx| {
-            desk.edit(desk.slot, cx, |p| p.reference = None);
-        });
+        let away = self.item(
+            tr!("拿掉参考图", "Remove Reference Image"),
+            "",
+            false,
+            cx,
+            |desk, cx| {
+                desk.edit(desk.slot, cx, |p| p.reference = None);
+            },
+        );
         all.push(away.mt(px(4.)).px(px(8.)).into_any_element());
         all
     }
@@ -909,14 +1010,24 @@ impl Desk {
         let within = |v: Pixels, room: Pixels| v.min(room - px(146.)).max(px(146.));
         let middle = point(within(at.x, room.width), within(at.y, room.height));
         let items: [(&str, Act); 8] = [
-            ("线稿", |desk, cx| desk.draw_on(Layer::Ink, cx)),
-            ("橡皮", |desk, cx| desk.take(Tool::Eraser, cx)),
-            ("下一格", |desk, cx| desk.go_by(1, cx)),
-            ("画框", |desk, cx| desk.take(Tool::Frame, cx)),
-            ("运镜", |desk, cx| desk.take(Tool::Camera, cx)),
-            ("重做", |desk, cx| desk.step(false, cx)),
-            ("撤销", |desk, cx| desk.step(true, cx)),
-            ("草稿", |desk, cx| desk.draw_on(Layer::Draft, cx)),
+            (tr!("线稿", "Ink"), |desk, cx| {
+                desk.draw_on(Layer::Ink, cx)
+            }),
+            (tr!("橡皮", "Eraser"), |desk, cx| {
+                desk.take(Tool::Eraser, cx)
+            }),
+            (tr!("下一格", "Next"), |desk, cx| desk.go_by(1, cx)),
+            (tr!("画框", "Frame"), |desk, cx| {
+                desk.take(Tool::Frame, cx)
+            }),
+            (tr!("运镜", "Camera"), |desk, cx| {
+                desk.take(Tool::Camera, cx)
+            }),
+            (tr!("重做", "Redo"), |desk, cx| desk.step(false, cx)),
+            (tr!("撤销", "Undo"), |desk, cx| desk.step(true, cx)),
+            (tr!("草稿", "Sketch"), |desk, cx| {
+                desk.draw_on(Layer::Draft, cx)
+            }),
         ];
         let items = items.into_iter().zip(around()).enumerate();
         let items = items.map(|(n, ((name, act), (x, y)))| {
@@ -954,10 +1065,14 @@ impl Desk {
         let time = self.board.shot(shot).time;
         match time {
             0 => (
-                format!("默认 {} 秒", seconds(film::long(self.board.shot(shot)))),
+                trf!(
+                    "默认 {} 秒",
+                    "Default {} sec",
+                    seconds(film::long(self.board.shot(shot)))
+                ),
                 false,
             ),
-            time => (format!("{} 秒", seconds(time)), true),
+            time => (trf!("{} 秒", "{} sec", seconds(time)), true),
         }
     }
 }

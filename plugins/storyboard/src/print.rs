@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::path::Path;
 
+use lang::{tr, trf};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, GlobalFree, ERROR_CANCELLED, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{
@@ -61,7 +62,10 @@ pub fn ask(owner: isize, job: &Job) -> Result<Option<usize>, String> {
         } else {
             match CommDlgExtendedError().0 {
                 0 => Ok(None),
-                e => Err(format!("打印窗口打不开（{e:#x}）。看看电脑有没有装打印机")),
+                e => Err(trf!(
+                    "打印窗口打不开（{e:#x}）。看看电脑有没有装打印机",
+                    "Couldn’t open the Print window ({e:#x}). Check that a printer is installed."
+                )),
             }
         }
     };
@@ -115,7 +119,13 @@ fn print(
         lpszOutput: file.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
         ..Default::default()
     };
-    let failed = || "打印机没有收下这份分镜，请看看它是不是开着、有没有纸".to_string();
+    let failed = || {
+        tr!(
+            "打印机没有收下这份分镜，请看看它是不是开着、有没有纸",
+            "The printer didn’t accept the board. Check that it’s on and has paper."
+        )
+        .to_string()
+    };
     // SAFETY: the printer is there until the caller gives it back, and the names as long as this function runs.
     unsafe {
         if StartDocW(to, &about) <= 0 {

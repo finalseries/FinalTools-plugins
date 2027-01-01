@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use lang::{tr, trf};
 use serde_json::{json, Value};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -55,7 +56,7 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
     let small = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     // They are small already.
     let plain = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let no = |e: &dyn std::fmt::Display| format!("分镜存不起来：{e}");
+    let no = |e: &dyn std::fmt::Display| trf!("分镜存不起来：{e}", "Couldn’t save the board: {e}");
     let mut about = Vec::new();
     let sounds = board.sounds();
     for (n, sound) in sounds.iter().enumerate() {
@@ -65,6 +66,9 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
             zip.start_file(&name, plain).map_err(|e| no(&e))?;
             zip.write_all(bytes).map_err(|e| no(&e))?;
             value["file"] = name.into();
+            if sound.heard {
+                value["heard"] = true.into();
+            }
         }
         about.push(value);
     }
@@ -135,7 +139,7 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
     let bytes = zip.finish().map_err(|e| no(&e))?.into_inner();
     if json.len() as u64 > most_json || bytes.len() as u64 > most {
         return Err(
-            "这个分镜太大了，没有存下来。请拿掉几张参考图或几个声音，或分成两个分镜".into(),
+            tr!("这个分镜太大了，没有存下来。请拿掉几张参考图或几个声音，或分成两个分镜", "This board is too large and wasn’t saved. Remove some reference images or sounds, or split it into two boards.").into(),
         );
     }
     Ok(bytes)
@@ -228,14 +232,24 @@ fn mark(mark: &Mark) -> Value {
 
 /// The board in a file, or why there is none.
 pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
-    let broken = || "这个文件坏了，或者不是分镜文件".to_string();
+    let broken = || {
+        tr!(
+            "这个文件坏了，或者不是分镜文件",
+            "This file is damaged or isn’t a storyboard"
+        )
+        .to_string()
+    };
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| broken())?;
     let json = entry(&mut zip, "board.json", LARGEST_JSON).ok_or_else(broken)?;
     let all: Value = serde_json::from_slice(&json).map_err(|_| broken())?;
     match all["version"].as_u64() {
         Some(1..=VERSION) => {}
         Some(later) if later > VERSION => {
-            return Err("这个分镜是更新的版本画的，请先更新插件".into());
+            return Err(tr!(
+                "这个分镜是更新的版本画的，请先更新插件",
+                "This board was made with a newer version. Update the extension first."
+            )
+            .into());
         }
         _ => return Err(broken()),
     }
@@ -362,7 +376,10 @@ fn unsound(zip: &mut ZipArchive<Cursor<&[u8]>>, value: &Value) -> Option<Sound> 
         }
     };
     let seconds = number(&value["seconds"], sound::LONGEST as f32)?;
-    Some(Sound::unread(name.into(), from, seconds))
+    let heard = value["heard"] == true && from != Source::Made;
+    let mut sound = Sound::unread(name.into(), from, seconds);
+    sound.heard = heard;
+    Some(sound)
 }
 
 /// From 0 to `most`.
@@ -508,7 +525,9 @@ fn measure(bytes: &[u8]) -> Option<(u32, u32)> {
 /// The pixels of a reference.
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let image = reader(bytes).and_then(|r| r.decode().ok());
-    Ok(image.ok_or("这张图片读不出来")?.into_rgba8())
+    Ok(image
+        .ok_or(tr!("这张图片读不出来", "Couldn’t read this image"))?
+        .into_rgba8())
 }
 
 /// A reference from the bytes of any picture: upright, and not larger than it is seen.
@@ -522,7 +541,8 @@ pub fn reference(bytes: Vec<u8>) -> Result<Reference, String> {
         image.apply_orientation(way);
         Some((kind, way != Orientation::NoTransforms, image))
     };
-    let (kind, turned, mut image) = read().ok_or("这张图片读不出来")?;
+    let (kind, turned, mut image) =
+        read().ok_or(tr!("这张图片读不出来", "Couldn’t read this image"))?;
     let large = image.width().max(image.height()) > LONGEST;
     if large {
         image = image.thumbnail(LONGEST, LONGEST);
@@ -548,7 +568,7 @@ pub fn reference(bytes: Vec<u8>) -> Result<Reference, String> {
         let coder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
         image.to_rgb8().write_with_encoder(coder)
     };
-    done.map_err(|e| format!("这张图片放不进来：{e}"))?;
+    done.map_err(|e| trf!("这张图片放不进来：{e}", "Couldn’t add this image: {e}"))?;
     Ok(Reference {
         bytes: out.into_inner(),
         width,
@@ -566,12 +586,16 @@ pub fn seen(path: &Path) -> Seen {
 
 /// The bytes of a file that is no larger than `most`.
 pub fn read(path: &Path, most: u64) -> Result<Vec<u8>, String> {
-    let no = |e: std::io::Error| format!("文件读不出来：{e}");
+    let no = |e: std::io::Error| trf!("文件读不出来：{e}", "Couldn’t read the file: {e}");
     let mut bytes = Vec::new();
     let file = fs::File::open(path).map_err(no)?;
     file.take(most + 1).read_to_end(&mut bytes).map_err(no)?;
     if bytes.len() as u64 > most {
-        return Err(format!("文件太大了，最多 {} MB", most >> 20));
+        return Err(trf!(
+            "文件太大了，最多 {} MB",
+            "The file is too large. The limit is {} MB.",
+            most >> 20
+        ));
     }
     Ok(bytes)
 }
@@ -584,7 +608,7 @@ pub fn open(path: &Path) -> Result<Board, String> {
 /// beside it under a name of its own. Gives where it is now.
 pub fn save(board: &Board, path: &Path, before: Seen) -> Result<(PathBuf, Seen), String> {
     let bytes = pack(board)?;
-    let no = |e: std::io::Error| format!("分镜没有存下来：{e}");
+    let no = |e: std::io::Error| trf!("分镜没有存下来：{e}", "Couldn’t save the board: {e}");
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(no)?;
     }
@@ -631,7 +655,10 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.sync_all()?;
         drop(file);
         if fs::read(&temp)? != bytes {
-            return Err(std::io::Error::other("读回来的内容不一样"));
+            return Err(std::io::Error::other(tr!(
+                "读回来的内容不一样",
+                "What was read back is different"
+            )));
         }
         swap(&temp, path)
     })();
@@ -1046,5 +1073,31 @@ pub(crate) mod tests {
         let small = png(40, 30);
         assert_eq!(reference(small.clone()).unwrap().bytes, small);
         assert!(reference(b"no picture".to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_board_is_the_same_file_in_both_languages() {
+        let board = full();
+        let json = |bytes: &[u8]| {
+            let mut zip = ZipArchive::new(Cursor::new(bytes)).unwrap();
+            entry(&mut zip, "board.json", LARGEST_JSON).unwrap()
+        };
+        let (zh, en) = (
+            lang::with(lang::Lang::Zh, || pack(&board).unwrap()),
+            lang::with(lang::Lang::En, || pack(&board).unwrap()),
+        );
+        assert!(json(&zh) == json(&en));
+        let text = String::from_utf8(json(&en)).unwrap();
+        assert!(text.contains("关门"), "a sound has the name it always had");
+        let back = lang::with(lang::Lang::En, || unpack(&zh).unwrap());
+        for (a, b) in board.shots.iter().zip(&back.shots) {
+            assert_eq!((a.size, a.way), (b.size, b.way));
+        }
+        assert_eq!(back.sounds().len(), 2);
+        // Only what people read of it is another.
+        let made = back.sounds().into_iter().find(|s| s.from == Source::Made);
+        let made = made.unwrap();
+        lang::with(lang::Lang::Zh, || assert_eq!(made.called(), "关门"));
+        lang::with(lang::Lang::En, || assert_eq!(made.called(), "Door Closing"));
     }
 }

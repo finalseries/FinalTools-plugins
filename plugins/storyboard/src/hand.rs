@@ -1,10 +1,17 @@
 //! A hand that shakes. The line does not go where the hand is but follows it, so what is smaller than its reach is lost on
 //! the way. How fast the hand is, and how often a tablet tells of it, make no difference: only the way counts.
 
+use lang::Text;
+
 use crate::board::Dot;
 
 /// How far the line is behind the hand, in pixels of the window: the hand shakes as much whatever size the page has.
-pub const REACH: [(&str, f32); 4] = [("关", 0.), ("弱", 6.), ("中", 14.), ("强", 32.)];
+pub const REACH: [(Text, f32); 4] = [
+    (Text::new("关", "Off"), 0.),
+    (Text::new("弱", "Low"), 6.),
+    (Text::new("中", "Medium"), 14.),
+    (Text::new("强", "High"), 32.),
+];
 
 pub struct Hand {
     /// Where it is, and where the line is.

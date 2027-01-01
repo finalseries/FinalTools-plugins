@@ -12,6 +12,7 @@ use gpui::{
     div, point, px, App, Bounds, ClipboardEntry, Context, ExternalPaths, FocusHandle, KeyDownEvent,
     KeyUpEvent, Modifiers, PathPromptOptions, Pixels, Point, SharedString, Task, Window,
 };
+use lang::{tr, trf};
 
 use crate::board::{
     Board, Dot, History, Layer, Light, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
@@ -305,6 +306,8 @@ pub struct Desk {
     spots: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     solid: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     said: SharedString,
+    /// See [`Desk::warn`].
+    grave: bool,
     hush: Option<Task<()>>,
     /// A pen touches. The mouse that Windows moves along with it does not count.
     touched: bool,
@@ -343,7 +346,7 @@ impl Desk {
         let (path, seen, board, said) = match last.map(|p| (file::open(&p), file::seen(&p), p)) {
             Some((Ok(board), seen, path)) => (path, seen, board, String::new()),
             Some((Err(e), _, path)) => {
-                let said = format!("{}：{e}", name(&path));
+                let said = trf!("{}：{e}", "{}: {e}", name(&path));
                 (store.fresh(), None, Board::default(), said)
             }
             None => (store.fresh(), None, Board::default(), String::new()),
@@ -426,6 +429,7 @@ impl Desk {
             spots: Rc::default(),
             solid: Rc::default(),
             said: SharedString::default(),
+            grave: false,
             hush: None,
             touched: false,
             nib: None,
@@ -435,14 +439,14 @@ impl Desk {
         desk.refill(cx);
         desk.read_sounds(cx);
         if !said.is_empty() {
-            desk.say(said, cx);
+            desk.warn(said, cx);
         }
         desk
     }
 
     /// Says something for a while.
     fn say(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.said = what.into();
+        (self.said, self.grave) = (what.into(), false);
         self.hush = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let _ = this.update(cx, |desk, cx| {
@@ -451,6 +455,12 @@ impl Desk {
             });
         }));
         cx.notify();
+    }
+
+    /// The same for why something does not work, or may be lost. It is not gone before its time.
+    fn warn(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.say(what, cx);
+        self.grave = true;
     }
 
     // The file.
@@ -505,11 +515,10 @@ impl Desk {
             Ok(path) => {
                 self.saved = changes;
                 if path != self.path {
-                    let said = format!(
-                        "原来的文件写不进去，或被别的程序改过，现在存到「{}」",
+                    let said = trf!("原来的文件写不进去，或被别的程序改过，现在存到「{}」", "The original file couldn’t be written, or another app changed it. The board is now saved to “{}”.",
                         name(&path)
                     );
-                    self.say(said, cx);
+                    self.warn(said, cx);
                 }
                 if self.store.last.as_ref() != Some(&path) {
                     self.store.last = Some(path.clone());
@@ -517,7 +526,7 @@ impl Desk {
                 }
                 self.path = path;
             }
-            Err(e) => self.say(e, cx),
+            Err(e) => self.warn(e, cx),
         }
         cx.notify();
         !self.alarm
@@ -541,7 +550,7 @@ impl Desk {
             return true;
         }
         self.warned = true;
-        self.say("分镜没有存下来。再关一次就不存了，也可以先另存到别处", cx);
+        self.warn(tr!("分镜没有存下来。再关一次就不存了，也可以先另存到别处", "The board isn’t saved. Close again to leave without saving, or save it somewhere else first."), cx);
         false
     }
 
@@ -580,7 +589,7 @@ impl Desk {
                     self.store.keep();
                 }
             }
-            Err(e) => self.say(format!("{}：{e}", name(path)), cx),
+            Err(e) => self.warn(trf!("{}：{e}", "{}: {e}", name(path)), cx),
         }
     }
 
@@ -603,7 +612,7 @@ impl Desk {
         if !self.keep_now(cx) {
             return;
         }
-        let name = format!("{}.{}", example::NAME, file::END);
+        let name = format!("{}.{}", example::name(), file::END);
         let path = file::free(&self.store.folder.join(name));
         match example::board() {
             Ok(board) => {
@@ -611,7 +620,7 @@ impl Desk {
                     (self.wall, self.example) = (true, true);
                 }
             }
-            Err(e) => self.say(e, cx),
+            Err(e) => self.warn(e, cx),
         }
     }
 
@@ -660,9 +669,9 @@ impl Desk {
                 self.place = place;
                 self.path = path.clone();
                 self.saved_at(Ok(path.clone()), self.changes, cx);
-                self.say(format!("已另存为「{}」", name(&path)), cx);
+                self.say(trf!("已另存为「{}」", "Saved as “{}”", name(&path)), cx);
             }
-            Err(e) => self.say(e, cx),
+            Err(e) => self.warn(e, cx),
         }
     }
 
@@ -691,7 +700,10 @@ impl Desk {
                 _ => {}
             }
         }
-        self.say("剪贴板里没有图片", cx);
+        self.say(
+            tr!("剪贴板里没有图片", "There is no image on the clipboard"),
+            cx,
+        );
     }
 
     fn refer_to(&mut self, path: PathBuf, slot: Slot, cx: &mut Context<Self>) {
@@ -711,15 +723,15 @@ impl Desk {
             let made: Result<Reference, String> = made.await;
             let _ = this.update(cx, |desk, cx| match made {
                 Ok(made) if !file::has_room(&desk.board, made.bytes.len()) => {
-                    desk.say("参考图太多了，再放分镜就存不下来。先拿掉几张", cx);
+                    desk.say(tr!("参考图太多了，再放分镜就存不下来。先拿掉几张", "The board can’t be saved with any more reference images. Remove a few first."), cx);
                 }
                 Ok(made) if Arc::ptr_eq(&place.0, &desk.place.0) => {
                     desk.show.reference = true;
                     desk.edit(slot, cx, |picture| picture.reference = Some(Arc::new(made)));
-                    desk.say("参考图已经垫在这一格下面", cx);
+                    desk.say(tr!("参考图已经垫在这一格下面", "The reference image now lies under this shot"), cx);
                 }
                 Ok(_) => {}
-                Err(e) => desk.say(e, cx),
+                Err(e) => desk.warn(e, cx),
             });
         })
         .detach();
@@ -782,8 +794,8 @@ impl Desk {
                 self.changed(cx);
                 self.within_film();
             }
-            None if back => self.say("没有可以撤销的了", cx),
-            None => self.say("没有可以重做的了", cx),
+            None if back => self.say(tr!("没有可以撤销的了", "Nothing to undo"), cx),
+            None => self.say(tr!("没有可以重做的了", "Nothing to redo"), cx),
         }
     }
 
@@ -869,7 +881,13 @@ impl Desk {
     fn go_new(&mut self, cx: &mut Context<Self>) {
         let used = self.board.used();
         if self.slot.shot >= used {
-            return self.say("这一格还是空的，先画了再加", cx);
+            return self.say(
+                tr!(
+                    "这一格还是空的，先画了再加",
+                    "This shot is still empty. Draw in it before you add another."
+                ),
+                cx,
+            );
         }
         if used < SHOTS {
             self.go(
@@ -1016,7 +1034,13 @@ impl Desk {
                 }
                 Pen::Is(News::Ink) if std::mem::take(&mut self.warned_pen) => {
                     self.warns = None;
-                    self.say("收到笔的压力了，线会随轻重变粗细", cx);
+                    self.say(
+                        tr!(
+                            "收到笔的压力了，线会随轻重变粗细",
+                            "Pen pressure works. Lines now get thicker as you press harder."
+                        ),
+                        cx,
+                    );
                 }
                 _ => {}
             }

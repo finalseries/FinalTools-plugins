@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::both::Both;
+
 /// To the windows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Show {
@@ -28,6 +30,9 @@ pub struct Pick {
 pub struct Scene {
     /// None as long as FinalTools has not said which.
     pub dark: Option<bool>,
+    /// The tag of the language all of it is in, which the other process is to be in too.
+    #[serde(default)]
+    pub language: String,
     pub board: Option<Board>,
     /// The newest last.
     pub cards: Vec<Card>,
@@ -86,7 +91,7 @@ pub enum Meeting {
     Asking,
     /// Counts them, so that the second is not taken for the first.
     Met(u64),
-    Failed(String),
+    Failed(Both),
 }
 
 /// What a device looks like.
@@ -104,6 +109,7 @@ impl Look {
     pub fn of(kind: Option<&str>, model: &str) -> Look {
         let model = model.to_lowercase();
         let has = |any: &[&str]| any.iter().any(|m| model.contains(m));
+        // One language: what a device calls itself.
         if has(&["pad", "tab", "平板"]) {
             Look::Tablet
         } else if has(&["macbook", "macos", "laptop", "book"]) {
@@ -146,6 +152,8 @@ pub enum PeerState {
     Done,
     Failed {
         id: u64,
+        /// Only some of the files did not get there.
+        some: bool,
         /// A few characters, and all of it.
         short: String,
         why: String,

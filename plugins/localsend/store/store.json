@@ -1,6 +1,6 @@
 {
-  "version": "0.5.0",
-  "released": "2026-12-31",
+  "version": "0.6.0",
+  "released": "2027-01-01",
   "summary": "和手机、电脑互传文件和文字，不用登录",
   "category": "files",
   "online": true,
@@ -13,10 +13,7 @@
     "只在局域网里传，不经过互联网"
   ],
   "changes": [
-    "设置搬到「管理中心 › 我的扩展 › LocalSend」：接收开关、名称、保存位置、自动接收的设备",
-    "这一页需要比 0.17.0 更新的 FinalTools；旧版的设置还在面板里",
-    "「通过 IP 添加设备」还在面板里",
-    "原来的设置照旧，不用重新设置"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -43,5 +40,29 @@
     { "file": "window.png", "title": "拖进来，按一下就发" },
     { "file": "moving.png", "title": "进度显示在设备上" },
     { "file": "ask.png", "title": "收之前先问你" }
-  ]
+  ],
+  "en": {
+    "summary": "Send files and text to phones and computers nearby, with no account",
+    "features": [
+      "Drag files or folders into the panel, see their thumbnails, and send them with one click",
+      "Right in the FinalTools panel. Type a message and press Enter to send it",
+      "The other device only needs the free LocalSend app, for iPhone, Android, Mac, Windows, and Linux",
+      "You’re asked before files are received, or you can let trusted devices send right away",
+      "Transfers are encrypted by default. If the other device turned encryption off, you see “Not encrypted”",
+      "Stays on your local network and never goes over the internet"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "LocalSend on the other device, and both devices on the same local network",
+    "network": "Connects only to devices on your local network",
+    "running": "Always runs in the background so other devices can send to it. You can turn this off",
+    "cost": "Free",
+    "note": "Works with the LocalSend protocol, but isn’t an official LocalSend product",
+    "shots": [
+      { "file": "window-en.png", "title": "Drag files in and send them with one click" },
+      { "file": "moving-en.png", "title": "See the progress on each device" },
+      { "file": "ask-en.png", "title": "You’re asked before files are received" }
+    ]
+  }
 }

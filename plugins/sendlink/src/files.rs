@@ -5,6 +5,7 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use lang::trf;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -129,7 +130,7 @@ fn look(path: &Path, name: String, deep: usize, found: &mut Found) {
     }
 }
 
-/// What several files are called together.
+/// What several files are called together, for the other side too: in the language it is sent in.
 pub fn title(items: &[Item]) -> String {
     let Some(first) = items.first() else {
         return String::new();
@@ -142,6 +143,6 @@ pub fn title(items: &[Item]) -> String {
     let name = first.name.rsplit('/').next().unwrap_or_default();
     match items.len() {
         1 => name.into(),
-        n => format!("{name} 等 {n} 个"),
+        n => trf!(zh: ("{name} 等 {n} 个"), en: ("{name} and {} more", n - 1)),
     }
 }

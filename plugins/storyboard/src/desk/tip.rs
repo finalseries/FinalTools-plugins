@@ -27,7 +27,13 @@ impl Desk {
     /// The next width, or the one before.
     pub(super) fn widen(&mut self, more: bool, cx: &mut Context<Self>) {
         let Some(which) = self.has_width() else {
-            return self.say("先拿笔、橡皮或写字，再调大小", cx);
+            return self.say(
+                tr!(
+                    "先拿笔、橡皮或写字，再调大小",
+                    "Pick a pen, the eraser, or text first, then change its size"
+                ),
+                cx,
+            );
         };
         let now = &mut self.widths[which];
         *now = if more {
@@ -35,8 +41,18 @@ impl Desk {
         } else {
             now.saturating_sub(1)
         };
-        let name = ["草稿笔", "线稿笔", "橡皮", "字"][which];
-        let said = format!("{name}的大小：第 {} 级，共 {} 级", *now + 1, PENS.len());
+        let name = [
+            tr!("草稿笔", "Sketch pen"),
+            tr!("线稿笔", "Ink pen"),
+            tr!("橡皮", "Eraser"),
+            tr!("字", "Text"),
+        ][which];
+        let said = trf!(
+            "{name}的大小：第 {} 级，共 {} 级",
+            "{name} size: {} of {}",
+            *now + 1,
+            PENS.len()
+        );
         self.say(said, cx);
     }
 

@@ -63,6 +63,7 @@ pub fn picture(board: &Board, shot: usize, over: f32) -> Slot {
 
 /// What the camera sees of the picture, in its units. It is never more than all of it.
 pub fn seen(board: &Board, shot: usize, over: f32, long: f32) -> Area {
+    // One language: what the files have, here and below.
     // Where it goes is in the two pictures.
     let still = two(board, shot);
     let shot = board.shot(shot);
@@ -77,6 +78,7 @@ pub fn moves(how: &str, picture: &Picture, ratio: f32, over: f32, long: f32) -> 
         y: 0.,
         w: WIDE,
     };
+    // One language: `WAYS`.
     // It rests for a moment at both ends.
     let t = ((over - 0.08) / 0.84).clamp(0., 1.);
     let t = t * t * (3. - 2. * t);
@@ -132,6 +134,7 @@ impl Eye {
 }
 
 /// Where the camera begins and ends.
+// One language: these are `WAYS`.
 fn way(way: &str, picture: &Picture, all: Eye, ratio: f32) -> (Eye, Eye) {
     if way == "固定" {
         return (all, all);
@@ -157,6 +160,7 @@ fn way(way: &str, picture: &Picture, all: Eye, ratio: f32) -> (Eye, Eye) {
         y: WIDE / ratio * y,
         w: WIDE * w,
     };
+    // One language: `WAYS`, again.
     // A camera that turns sees less than all, for there is nothing beside the picture.
     let go = |x: f32, y: f32| {
         let (x, y) = (x * 0.1, y * 0.1);

@@ -216,14 +216,23 @@ impl Desk {
             .border_dashed()
             .border_color(theme::pale())
             .hover(|d| d.border_color(theme::faint()))
-            .tooltip(tip("加一格（Ctrl+Enter）"))
+            .tooltip(tip(tr!("加一格（Ctrl+Enter）", "Add Shot (Ctrl+Enter)")))
             .child(icon(icons::ADD, theme::faint()).size(px(16.)));
         let fold = (self.player.runs() || self.wall) && !self.sounds.mixes;
         let fold = fold.then(|| {
             let (data, says) = if self.store.open {
-                (icons::DOWN, "收起进度条，画面变大")
+                (
+                    icons::DOWN,
+                    tr!(
+                        "收起进度条，画面变大",
+                        "Hide the timeline for a larger picture"
+                    ),
+                )
             } else {
-                (icons::CHEVRON_UP, "一直展开进度条")
+                (
+                    icons::CHEVRON_UP,
+                    tr!("一直展开进度条", "Keep the timeline open"),
+                )
             };
             self.button("fold", cx, |desk, _, _, cx| desk.fold(cx))
                 .absolute()
@@ -446,13 +455,13 @@ impl Desk {
                 .line_height(px(16.))
                 .bg(gpui::rgba(0x1c1c1ecc))
                 .text_color(gpui::white())
-                .child("首尾")
+                .child(tr!("首尾", "2 Frames"))
         })
     }
 
     /// What can be done with the shot that is worked on.
     pub(super) fn more(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        self.opener(Card::Shot, "这一格", cx)
+        self.opener(Card::Shot, tr!("这一格", "This Shot"), cx)
             .absolute()
             .w(px(30.))
             .h(px(26.))
@@ -500,7 +509,7 @@ impl Desk {
             .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
             .child(self.board.number(shot).to_string())
             .when(!is.blank() && (timed || seg.w > 70.), |d| {
-                d.child(format!("{} 秒", seconds(long)))
+                d.child(trf!("{} 秒", "{} sec", seconds(long)))
             });
         let picture = div()
             .absolute()

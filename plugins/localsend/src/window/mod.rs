@@ -26,12 +26,15 @@ use gpui::{
     px, size, App, Application, AsyncApp, Bounds, QuitMode, TitlebarOptions, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
+use lang::Text;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::scene::{Act, Answer, Face, Pick, Scene, Show};
 use crate::win;
 use board::BoardView;
 use card::Cards;
+
+const TITLE: Text = Text::new("互传", "LocalSend Transfer");
 
 /// Tells the other process.
 pub(crate) type Say = Rc<dyn Fn(Act)>;
@@ -168,7 +171,9 @@ impl Windows {
             }
             Show::Scene(scene) => *scene,
         };
-        let changed = set_dark(scene.dark, cx);
+        let was = lang::current();
+        lang::told(&scene.language);
+        let changed = set_dark(scene.dark, cx) || lang::current() != was;
         let Scene { board, cards, .. } = scene;
         self.show_board(board, changed, cx).await;
         self.show_cards(cards, cx).await;
@@ -197,6 +202,7 @@ impl Windows {
                 b.told(board.clone(), window, cx);
                 if changed {
                     dress(window, true);
+                    window.set_window_title(&TITLE);
                 }
                 if raise {
                     window.activate_window();
@@ -214,7 +220,7 @@ impl Windows {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("互传".into()),
+                    title: Some(TITLE.s().into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),

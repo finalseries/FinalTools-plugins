@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use lang::{tr, trf};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
@@ -137,17 +138,18 @@ pub fn ghost(picture: &Picture, width: u32, ratio: f32) -> Arc<gpui::RenderImage
     ink::picture(size.0, size.1, pixels.collect())
 }
 
-/// Does something for each number below `count`, several at a time.
+/// Does something for each number below `count`, several at a time, and all in the language in which it was begun.
 fn many<T: Send>(
     count: usize,
     each: impl Fn(usize) -> Result<T, String> + Sync,
 ) -> Result<Vec<T>, String> {
     let next = AtomicUsize::new(0);
+    let lang = lang::current();
     let some = || {
         let numbers = std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)));
         let numbers = numbers.take_while(|n| *n < count);
         let made = numbers.map(|n| Ok((n, each(n)?)));
-        made.collect::<Result<Vec<_>, String>>()
+        lang::with(lang, || made.collect::<Result<Vec<_>, String>>())
     };
     // The rest of the computer wants to do something, too.
     let hands = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
@@ -155,7 +157,10 @@ fn many<T: Send>(
     std::thread::scope(|scope| {
         let hands: Vec<_> = (0..hands.min(count)).map(|_| scope.spawn(some)).collect();
         for hand in hands {
-            all.extend(hand.join().map_err(|_| "有一张没有画出来")??);
+            all.extend(
+                hand.join()
+                    .map_err(|_| tr!("有一张没有画出来", "One of the images couldn’t be made"))??,
+            );
         }
         Ok::<_, String>(())
     })?;
@@ -166,9 +171,13 @@ fn many<T: Send>(
 /// The pictures of a board for a program, and what is said about them, as files in a new folder. Says how many pictures.
 pub fn files(board: &Board, folder: &Path) -> Result<usize, String> {
     let (pictures, words) = crate::prompt::files(board);
-    let failed = |e: std::io::Error| format!("没有全部存下来：{e}");
+    let failed = |e: std::io::Error| trf!("没有全部存下来：{e}", "Not all of it was saved: {e}");
     std::fs::create_dir_all(folder).map_err(failed)?;
-    crate::file::write(&folder.join("提示词.txt"), words.as_bytes()).map_err(failed)?;
+    crate::file::write(
+        &folder.join(tr!("提示词.txt", "Prompts.txt")),
+        words.as_bytes(),
+    )
+    .map_err(failed)?;
     many(pictures.len(), |n| {
         let (slot, name) = &pictures[n];
         let png = cell(board, *slot, Show::PLAIN).png()?;
@@ -568,6 +577,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn all_pages_are_in_the_language_in_which_they_were_begun() {
+        let board = sample();
+        let show = Show::default();
+        let chinese = lang::with(lang::Lang::Zh, || pages(&board, show, true).unwrap());
+        lang::with(lang::Lang::En, || {
+            let all = pages(&board, show, true).unwrap();
+            assert!(all[0] == page(&board, 0, show, true).png().unwrap());
+            assert!(all[0] != chinese[0]);
+        });
+    }
+
+    #[test]
     fn what_is_hidden_is_not_copied() {
         let board = sample();
         let none = Show {
@@ -726,7 +747,7 @@ pub(crate) mod tests {
         };
         let marks = &mut board.picture_mut(Slot::default()).marks;
         marks.push(Arc::new(Mark::Light(sun)));
-        for (layout, name, _) in Layout::ALL {
+        for (layout, name) in Layout::ALL {
             board.layout = layout;
             for (lines, end) in [(false, ""), (true, " lines")] {
                 let png = page(&board, 0, Show::default(), lines).png().unwrap();

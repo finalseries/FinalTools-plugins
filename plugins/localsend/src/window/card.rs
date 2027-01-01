@@ -7,8 +7,10 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     canvas, div, ease_out_quint, px, relative, Animation, AnimationExt, AnyElement, ClipboardItem,
-    Context, FontWeight, Role, ScrollHandle, SharedString, Toggled, Window,
+    Context, FontWeight, Role, ScrollHandle, Toggled, Window,
 };
+
+use lang::{tr, trf};
 
 use super::parts::{button, disc, font, glyph, shadow, tap, Weight, TICK};
 use super::{native, theme, Say};
@@ -103,35 +105,7 @@ impl Cards {
 
     fn card(&self, card: &Card, cx: &mut Context<Self>) -> AnyElement {
         let id = card.id;
-        let who: SharedString = format!("「{}」", card.who).into();
-        let (title, about): (SharedString, String) = match &card.face {
-            Face::Ask { count, size: s, .. } => (
-                card.who.clone().into(),
-                format!("想发送 {count} 个文件，{}", size(*s)),
-            ),
-            Face::Coming { what, part, .. } => (
-                card.who.clone().into(),
-                match part {
-                    0. => format!("正在接收{}", apart(what)),
-                    part => format!("正在接收{}，{:.0}%", apart(what), (part * 100.).floor()),
-                },
-            ),
-            Face::Over { what, out, .. } => match out {
-                true => (
-                    format!("已发送{}", apart(what)).into(),
-                    format!("发给{who}"),
-                ),
-                false => (
-                    format!("已收到{}", apart(what)).into(),
-                    format!("来自{who}"),
-                ),
-            },
-            Face::Broken { why, out, .. } => match out {
-                true => (format!("没有发给{who}").into(), why.clone()),
-                false => (format!("没有收完{who}发来的文件").into(), why.clone()),
-            },
-            Face::Text(_) => (card.who.clone().into(), "发来文字".into()),
-        };
+        let (title, about) = says(card);
         let broken = matches!(card.face, Face::Broken { .. });
         let head = div()
             .flex()
@@ -162,7 +136,7 @@ impl Cards {
                                         .flex_none()
                                         .text_color(theme::amber())
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("未加密"),
+                                        .child(tr!("未加密", "Not encrypted")),
                                 )
                                 .child(div().flex_none().child(" · "))
                             })
@@ -175,13 +149,13 @@ impl Cards {
             move |_: &gpui::ClickEvent, _: &mut Window, _: &mut gpui::App| say(act.clone())
         };
         let close = |weight| {
-            button("close", "关闭", weight)
+            button("close", tr!("关闭", "Close"), weight)
                 .flex_1()
                 .on_click(act(Act::Dismiss(id)))
         };
         let folder = |at: &std::path::Path| {
             let at = at.to_path_buf();
-            button("folder", "打开文件夹", Weight::Strong)
+            button("folder", tr!("打开文件夹", "Open Folder"), Weight::Strong)
                 .flex_1()
                 .on_click(cx.listener(move |cards, _, _, cx| {
                     win::let_front();
@@ -193,9 +167,9 @@ impl Cards {
         let body = match &card.face {
             Face::Ask { names, count, .. } => {
                 let more = count - names.len().min(*count);
-                let mut text = names.join("、");
+                let mut text = names.join(lang::comma());
                 if more > 0 {
-                    text += &format!("，还有 {more} 个");
+                    text += &trf!("，还有 {more} 个", ", and {more} more");
                 }
                 let on = self.always.contains(&id);
                 let yes = if on { Answer::Always } else { Answer::Yes };
@@ -212,12 +186,12 @@ impl Cards {
                 .when(card.secure, |d| d.child(self.agree(id, on, cx)))
                 .child(
                     row.child(
-                        button("no", "拒绝", Weight::Plain)
+                        button("no", tr!("拒绝", "Decline"), Weight::Plain)
                             .flex_1()
                             .on_click(act(Act::Answer(id, Answer::No))),
                     )
                     .child(
-                        button("yes", "接收", Weight::Quiet)
+                        button("yes", tr!("接收", "Accept"), Weight::Quiet)
                             .flex_1()
                             .on_click(act(Act::Answer(id, yes))),
                     ),
@@ -240,7 +214,7 @@ impl Cards {
                 )
                 .child(
                     row.child(
-                        button("stop", "取消", Weight::Plain)
+                        button("stop", tr!("取消", "Cancel"), Weight::Plain)
                             .flex_1()
                             .on_click(act(Act::Cancel(*transfer))),
                     ),
@@ -251,9 +225,9 @@ impl Cards {
             ),
             Face::Text(text) => {
                 let label = match self.copied.get(&id) {
-                    None => "复制",
-                    Some(true) => "已复制",
-                    Some(false) => "没有复制 · 重试",
+                    None => tr!("复制", "Copy"),
+                    Some(true) => tr!("已复制", "Copied"),
+                    Some(false) => tr!("没有复制 · 重试", "Not Copied · Retry"),
                 };
                 let text_ = text.clone();
                 body.child(
@@ -304,7 +278,10 @@ impl Cards {
     }
 
     fn agree(&self, id: u64, on: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let words = "以后自动接收此设备的文件";
+        let words = tr!(
+            "以后自动接收此设备的文件",
+            "Always accept files from this device"
+        );
         tap("always", words)
             .role(Role::CheckBox)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
@@ -336,6 +313,48 @@ impl Cards {
                 }
                 cx.notify();
             }))
+    }
+}
+
+/// What a card says: who it is or what became of it, and more of it under that.
+pub(super) fn says(card: &Card) -> (String, String) {
+    let who = &card.who;
+    match &card.face {
+        Face::Ask { count, size: s, .. } => (
+            who.clone(),
+            trf!(zh: ("想发送 {count} 个文件，{}", size(*s)), en: ("Wants to send {} ({})", lang::count(*count, "file", "files"), size(*s))),
+        ),
+        Face::Coming { what, part, .. } => (
+            who.clone(),
+            match part {
+                0. => trf!(zh: ("正在接收{}", apart(what)), en: ("Receiving {what}")),
+                part => {
+                    trf!(zh: ("正在接收{}，{:.0}%", apart(what), (part * 100.).floor()), en: ("Receiving {what} · {:.0}%", (part * 100.).floor()))
+                }
+            },
+        ),
+        Face::Over {
+            what, out: true, ..
+        } => (
+            trf!(zh: ("已发送{}", apart(what)), en: ("Sent {what}")),
+            trf!("发给「{who}」", "To {who}"),
+        ),
+        Face::Over { what, .. } => (
+            trf!(zh: ("已收到{}", apart(what)), en: ("Received {what}")),
+            trf!("来自「{who}」", "From {who}"),
+        ),
+        Face::Broken { why, out: true, .. } => (
+            trf!("没有发给「{who}」", "Couldn’t send to {who}"),
+            why.clone(),
+        ),
+        Face::Broken { why, .. } => (
+            trf!(
+                "没有收完「{who}」发来的文件",
+                "Couldn’t receive all files from {who}"
+            ),
+            why.clone(),
+        ),
+        Face::Text(_) => (who.clone(), tr!("发来文字", "Sent you some text").into()),
     }
 }
 

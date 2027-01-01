@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use lang::trf;
 use serde_json::{json, Value};
 
 use crate::file;
@@ -82,7 +83,7 @@ impl Store {
             settings,
             folder: path("folder").unwrap_or_else(|| {
                 let documents = documents().unwrap_or_else(|| data.to_path_buf());
-                documents.join("分镜速写板")
+                usual(&documents)
             }),
             last: path("last"),
             knows: on("knows").unwrap_or(false),
@@ -132,7 +133,10 @@ impl Store {
         let done = self.settings.parent().map_or(Ok(()), fs::create_dir_all);
         let done = done.and_then(|()| file::write(&self.settings, all.to_string().as_bytes()));
         if let Err(e) = done {
-            eprintln!("设置没有存下来：{e}");
+            eprintln!(
+                "{}",
+                trf!("设置没有存下来：{e}", "Couldn’t save the settings: {e}")
+            );
         }
     }
 
@@ -163,7 +167,24 @@ impl Store {
 
     /// The name of a new board, that nobody has.
     pub fn fresh(&self) -> PathBuf {
-        file::free(&self.folder.join(format!("分镜 {}.{}", today(), file::END)))
+        file::free(
+            &self
+                .folder
+                .join(trf!("分镜 {}.{}", "Storyboard {}.{}", today(), file::END)),
+        )
+    }
+}
+
+/// Where new boards go in somebody's documents. Whoever has boards in one of the folders keeps that, whatever language it was
+/// named in, or the boards would be gone when the language changes.
+fn usual(documents: &Path) -> PathBuf {
+    // One language: both are looked for.
+    let (zh, en) = (documents.join("分镜速写板"), documents.join("Storyboard"));
+    let [in_zh, in_en] = [&zh, &en].map(|folder| !file::list(folder).is_empty());
+    match lang::current() {
+        _ if in_zh => zh,
+        lang::Lang::Zh if !in_en => zh,
+        _ => en,
     }
 }
 
@@ -289,5 +310,23 @@ mod tests {
         board.film = "信".into();
         file::save(&board, &path, seen).unwrap();
         assert!(!store.is_new());
+    }
+
+    #[test]
+    fn whoever_has_boards_keeps_their_folder_in_another_language() {
+        let folder = Folder::new("usual");
+        let usual = |lang| lang::with(lang, || usual(&folder.0));
+        let (zh, en) = (folder.0.join("分镜速写板"), folder.0.join("Storyboard"));
+        use lang::Lang::{En, Zh};
+        assert_eq!((usual(Zh), usual(En)), (zh.clone(), en.clone()));
+        // A folder that happens to be called so has no boards in it.
+        fs::create_dir(&en).unwrap();
+        assert_eq!(usual(Zh), zh);
+        fs::write(en.join("a.ftboard"), "").unwrap();
+        assert_eq!((usual(Zh), usual(En)), (en.clone(), en.clone()));
+        fs::create_dir(&zh).unwrap();
+        assert_eq!((usual(Zh), usual(En)), (en.clone(), en));
+        fs::write(zh.join("b.ftboard"), "").unwrap();
+        assert_eq!((usual(Zh), usual(En)), (zh.clone(), zh));
     }
 }

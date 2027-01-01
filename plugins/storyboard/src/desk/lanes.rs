@@ -117,10 +117,10 @@ fn end_place(segs: &[Seg], second: f32) -> f32 {
 /// 「1 分 20 秒」
 pub(super) fn minutes(long: f32) -> String {
     if long < 60. {
-        format!("{} 秒", seconds((long * 10.).round() as u32))
+        trf!("{} 秒", "{} sec", seconds((long * 10.).round() as u32))
     } else {
         let whole = long.round() as u32;
-        format!("{} 分 {} 秒", whole / 60, whole % 60)
+        trf!("{} 分 {} 秒", "{} min {} sec", whole / 60, whole % 60)
     }
 }
 
@@ -293,10 +293,15 @@ impl Desk {
     /// The name of a sound, as it is written on its block.
     pub(super) fn called(&self, place: Place) -> String {
         match place {
-            Place::Line(shot) => format!("第 {} 格的对白", self.board.number(shot)),
+            Place::Line(shot) => trf!(
+                "第 {} 格的对白",
+                "Dialogue for Shot {}",
+                self.board.number(shot)
+            ),
             _ => {
                 let cue = self.board.cue(place);
-                cue.map(|c| c.sound.name.clone()).unwrap_or_default()
+                cue.map(|c| c.sound.called().to_string())
+                    .unwrap_or_default()
             }
         }
     }
@@ -370,7 +375,10 @@ impl Desk {
                 .text_size(px(12.))
                 .text_color(theme::pale())
                 .whitespace_nowrap()
-                .child("播到该响的那一刻，按一下下面的声音");
+                .child(tr!(
+                    "播到该响的那一刻，按一下下面的声音",
+                    "Play to the moment it should sound, then press a sound below"
+                ));
             all.push(hint.into_any_element());
         }
         if self.board.music.is_none() {
@@ -387,7 +395,7 @@ impl Desk {
                 .text_size(px(12.))
                 .text_color(theme::faint())
                 .hover(|d| d.bg(theme::hover()))
-                .child("＋ 配乐");
+                .child(tr!("＋ 配乐", "+ Music"));
             all.push(add.into_any_element());
         }
         if let Some((says, part, left, right, top)) = says {
@@ -457,7 +465,11 @@ impl Desk {
             name = format!("+{} {name}", span.more);
         }
         if mine == Place::Music && span.cue.skip > 0.05 {
-            name = format!("{name}　从 {} 放起", minutes(span.cue.skip));
+            name = trf!(
+                "{name}　从 {} 放起",
+                "{name}, from {}",
+                minutes(span.cue.skip)
+            );
         }
         let back = theme::bar().blend(color.opacity(0.15));
         let dark = theme::bar().blend(color.opacity(0.24));
@@ -468,7 +480,7 @@ impl Desk {
             .absolute()
             .left(px(inset))
             .top_0()
-            .max_w(px((wide - inset - 12.).max(12.)))
+            .max_w(px((wide - inset - 8.).max(12.)))
             .pl(px(before))
             .pr(px(4.))
             .rounded(px(7.))
@@ -650,7 +662,11 @@ impl Desk {
         let first = self.board.number(0);
         let shot_says = |at: f32| {
             let (shot, into) = where_(at);
-            format!("第 {} 格 {into:.1} 秒", first + shot)
+            trf!(
+                "第 {} 格 {into:.1} 秒",
+                "{into:.1} sec into Shot {}",
+                first + shot
+            )
         };
         let least = cues::LEAST;
         let (cue, place_, says, sees) = match (grab.part, mine) {
@@ -668,13 +684,17 @@ impl Desk {
                 let says;
                 if to > whole - 0.01 {
                     cue.till = Till::End;
-                    says = "响到片尾".to_string();
+                    says = tr!("响到片尾", "Plays to the end of the film").to_string();
                 } else if let Some(shot) = shot {
                     cue.till = Till::Shot(self.board.id(shot));
-                    says = format!("响到第 {} 格结束", self.board.number(shot));
+                    says = trf!(
+                        "响到第 {} 格结束",
+                        "Plays to the end of Shot {}",
+                        self.board.number(shot)
+                    );
                 } else {
                     cue.till = Till::Long;
-                    says = format!("{:.1} 秒", cue.long);
+                    says = trf!("{:.1} 秒", "{:.1} sec", cue.long);
                 }
                 (cue, mine, says, (to - 0.02).max(was.from))
             }
@@ -697,8 +717,8 @@ impl Desk {
                     _ => was.to - from,
                 };
                 let says = match from < 0.01 {
-                    true => "从头开始".to_string(),
-                    false => format!("{}进来", shot_says(from)),
+                    true => tr!("从头开始", "Starts at the beginning").to_string(),
+                    false => trf!("{}进来", "Starts {}", shot_says(from)),
                 };
                 (cue, mine, says, from)
             }
@@ -727,9 +747,9 @@ impl Desk {
                     cue.long = was.to - was.from;
                 }
                 let says = match (cue.at > 0., cue.skip > 0.05) {
-                    (true, _) => format!("{}进来", shot_says(cue.at)),
-                    (_, true) => format!("跳过前面 {}", minutes(cue.skip)),
-                    _ => "从头开始".to_string(),
+                    (true, _) => trf!("{}进来", "Starts {}", shot_says(cue.at)),
+                    (_, true) => trf!("跳过前面 {}", "Skips the first {}", minutes(cue.skip)),
+                    _ => tr!("从头开始", "Starts at the beginning").to_string(),
                 };
                 let at = cue.at;
                 (cue, mine, says, at)
@@ -979,12 +999,15 @@ impl Desk {
                         .truncate()
                         .text_size(px(13.))
                         .text_color(theme::faint())
-                        .child("看着画面做声音，录到的会落在那一刻"),
+                        .child(tr!(
+                            "看着画面做声音，录到的会落在那一刻",
+                            "Make the sound while you watch. It’s placed at that moment."
+                        )),
                 )
-                .child(self.pad("取消", cx, |desk, cx| {
+                .child(self.pad(tr!("取消", "Cancel"), cx, |desk, cx| {
                     desk.end_take(false, cx);
                 }))
-                .child(self.pad("录好了", cx, |desk, cx| {
+                .child(self.pad(tr!("录好了", "Done"), cx, |desk, cx| {
                     if let Some(place) = desk.end_take(true, cx) {
                         desk.hear_cue(place, cx);
                     }
@@ -1031,14 +1054,16 @@ impl Desk {
             let d = d.bg(gpui::transparent_black()).border_1();
             d.border_color(theme::line())
         };
-        let file = self.pad("选文件…", cx, |desk, cx| {
+        let file = self.pad(tr!("选文件…", "Choose File…"), cx, |desk, cx| {
             desk.ask_sound(For::Noise(None), cx)
         });
         let record = self
-            .pad("录一个", cx, |desk, cx| desk.record_noise(cx))
+            .pad(tr!("录一个", "Record"), cx, |desk, cx| {
+                desk.record_noise(cx)
+            })
             .gap(px(6.))
             .child(icon(icons::MIC, theme::text()).size(px(17.)));
-        let done = self.pad("完成", cx, |desk, cx| desk.mix_or_not(cx));
+        let done = self.pad(tr!("完成", "Done"), cx, |desk, cx| desk.mix_or_not(cx));
         bar.child(all)
             .child(line(file))
             .child(line(record))
@@ -1067,9 +1092,9 @@ impl Desk {
         let taken = self.taken();
         let (at, loud) = taken.unwrap_or_default();
         let says = match (taken, most) {
-            (None, _) => "正在打开麦克风…".to_string(),
-            (_, Some(most)) => format!("{at:.1} / {most:.1} 秒"),
-            (_, None) => format!("{at:.1} 秒"),
+            (None, _) => tr!("正在打开麦克风…", "Turning on the microphone…").to_string(),
+            (_, Some(most)) => trf!("{at:.1} / {most:.1} 秒", "{at:.1} / {most:.1} sec"),
+            (_, None) => trf!("{at:.1} 秒", "{at:.1} sec"),
         };
         let over = most.is_some_and(|most| at > most);
         let red = gpui::rgb(0xd9372c);

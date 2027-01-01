@@ -31,7 +31,8 @@ mod windows_desktop {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
 
-    use windows::core::{w, Result};
+    use lang::tr;
+    use windows::core::{w, Result, HSTRING};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -72,11 +73,12 @@ mod windows_desktop {
                 // The dialog opens on the panel's screen.
                 let _ = GetWindowRect(GetForegroundWindow(), &mut at);
                 let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+                let title = HSTRING::from(tr!("发链接", "Send Link"));
                 let (wide, high) = (at.right - at.left, at.bottom - at.top);
                 CreateWindowExW(
                     style,
                     w!("STATIC"),
-                    w!("发链接"),
+                    &title,
                     WS_POPUP,
                     at.left,
                     at.top,
@@ -105,7 +107,8 @@ mod windows_desktop {
         unsafe {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetTitle(w!("选择要发的文件"))?;
+            let title = HSTRING::from(tr!("选择要发的文件", "Choose Files to Send"));
+            dialog.SetTitle(&title)?;
             let options = FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
             dialog.SetOptions(dialog.GetOptions()? | options)?;
             dialog.Show(Some(owner.0))?;

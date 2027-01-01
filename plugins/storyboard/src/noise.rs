@@ -2,9 +2,12 @@
 
 use std::f32::consts::{PI, TAU};
 
+use lang::tr;
+
 use crate::sound::RATE;
 
-/// What they are called.
+/// What the files call them. [`called`] is what people read.
+// One language: this is what is kept in the files.
 pub const ALL: [&str; 8] = [
     "雨声",
     "风声",
@@ -15,6 +18,22 @@ pub const ALL: [&str; 8] = [
     "电话铃",
     "关门",
 ];
+
+/// What one of [`ALL`] is called.
+// One language: those to the left are as the files have them.
+pub fn called(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "雨声" => tr!("雨声", "Rain"),
+        "风声" => tr!("风声", "Wind"),
+        "雷声" => tr!("雷声", "Thunder"),
+        "脚步" => tr!("脚步", "Footsteps"),
+        "门铃" => tr!("门铃", "Doorbell"),
+        "短信声" => tr!("短信声", "Text Message"),
+        "电话铃" => tr!("电话铃", "Phone"),
+        "关门" => tr!("关门", "Door Closing"),
+        _ => return None,
+    })
+}
 
 #[derive(Clone, Copy)]
 enum Pass {
@@ -106,6 +125,7 @@ fn filter(pass: Pass, hertz: f32) -> [f32; 5] {
 
 /// The samples of the one with this name.
 pub fn noise(name: &str) -> Option<Vec<f32>> {
+    // One language: each is one of `ALL`.
     let long = match name {
         "雨声" => 4.,
         "风声" => 5.,
@@ -121,6 +141,7 @@ pub fn noise(name: &str) -> Option<Vec<f32>> {
         out: vec![0.; (long * RATE as f32) as usize],
         dice: Dice(0x2f9e_7a15),
     };
+    // One language: each is one of `ALL`.
     match name {
         "雨声" => {
             m.hiss(0., long, Pass::High, |_| (0.16, 1800.));
