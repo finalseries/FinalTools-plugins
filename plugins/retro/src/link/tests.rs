@@ -508,6 +508,12 @@ fn an_old_answer_of_a_server_changes_nothing() {
         server.send_to(&answer, from).unwrap();
     };
     let seen = || room.0.lock().seen;
+    // Somebody else answers, who was not asked.
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let answer = stun::tests::says(&all[..long], "203.0.113.9:30000".parse().unwrap());
+    other.send_to(&answer, from).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(seen(), None);
     says("203.0.113.9:40000");
     until(seen);
     says("203.0.113.9:50000");
@@ -837,6 +843,17 @@ fn what_cannot_be_agreed_on_ends_it() {
         let links = links();
         assert_eq!(meet(&links, change).0, Phase::Ends(End::Version));
     }
+    // No save, which is known as if there was one.
+    let empty = links();
+    let none = |sum| {
+        let mut state = empty[1].0.lock();
+        let mut meet = state.met.take().unwrap().meet;
+        (meet.size, meet.sum) = (0, sum);
+        empty[1].0.meet(&mut state, meet);
+        state.phase.clone()
+    };
+    assert!(matches!(none(sum(&[])), Phase::Swaps(_)));
+    assert_eq!(none([1; 8]), Phase::Ends(End::Version));
     let links = links();
     let (_, has, _, moved) = meet(&links, &|m| m.has = 1);
     assert_eq!(has, 1);

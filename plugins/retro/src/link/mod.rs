@@ -211,7 +211,8 @@ struct State {
     clock: i64,
     flow: Flow,
     said: Instant,
-    /// What the servers were asked, and where this computer is by them and by its own network.
+    /// The servers, what they were asked, and where this computer is by them and by its own network.
+    servers: Vec<SocketAddrV4>,
     asked: Option<stun::Id>,
     seen: Option<SocketAddrV4>,
     here: Vec<SocketAddrV4>,
@@ -368,6 +369,7 @@ impl Link {
                 compared: None,
             },
             said: now,
+            servers: Vec::new(),
             asked: None,
             seen: None,
             here: Vec::new(),
@@ -714,7 +716,8 @@ impl Inside {
     }
 
     fn hear(&self, state: &mut State, bytes: &[u8], from: SocketAddrV4) {
-        if let Some(seen) = state.asked.and_then(|id| stun::answer(bytes, &id)) {
+        let asked = state.asked.filter(|_| state.servers.contains(&from));
+        if let Some(seen) = asked.and_then(|id| stun::answer(bytes, &id)) {
             // Each question has one answer. What comes to an older one may be out of date.
             state.asked = None;
             if state.seen.replace(seen) != Some(seen) {
@@ -810,7 +813,7 @@ impl Inside {
                 return self.end(state, End::Lacks, Some(Bye::Lacks));
             };
             let size = meet.size as usize;
-            if size > LARGEST {
+            if size > LARGEST || size == 0 && meet.sum != sum(&[]) {
                 return self.end(state, End::Version, Some(Bye::Version));
             }
             state.met = Some(Other {
@@ -977,6 +980,7 @@ impl Inside {
             return;
         };
         state.asked = Some(id);
+        state.servers = servers.to_vec();
         for server in servers {
             let _ = self.socket.send_to(&stun::ask(&id), server);
         }
