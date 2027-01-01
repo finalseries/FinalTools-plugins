@@ -257,6 +257,7 @@ impl<H: Hands> Change<'_, H> {
             also(hands.unlist().is_ok());
         }
         match (all, driver) {
+            (false, Back::AtRestart) => Outcome::NotRestoredRestart,
             (false, _) => Outcome::NotRestored,
             (true, Back::AtRestart) => Outcome::BackAtRestart,
             (true, _) => why,
@@ -818,6 +819,13 @@ mod tests {
             assert_eq!(case.install(), Outcome::BackAtRestart, "{step}");
             assert!(case.is_all_gone(), "{step}");
         }
+        // The service does not go again either: both are told.
+        let case = Case::new();
+        case.made.reboots.set(true);
+        case.made.never.set("create");
+        case.made.fails.set(6);
+        assert_eq!(case.install(), Outcome::NotRestoredRestart);
+        assert_eq!(case.made.steps.borrow()[3..6], ["create", "stop", "delete"]);
         // Without the driver there is nothing to wait for.
         let case = Case::new();
         case.made.reboots.set(true);

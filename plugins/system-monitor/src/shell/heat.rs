@@ -35,6 +35,7 @@ pub(super) fn why_not(of: Outcome) -> Option<Word> {
         Outcome::KeptDriver => words::HEAT_KEPT_DRIVER,
         Outcome::Unsure => words::HEAT_UNSURE,
         Outcome::NotRestored => words::HEAT_NOT_RESTORED,
+        Outcome::NotRestoredRestart => words::HEAT_NOT_RESTORED_RESTART,
         Outcome::BackAtRestart => words::HEAT_BACK_AT_RESTART,
         Outcome::Unknown => words::LACK_UNKNOWN,
     })
@@ -154,7 +155,7 @@ impl Shell {
 mod tests {
     use super::*;
 
-    const ALL: [Outcome; 13] = [
+    const ALL: [Outcome; 14] = [
         Outcome::Done,
         Outcome::NeedsRestart,
         Outcome::Refused,
@@ -166,6 +167,7 @@ mod tests {
         Outcome::KeptDriver,
         Outcome::Unsure,
         Outcome::NotRestored,
+        Outcome::NotRestoredRestart,
         Outcome::BackAtRestart,
         Outcome::Unknown,
     ];

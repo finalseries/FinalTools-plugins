@@ -199,7 +199,7 @@ fn number(key: PCWSTR, name: PCWSTR) -> windows::core::Result<Option<u32>> {
             HKEY_LOCAL_MACHINE,
             key,
             name,
-            RRF_RT_REG_DWORD,
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
             None,
             Some((&raw mut value).cast()),
             Some(&mut long),
@@ -278,8 +278,13 @@ fn stop() -> windows::core::Result<()> {
         }
         if process.is_none() && number != 0 {
             process = Process::open(number)?;
-            // Only if it is still that one: its number may be another's by now.
-            if !matches!(sys::state(own.0)?, (is, of) if is != SERVICE_STOPPED && of == number) {
+            let (is, of) = sys::state(own.0)?;
+            // It may have stopped meanwhile, and its process still be there.
+            if is == SERVICE_STOPPED {
+                break;
+            }
+            // It has begun anew meanwhile, in another one.
+            if of != number {
                 process = None;
                 continue;
             }
