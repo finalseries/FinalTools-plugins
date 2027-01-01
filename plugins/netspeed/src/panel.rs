@@ -11,11 +11,13 @@ use ft_plugin_guest::core::ui::{
 };
 use ft_plugin_guest::Remote;
 
-use crate::dial::Shown;
+use crate::dial::{Seen, Shown};
 use crate::kept::{Kept, Past};
+use crate::line::{Line, Pill};
 use crate::measure::{Fail, Report, Speed, Stage};
-use crate::paint::{HIGH, MIDDLE, OUTER, PAST, WIDE};
-use crate::server;
+use crate::paint::{pills, HIGH, MIDDLE, OUTER, WIDE};
+use crate::route::{Fail as NoRoute, Goal, Route};
+use crate::{http, server};
 
 const COST: &str = "约 15 秒，几十 MB 到几 GB";
 const LOST: &str = "关掉面板后，这些结果不会保留";
@@ -30,8 +32,18 @@ pub type Stop = Arc<AtomicBool>;
 /// What a person wants that the panel does not do itself.
 pub enum Wish {
     Test(Stop),
-    /// The result of this row is to go to the clipboard, as this text.
-    Copy(usize, String),
+    Check(Stop, Goal),
+    /// This text is to go to the clipboard.
+    Copy(Copied, String),
+}
+
+/// What is copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copied {
+    /// The result of this row.
+    Row(usize),
+    /// What is known of the line.
+    Line,
 }
 
 /// What the panel is about when no test runs.
@@ -71,15 +83,17 @@ pub struct Panel {
     copied: Option<(usize, bool)>,
     /// The results before are shown.
     past: bool,
-    /// To what draws the dials, which ends with the panel.
-    dial: Sender<Shown>,
+    /// What is found of the line, which is shown in the place of the dial.
+    line: Option<Line>,
+    /// To what draws the pictures, which ends with the panel.
+    dial: Sender<Seen>,
     /// The tests begun.
     tests: u32,
     closed: bool,
 }
 
 impl Panel {
-    pub fn new(remote: Remote, keeps: bool, kept: Kept, dial: Sender<Shown>) -> Panel {
+    pub fn new(remote: Remote, keeps: bool, kept: Kept, dial: Sender<Seen>) -> Panel {
         Panel {
             dial,
             tests: 0,
@@ -96,25 +110,72 @@ impl Panel {
             rest: Rest::Opened,
             copied: None,
             past: false,
+            line: None,
         }
     }
 
     pub fn event(&mut self, event: Event) -> Option<Wish> {
+        let line = self.line.as_ref();
         let id = match &event {
             Event::Clicked { id } | Event::SpotClicked { spot: id, .. } => id.as_str(),
-            // Enter does what the filled button says. Not with a text: one after the keyword comes with the Enter that
-            // opened the panel, and a test costs something.
-            Event::Entered { text } if text.is_empty() && self.past => "back",
-            Event::Entered { text } if text.is_empty() => "go",
+            // An address is a line to check. A text after the keyword comes with the Enter that opened the panel: any
+            // other begins nothing there.
+            Event::Entered { text } if !text.trim().is_empty() => {
+                return match Goal::typed(text) {
+                    Some(goal) => self.check(goal),
+                    None if line.is_some() && self.running.is_none() => {
+                        self.leave();
+                        self.line = Some(Line::wrong(text));
+                        self.draw();
+                        None
+                    }
+                    None => None,
+                };
+            }
+            // Enter does what the filled button says.
+            Event::Entered { .. } if self.past => "back",
+            Event::Entered { .. } => match line {
+                Some(line) if line.unfolded() => "shut",
+                Some(line) if line.running().is_some() => "halt",
+                Some(line) if line.is_wrong() => return None,
+                Some(_) => "again",
+                None => "go",
+            },
             Event::RowButton { row, .. } => {
                 let n = row.strip_prefix("past-")?.parse().ok()?;
-                return self.kept.past.get(n).map(|past| Wish::Copy(n, copy(past)));
+                let past = self.kept.past.get(n);
+                return past.map(|past| Wish::Copy(Copied::Row(n), copy(past)));
             }
             _ => return None,
         };
         self.copied = None;
         match id {
+            "go" if self.line.is_some() => return None,
             "go" => return self.go().map(Wish::Test),
+            "line" => return self.check(self.own()),
+            "again" => {
+                let goal = match &self.line.as_ref()?.goal {
+                    Goal::Own(..) => self.own(),
+                    typed => typed.clone(),
+                };
+                return self.check(goal);
+            }
+            "halt" => {
+                let line = self.line.as_mut()?;
+                line.running()?.store(true, Relaxed);
+                line.ended(Err(NoRoute::Stopped));
+            }
+            "dial" => self.leave(),
+            "hops" => self.line.as_mut()?.unfold(),
+            "shut" => self.line.as_mut()?.fold(),
+            "tell" => {
+                let text = self.line.as_ref()?.copy(&http::now())?;
+                return Some(Wish::Copy(Copied::Line, text));
+            }
+            hop if hop.starts_with("hop-") => {
+                let n = hop.strip_prefix("hop-")?.parse().ok()?;
+                self.line.as_mut()?.choose(n);
+            }
             "past" => self.past = true,
             "back" => {
                 self.past = false;
@@ -136,10 +197,62 @@ impl Panel {
         None
     }
 
-    /// The result of row `n` is on the clipboard, or not.
-    pub fn copied(&mut self, n: usize, copied: bool) {
-        self.copied = Some((n, copied));
+    /// This is on the clipboard, or not.
+    pub fn copied(&mut self, what: Copied, copied: bool) {
+        match (what, &mut self.line) {
+            (Copied::Row(n), _) => self.copied = Some((n, copied)),
+            (Copied::Line, Some(line)) => line.copied(copied),
+            (Copied::Line, None) => {}
+        }
         self.draw();
+    }
+
+    /// The way to the server of the test, by the address of the last one.
+    fn own(&self) -> Goal {
+        let host = server::servers().remove(0).host;
+        Goal::Own(host, self.report.at)
+    }
+
+    /// Not while a test runs: the two would be in each other's way.
+    fn check(&mut self, goal: Goal) -> Option<Wish> {
+        if self.running.is_some() {
+            return None;
+        }
+        self.leave();
+        self.past = false;
+        let (line, stop) = Line::begin(goal.clone());
+        self.line = Some(line);
+        self.draw();
+        Some(Wish::Check(stop, goal))
+    }
+
+    /// Back to the dial. A check that runs ends.
+    fn leave(&mut self) {
+        if let Some(stop) = self.line.take().as_ref().and_then(Line::running) {
+            stop.store(true, Relaxed);
+        }
+    }
+
+    fn checks(&mut self, check: &Stop) -> Option<&mut Line> {
+        let of = |line: &&mut Line| line.running().is_some_and(|r| Arc::ptr_eq(r, check));
+        self.line.as_mut().filter(of)
+    }
+
+    /// `check` got this far.
+    pub fn found(&mut self, check: &Stop, route: &Route) {
+        if let Some(line) = self.checks(check) {
+            line.told(route);
+            // What can be pressed stays as it is.
+            self.turn();
+        }
+    }
+
+    /// `check` is over.
+    pub fn checked(&mut self, check: &Stop, result: Result<Route, NoRoute>) {
+        if let Some(line) = self.checks(check) {
+            line.ended(result);
+            self.draw();
+        }
     }
 
     fn go(&mut self) -> Option<Stop> {
@@ -161,6 +274,7 @@ impl Panel {
     /// Ends the test: nobody sees it any more.
     pub fn close(&mut self) {
         self.closed = true;
+        self.leave();
         if let Some(stop) = self.running.take() {
             stop.store(true, Relaxed);
         }
@@ -212,7 +326,7 @@ impl Panel {
                     Fail::Refused(status) => {
                         ("服务器拒绝了测速", format!("请过一会儿再试（{status}）"))
                     }
-                    _ => ("连不上测速服务器", "请检查网络".into()),
+                    _ => ("连不上测速服务器", "按「检查线路」看看卡在哪".into()),
                 };
                 self.rest = Rest::Failed(what, then);
             }
@@ -259,10 +373,17 @@ impl Panel {
         self.remote.ui(self.tree());
     }
 
-    /// The dials are told what to show. Their pictures come when they are drawn.
+    /// What draws is told what to show. Its pictures come when they are drawn.
     pub fn turn(&self) {
         // Where Windows cannot draw, the results are still read in the list of them.
-        let _ = self.dial.send(self.shown());
+        let _ = self.dial.send(self.seen());
+    }
+
+    fn seen(&self) -> Seen {
+        match &self.line {
+            Some(line) => Seen::Line(line.card()),
+            None => Seen::Dial(self.shown()),
+        }
     }
 
     /// A picture of the dial. Whether more are wanted.
@@ -306,6 +427,7 @@ impl Panel {
         };
         let (title, hint) = (title.into(), hint.into());
         let none = Shown {
+            can_check: !running,
             can_past: !running && !self.kept.past.is_empty(),
             note,
             ..none
@@ -341,22 +463,27 @@ impl Panel {
         }
     }
 
-    /// What can be pressed in the picture: the whole dial, and the way to the results before when it is drawn.
+    /// What can be pressed in the picture: the buttons that are drawn, and the whole dial or each device.
     fn spots(&self) -> Vec<Spot> {
-        let spot = |id: &str, [x, y, width, height]: [f32; 4], round| Spot {
-            id: id.into(),
+        let spot = |id: String, [x, y, width, height]: [f32; 4], round| Spot {
+            id,
             x: x / WIDE,
             y: y / HIGH,
             width: width / WIDE,
             height: height / HIGH,
             round,
         };
+        let button = |pill: &Pill| spot(pill.id.into(), pill.place, false);
+        if let Some(line) = &self.line {
+            let card = line.card();
+            let devices = card.devices().into_iter().enumerate();
+            let devices = devices.map(|(n, place)| spot(format!("hop-{n}"), place, false));
+            return card.pills.iter().map(button).chain(devices).collect();
+        }
         let around = 2.0 * OUTER;
         let dial = [MIDDLE.x - OUTER, MIDDLE.y - OUTER, around, around];
-        let mut spots = vec![spot("go", dial, true)];
-        if self.shown().can_past {
-            spots.push(spot("past", PAST, false));
-        }
+        let mut spots = vec![spot("go".into(), dial, true)];
+        spots.extend(pills(&self.shown()).iter().map(button));
         spots
     }
 
@@ -513,6 +640,7 @@ fn text(id: &str, text: &str, style: TextStyle) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line::tests as line;
     use crate::measure::Latency;
     use ft_plugin_guest::{sent, Host};
     use std::sync::mpsc::channel;
@@ -584,6 +712,7 @@ mod tests {
             }),
             down: speed(271.3, 36.0),
             up: speed(1234.0, 120.4),
+            at: None,
             later: None,
             live: 0.0,
             part: 1.0,
@@ -630,6 +759,7 @@ mod tests {
         let mut panel = with(kept, true);
         let shown = Shown {
             before: true,
+            can_check: true,
             can_past: true,
             note: COST.into(),
             down: Some(244.0),
@@ -649,13 +779,13 @@ mod tests {
     #[test]
     fn the_whole_dial_is_the_button_and_the_results_before_are_one_when_they_are_drawn() {
         let mut panel = panel();
-        assert_eq!(pressable(&panel), ["go"]);
+        assert_eq!(pressable(&panel), ["go", "line"]);
         let Some(Wish::Test(test)) = act(&mut panel, "go") else {
             panic!("no test")
         };
         assert_eq!(pressable(&panel), ["go"]);
         panel.ended(&test, Ok(report()), "12-24 17:30".into());
-        assert_eq!(pressable(&panel), ["go", "past"]);
+        assert_eq!(pressable(&panel), ["go", "line", "past"]);
         // Not while a test runs: the picture does not have it then.
         begin(&mut panel);
         assert_eq!(pressable(&panel), ["go"]);
@@ -819,7 +949,7 @@ mod tests {
             let (list, row, button) = ("past".into(), row.into(), "copy".into());
             panel.event(Event::RowButton { list, row, button })
         };
-        let Some(Wish::Copy(1, text)) = press(&mut panel, "past-1") else {
+        let Some(Wish::Copy(Copied::Row(1), text)) = press(&mut panel, "past-1") else {
             panic!("nothing to copy")
         };
         assert_eq!(
@@ -832,9 +962,9 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(labels(&panel), ["复制", "复制"]);
-        panel.copied(1, true);
+        panel.copied(Copied::Row(1), true);
         assert_eq!(labels(&panel), ["复制", "已复制"]);
-        panel.copied(0, false);
+        panel.copied(Copied::Row(0), false);
         assert_eq!(labels(&panel), ["没有复制成功", "复制"]);
         act(&mut panel, "back");
         act(&mut panel, "past");
@@ -857,6 +987,108 @@ mod tests {
         assert!(second.load(Relaxed));
     }
 
+    fn enter(panel: &mut Panel, text: &str) -> Option<Wish> {
+        let text = text.into();
+        panel.event(Event::Entered { text })
+    }
+
+    fn checks(wish: Option<Wish>) -> (Stop, Goal) {
+        match wish {
+            Some(Wish::Check(stop, goal)) => (stop, goal),
+            _ => panic!("no check"),
+        }
+    }
+
+    #[test]
+    fn the_line_is_checked_and_unfolded_and_left() {
+        let mut panel = panel();
+        let (check, goal) = checks(act(&mut panel, "line"));
+        assert_eq!(goal, Goal::Own("speed.cloudflare.com".into(), None));
+        assert_eq!(pressable(&panel), ["halt", "dial"]);
+        sent();
+        let route = line::usual([0; 6]);
+        panel.found(&check, &route);
+        // The tree is not sent again for every round.
+        assert!(sent().is_empty());
+        panel.checked(&check, Ok(route));
+        assert_eq!(pressable(&panel), ["hops", "again", "dial"]);
+        act(&mut panel, "hops");
+        let hops = (0..6).map(|n| format!("hop-{n}"));
+        let wanted: Vec<String> = ["tell", "shut"]
+            .map(String::from)
+            .into_iter()
+            .chain(hops)
+            .collect();
+        assert_eq!(pressable(&panel), wanted);
+        act(&mut panel, "hop-1");
+        let title = |panel: &Panel| panel.line.as_ref().map(|line| line.card().title);
+        assert_eq!(title(&panel).as_deref(), Some("运营商"));
+        let Some(Wish::Copy(Copied::Line, text)) = act(&mut panel, "tell") else {
+            panic!("nothing to copy")
+        };
+        assert!(text.contains("203.0.113.1"));
+        panel.copied(Copied::Line, true);
+        let labels = panel.line.as_ref().unwrap().card().pills;
+        assert_eq!(labels[0].label, "已复制");
+        // Enter does what the filled button says: back, and then once more.
+        assert!(enter(&mut panel, "").is_none());
+        let (again, _) = checks(enter(&mut panel, ""));
+        assert!(enter(&mut panel, "").is_none());
+        assert!(again.load(Relaxed));
+        assert_eq!(title(&panel).as_deref(), Some("已停止"));
+        act(&mut panel, "dial");
+        assert_eq!(pressable(&panel), ["go", "line"]);
+        // None of it is kept.
+        assert!(saves().is_empty());
+    }
+
+    #[test]
+    fn a_typed_address_is_checked_and_nothing_else_is() {
+        let mut panel = panel();
+        for text in ["x", "300", "a b"] {
+            assert!(enter(&mut panel, text).is_none() && panel.line.is_none());
+        }
+        let (first, goal) = checks(enter(&mut panel, "https://github.com/x"));
+        assert_eq!(goal, Goal::Host("github.com".into()));
+        // The next one takes its place, and the first has nothing to say any more.
+        let (second, _) = checks(enter(&mut panel, "1.1.1.1"));
+        assert!(first.load(Relaxed) && !second.load(Relaxed));
+        panel.checked(&first, Ok(line::usual([0; 6])));
+        assert!(panel.line.as_ref().unwrap().running().is_some());
+        panel.checked(&second, Err(NoRoute::Proxy));
+        // The same once more.
+        assert_eq!(
+            checks(act(&mut panel, "again")).1,
+            Goal::Host("1.1.1.1".into())
+        );
+        assert!(enter(&mut panel, "what").is_none());
+        assert_eq!(pressable(&panel), ["dial"]);
+        assert!(enter(&mut panel, "").is_none());
+        let (last, _) = checks(enter(&mut panel, "1.1.1.1"));
+        panel.close();
+        assert!(last.load(Relaxed));
+    }
+
+    #[test]
+    fn a_test_and_a_check_are_never_at_once() {
+        let mut panel = panel();
+        let test = begin(&mut panel);
+        assert!(enter(&mut panel, "github.com").is_none());
+        let id = "line".into();
+        assert!(panel.event(Event::Clicked { id }).is_none());
+        assert!(panel.line.is_none() && !test.load(Relaxed));
+        let at = "192.0.2.80".parse().ok();
+        let report = Report { at, ..report() };
+        panel.ended(&test, Ok(report), String::new());
+        // To the same one that the test was with.
+        let (check, goal) = checks(act(&mut panel, "line"));
+        assert_eq!(goal, Goal::Own("speed.cloudflare.com".into(), at));
+        // Not from a card, where it is not drawn.
+        let id = "go".into();
+        assert!(panel.event(Event::Clicked { id }).is_none());
+        assert!(panel.running.is_none() && !check.load(Relaxed));
+    }
+
     #[test]
     fn what_went_wrong_is_said() {
         let mut panel = panel();
@@ -877,7 +1109,7 @@ mod tests {
         );
         assert_eq!(
             after(Err(Fail::Unreachable)),
-            wrong("连不上测速服务器", "请检查网络")
+            wrong("连不上测速服务器", "按「检查线路」看看卡在哪")
         );
         // The speed down is worth remembering without the one up.
         let one = Report {
@@ -947,7 +1179,7 @@ mod tests {
     fn seen(panel: &Panel) -> Vec<(FromPlugin, Vec<u8>)> {
         sent();
         let (dial, shown) = channel();
-        dial.send(panel.shown()).unwrap();
+        dial.send(panel.seen()).unwrap();
         let first = |png: &[u8]| {
             panel.picture(png);
             false
@@ -1008,5 +1240,20 @@ mod tests {
         act(&mut panel, "past");
         shots.take(seen(&panel));
         shots.save("past", "");
+        act(&mut panel, "back");
+        // With each of these: what it looks like, folded and not.
+        let mut show = |lost, folded: &str, unfolded: &str| {
+            let (check, _) = checks(act(&mut panel, "line"));
+            panel.checked(&check, Ok(line::usual(lost)));
+            shots.take(seen(&panel));
+            shots.save(folded, "");
+            act(&mut panel, "hops");
+            shots.take(seen(&panel));
+            shots.save(unfolded, "");
+            act(&mut panel, "shut");
+            act(&mut panel, "dial");
+        };
+        show([0; 6], "line", "hops");
+        show([0, 4, 4, 0, 4, 4], "broken", "broken-hops");
     }
 }
