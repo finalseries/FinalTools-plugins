@@ -9,6 +9,7 @@ use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{sent, Remote};
 use gpui::{point, px, Entity, Modifiers, TestAppContext, VisualTestContext};
 
+use super::board::Said;
 use super::{Begin, Board};
 use crate::book::Book;
 use crate::history::Span;
@@ -16,7 +17,7 @@ use crate::kept::tests::Temporary;
 use crate::kept::Chosen;
 use crate::market::tests::body as coins;
 use crate::money::by_code;
-use crate::panel::{Desktop, UNFINISHED};
+use crate::panel::{unclear, Desktop, UNFINISHED};
 use crate::rates::tests::body as rates;
 
 mod look;
@@ -30,6 +31,7 @@ struct Fake {
     online: Rc<Cell<bool>>,
     copied: Rc<RefCell<Vec<String>>>,
     copies: Rc<Cell<bool>>,
+    region: Option<&'static str>,
 }
 
 impl Desktop for Fake {
@@ -43,7 +45,7 @@ impl Desktop for Fake {
     }
 
     fn currency(&self) -> Option<String> {
-        None
+        self.region.map(Into::into)
     }
 
     fn clock(&self, _: i64) -> String {
@@ -59,6 +61,7 @@ impl Fake {
             online: Rc::new(Cell::new(true)),
             copied: Rc::default(),
             copies: Rc::new(Cell::new(true)),
+            region: None,
         }
     }
 
@@ -156,7 +159,7 @@ fn answer(url: &str) -> Vec<u8> {
 
 fn answered(board: &Entity<Board>, cx: &mut VisualTestContext) -> String {
     board.update(cx, |b, _| match &b.wrong {
-        Some(wrong) => wrong.clone(),
+        Some(wrong) => unclear(wrong),
         None => b.pair().map_or(String::new(), |p| p.sentence()),
     })
 }
@@ -205,8 +208,10 @@ fn common(folder: &Temporary) -> Vec<&'static str> {
 }
 
 fn said(board: &Entity<Board>, cx: &mut VisualTestContext) -> (String, bool) {
-    let said = board.update(cx, |b, _| b.said.clone());
-    said.map_or_else(Default::default, |(said, wrong)| (said.to_string(), wrong))
+    let said = board.update(cx, |b, _| b.said);
+    said.map_or_else(Default::default, |said| {
+        (said.words(), matches!(said, Said::Not(_)))
+    })
 }
 
 #[gpui::test]
@@ -243,7 +248,7 @@ fn enter_copies_the_answer_and_nothing_that_is_not_clear(cx: &mut TestAppContext
     cx.executor().advance_clock(Duration::from_secs(4));
     cx.run_until_parked();
     assert_eq!(said(&board, cx).0, "", "only for a moment");
-    for (typed, under) in [("香蕉", "看不懂「香蕉」"), ("1,5", UNFINISHED)] {
+    for (typed, under) in [("香蕉", "看不懂「香蕉」"), ("1,5", UNFINISHED.s())] {
         write(typed, &board, cx);
         press("enter", &board, cx);
         assert!(board.update(cx, |b, _| b.under()).starts_with(under));
@@ -493,4 +498,115 @@ fn without_the_network_it_is_said(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(folder.0.path()).unwrap();
     press("ctrl-t", &board, cx);
     assert!(said(&board, cx).1, "what cannot be kept is said");
+}
+
+#[gpui::test]
+fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    // As before there was English, for what follows.
+    assert!(folder.0.keep_chosen(&Chosen::new(None)));
+    lang::with(lang::Lang::En, || {
+        let (board, cx) = fake.begun(&folder, cx);
+        let says = |cx: &mut VisualTestContext| {
+            let all = board.update(cx, |b, _| {
+                let (title, under, button) = b.heading();
+                let said = b.said.map(Said::words);
+                [
+                    vec![title, under, button.into(), b.keys().into()],
+                    vec![b.under(), b.past_says(), said.unwrap_or_default()],
+                ]
+                .concat()
+            });
+            for text in &all {
+                assert!(!lang::has_chinese(text), "{text}");
+            }
+            all.join("\n")
+        };
+        assert!(says(cx).contains("Getting rates…"));
+        fake.serve(&board, cx);
+        assert_eq!(answered(&board, cx), "100 US Dollars = 669.73 Chinese Yuan");
+        let all = says(cx);
+        assert!(all.contains("100 US Dollars in Each Currency"), "{all}");
+        assert!(all.contains("Reference rate for Dec 24, 2026."), "{all}");
+        for (typed, answer) in [
+            ("1.5万日元", "15,000 Japanese Yen = 620.81 Chinese Yuan"),
+            ("1 dollar", "1 US Dollar = 6.6973 Chinese Yuan"),
+            ("0.5 btc usd", "0.5 Bitcoin = 25,000.00 US Dollars"),
+            (
+                "1.5k yen in yuan",
+                "1,500 Japanese Yen = 62.08 Chinese Yuan",
+            ),
+            ("qqq", "Couldn’t understand “qqq”"),
+        ] {
+            write(typed, &board, cx);
+            assert_eq!(answered(&board, cx), answer);
+            says(cx);
+        }
+        write("7 thb", &board, cx);
+        for keys in ["enter", "ctrl-d", "ctrl-s", "ctrl-t", "ctrl-e"] {
+            press(keys, &board, cx);
+            says(cx);
+            fake.serve(&board, cx);
+            says(cx);
+        }
+        // What it is called in either language finds it in the list.
+        for name in ["狗", "dogec"] {
+            write(name, &board, cx);
+            assert_eq!(codes(&board, cx), ["DOGE"]);
+        }
+    });
+}
+
+#[gpui::test]
+fn who_has_dollars_begins_with_them_in_english(cx: &mut TestAppContext) {
+    let two = |board: &Entity<Board>, cx: &mut VisualTestContext| {
+        board.update(cx, |b, _| (b.from.code, b.to.code))
+    };
+    let mut fake = Fake::new();
+    fake.region = Some("USD");
+    let folder = Temporary::new();
+    let (board, cx) = fake.open(&folder, cx);
+    assert_eq!(two(&board, cx), ("CNY", "USD"));
+    let app = &mut cx.cx.clone();
+    lang::with(lang::Lang::En, || {
+        let (board, cx) = fake.open(&folder, app);
+        assert_eq!(folder.0.chosen(), None, "nothing was chosen yet");
+        for (typed, is) in [
+            ("", ("USD", "EUR")),
+            ("20", ("USD", "EUR")),
+            ("20 usd", ("USD", "EUR")),
+            ("20 gbp", ("GBP", "USD")),
+            ("", ("USD", "EUR")),
+        ] {
+            write(typed, &board, cx);
+            assert_eq!(two(&board, cx), is, "{typed:?}");
+        }
+        // It stays so once something is kept.
+        press("ctrl-t", &board, cx);
+        assert_eq!(common(&folder)[..3], ["USD", "EUR", "GBP"]);
+        assert_eq!(two(&board, cx), ("USD", "EUR"));
+    });
+}
+
+#[gpui::test]
+fn what_was_done_is_said_in_the_language_there_is_now(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    let both = |cx: &mut VisualTestContext| {
+        let [zh, en] =
+            [lang::Lang::Zh, lang::Lang::En].map(|lang| lang::with(lang, || said(&board, cx)));
+        assert_eq!(zh.1, en.1);
+        [zh.0, en.0]
+    };
+    write("1.5万日元", &board, cx);
+    press("enter", &board, cx);
+    let words = ["已复制 620.81（人民币）", "Copied 620.81 (Chinese Yuan)"];
+    assert_eq!(both(cx), words);
+    write("7 thb", &board, cx);
+    press("ctrl-d", &board, cx);
+    let words = ["泰铢已加入常用货币", "Added Thai Baht to Favorites"];
+    assert_eq!(both(cx), words);
+    std::fs::remove_dir_all(folder.0.path()).unwrap();
+    press("ctrl-t", &board, cx);
+    assert_eq!(both(cx), crate::panel::NOT_KEPT.both());
 }

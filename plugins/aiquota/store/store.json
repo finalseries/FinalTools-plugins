@@ -1,6 +1,6 @@
 {
-  "version": "0.7.0",
-  "released": "2026-12-30",
+  "version": "0.8.0",
+  "released": "2027-01-01",
   "summary": "在输入栏直接看到各家 AI 订阅还剩多少额度",
   "category": "ask",
   "online": true,
@@ -15,11 +15,7 @@
     "重置卡快到期时提醒，一天比一天明显；提前几天、用哪种样子都可以选"
   ],
   "changes": [
-    "设置搬到「管理中心 › 我的扩展 › AI 额度」，改了马上看得到样子",
-    "这一页需要比 0.17.0 更新的 FinalTools；旧版的设置还在面板的「编辑」里",
-    "到期提醒多了一个开关，关掉再打开，原来选的天数还在",
-    "在设置里贴 OpenCode 的密钥，登录 ChatGPT 和 Antigravity，都不用打开面板",
-    "原来的设置和账号照旧，不用重新设置"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "feature",
@@ -103,5 +99,33 @@
     { "file": "card.png", "title": "用重置卡前会先问你" },
     { "file": "edit.png", "title": "选择显示哪些，添加账号" },
     { "file": "remind.png", "title": "重置卡到期提醒：五种样子" }
-  ]
+  ],
+  "en": {
+    "summary": "See how much is left of your AI plans right in the launcher",
+    "features": [
+      "Open the launcher to see rings for Claude, ChatGPT, Grok, Gemini, Antigravity, and OpenCode. No click needed",
+      "Each ring shows what’s left and gets shorter as you use it. It turns orange, then red, when you’re running low",
+      "One ring for each limit: weekly outside, 5-hour inside. OpenCode also has a monthly ring on the outside",
+      "Click to see each account’s email address, what’s left, and the time until it resets",
+      "Add multiple Gemini, Antigravity, ChatGPT, and OpenCode accounts. Each company has one ring in the launcher. Point to it to see your other accounts stacked above",
+      "Get a reminder when a limit is almost reached, or about to reset with plenty left. That account moves to the launcher automatically",
+      "See how many reset credits you have, and use ChatGPT’s right here",
+      "Get reminders before a reset credit expires, more noticeable each day. Choose how many days before, and the style"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "FinalTools 0.10.0 or later. Claude Code, Codex, Grok CLI, or Antigravity CLI installed and signed in. Each one you have is shown. Sign in to the others in the extension",
+    "network": "Those programs contact their own companies to check usage, sign in, and use reset credits. With your sign-in or key, the extension asks gemini.google.com and opencode.ai, only if you add them",
+    "running": "Runs in the background, but checks only when you open the launcher and the data is more than 5 minutes old",
+    "cost": "Free. Checking usage doesn’t send any prompts",
+    "note": "Not an official product of these companies. If one changes how usage is checked, its ring won’t work until the extension is updated. This is most likely with Gemini",
+    "shots": [
+      { "file": "row-en.png", "title": "A ring for each service, red when running low" },
+      { "file": "panel-en.png", "title": "The most urgent accounts are shown larger" },
+      { "file": "card-en.png", "title": "You’re asked before a reset credit is used" },
+      { "file": "edit-en.png", "title": "Choose what to show and add accounts" },
+      { "file": "remind-en.png", "title": "Five styles for reset credit reminders" }
+    ]
+  }
 }

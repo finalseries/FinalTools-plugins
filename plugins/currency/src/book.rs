@@ -1,9 +1,10 @@
 //! Current and historical rates for currencies and coins, including when to refresh them.
 
+use lang::{count, tr, trf};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use crate::history::{date, History, Span};
+use crate::history::{date, day_says, History, Span};
 use crate::market::{Market, Prices};
 use crate::rates::{grouped, short, Rates, Source};
 use crate::typed::Money;
@@ -14,8 +15,6 @@ pub const OLD: i64 = 6 * 3600;
 pub const OLD_HISTORY: i64 = 12 * 3600;
 /// And for the coins. The source makes its own anew about once a minute.
 pub const OLD_PRICES: i64 = 60;
-
-const NOT_A_BANKS: &str = "银行和刷卡的价格会不同";
 
 /// One thing to fetch. Always all currencies or all coins: which one is looked at is told to nobody.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -320,7 +319,7 @@ impl Book {
         // Both at the same hour, or not at all.
         let rate = |ago: usize| Some((before(ago), worth(from, ago)? / worth(to, ago)?));
         let mut points: Vec<_> = (1..hours.min(HOURS)).rev().filter_map(rate).collect();
-        points.push(("现在".into(), self.rate(from, to)?));
+        points.push((tr!("现在", "Now").into(), self.rate(from, to)?));
         (points.len() > 1).then_some(points)
     }
 
@@ -357,41 +356,72 @@ impl Book {
         let coming = self.rates_coming();
         let Some(rates) = &self.rates else {
             let state = match self.failed_rates && !coming {
-                true => "没能取得汇率，请检查网络后再试",
-                false => "正在取得汇率…",
+                true => tr!(
+                    "没能取得汇率，请检查网络后再试",
+                    "Couldn’t get rates. Check your network connection and try again"
+                ),
+                false => tr!("正在取得汇率…", "Getting rates…"),
             };
             return state.into();
         };
         // A rate is as old as the older of the two it comes of. The answer's is said first, and then where a row's is not it.
         let days = || pairs.iter().filter_map(|(f, t)| self.day(f, t));
         let first = days().next().unwrap_or(rates.newest());
-        let day = match (days().min(), days().max()) {
-            (Some(from), Some(to)) if from != first && to != first => {
-                format!("{first}（下面的从 {from} 到 {to}）")
-            }
-            (Some(other), _) if other != first => format!("{first}（下面最早 {other}）"),
-            (_, Some(other)) if other != first => format!("{first}（下面最新 {other}）"),
+        let (oldest, newest) = (days().min(), days().max());
+        let other = |day: Option<&str>| day.filter(|day| *day != first).map(day_says);
+        let first = day_says(first);
+        let day = match (other(oldest), other(newest)) {
+            (Some(from), Some(to)) => trf!(
+                "{first}（下面的从 {from} 到 {to}）",
+                "{first} (others from {from} to {to})"
+            ),
+            (Some(other), _) => trf!(
+                "{first}（下面最早 {other}）",
+                "{first} (oldest below: {other})"
+            ),
+            (_, Some(other)) => trf!(
+                "{first}（下面最新 {other}）",
+                "{first} (newest below: {other})"
+            ),
             _ if warn && !coming && !self.failed_rates => {
-                return format!("{first} 参考汇率，{NOT_A_BANKS}");
+                return trf!(
+                    "{first} 参考汇率，银行和刷卡的价格会不同",
+                    "Reference rate for {first}. Bank and card rates will differ"
+                );
             }
-            _ => first.into(),
+            _ => first,
         };
         if coming {
-            format!("正在更新，先用 {day} 的参考汇率")
+            trf!(
+                "正在更新，先用 {day} 的参考汇率",
+                "Updating. Showing the reference rate for {day}"
+            )
         } else if self.failed_rates {
-            format!("没能更新，用的是 {day} 的参考汇率")
+            trf!(
+                "没能更新，用的是 {day} 的参考汇率",
+                "Couldn’t update. Showing the reference rate for {day}"
+            )
         } else {
-            format!("{day} 参考汇率")
+            trf!("{day} 参考汇率", "Reference rate for {day}")
         }
     }
 
     fn state_of_prices(&self, clock: &dyn Fn(i64) -> String) -> String {
         let failed = self.failed_prices && !self.prices_coming();
         match &self.prices {
-            None if failed => "没能取得加密货币的价格".into(),
-            None => "正在取得加密货币的价格…".into(),
-            Some(p) if failed => format!("加密货币没能更新，是 {} 的价格", clock(p.at)),
-            Some(p) => format!("加密货币 {}（{}）", clock(p.at), p.source.name()),
+            None if failed => tr!("没能取得加密货币的价格", "Couldn’t get crypto prices").into(),
+            None => tr!("正在取得加密货币的价格…", "Getting crypto prices…").into(),
+            Some(p) if failed => trf!(
+                "加密货币没能更新，是 {} 的价格",
+                "Couldn’t update crypto. Showing prices as of {}",
+                clock(p.at)
+            ),
+            Some(p) => trf!(
+                "加密货币 {}（{}）",
+                "Crypto prices as of {} ({})",
+                clock(p.at),
+                p.source.name()
+            ),
         }
     }
 }
@@ -413,42 +443,59 @@ impl Trend {
         let low = rates.iter().copied().fold(f64::INFINITY, f64::min);
         let high = rates.iter().copied().fold(0.0, f64::max);
         let number = |n: f64| grouped(&short(n, 5));
-        let ends = format!("最低 {}，最高 {}", number(low), number(high));
+        let ends = trf!(
+            "最低 {}，最高 {}",
+            "Low {}, high {}",
+            number(low),
+            number(high)
+        );
         if (high - low) / self.mean < 0.003 {
-            return format!("几乎没变 · {ends}");
+            return trf!("几乎没变 · {ends}", "Almost unchanged · {ends}");
         }
-        let place = match (now - low) / (high - low) {
-            p if p >= 0.8 => "接近最高，",
-            p if p <= 0.2 => "接近最低，",
-            _ => "",
-        };
         let away = (now / self.mean - 1.0) * 100.0;
-        let away = match format!("{:.1}", away.abs()).as_str() {
-            "0.0" => "和平均差不多".into(),
-            part if away > 0.0 => format!("比平均高 {part}%"),
-            part => format!("比平均低 {part}%"),
+        let part = format!("{:.1}", away.abs());
+        let away = match part.as_str() {
+            "0.0" => tr!("和平均差不多", "about average").into(),
+            part if away > 0.0 => trf!("比平均高 {part}%", "{part}% above average"),
+            part => trf!("比平均低 {part}%", "{part}% below average"),
         };
-        format!("{place}{away} · {ends}")
+        match (now - low) / (high - low) {
+            p if p >= 0.8 => trf!(
+                "接近最高，{away} · {ends}",
+                "Near the high, {away} · {ends}"
+            ),
+            p if p <= 0.2 => trf!("接近最低，{away} · {ends}", "Near the low, {away} · {ends}"),
+            _ if part == "0.0" => trf!("{away} · {ends}", "About average · {ends}"),
+            _ => format!("{away} · {ends}"),
+        }
     }
 
     /// What the line is made of, where that is not the days that were chosen.
     pub fn note(&self) -> &'static str {
         match self.kind {
             Kind::Days => "",
-            Kind::Weeks => "按每周平均折算",
-            Kind::Hours => "这种币只有近 7 天",
-            Kind::HoursInstead => "没能取得这段走势，先看近 7 天",
+            Kind::Weeks => tr!("按每周平均折算", "Based on weekly averages"),
+            Kind::Hours => tr!("这种币只有近 7 天", "Only 7 days available for this coin"),
+            Kind::HoursInstead => tr!(
+                "没能取得这段走势，先看近 7 天",
+                "Couldn’t get this period, showing 7 days"
+            ),
         }
     }
 }
 
 impl NoTrend {
-    /// `how` is what the person does to try again.
-    pub fn says(self, how: &str) -> String {
+    pub fn says(self) -> &'static str {
         match self {
-            NoTrend::Coming => "正在取得走势…".into(),
-            NoTrend::Failed => format!("没能取得走势，{how}再试"),
-            NoTrend::Unknown => "这两种货币没有过去的汇率".into(),
+            NoTrend::Coming => tr!("正在取得走势…", "Getting the trend…"),
+            NoTrend::Failed => tr!(
+                "没能取得走势，按 Ctrl+R 再试",
+                "Couldn’t get the trend. Press Ctrl+R to try again"
+            ),
+            NoTrend::Unknown => tr!(
+                "这两种货币没有过去的汇率",
+                "No past rates for these two currencies"
+            ),
         }
     }
 }
@@ -456,9 +503,18 @@ impl NoTrend {
 /// `3 天前`, `5 小时前`.
 fn before(hours: usize) -> String {
     match (hours / 24, hours % 24) {
-        (0, hours) => format!("{hours} 小时前"),
-        (days, 0) => format!("{days} 天前"),
-        (days, hours) => format!("{days} 天 {hours} 小时前"),
+        (0, hours) => trf!(
+            zh: ("{hours} 小时前"),
+            en: ("{} ago", count(hours, "hour", "hours"))
+        ),
+        (days, 0) => trf!(
+            zh: ("{days} 天前"),
+            en: ("{} ago", count(days, "day", "days"))
+        ),
+        (days, hours) => trf!(
+            zh: ("{days} 天 {hours} 小时前"),
+            en: ("{} {} ago", count(days, "day", "days"), count(hours, "hour", "hours"))
+        ),
     }
 }
 
@@ -743,5 +799,53 @@ mod tests {
         assert_eq!(says(&[7.8, 7.801, 7.8]), "几乎没变 · 最低 7.8，最高 7.801");
         assert_eq!(says(&[5.0, 5.0]), "几乎没变 · 最低 5，最高 5");
         assert_eq!([5.21, -0.31, 0.04].map(change), ["▲5.2%", "▼0.3%", "0.0%"]);
+        lang::with(lang::Lang::En, || {
+            assert_eq!(
+                says(&[1.0, 1.0, 1.3]),
+                "Near the high, 18.2% above average · Low 1, high 1.3"
+            );
+            assert_eq!(says(&[1.0, 3.0, 2.0]), "About average · Low 1, high 3");
+            assert_eq!(says(&[1.0, 3.0, 2.1]), "3.3% above average · Low 1, high 3");
+            assert_eq!(says(&[5.0, 5.0]), "Almost unchanged · Low 5, high 5");
+        });
+    }
+
+    #[test]
+    fn what_there_is_to_know_is_said_in_english_too() {
+        let book = book();
+        let clock = |_| "09:01".into();
+        let pair = |a, b| (money(a), money(b));
+        lang::with(lang::Lang::En, || {
+            assert_eq!(
+                book.state(&[pair("BTC", "CNY")], true, true, &clock),
+                "Crypto prices as of 09:01 (CoinGecko) · Reference rate for Dec 24, 2026. \
+                 Bank and card rates will differ"
+            );
+            let said = [1, 2, 24, 25, 167].map(before);
+            assert_eq!(
+                said,
+                [
+                    "1 hour ago",
+                    "2 hours ago",
+                    "1 day ago",
+                    "1 day 1 hour ago",
+                    "6 days 23 hours ago"
+                ]
+            );
+            let mut none = Book::default();
+            none.due(NOW);
+            let says = none.state(&[], true, true, &clock);
+            assert_eq!(says, "Getting rates… · Getting crypto prices…");
+            none.answered(Ask::Rates(Source::Frankfurter), None, NOW);
+            none.answered(Ask::Rates(Source::CurrencyApi), None, NOW);
+            none.answered(Ask::Prices(Market::CoinGecko), None, NOW);
+            none.answered(Ask::Prices(Market::Coinbase), None, NOW);
+            let says = none.state(&[], true, true, &clock);
+            assert_eq!(
+                says,
+                "Couldn’t get rates. Check your network connection and try again · \
+                 Couldn’t get crypto prices"
+            );
+        });
     }
 }

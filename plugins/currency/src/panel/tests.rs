@@ -483,7 +483,7 @@ fn what_is_unclear_is_named_and_nothing_is_copied() {
     let mut panel = ready(&fake);
     let tree = typed(&mut panel, "100 香蕉");
     assert_eq!(said(&tree, "answer"), "看不懂「香蕉」");
-    assert_eq!(said(&tree, "examples"), EXAMPLES);
+    assert_eq!(said(&tree, "examples"), EXAMPLES.s());
     assert!(tree.actions().is_none(), "nothing for Enter to do");
     assert!(act(&mut panel, "copy").notices.is_empty());
     act(&mut panel, "turn");
@@ -496,7 +496,7 @@ fn an_unfinished_amount_is_not_copied() {
     let fake = Fake::default();
     let mut panel = ready(&fake);
     let tree = typed(&mut panel, "$1,5");
-    assert_eq!(said(&tree, "rate"), UNFINISHED);
+    assert_eq!(said(&tree, "rate"), UNFINISHED.s());
     let (_, actions) = tree.actions().unwrap();
     assert!(
         actions[0].id == "copy" && !actions[0].enabled,
@@ -584,6 +584,12 @@ fn the_first_currency_is_the_regions_until_another_is_put_there() {
     let tree = act(&mut panel, "sort").tree.unwrap();
     assert_eq!(rows(&tree, "common").len(), 13);
     assert_eq!(rows(&tree, "common")[0].subtitle, "THB · 默认换成这个");
+    // Begun in English with dollars, an amount is in the first one and not turned into it.
+    panel.chosen.outward = true;
+    let outward = panel.sorted();
+    assert_eq!(rows(&outward, "common")[0].subtitle, "THB · 默认货币");
+    assert!(said(&outward, "how").starts_with("第一种是默认货币"));
+    panel.chosen.outward = false;
     assert_eq!(rows(&tree, "common")[0].buttons.len(), 1);
     let sent = press(&mut panel, "TWD", "first");
     assert_eq!(
@@ -1230,4 +1236,81 @@ impl Desktop for Shown {
     fn clock(&self, _: i64) -> String {
         "09:01".into()
     }
+}
+
+#[test]
+fn all_of_it_is_in_english_too() {
+    fn english(tree: &Tree) {
+        let all = format!("{tree:?}");
+        assert!(!lang::has_chinese(&all), "{all}");
+    }
+    lang::with(lang::Lang::En, || {
+        let fake = Fake {
+            region: Some("CNY"),
+            ..Fake::default()
+        };
+        let mut panel = new(&fake);
+        panel.open(None);
+        english(&look().tree.unwrap());
+        let mut panel = ready(&fake);
+        let tree = typed(&mut panel, "100 usd");
+        assert_eq!(
+            said(&tree, "answer"),
+            "100 US Dollars = 669.73 Chinese Yuan"
+        );
+        assert!(said(&tree, "rate").starts_with("1 US Dollar = 6.6973 Chinese Yuan · "));
+        // There is less room in a row.
+        let one = typed(&mut panel, "1 usd");
+        let yen = others(&one).into_iter().find(|r| r.right == "JPY").unwrap();
+        assert_eq!(yen.subtitle, "1 JPY = 0.0061797 USD");
+        english(&tree);
+        for text in ["", "20 jp", "1,5", "香", "0.5 bitcoin", "1 euro to yen"] {
+            let tree = typed(&mut panel, text);
+            // What was typed is said again as it is.
+            if text != "香" {
+                english(&tree);
+            }
+        }
+        english(&click(&mut panel, "large"));
+        english(&click(&mut panel, "turn"));
+        typed(&mut panel, "7 thb");
+        let sent = act(&mut panel, "add");
+        assert_eq!(sent.notices, ["Added Thai Baht to Favorites"]);
+        let sent = act(&mut panel, "copy");
+        assert!(sent.notices[0].starts_with("Copied ") && !lang::has_chinese(&sent.notices[0]));
+        english(&act(&mut panel, "sort").tree.unwrap());
+    });
+    // The language changed while it was open.
+    let mut panel = ready(&Fake::default());
+    lang::with(lang::Lang::En, || {
+        panel.language();
+        english(&look().tree.unwrap());
+    });
+}
+
+#[test]
+fn who_has_dollars_begins_with_them_in_english() {
+    let fake = Fake {
+        region: Some("USD"),
+        ..Fake::default()
+    };
+    let mut panel = ready(&fake);
+    let answer = said(&typed(&mut panel, "100"), "answer");
+    assert!(answer.ends_with(" 美元"), "{answer}");
+    lang::with(lang::Lang::En, || {
+        let mut panel = ready(&fake);
+        let mut answer = |text: &str| said(&typed(&mut panel, text), "answer");
+        assert_eq!(answer("100"), "100 US Dollars = 93.56 Euros");
+        assert!(answer("100 eur").ends_with(" US Dollars"));
+        assert_eq!(panel.folder.0.chosen(), None, "nothing was chosen yet");
+
+        // One that is put first takes the place of them, here as well.
+        typed(&mut panel, "100");
+        let turned = click(&mut panel, "turn");
+        assert!(said(&turned, "answer").starts_with("100 Euros = "));
+        press(&mut panel, "GBP", "first");
+        let answer = said(&typed(&mut panel, "100"), "answer");
+        assert!(answer.starts_with("100 US Dollars = ") && answer.ends_with(" British Pounds"));
+        assert_eq!(kept(&panel)[..3], ["GBP", "USD", "EUR"]);
+    });
 }

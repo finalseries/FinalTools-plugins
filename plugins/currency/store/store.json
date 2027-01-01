@@ -1,6 +1,6 @@
 {
-  "version": "0.4.2",
-  "released": "2026-12-30",
+  "version": "0.5.0",
+  "released": "2027-01-01",
   "summary": "打「100 usd」，马上看到等于多少人民币",
   "category": "ask",
   "online": true,
@@ -15,7 +15,7 @@
     "断网时用上次的汇率，并写明是哪一天的"
   ],
   "changes": [
-    "在任务管理器和音量合成器里显示自己的名称和图标"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -43,5 +43,32 @@
     { "file": "coins.png", "title": "加密货币也一样换" },
     { "file": "today.png", "title": "不打字也有今天的汇率" },
     { "file": "common.png", "title": "常用货币自己排" }
-  ]
+  ],
+  "en": {
+    "summary": "Type “100 usd” and see what it’s worth in your currency right away",
+    "features": [
+      "Get the answer as you type, and press Enter to copy it",
+      "See your favorites, a two-currency conversion, and a large trend chart on one screen, with a flag for each currency",
+      "Convert 159 currencies and 24 cryptocurrencies. Choose your favorites and put them in order",
+      "Point to the trend chart to see the rate for that day",
+      "View trends for the last 30 days, 90 days, or year to see if the rate is high or low now",
+      "Click any currency to convert to it, or swap the two with one click",
+      "Understands “1.5k yen”, “$99”, “0.5 btc”, and “100 dollars to yen”, and does math too",
+      "When you’re offline, it uses the last rates and shows which day they’re from"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "network": "Downloads full tables from Frankfurter and CoinGecko, or from currency-api and Coinbase if those can’t be reached. The amounts and currencies you type aren’t sent",
+    "running": "Stops when you close the panel",
+    "cost": "Free",
+    "note": "Rates are daily reference rates, not what a bank, card, or exchange counter charges. Cryptocurrency prices are for viewing only. You can’t buy or sell",
+    "shots": [
+      { "file": "amount-en.png", "title": "Type an amount and get the answer" },
+      { "file": "trend-en.png", "title": "Point to the chart to see a day’s rate" },
+      { "file": "coins-en.png", "title": "Convert cryptocurrencies too" },
+      { "file": "today-en.png", "title": "Today’s rates before you type" },
+      { "file": "common-en.png", "title": "Put your favorites in order" }
+    ]
+  }
 }

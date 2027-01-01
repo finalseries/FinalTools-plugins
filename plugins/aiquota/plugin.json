@@ -2,13 +2,17 @@
   "api": 2,
   "id": "aiquota",
   "name": "AI 额度",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "author": "FinalTools",
   "description": "在输入栏直接看到 Claude、ChatGPT、Grok、Gemini、Antigravity、OpenCode 订阅还剩多少额度，不用点开。可以看多个账号，重置卡快到期会提醒，ChatGPT 的能直接使用。由你电脑上已登录的 Claude Code、Codex、Grok、Antigravity 命令行程序查询，插件不读取你的登录信息；Gemini 要在面板里登录一次 Google，OpenCode 用你贴上的密钥，都只用来查额度。在后台运行，但只在打开输入栏、数据超过 5 分钟时才查。不是这些公司的官方产品。",
-  "keywords": ["额度", "aiquota", "用量", "ed"],
+  "keywords": ["额度", "aiquota", "用量", "ed", "usage"],
   "entry": "aiquota.exe",
   "background": true,
   "gauges": true,
   "settings": true,
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "AI Usage",
+    "description": "See what’s left of your Claude, ChatGPT, Grok, Gemini, Antigravity, and OpenCode plans in the launcher. Add multiple accounts, get reminded before reset credits expire, and use ChatGPT’s here. The Claude Code, Codex, Grok, and Antigravity programs you’re signed in to do the checking. Your sign-ins aren’t read. Gemini needs a Google sign-in in the panel, and OpenCode a key, both only to check usage. Runs in the background, but checks only when you open the launcher and data is over 5 minutes old. Unofficial."
+  }
 }

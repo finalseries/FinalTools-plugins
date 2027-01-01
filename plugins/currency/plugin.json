@@ -2,7 +2,7 @@
   "api": 2,
   "id": "currency",
   "name": "汇率换算",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "author": "FinalTools",
   "description": "打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制；还有近 30 天、90 天和 1 年的走势。认得「1.5万日元」「$99」「0.5 btc」「(100+20) 欧元」，支持 150 多种货币和 24 种加密货币。指着走势图就看那一天的汇率。用的是每日参考汇率，不是银行或刷卡的成交价。会连到 Frankfurter 和 CoinGecko 下载整张汇率表和价格表，金额只在本机计算；断网时用上次的。",
   "keywords": ["汇率", "hl", "fx", "currency"],
@@ -16,5 +16,9 @@
   "hosted": true,
   "large": true,
   "entry": "currency.exe",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "Currency",
+    "description": "Type “100 usd” to see it in your own currency and other common ones, and press Enter to copy. Understands “1.5k yen”, “$99”, “0.5 btc”, and “(100+20) euros”, with more than 150 currencies and 24 cryptocurrencies. View trends for 30 days, 90 days, or 1 year, and point to the chart for any day’s rate. Uses daily reference rates, not bank or card rates. Downloads full tables of rates and prices from Frankfurter and CoinGecko. Amounts are converted only on this PC. When you’re offline, it uses the last rates."
+  }
 }

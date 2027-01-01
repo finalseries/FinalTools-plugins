@@ -42,10 +42,19 @@ pub struct Quota(Option<Arc<Hub>>);
 
 impl Plugin for Quota {
     fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
         let folder = host.data_dir().to_path_buf();
         let store = Store::new(folder);
         let programs = Box::new(ask::Programs::new(store.clone()));
         self.0 = Some(Hub::new(store, programs, host.remote()));
+    }
+
+    /// The rings, the panel and the settings say what they say again.
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        if let Some(hub) = &self.0 {
+            hub.language();
+        }
     }
 
     fn shown(&mut self, _: &mut Host) {

@@ -2,11 +2,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lang::Lang;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SINTLSYMBOL};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_core::PCWSTR;
 
+use crate::history::month;
 use crate::panel::Desktop;
 
 #[path = "../../../shared/clipboard_text.rs"]
@@ -39,7 +41,7 @@ impl Desktop for Windows {
     }
 }
 
-/// A time by the person's clock: `09:01`, and on another day than `now` `12-24 09:01`.
+/// A time by the person's clock: `09:01`, and on another day than `now` `12-24 09:01` or `Dec 24, 09:01`.
 fn clock(at: i64, now: i64) -> String {
     let (Some(at), Some(now)) = (local(at), local(now)) else {
         return String::new();
@@ -47,6 +49,9 @@ fn clock(at: i64, now: i64) -> String {
     let time = format!("{:02}:{:02}", at.wHour, at.wMinute);
     match (at.wYear, at.wMonth, at.wDay) == (now.wYear, now.wMonth, now.wDay) {
         true => time,
+        false if lang::current() == Lang::En => {
+            format!("{} {}, {time}", month(at.wMonth.into()), at.wDay)
+        }
         false => format!("{:02}-{:02} {time}", at.wMonth, at.wDay),
     }
 }
@@ -82,5 +87,10 @@ mod tests {
             "{later}"
         );
         assert_eq!(clock(i64::MAX, at), "");
+        let later = lang::with(Lang::En, || clock(at, at + 3 * 24 * 3600));
+        assert!(
+            later.starts_with("Dec 2") && later.ends_with(&format!(", {today}")),
+            "{later}"
+        );
     }
 }

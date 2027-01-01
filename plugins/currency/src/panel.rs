@@ -17,12 +17,13 @@ use ft_plugin_guest::core::ui::{
     MAX_SPOTS,
 };
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Lang, Text};
 use shown_pictures::Pictures;
 
 use crate::book::{change, Ask, Book, NoTrend, Trend};
 use crate::chart;
 use crate::flags::{flag, ORDER, PLUS};
-use crate::history::Span;
+use crate::history::{day_says, Span};
 use crate::kept::{Chosen, Folder, MAX_COMMON, MIN_COMMON};
 use crate::money::{all, by_code};
 use crate::rates::{exact, grouped, price, short};
@@ -40,9 +41,30 @@ const SIGNS: [(PictureId, &[u8]); 2] = [(PictureId(102), PLUS), (PictureId(103),
 /// Lists beside each other.
 const COLUMNS: usize = 3;
 
-pub const EXAMPLES: &str = "打金额和货币就会换算，例如 100 usd、1.5万日元、0.5 btc";
-const TRY: &str = "试试 100 usd、1.5万日元、0.5 btc";
-pub const UNFINISHED: &str = "逗号后面要有三位数字，写完才能复制";
+pub const EXAMPLES: Text = Text::new(
+    "打金额和货币就会换算，例如 100 usd、1.5万日元、0.5 btc",
+    "Type an amount and a currency, such as 100 usd, 1.5k yen, or 0.5 btc",
+);
+const TRY: Text = Text::new(
+    "试试 100 usd、1.5万日元、0.5 btc",
+    "Try 100 usd, 1.5k yen, or 0.5 btc",
+);
+pub const UNFINISHED: Text = Text::new(
+    "逗号后面要有三位数字，写完才能复制",
+    "Finish the three digits after the comma to copy the result",
+);
+pub const NOT_KEPT: Text = Text::new(
+    "没能记住这次的改动，关掉面板后会还原",
+    "Couldn’t save this change. It’ll be undone when you close the panel",
+);
+pub const NOT_COPIED: Text = Text::new("没能复制，请再试一次", "Couldn’t copy. Try again");
+pub const NO_RATE: Text = Text::new("没有这种货币的汇率", "No rate for this currency");
+pub const CACHE_FAILED: Text = Text::new("最新数据未能缓存", "Couldn’t save the latest data");
+/// Of the line, which is then of the days there were before.
+pub const STALE: Text = Text::new(
+    "走势未更新，显示上次的历史数据",
+    "Trend not updated. Showing earlier data",
+);
 
 /// What the panel needs of the computer.
 pub trait Desktop {
@@ -76,18 +98,53 @@ impl Pair {
     pub fn sentence(&self) -> String {
         let amount = grouped(&exact(self.amount));
         let result = grouped(&self.comes_to());
-        format!("{amount} {} = {result} {}", self.from.name, self.to.name)
+        let (from, to) = (self.from.of(&amount), self.to.of(&result));
+        format!("{amount} {from} = {result} {to}")
     }
 
     /// The other way round for one of a currency, whose rate the sentence is already.
     pub fn at_rate(&self) -> String {
+        let (from, rate, to) = self.one();
+        one_is(from, &rate, to)
+    }
+
+    /// The same where there is less room. The names are longer in English, which has the codes instead.
+    fn at_rate_briefly(&self) -> String {
+        let (from, rate, to) = self.one();
+        match lang::current() {
+            Lang::Zh => one_is(from, &rate, to),
+            Lang::En => format!("1 {} = {rate} {}", from.code, to.code),
+        }
+    }
+
+    fn one(&self) -> (Money, String, Money) {
         let (from, to, rate) = match self.amount == 1.0 {
             true => (self.to, self.from, 1.0 / self.rate),
             false => (self.from, self.to, self.rate),
         };
-        let rate = grouped(&short(rate, 5));
-        format!("1 {} = {rate} {}", from.name, to.name)
+        (from, grouped(&short(rate, 5)), to)
     }
+
+    /// What is said once the result was copied.
+    pub fn copied(&self) -> String {
+        let (result, name) = (self.comes_to(), self.to.name);
+        trf!("已复制 {result}（{name}）", "Copied {result} ({name})")
+    }
+}
+
+fn one_is(from: Money, rate: &str, to: Money) -> String {
+    format!("1 {} = {rate} {}", from.of("1"), to.of(rate))
+}
+
+/// What the rate was on a day, or so many hours ago.
+pub fn was(when: &str, rate: f64, from: Money, to: Money) -> String {
+    let (when, rate) = (day_says(when), one_is(from, &grouped(&short(rate, 5)), to));
+    trf!("{when}　{rate}", "{when}: {rate}")
+}
+
+/// What is said of one that was put into common use.
+pub fn added(money: Money) -> String {
+    trf!("{}已加入常用货币", "Added {} to Favorites", money.name)
 }
 
 /// From which currencies into which.
@@ -219,6 +276,11 @@ impl Panel {
         self.draw();
     }
 
+    /// The texts are in another language from here on.
+    pub fn language(&mut self) {
+        self.draw();
+    }
+
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) {
         self.open = false;
@@ -278,8 +340,7 @@ impl Panel {
         let mut chosen = self.chosen.clone();
         how(&mut chosen);
         if !self.folder.keep_chosen(&chosen) {
-            let text = "没能记住这次的改动，关掉面板后会还原";
-            self.remote.notify(text, Level::Warning);
+            self.remote.notify(NOT_KEPT.s(), Level::Warning);
         }
         if self.chosen.common != chosen.common {
             let back = self.back.as_mut().and_then(Option::as_mut);
@@ -357,10 +418,9 @@ impl Panel {
         };
         let result = pair.comes_to();
         if self.desktop.copy(&result) {
-            let text = format!("已复制 {result}（{}）", pair.to.name);
-            self.remote.notify(&text, Level::Info);
+            self.remote.notify(&pair.copied(), Level::Info);
         } else {
-            self.remote.notify("没能复制，请再试一次", Level::Error);
+            self.remote.notify(NOT_COPIED.s(), Level::Error);
         }
     }
 
@@ -382,8 +442,7 @@ impl Panel {
             return;
         }
         self.choose(|c| c.add(new));
-        let text = format!("{}已加入常用货币", new.name);
-        self.remote.notify(&text, Level::Info);
+        self.remote.notify(&added(new), Level::Info);
     }
 
     /// Gives each of the currencies of the next tree, which are `all`, a place with its flag.
@@ -445,6 +504,14 @@ impl Panel {
         }
     }
 
+    /// The side that all in common use are on as long as no currency is typed. The person's own is on the other.
+    fn open_side(&self) -> Side {
+        match self.chosen.outward {
+            true => Side::To,
+            false => Side::From,
+        }
+    }
+
     /// What is asked now, for the person to change.
     fn asked_now(&self) -> Instead {
         if let Some(instead) = &self.instead {
@@ -452,14 +519,14 @@ impl Panel {
         }
         let (from, to) = self.sides.clone();
         let common = match read(&self.text, self.chosen.common[0]) {
-            Typed::Asked(asked) if asked.from.is_empty() => Some(Side::From),
+            Typed::Asked(asked) if asked.from.is_empty() => Some(self.open_side()),
             Typed::Asked(asked) if asked.from.len() == 1 => {
                 // Into itself is into nothing.
                 let named = asked.to.iter().any(|m| *m != asked.from[0]);
                 (!named).then_some(Side::To)
             }
             Typed::Asked(_) => None,
-            _ => Some(Side::From),
+            _ => Some(self.open_side()),
         };
         Instead { from, to, common }
     }
@@ -521,6 +588,15 @@ impl Panel {
         let amount = asked.amount.unwrap_or(1.0);
         self.sides = match &self.instead {
             Some(instead) => (instead.from.clone(), instead.to.clone()),
+            None if asked.from.is_empty() && self.chosen.outward => {
+                let own = self.chosen.common[0];
+                let from = vec![own];
+                let asked = Asked {
+                    from,
+                    ..asked.clone()
+                };
+                asked.between(&self.chosen.common)
+            }
             None => asked.between(&self.chosen.common),
         };
         let (from, to) = &self.sides;
@@ -546,7 +622,7 @@ impl Panel {
         let clock = |at| self.desktop.clock(at);
         let mut state = self.book.state(&pairs, self.coins, warn, &clock);
         if self.cache_failed {
-            state.push_str(" · 最新数据未能缓存");
+            state = format!("{state} · {CACHE_FAILED}");
         }
         state
     }
@@ -586,10 +662,10 @@ impl Panel {
             if let Typed::Unclear(part) = &typed {
                 lines.push(text("answer", TextStyle::Title, &unclear(part)));
             } else if self.book.rates.is_some() && !self.book.prices_coming() {
-                lines.push(text("answer", TextStyle::Title, "没有这种货币的汇率"));
+                lines.push(text("answer", TextStyle::Title, NO_RATE.s()));
             }
             if !matches!(typed, Typed::Asked(_)) {
-                lines.push(text("examples", TextStyle::Hint, EXAMPLES));
+                lines.push(text("examples", TextStyle::Hint, EXAMPLES.s()));
             }
             lines.push(text("state", TextStyle::Hint, &self.state(true)));
             if self.book.rates.is_none() && self.book.rates_coming() {
@@ -600,20 +676,21 @@ impl Panel {
         // The first is what Enter does: nothing, as long as what was typed is not clear and there are rates.
         let fetch = Action {
             enabled: !(self.book.rates_coming() && self.book.prices_coming()),
-            ..action("fetch", "更新汇率", "ctrl+r")
+            ..action("fetch", tr!("更新汇率", "Update Rates"), "ctrl+r")
         };
-        let sort = action("sort", "调整常用货币", "ctrl+e");
+        let sort = action("sort", tr!("调整常用货币", "Edit Favorites"), "ctrl+e");
         let large = action("large", self.larger(), "ctrl+o");
         let mut actions = Vec::new();
         if let Some(first) = self.pairs.first() {
-            let label = format!("复制 {}", grouped(&first.comes_to()));
+            let label = trf!("复制 {}", "Copy {}", grouped(&first.comes_to()));
             actions.push(Action {
                 enabled: !self.unfinished,
                 ..action("copy", &label, "")
             });
-            actions.push(action("turn", "对调两种货币", "ctrl+s"));
+            let turn = tr!("对调两种货币", "Swap Currencies");
+            actions.push(action("turn", turn, "ctrl+s"));
             if let Some(new) = self.new_one() {
-                let label = format!("把{}加入常用货币", new.name);
+                let label = trf!("把{}加入常用货币", "Add {} to Favorites", new.name);
                 actions.push(action("add", &label, "ctrl+d"));
             }
             actions.extend([large, sort, fetch]);
@@ -636,7 +713,7 @@ impl Panel {
             }
         }
         line.push(text("answer", TextStyle::Title, &pair.sentence()));
-        line.push(press("turn", "对调"));
+        line.push(press("turn", tr!("对调", "Swap")));
         line.push(press("large", self.larger()));
         node("headline", Kind::Row { children: line })
     }
@@ -644,8 +721,8 @@ impl Panel {
     /// What the button for the large line does.
     fn larger(&self) -> &'static str {
         match self.chosen.large {
-            true => "收起走势",
-            false => "放大走势",
+            true => tr!("收起走势", "Shrink Trend"),
+            false => tr!("放大走势", "Enlarge Trend"),
         }
     }
 
@@ -671,19 +748,21 @@ impl Panel {
         let mut says = match (&trend, self.marked) {
             (Ok(trend), Some(at)) => {
                 let (when, rate) = &trend.points[at];
-                let (from, to) = (pair.from.name, pair.to.name);
-                format!("{when}　1 {from} = {} {to}", grouped(&short(*rate, 5)))
+                was(when, *rate, pair.from, pair.to)
             }
-            (Ok(trend), None) => match trend.note() {
-                "" => format!("{} · 虚线是平均", trend.standing()),
-                note => format!("{} · 虚线是平均 · {note}", trend.standing()),
-            },
-            (Err(why), _) => why.says("按 Ctrl+R "),
+            (Ok(trend), None) => {
+                let dashed = tr!("虚线是平均", "Dashed line is the average");
+                match trend.note() {
+                    "" => format!("{} · {dashed}", trend.standing()),
+                    note => format!("{} · {dashed} · {note}", trend.standing()),
+                }
+            }
+            (Err(why), _) => why.says().into(),
         };
         if self.book.stale_past(span)
             && matches!(&trend, Ok(t) if matches!(t.kind, crate::book::Kind::Days | crate::book::Kind::Weeks))
         {
-            says.push_str(" · 走势未更新，显示上次的历史数据");
+            says = format!("{says} · {STALE}");
         }
         let children = vec![text("trend", TextStyle::Body, &says), node("span", choice)];
         let line = node("past", Kind::Row { children });
@@ -701,7 +780,11 @@ impl Panel {
         let picture = Kind::Picture {
             picture: Picture::Sent { picture },
             caption: match large {
-                true => "点图上的一处，看那一天的汇率".into(),
+                true => tr!(
+                    "点图上的一处，看那一天的汇率",
+                    "Click the chart to see the rate for a day"
+                )
+                .into(),
                 false => String::new(),
             },
             large,
@@ -758,8 +841,16 @@ impl Panel {
         let mut cells: Vec<ListRow> = self.pairs[1..].iter().map(|p| self.row(p)).collect();
         let room = cells.len().next_multiple_of(COLUMNS) - cells.len();
         let ways = [
-            (MORE, "加一种货币", "或加密货币"),
-            (ORDER_ROW, "调整顺序", "哪种放最前"),
+            (
+                MORE,
+                tr!("加一种货币", "Add a Currency"),
+                tr!("或加密货币", "or a cryptocurrency"),
+            ),
+            (
+                ORDER_ROW,
+                tr!("调整顺序", "Change Order"),
+                tr!("哪种放最前", "Choose which comes first"),
+            ),
         ];
         for ((id, title, subtitle), (picture, _)) in ways.into_iter().zip(SIGNS).take(room) {
             cells.push(ListRow {
@@ -785,9 +876,10 @@ impl Panel {
             // What it is in is in the sentence on top, and there is no room for it here.
             let amount = grouped(&exact(pair.amount));
             let result = grouped(&pair.comes_to());
-            format!("{amount} {} = {result}", pair.from.name)
+            format!("{amount} {} = {result}", pair.from.of(&amount))
         } else {
-            format!("{} {}", grouped(&pair.comes_to()), pair.to.name)
+            let result = grouped(&pair.comes_to());
+            format!("{result} {}", pair.to.of(&result))
         };
         let money = self.row_of(pair);
         let coin = self.book.prices.as_ref().and_then(|p| p.coin(money));
@@ -795,14 +887,15 @@ impl Panel {
         let subtitle = match coin {
             // What a coin costs is said in dollars wherever people speak of it.
             Some(coin) if !(self.is_from && is_dollars) => {
-                format!("1 {} = {} 美元", money.code, grouped(&short(coin.price, 5)))
+                let price = grouped(&short(coin.price, 5));
+                trf!("1 {} = {price} 美元", "1 {} = {price} USD", money.code)
             }
             // The names would not fit beside the many digits.
             _ if pair.from.is_coin() || pair.to.is_coin() => {
                 let rate = grouped(&short(pair.rate, 5));
                 format!("1 {} = {rate} {}", pair.from.code, pair.to.code)
             }
-            _ => pair.at_rate(),
+            _ => pair.at_rate_briefly(),
         };
         let right = coin.and_then(|c| c.change).map(change);
         ListRow {
@@ -819,20 +912,22 @@ impl Panel {
         let common = self.chosen.common.clone();
         self.place_flags(common.iter().copied());
         let some_to_spare = common.len() > MIN_COMMON;
+        let outward = self.chosen.outward;
         let row = |(i, c): (usize, &Money)| {
             let mut buttons = Vec::new();
             if i > 0 {
-                buttons.push(button("first", "放到最前"));
+                buttons.push(button("first", tr!("放到最前", "Move to Top")));
             }
             if some_to_spare {
-                buttons.push(button("remove", "移除"));
+                buttons.push(button("remove", tr!("移除", "Remove")));
             }
             ListRow {
                 id: c.code.into(),
                 icon: self.flag(c),
                 title: c.name.into(),
                 subtitle: match i {
-                    0 => format!("{} · 默认换成这个", c.code),
+                    0 if outward => trf!("{} · 默认货币", "{} · Default currency", c.code),
+                    0 => trf!("{} · 默认换成这个", "{} · Default currency", c.code),
                     _ => c.code.into(),
                 },
                 right: String::new(),
@@ -849,16 +944,26 @@ impl Panel {
                 .collect(),
             chosen: String::new(),
             placeholder: if full {
-                "已经放满了"
+                tr!("已经放满了", "Favorites are full")
             } else {
-                "加一种货币或加密货币…"
+                tr!("加一种货币或加密货币…", "Add a currency or cryptocurrency…")
             }
             .into(),
             enabled: !full,
         };
-        let how = "默认换成第一种，其余照这个顺序列出";
+        let how = if outward {
+            tr!(
+                "第一种是默认货币，其余照这个顺序列出",
+                "The first one is the default currency. The rest are listed in this order"
+            )
+        } else {
+            tr!(
+                "默认换成第一种，其余照这个顺序列出",
+                "The first one is the default currency. The rest are listed in this order"
+            )
+        };
         let children = vec![text("how", TextStyle::Hint, how), node("more", more)];
-        let actions = vec![action("done", "完成", "ctrl+e")];
+        let actions = vec![action("done", tr!("完成", "Done"), "ctrl+e")];
         column(vec![
             node("top", Kind::Row { children }),
             node("common", Kind::List { rows }),
@@ -898,8 +1003,8 @@ fn days(count: usize) -> Vec<Spot> {
 pub fn unclear(part: &str) -> String {
     let part: String = part.chars().take(40).collect();
     match part.as_str() {
-        "" => "太长了，看不懂".into(),
-        part => format!("看不懂「{part}」"),
+        "" => tr!("太长了，看不懂", "That’s too long to read").into(),
+        part => trf!("看不懂「{part}」", "Couldn’t understand “{part}”"),
     }
 }
 

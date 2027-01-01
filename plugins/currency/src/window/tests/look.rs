@@ -21,6 +21,8 @@ fn lively(url: &str) -> Vec<u8> {
         ("GBP", 0.7421),
         ("TWD", 31.52),
         ("THB", 32.6),
+        ("CAD", 1.3684),
+        ("AUD", 1.5021),
     ];
     if url.contains("coingecko") {
         let (btc, eth, sol) = (("BTC", 87_412.0), ("ETH", 2_931.5), ("SOL", 122.4));
@@ -58,15 +60,20 @@ fn lively(url: &str) -> Vec<u8> {
 }
 
 /// `CURRENCY_LOOK=<folder> cargo test -p currency --lib -- --ignored look`
+/// In English, with `FT_PLUGIN_LANGUAGE=en`, it is the computer of somebody in the United Kingdom.
 #[test]
 #[ignore = "draws with the graphics card"]
 fn look() {
+    lang::inherit();
     let folder = std::path::PathBuf::from(std::env::var("CURRENCY_LOOK").expect("a folder"));
     let platform = gpui_platform_windows::WindowsPlatform::new(false).expect("a screen");
     let app = Application::with_platform(Rc::new(platform)).with_quit_mode(QuitMode::Explicit);
     app.run(move |cx| {
         cx.spawn(async move |cx| {
-            let (fake, own) = (Fake::new(), Temporary::new());
+            let (mut fake, own) = (Fake::new(), Temporary::new());
+            if lang::current() == lang::Lang::En {
+                fake.region = Some("GBP");
+            }
             let begin = fake.begin(&own, None);
             let window = cx.update(|cx| {
                 cx.open_window(hosted::options(hosted::LARGE, cx), |window, cx| {
@@ -108,12 +115,16 @@ fn look() {
                     b.typed("500 eur", cx);
                     b.pinned = Some(17);
                 }),
-                ("word", false, |b, cx| b.typed("12800.5 澳", cx)),
+                ("word", false, |b, cx| {
+                    b.typed(lang::tr!("12800.5 澳", "12800.5 aus"), cx)
+                }),
                 ("coin", true, |b, cx| {
                     b.typed("0.5 btc", cx);
                     b.pinned = Some(120);
                 }),
-                ("unclear", false, |b, cx| b.typed("香蕉", cx)),
+                ("unclear", false, |b, cx| {
+                    b.typed(lang::tr!("香蕉", "banana"), cx)
+                }),
                 ("edit", false, |b, cx| {
                     b.typed("", cx);
                     let key = "e".into();
@@ -131,6 +142,13 @@ fn look() {
             ];
             let draw = |into: Option<std::path::PathBuf>, cx: &mut gpui::AsyncApp| {
                 let drawn = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
+                    // Not under the mouse, wherever that is by now.
+                    let away = gpui::MouseMoveEvent {
+                        position: gpui::point(gpui::px(-50.), gpui::px(-50.)),
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    };
+                    window.dispatch_event(gpui::PlatformInput::MouseMove(away), cx);
                     window.refresh();
                     window.draw(cx).clear(cx);
                     if let Some(into) = into {

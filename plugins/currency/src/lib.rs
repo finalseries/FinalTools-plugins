@@ -52,6 +52,10 @@ mod plugin {
     }
 
     impl Plugin for Currency {
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
         fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
             if host.is_hosted() {
                 return app::ask(match message {
@@ -87,6 +91,15 @@ mod plugin {
 
         fn theme(&mut self, dark: bool, _: &mut Host) {
             app::ask(Ask::Theme(dark));
+        }
+
+        fn language(&mut self, language: &str, host: &mut Host) {
+            lang::told(language);
+            if host.is_hosted() {
+                app::ask(Ask::Language);
+            } else if let Some(panel) = &mut self.panel {
+                panel.language();
+            }
         }
 
         fn quit(&mut self, host: &mut Host) {
