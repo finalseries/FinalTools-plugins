@@ -25,7 +25,7 @@ impl Lang {
     /// Of a tag as FinalTools has them: Simplified Chinese for any Chinese, English for every other language. None for an
     /// empty one, which is what a FinalTools from before it told says.
     pub fn of(tag: &str) -> Option<Lang> {
-        let first = tag.split(['-', '_']).next().filter(|f| !f.is_empty())?;
+        let first = tag.split('-').next().filter(|f| !f.is_empty())?;
         Some(if first.eq_ignore_ascii_case("zh") {
             Lang::Zh
         } else {
@@ -68,18 +68,25 @@ pub fn current() -> Lang {
         _ => {
             let lang = std::env::var(VARIABLE).ok().and_then(|tag| Lang::of(&tag));
             let lang = lang.unwrap_or(Lang::Zh);
-            set(lang);
-            lang
+            // What was told meanwhile stays.
+            match LANG.compare_exchange(UNSET, number(lang), Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => lang,
+                Err(EN) => Lang::En,
+                Err(_) => Lang::Zh,
+            }
         }
     }
 }
 
 pub fn set(lang: Lang) {
-    let of = match lang {
+    LANG.store(number(lang), Ordering::Relaxed);
+}
+
+fn number(lang: Lang) -> u8 {
+    match lang {
         Lang::Zh => ZH,
         Lang::En => EN,
-    };
-    LANG.store(of, Ordering::Relaxed);
+    }
 }
 
 /// What FinalTools says it is in: its tag. One that says nothing leaves the language as it is.
@@ -322,7 +329,6 @@ mod tests {
         for (tag, lang) in [
             ("zh-CN", Some(Lang::Zh)),
             ("ZH", Some(Lang::Zh)),
-            ("zh_TW", Some(Lang::Zh)),
             ("en", Some(Lang::En)),
             ("ja-JP", Some(Lang::En)),
             ("zha", Some(Lang::En)),

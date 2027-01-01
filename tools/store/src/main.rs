@@ -158,6 +158,7 @@ impl ToldInEnglish {
         ];
         self.features.len() == told.features.len()
             && self.changes.len() == told.changes.len()
+            && (self.shots.is_empty() || self.shots.len() == told.shots.len())
             && lines.iter().all(|(en, zh)| en.is_empty() == zh.is_empty())
     }
 }
@@ -1433,6 +1434,11 @@ mod tests {
             (r#", "cost": "Free""#, "", "more or less"),
             (r#"["Listens"]"#, r#"["Listens", "Talks"]"#, "more or less"),
             (r#"["New"]"#, "[]", "more or less"),
+            (
+                r#""title": "Main screen" }"#,
+                r#""title": "Main screen" }, { "file": "main.png", "title": "Again" }"#,
+                "more or less",
+            ),
             ("Say it once", "", "English"),
             ("main.png", "gone.png", "gone.png"),
             ("cost", "price", "unknown field"),

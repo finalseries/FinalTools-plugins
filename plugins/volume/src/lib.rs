@@ -84,12 +84,13 @@ mod plugin {
     }
 
     impl Volume {
-        fn open(&mut self, host: &Host) {
+        fn open(&mut self, host: &Host, chosen: Option<String>) {
             self.close();
             let (orders, taken) = channel();
             let (ask, asked) = channel();
             let kept = Kept::read(host.data_dir());
-            let panel = Panel::new(host.remote(), orders.clone(), ask, kept.pictures());
+            let mut panel = Panel::new(host.remote(), orders.clone(), ask, kept.pictures());
+            panel.choose(chosen);
             let open = Open {
                 panel: Arc::new(Mutex::new(panel)),
                 orders: orders.clone(),
@@ -143,7 +144,7 @@ mod plugin {
     impl Plugin for Volume {
         fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
             match (message, &self.open) {
-                (ToPlugin::Open { .. }, _) => self.open(host),
+                (ToPlugin::Open { .. }, _) => self.open(host, None),
                 (ToPlugin::Close, _) => self.close(),
                 (ToPlugin::Input { text }, Some(open)) => open.panel().typed(&text),
                 (ToPlugin::Event { event }, Some(open)) => open.panel().event(event),
@@ -158,10 +159,14 @@ mod plugin {
         /// The names of what Windows has none for are in the language too: everything is read again.
         fn language(&mut self, language: &str, host: &mut Host) {
             lang::told(language);
-            let Some(typed) = self.open.as_ref().map(|o| o.panel().text().to_string()) else {
+            let Some(before) = &self.open else {
                 return;
             };
-            self.open(host);
+            let (typed, chosen) = {
+                let panel = before.panel();
+                (panel.text().to_string(), panel.chosen())
+            };
+            self.open(host, chosen);
             if let Some(open) = &self.open {
                 open.panel().typed(&typed);
             }

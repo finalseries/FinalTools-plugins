@@ -97,7 +97,8 @@ fn read(source: &str) -> Read {
                     at += 1;
                 }
             }
-            let text = c[start..at.min(c.len())].iter().collect();
+            let text: String = c[start..at.min(c.len())].iter().collect();
+            let text = if raw { text } else { unescaped(&text) };
             out.tokens.push((began, Token::Text(text)));
             at += 1 + hashes;
         } else if c[at] == '\'' {
@@ -111,8 +112,8 @@ fn read(source: &str) -> Read {
             };
             match end {
                 Some(end) => {
-                    out.tokens
-                        .push((line, Token::Text(c[at + 1..end].iter().collect())));
+                    let text: String = c[at + 1..end].iter().collect();
+                    out.tokens.push((line, Token::Text(unescaped(&text))));
                     at = end + 1;
                 }
                 None => at += 1,
@@ -132,6 +133,32 @@ fn read(source: &str) -> Read {
         }
     }
     out
+}
+
+/// With its `\u{…}` as the letters they stand for. The other escapes stand for none that is looked for.
+fn unescaped(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let number = rest.strip_prefix(r"\u{").and_then(|r| r.split_once('}'));
+        let letter = number.and_then(|(n, after)| {
+            let n = u32::from_str_radix(&n.replace('_', ""), 16).ok()?;
+            Some((char::from_u32(n)?, after))
+        });
+        match letter {
+            Some((letter, after)) => {
+                out.push(letter);
+                rest = after;
+            }
+            None => {
+                let whole = rest.char_indices().nth(2).map_or(rest.len(), |(i, _)| i);
+                out.push_str(&rest[..whole]);
+                rest = &rest[whole..];
+            }
+        }
+    }
+    out + rest
 }
 
 fn plain(tokens: &[(usize, Token)], at: usize) -> &str {
@@ -434,4 +461,8 @@ fn what_is_found_and_what_is_not() {
         ["5 丙"]
     );
     assert!(of("//! One language: data.\n\nf(\"甲\")").is_empty());
+    // By its number too, but not where that is the text itself.
+    assert_eq!(of(r#"tr!("甲", "a\u{7532}\n")"#), ["1 a甲\\n"]);
+    assert_eq!(of(r"f('\u{75_32}')"), ["1 甲"]);
+    assert!(of(r##"f("\\u{7532}"); f(r"\u{7532}"); f("\u{2014}")"##).is_empty());
 }

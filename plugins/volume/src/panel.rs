@@ -158,6 +158,16 @@ impl Panel {
         self.closed = true;
     }
 
+    /// The device the person chose, if one.
+    pub fn chosen(&self) -> Option<String> {
+        self.chosen.clone()
+    }
+
+    /// The device the person chose in a panel before this one, which has not been drawn yet.
+    pub fn choose(&mut self, device: Option<String>) {
+        self.chosen = device;
+    }
+
     /// What is typed after the keyword.
     pub fn text(&self) -> &str {
         &self.text
