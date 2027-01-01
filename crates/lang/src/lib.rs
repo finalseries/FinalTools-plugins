@@ -106,7 +106,7 @@ pub fn tag() -> &'static str {
     current().tag()
 }
 
-/// Runs `f` with this thread in `lang`, whatever the process is in. For tests, which share one process.
+/// Runs `f` with this thread in `lang`, whatever the process is in: for tests, which share one process, and for [`Spoken`].
 pub fn with<R>(lang: Lang, f: impl FnOnce() -> R) -> R {
     struct Back(Option<Lang>);
     impl Drop for Back {

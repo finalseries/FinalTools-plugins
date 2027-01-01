@@ -122,7 +122,7 @@ struct Told {
     #[serde(default)]
     shots: Vec<ToldShot>,
     /// The same in English. Its screenshots are those of the English interface; without any, the ones above are shown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "manifest::object")]
     en: Option<ToldInEnglish>,
 }
 
@@ -1464,6 +1464,9 @@ mod tests {
             let e = made().unwrap_err();
             assert!(e.contains(why), "{to}: {e}");
         }
+        // By the order of its fields alone.
+        say(&said(r#"["Say it once", ["Listens"], ["New"], "", "", "", "Free"]"#));
+        assert!(made().unwrap_err().contains("not an object"));
         for (from, to, why) in [
             ("0.2.0", "0.1.0", "say what is new"),
             ("说一遍", "", "summary"),

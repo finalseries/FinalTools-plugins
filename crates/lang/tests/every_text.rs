@@ -203,6 +203,8 @@ fn after_item(tokens: &[(usize, Token)], mut at: usize) -> usize {
     while at < tokens.len() {
         match plain(tokens, at) {
             "{" | "(" | "[" => deep += 1,
+            // The end of what it is in: its last, without a comma.
+            "}" | ")" | "]" if deep == 0 => return at,
             "}" | ")" | "]" => {
                 deep -= 1;
                 if deep == 0 && plain(tokens, at) == "}" {
@@ -221,6 +223,8 @@ fn after_item(tokens: &[(usize, Token)], mut at: usize) -> usize {
 fn without_tests(tokens: &[(usize, Token)], beside: &Path) -> (Vec<(usize, Token)>, Vec<PathBuf>) {
     let (mut kept, mut files) = (Vec::new(), Vec::new());
     let mut at = 0;
+    // The modules within the file that `at` is in, each with how deep its block is.
+    let (mut deep, mut within) = (0, Vec::<(usize, &str)>::new());
     while at < tokens.len() {
         if plain(tokens, at) == "#" && plain(tokens, at + 1) == "[" {
             let mut end = at + 1;
@@ -253,11 +257,27 @@ fn without_tests(tokens: &[(usize, Token)], beside: &Path) -> (Vec<(usize, Token
                 let module = (item..after).find(|i| plain(tokens, *i) == "mod");
                 if let Some(module) = module.filter(|m| plain(tokens, m + 2) == ";") {
                     let name = plain(tokens, module + 1);
+                    let beside = within
+                        .iter()
+                        .fold(beside.to_path_buf(), |b, (_, m)| b.join(m));
                     files.extend([beside.join(format!("{name}.rs")), beside.join(name)]);
                 }
                 at = after;
                 continue;
             }
+        }
+        match plain(tokens, at) {
+            "{" => {
+                deep += 1;
+                if at >= 2 && plain(tokens, at - 2) == "mod" {
+                    within.push((deep, plain(tokens, at - 1)));
+                }
+            }
+            "}" => {
+                within.pop_if(|(block, _)| *block == deep);
+                deep = deep.saturating_sub(1);
+            }
+            _ => {}
         }
         kept.push(tokens[at].clone());
         at += 1;
@@ -386,16 +406,13 @@ fn of_crate(folder: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has no text in both
-/// languages yet.
+/// Whether a crate is to have all its texts in both languages, also before its first pair.
+fn must(group: &str, name: &str) -> bool {
+    group == "plugins" && !NOT_YET.contains(&name)
+}
+
+/// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has no pair yet.
 fn look(files: &[(PathBuf, String)], must: bool) -> Vec<String> {
-    let begun = |source: &str| {
-        let pairs = ["tr!(", "trf!(", "Text::new("];
-        source.contains("lang::") && pairs.iter().any(|b| source.contains(b))
-    };
-    if !must && !files.iter().any(|(_, source)| begun(source)) {
-        return Vec::new();
-    }
     let (mut of_tests, mut all) = (Vec::new(), Vec::new());
     for (file, source) in files {
         let read = read(source);
@@ -410,13 +427,19 @@ fn look(files: &[(PathBuf, String)], must: bool) -> Vec<String> {
         };
         let (tokens, tests) = without_tests(&read.tokens, &beside);
         of_tests.extend(tests);
-        all.push((file, faults(&read, &tokens)));
+        // The last of them is another's, and so is a `Text` without this crate.
+        let pairs = |at| BEGINS[..4].iter().any(|b| follows(&tokens, at, b));
+        let uses = |at| plain(&tokens, at) == "lang" && plain(&tokens, at + 1) == ":";
+        let begun = [(0..tokens.len()).any(pairs), (0..tokens.len()).any(uses)];
+        all.push((file, begun, faults(&read, &tokens)));
+    }
+    all.retain(|(file, ..)| !of_tests.iter().any(|t| file.starts_with(t)));
+    let begun = (0..2).all(|of| all.iter().any(|(_, begun, _)| begun[of]));
+    if !must && !begun {
+        return Vec::new();
     }
     let mut out = Vec::new();
-    for (file, faults) in all {
-        if of_tests.iter().any(|t| file.starts_with(t)) {
-            continue;
-        }
+    for (file, _, faults) in all {
         let of_file = |(line, text)| format!("{}:{line}: {text}", file.display());
         out.extend(faults.into_iter().map(of_file));
     }
@@ -445,7 +468,7 @@ fn no_text_is_in_chinese_alone() {
             if name == "lang" || only.as_ref().is_some_and(|o| *o != name) {
                 continue;
             }
-            let must = only.is_some() || group == "plugins" && !NOT_YET.contains(&&*name);
+            let must = only.is_some() || must(group, &name);
             for fault in look(&of_crate(&folder), must) {
                 writeln!(said, "{}", fault.trim_start_matches(r"\\?\")).unwrap();
             }
@@ -460,9 +483,32 @@ fn no_text_is_in_chinese_alone() {
 
 #[test]
 fn a_plug_in_without_any_english_is_found() {
-    let files = [(PathBuf::from("lib.rs"), "fn a() { f(\"甲\") }".into())];
-    let (must, may) = (look(&files, true), look(&files, false));
-    assert_eq!((must.len(), may.len()), (1, 0), "{must:?}");
+    assert!(must("plugins", "new") && !must("plugins", NOT_YET[0]) && !must("crates", "new"));
+    let look = |sources: [&str; 2], must| {
+        let files = ["src/lib.rs", "src/a.rs"].map(PathBuf::from);
+        let files: Vec<_> = files.into_iter().zip(sources.map(String::from)).collect();
+        look(&files, must).len()
+    };
+    let chinese = "fn a() { f(\"甲\") }";
+    assert_eq!(look(["mod a;", chinese], true), 1);
+    // One that may be without is looked at from its first pair on, in whichever file that is; not for an example.
+    assert_eq!(look(["mod a;", chinese], false), 0);
+    assert_eq!(
+        look(
+            [
+                "use lang::tr; mod a; fn b() { tr!(\"乙\", \"B\") }",
+                chinese
+            ],
+            false
+        ),
+        1
+    );
+    for only in [
+        "// lang::tr!(\"乙\", \"B\")\nmod a;",
+        "mod a; #[cfg(test)] mod tests { fn b() { lang::tr!(\"乙\", \"B\") } }",
+    ] {
+        assert_eq!(look([only, chinese], false), 0);
+    }
 }
 
 fn of(source: &str) -> Vec<String> {
@@ -472,6 +518,22 @@ fn of(source: &str) -> Vec<String> {
         .into_iter()
         .map(|(line, text)| format!("{line} {text}"))
         .collect()
+}
+
+#[test]
+fn the_files_of_tests_are_the_ones_of_the_module_they_are_in() {
+    let file = |name: &str, source: &str| (PathBuf::from(name), source.to_string());
+    let files = [
+        file(
+            "src/lib.rs",
+            "mod data; mod nested { fn a() {} #[cfg(test)] mod data; } #[cfg(test)] mod tests;",
+        ),
+        file("src/data.rs", "f(\"甲\")"),
+        file("src/nested/data.rs", "f(\"乙\")"),
+        file("src/tests/more.rs", "f(\"丙\")"),
+    ];
+    let found = look(&files, true);
+    assert!(found.len() == 1 && found[0].ends_with("甲"), "{found:?}");
 }
 
 #[test]
@@ -506,6 +568,10 @@ fn what_is_found_and_what_is_not() {
     assert_eq!(
         of("#[cfg(test)]\nmod tests { f(\"甲\"); }\n#[test]\nfn a() { f(\"乙\") }\nf(\"丙\")"),
         ["5 丙"]
+    );
+    assert_eq!(
+        of("enum E { A, #[cfg(test)] B }\nfn a() { f(\"甲\") }"),
+        ["2 甲"]
     );
     assert_eq!(
         of("// One language: typed.\nf(\"甲\",\n\"乙\");\n\nf(\"丙\")"),
