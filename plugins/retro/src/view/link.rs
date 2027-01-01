@@ -2,6 +2,7 @@
 //! the clipboard, and with whatever the two write each other with.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,21 @@ pub struct Linking {
     /// For a picture: it stays as it is.
     #[cfg(test)]
     still: bool,
+}
+
+/// Why there is no link at all.
+fn not_opened(why: ErrorKind) -> Text {
+    match why {
+        // Said before anything is sent.
+        ErrorKind::InvalidInput => Text::new(
+            "这个游戏的存档太大或不对，不能联机",
+            "This game’s save is too large or isn’t right, so it can’t be played together",
+        ),
+        _ => Text::new(
+            "没能打开网络连接，请再试一次",
+            "Couldn’t open a network connection. Try again",
+        ),
+    }
 }
 
 impl Linking {
@@ -190,16 +206,9 @@ impl Board {
     ) {
         let link = match link {
             Ok(Ok(link)) => link,
-            Ok(Err(_)) => {
-                return self.say(
-                    || {
-                        tr!(
-                            "没能打开网络连接，请再试一次",
-                            "Couldn’t open a network connection. Try again"
-                        )
-                    },
-                    cx,
-                )
+            Ok(Err(e)) => {
+                let words = not_opened(e.kind());
+                return self.say(move || words.s(), cx);
             }
             Err(words) => return self.say(move || words.s(), cx),
         };
@@ -573,6 +582,22 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_that_cannot_be_sent_is_not_the_networks_fault() {
+        let offer = Offer {
+            game: "0".repeat(24),
+            save: vec![0; 1 << 20],
+            files: BTreeMap::new(),
+            clock: 0,
+            late: 0,
+        };
+        let why = Link::open(offer).err().unwrap().kind();
+        assert_ne!(
+            not_opened(why).s(),
+            not_opened(ErrorKind::PermissionDenied).s()
+        );
+    }
 
     #[test]
     fn a_code_that_changed_is_to_be_copied_again() {

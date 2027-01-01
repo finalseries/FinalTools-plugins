@@ -25,7 +25,7 @@ pub fn two(offers: [Offer; 2], between: impl FnOnce(SocketAddrV4) -> SocketAddrV
     [room, guest]
 }
 
-fn until<T>(what: impl Fn() -> Option<T>) -> T {
+fn until<T>(mut what: impl FnMut() -> Option<T>) -> T {
     let began = Instant::now();
     loop {
         if let Some(what) = what() {
@@ -905,9 +905,16 @@ fn a_game_that_hangs_is_not_waited_for_for_ever() {
         assert!(state.heard.unwrap().1.elapsed() < Duration::from_millis(400));
         assert!(state.moved.elapsed() > Duration::from_millis(500));
     }
-    // Whoever stands may do so for as long as they like.
+    // Whoever stands may do so for as long as they like, once both are at the same picture.
     b.stand(true);
     until(|| links[0].friend().stands.then_some(()));
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(400) {
+        a.goes();
+        b.goes();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(a.at, b.at);
     for link in &links {
         link.0.lock().moved -= STUCK * 2;
     }
@@ -931,4 +938,30 @@ fn a_save_that_is_too_large_is_not_offered() {
     };
     assert!(opens(LARGEST));
     assert!(!opens(LARGEST + 1));
+}
+
+#[test]
+fn to_stand_does_not_hide_a_game_that_hangs() {
+    for compares in [false, true] {
+        let links = same_game(|place| place);
+        let [mut a, b] = ones(&links);
+        // One gets further, or is to be compared, and the other never gets there.
+        match compares {
+            true => links[0].mark(60, 1),
+            false => {
+                b.link.put(1);
+                until(|| a.goes().then_some(()));
+            }
+        }
+        a.stand(true);
+        until(|| links[1].friend().stands.then_some(()));
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(links[0].0.lock().moved.elapsed() > Duration::from_millis(300));
+        // It may leave when the other one has all that it needs to get there.
+        assert_eq!(links[0].settled(), !compares);
+        links[0].0.lock().moved -= STUCK;
+        for link in &links {
+            assert_eq!(until(|| link.ends()), End::Gone);
+        }
+    }
 }

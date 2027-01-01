@@ -168,8 +168,17 @@ impl Flow {
     /// While one of the two stands nobody gets further than the one who is furthest, and the other one gets there too. So wherever
     /// it ends then, it is the same picture for both.
     fn goes(&self) -> bool {
-        let stands = (self.turn | self.other_turn) % 2 == 1;
-        !stands || self.theirs_first < self.other_at
+        !self.stands() || self.theirs_first < self.other_at
+    }
+
+    /// Whether one of the two stands.
+    fn stands(&self) -> bool {
+        (self.turn | self.other_turn) % 2 == 1
+    }
+
+    /// Whether the last time that this one's game was to be compared is over.
+    fn is_compared(&self) -> bool {
+        self.compared >= self.marks.back().map(|(at, _)| *at)
     }
 
     /// Whether the two are not the same any more. Either may be the first to get to a picture.
@@ -495,8 +504,7 @@ impl Link {
         let state = self.0.lock();
         let flow = &state.flow;
         let there = flow.other_at <= flow.theirs_first && flow.mine_first >= flow.theirs_first;
-        let last = flow.marks.back().map(|(at, _)| *at);
-        state.is_over() || flow.other_saw == flow.turn && there && flow.compared >= last
+        state.is_over() || flow.other_saw == flow.turn && there && flow.is_compared()
     }
 
     pub fn friend(&self) -> Friend {
@@ -1034,7 +1042,10 @@ impl Inside {
         if state.sure && !plays && now.saturating_duration_since(state.moved) > STUCK {
             return self.end(state, End::Stuck, Some(Bye::Stuck));
         }
-        if plays && (state.flow.turn | state.flow.other_turn) % 2 == 1 {
+        // To stand may take as long as it likes, once both are there.
+        let flow = &state.flow;
+        let there = flow.theirs_first == flow.other_at && flow.is_compared();
+        if plays && flow.stands() && there {
             state.moved = now;
         }
         if plays && now.saturating_duration_since(state.moved) > STUCK {

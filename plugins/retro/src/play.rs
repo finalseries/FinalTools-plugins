@@ -563,7 +563,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         }
         // Not all with the same picture.
         match self.ticks % SECOND {
-            0 => self.remember(),
+            0 if !self.seat.is_linked() => self.remember(),
             20 => self.write_save(),
             40 if self.ticks % WRITES == 40 => self.write_left(),
             _ => {}
@@ -573,14 +573,17 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 
     fn remember(&mut self) {
-        let Some(moment) = self.seat.own().moment() else {
-            return;
+        // Nobody goes back in a game for two: there only the picture is looked at.
+        let packed = match self.seat.is_linked() {
+            true => Some(Vec::new()),
+            false => self.seat.own().moment().map(|m| pack(&m)),
         };
+        let Some(packed) = packed else { return };
         if self.past.len() > BACK {
             self.past.pop_front();
         }
         self.past.push_back(Moment {
-            packed: pack(&moment),
+            packed,
             picture: Arc::new(Picture::of(self.seat.own())),
         });
     }
