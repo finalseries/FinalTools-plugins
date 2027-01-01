@@ -54,10 +54,12 @@ pub fn used(page: &[u8]) -> Option<u8> {
     (page[2] == 7 && page[..2] != [0, 0] && holds).then_some(page[8])
 }
 
-/// The count of a hard disk's sectors in the raw value. What is above it is something else with some makers, and all ones
-/// is none.
+/// The count of a hard disk's sectors in the raw value. What is above it is something else with some makers: with nothing
+/// but that it is not known to be none. All ones is no count.
 pub fn count(of: &Attribute) -> Option<u16> {
-    (of.raw[..4] != [0xff; 4]).then_some(u16::from_le_bytes([of.raw[0], of.raw[1]]))
+    let count = u16::from_le_bytes([of.raw[0], of.raw[1]]);
+    let odd = of.raw[..4] == [0xff; 4] || count == 0 && of.raw[2..] != [0; 4];
+    (!odd).then_some(count)
 }
 
 #[cfg(test)]
@@ -75,6 +77,23 @@ mod tests {
             assert_eq!(used(&odd), None);
         }
         assert_eq!(used(&page[..511]), None);
+    }
+
+    #[test]
+    fn a_count_is_none_only_when_all_of_it_is() {
+        let of = |raw: [u8; 6]| {
+            count(&Attribute {
+                id: 5,
+                flags: 0,
+                now: 100,
+                worst: 100,
+                raw,
+            })
+        };
+        assert_eq!(of([0; 6]), Some(0));
+        assert_eq!(of([8, 1, 3, 0, 0, 0]), Some(264));
+        assert_eq!(of([0, 0, 1, 0, 0, 0]), None);
+        assert_eq!(of([0xff, 0xff, 0xff, 0xff, 0, 0]), None);
     }
 
     #[test]

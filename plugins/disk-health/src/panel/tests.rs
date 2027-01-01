@@ -556,6 +556,28 @@ fn an_ssd_on_sata_has_its_makers_numbers() {
     );
 }
 
+/// The standard's own page says so, and there is nothing else of it.
+#[test]
+fn an_ssd_that_is_used_up_does_not_expect_to_fail() {
+    let mut used = vec![0; 512];
+    (used[0], used[2], used[8], used[15]) = (1, 7, 104, 0xc0);
+    let mut of = sata_ssd();
+    for answer in &mut of.answers {
+        if answer.query == Query::Predict {
+            answer.data = Err(Lack::NotProvided);
+        }
+    }
+    of.answers.push(Answer {
+        query: Query::AtaStatistics(7),
+        took: 1,
+        data: Ok(used),
+    });
+    let shown = Shown::new(|f| f.add("Ssd", 'E', Says::Report(of)));
+    let dial = shown.dial("Samsung SSD 870 EVO 1TB");
+    let said = (dial.label.as_str(), dial.note.as_str());
+    assert_eq!(said, ("已到估计寿命", "需留意"));
+}
+
 /// Nobody knows what it hangs on: it is asked alone.
 #[test]
 fn a_controller_without_a_name_may_be_any() {

@@ -122,7 +122,11 @@ pub fn brief(disk: &Disk) -> &'static str {
         (_, Some(Trouble::Failed), _) => "没能读取",
         (_, None, None) => "未检查",
         // All else that is found comes with a number.
-        (_, None, Some(seen)) => seen.verdict.unknown.map_or("预测会出故障", unknown),
+        (_, None, Some(seen)) => match (seen.verdict.unknown, seen.verdict.findings.first()) {
+            (Some(why), _) => unknown(why),
+            (None, Some(Finding::UsedUp(_))) => "已到估计寿命",
+            (None, _) => "预测会出故障",
+        },
     }
 }
 

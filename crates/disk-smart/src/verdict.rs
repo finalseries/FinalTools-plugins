@@ -183,33 +183,35 @@ pub fn verdict(of: &Report) -> Verdict {
                 limits,
             }
         }
-        Bus::Sata => match data(Query::Predict) {
-            None => none(Unknown::NotAsked, limits),
-            Some(Err(why)) => none(Unknown::Lack(why), limits),
-            Some(Ok(said)) => match ata::fails(said) {
-                Some(fails) => {
-                    let turns = data(Query::Seeks).and_then(Result::ok).and_then(ata::turns);
-                    let used = data(Query::AtaStatistics(7)).and_then(Result::ok);
-                    let sata = ata::attributes(said).zip(said.get(4..516));
-                    sata_verdict(of, fails, sata, turns, used.and_then(ata::used), limits)
-                }
-                None => none(Unknown::Lack(Lack::Unreasonable), limits),
-            },
-        },
+        Bus::Sata => {
+            let Some(said) = data(Query::Predict) else {
+                return none(Unknown::NotAsked, limits);
+            };
+            let fails = said.and_then(|s| ata::fails(s).ok_or(Lack::Unreasonable));
+            let page = said
+                .ok()
+                .and_then(|s| ata::attributes(s).zip(s.get(4..516)));
+            let turns = data(Query::Seeks).and_then(Result::ok);
+            let used = data(Query::AtaStatistics(7)).and_then(Result::ok);
+            let (turns, used) = (turns.and_then(ata::turns), used.and_then(ata::used));
+            sata_verdict(of, fails, page, turns, used, limits)
+        }
         bus @ ask::Bus::Other(_) => none(Unknown::Bus(bus), limits),
     }
 }
 
-/// `page`: its attributes, and the bytes they were in.
+/// `fails`: whether it expects to fail. `page`: its attributes, and the bytes they were in.
 fn sata_verdict(
     of: &Report,
-    fails: bool,
+    fails: Result<bool, Lack>,
     page: Option<(Vec<Attribute>, &[u8])>,
     turns: Option<bool>,
     standard: Option<u8>,
     limits: (Option<i32>, Option<i32>),
 ) -> Verdict {
     let has_page = page.is_some();
+    // Of a hard disk it means nothing.
+    let standard = standard.filter(|_| turns == Some(false));
     let sata = page.zip(turns).and_then(|((attributes, page), turns)| {
         let (model, firmware) = (&of.identity.model, &of.identity.firmware);
         let page = page.try_into().ok()?;
@@ -221,7 +223,7 @@ fn sata_verdict(
             page,
         })?;
         let left = reading.life.filter(|_| reading.known);
-        let used = standard.or(left.map(|l| 100 - l)).filter(|_| ssd);
+        let used = standard.or(left.filter(|_| ssd).map(|l| 100 - l));
         Some(Sata {
             attributes,
             turns,
@@ -231,7 +233,7 @@ fn sata_verdict(
         })
     });
     let mut findings = Vec::new();
-    findings.extend(fails.then_some(Finding::ExpectsToFail));
+    findings.extend((fails == Ok(true)).then_some(Finding::ExpectsToFail));
     let mut whole = false;
     if let Some(sata) = &sata {
         // These three are the same with every maker of hard disks. An SSD may mean anything by them.
@@ -250,10 +252,13 @@ fn sata_verdict(
         findings.extend(some(moved).map(Finding::Moved));
         let temperature = sata.reading.temperature;
         findings.extend(hot(temperature, limits).then_some(Finding::Temperature(temperature)));
-        findings.extend(sata.used.filter(|u| *u >= 100).map(Finding::UsedUp));
     }
+    // The standard's own page holds without the attributes.
+    let used = sata.as_ref().map_or(standard, |s| s.used);
+    findings.extend(used.filter(|u| *u >= 100).map(Finding::UsedUp));
     let (grade, unknown) = match (findings.first(), &sata) {
         (Some(first), _) => (first.grade(), None),
+        (None, _) if fails.is_err() => (Grade::Unknown, fails.err().map(Unknown::Lack)),
         (None, _) if whole => (Grade::Clear, None),
         (None, Some(sata)) if !sata.turns => (Grade::Unknown, Some(Unknown::Maker)),
         (None, None) if has_page => (Grade::Unknown, Some(Unknown::Kind)),
@@ -572,6 +577,13 @@ mod tests {
         let of = verdict(&both);
         assert_eq!(of.findings, [Finding::UsedUp(104)]);
         assert!(of.sata.unwrap().standard);
+        // It holds without them, but not for a disk that turns.
+        both.answers[0].data = Err(Lack::NotProvided);
+        assert_eq!(verdict(&both).findings, [Finding::UsedUp(104)]);
+        both.answers[1].data.as_mut().unwrap()[8] = 1;
+        let of = verdict(&both);
+        let why = Some(Unknown::Lack(Lack::NotProvided));
+        assert_eq!((of.findings.len(), of.unknown), (0, why));
     }
 
     #[test]
