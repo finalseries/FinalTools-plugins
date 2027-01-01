@@ -40,7 +40,7 @@ impl Shell {
 
     pub(super) fn open_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overview.word = Saying::default();
-        self.overview.programs = None;
+        self.overview.programs = Shown::Reading;
         self.open_popup(What::Share, COPY.into(), window, cx);
         self.make_shared(cx);
         // What runs is only read from now on.
@@ -49,13 +49,24 @@ impl Shell {
 
     /// Once the programs are there they stay as they are: the text is of one moment.
     pub(in super::super) fn share_programs(&mut self, now: Instant, cx: &mut Context<Self>) {
-        if !self.is_sharing() || self.overview.programs.is_some() {
+        if !self.is_sharing() || !matches!(self.overview.programs, Shown::Reading) {
             return;
         }
         let hub = self.reader.hub.as_ref();
-        let read = hub.map(|hub| Snapshot::read(hub, now));
-        if let Some(Shown::Value(programs)) = read {
-            self.overview.programs = Some(Arc::new(programs));
+        let read = hub.map_or(Shown::Reading, |hub| Snapshot::read(hub, now));
+        // What they do is the difference between two readings: after the first one nothing is known of it.
+        let is_first = |all: &Snapshot| {
+            let mut each = all.all.iter().map(|p| p.of.processor);
+            let is_read = each.clone().any(|p| matches!(p, Shown::Value(_)));
+            !is_read && each.any(|p| p == Shown::Reading)
+        };
+        let is_done = match &read {
+            Shown::Reading => false,
+            Shown::Value(all) => !is_first(all),
+            Shown::Unavailable(_) => true,
+        };
+        if is_done {
+            self.overview.programs = read.map(Arc::new);
             self.make_shared(cx);
         }
     }
@@ -75,8 +86,22 @@ impl Shell {
         }
     }
 
+    /// Whether the programs are still being read, and are to be in it.
+    fn waits_for_programs(&self) -> bool {
+        let mut all = Section::ALL.iter().zip(self.overview.wanted);
+        let is_wanted = all.any(|(of, is)| is && *of == Section::Running);
+        is_wanted && matches!(self.overview.programs, Shown::Reading)
+    }
+
     /// Why nothing can be shared now.
     fn cannot_share(&self) -> Option<SharedString> {
+        match self.waits_for_programs() {
+            true => Some(words::SYS_COLLECTING.text()),
+            false => self.has_nothing(),
+        }
+    }
+
+    fn has_nothing(&self) -> Option<SharedString> {
         if self.overview.text.is_none() {
             return Some(words::SYS_COLLECTING.text());
         }
@@ -122,7 +147,8 @@ impl Shell {
         let all = Section::ALL.iter().zip(self.overview.wanted);
         let is_any = |(of, is): (&Section, bool)| is && picture::SHOWN.contains(of);
         let is_none = !all.into_iter().any(is_any);
-        let why = self.cannot_share();
+        // It has none of the programs, and does not wait for them.
+        let why = self.has_nothing();
         why.or(is_none.then(|| words::SYS_PICTURE_PICK.text()))
     }
 

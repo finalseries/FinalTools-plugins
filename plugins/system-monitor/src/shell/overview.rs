@@ -33,6 +33,7 @@ use super::{Page, Shell};
 use crate::metrics::outside::{Outside, LONG, SHORT};
 use crate::metrics::sys::device::Power;
 use crate::processes::{copy, field::Part, names, Snapshot};
+use crate::source::Shown;
 use crate::startup::item::Awake;
 use crate::words;
 use model::{Rows, Section, Sheet};
@@ -115,8 +116,8 @@ pub(super) struct Overview {
     whole: BTreeSet<usize>,
     /// What is shared, by [`Section::ALL`].
     wanted: [bool; Section::ALL.len()],
-    /// What runs, for as long as something is to be shared.
-    programs: Option<Arc<Snapshot>>,
+    /// What runs, read anew each time something is to be shared.
+    programs: Shown<Arc<Snapshot>>,
     /// What would be shared now.
     text: Option<Arc<str>>,
     personal: Option<Rows>,
@@ -140,7 +141,7 @@ impl Overview {
             explained: BTreeSet::new(),
             whole: BTreeSet::new(),
             wanted: [true; Section::ALL.len()],
-            programs: None,
+            programs: Shown::Reading,
             text: None,
             personal: None,
             request: 0,
@@ -194,24 +195,42 @@ fn version(of: &str, names: &copy::Names) -> SharedString {
     }
 }
 
-/// A file on a drive. The version in the name of a folder would be taken for an address as well.
+/// A file on a drive. The version in the folder of an app package would be taken for an address as well, and is known to be
+/// none there. Anywhere else it may be one.
 fn file(of: &Outside, names: &copy::Names) -> SharedString {
-    const DOT: char = '\u{2024}';
+    const DOT: &str = "\u{2024}";
     let text = of.shown();
-    let is_on_drive = text.as_bytes().get(1) == Some(&b':');
-    if !is_on_drive || text.contains(DOT) {
+    let version = package_version(&text).filter(|at| {
+        let version = text[at.clone()].to_lowercase();
+        let mut all = names.accounts.iter().chain(&names.computers);
+        !text.contains(DOT) && !all.any(|name| version.contains(&name.to_lowercase()))
+    });
+    let Some(at) = version else {
         return product(of, names);
-    }
-    let all: Vec<char> = text.chars().collect();
-    let is_digit = |n: Option<usize>| n.and_then(|n| all.get(n)).is_some_and(char::is_ascii_digit);
-    let kept: String = (0..all.len())
-        .map(|n| match all[n] {
-            '.' if is_digit(n.checked_sub(1)) && is_digit(Some(n + 1)) => DOT,
-            c => c,
-        })
-        .collect();
+    };
+    let kept = text[at.clone()].replace('.', DOT);
+    let kept = [&text[..at.start], &kept, &text[at.end..]].concat();
     let clean = product(&Outside::of(&kept, LONG), names);
     clean.replace(DOT, ".").into()
+}
+
+/// Where it is in `C:\...\WindowsApps\Name_1.2.3.4_x64__maker\...`.
+fn package_version(path: &str) -> Option<std::ops::Range<usize>> {
+    const FOLDER: &str = r"\WindowsApps\";
+    if path.as_bytes().get(1) != Some(&b':') {
+        return None;
+    }
+    let at = path
+        .to_ascii_lowercase()
+        .find(&FOLDER.to_ascii_lowercase())?
+        + FOLDER.len();
+    let package = path[at..].split('\\').next()?;
+    let (name, rest) = package.split_once('_')?;
+    let (version, _) = rest.split_once('_')?;
+    let numbers = version.split('.').filter(|n| n.parse::<u16>().is_ok());
+    let is_version = version.matches('.').count() == 3 && numbers.count() == 4;
+    let from = at + name.len() + 1;
+    is_version.then(|| from..from + version.len())
 }
 
 /// `7-22-2026` and `07/22/2026` with the largest part first, as all others here.
@@ -374,7 +393,10 @@ impl Shell {
             hardware: self.overview.hardware.as_ref()?,
             names: self.overview.names.as_ref()?,
             inventory: self.overview.inventory.as_ref(),
-            programs: self.overview.programs.as_deref(),
+            // What was read for an earlier time is old.
+            programs: self
+                .is_sharing()
+                .then(|| self.overview.programs.as_ref().map(|all| &**all)),
             build: self.build,
             now: Instant::now(),
         })

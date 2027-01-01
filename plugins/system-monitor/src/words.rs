@@ -341,6 +341,7 @@ words! {
     SYS_MADE_IN = "制造年份", "Year made";
     SYS_TURNED = "旋转", "Rotation";
     SYS_DISKS = "{} 块磁盘", "{} [disk|disks]";
+    SYS_DISKS_SOME = "仅计入 {} 块，共 {} 块", "Only {} of {} [disk|disks] counted";
     SYS_DISKS_ALIKE = "{} 块 {} {}", "{} [disk|disks] · {} {}";
     SYS_FIRMWARE = "固件版本", "Firmware version";
     SYS_STICKS = "{} 条", "{} [module|modules]";
@@ -430,6 +431,8 @@ words! {
     SYS_SERVICES_ARE = "服务（运行中或自动启动，另有 {} 个没有运行）", "Services (running or automatic, {} others not running)";
     SYS_PROGRAM = "程序", "App";
     SYS_COUNT = "进程数", "Processes";
+    SYS_BUSY = "占用最多的程序", "Apps using the most";
+    SYS_NOT_READ = "这次没有读取，从“共享配置”复制就会包含", "Not read this time. Copy from Share Specs to include them";
     SYS_BUSIEST = "占用最多的程序（共 {} 个进程）", "Apps using the most ({} [process|processes] in all)";
     NOTICES = "提醒", "Notices";
 

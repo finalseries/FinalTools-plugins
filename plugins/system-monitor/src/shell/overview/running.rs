@@ -3,9 +3,11 @@ use gpui::SharedString;
 
 use super::{file, product, public, Inventory};
 use crate::metrics::outside::Outside;
+use crate::performance::units;
 use crate::processes::copy::{self, Names};
 use crate::processes::Snapshot;
 use crate::services::{self, Is, Start};
+use crate::source::Shown;
 use crate::startup::item::{Awake, Program, State};
 use crate::startup::{hub, table};
 use crate::words;
@@ -81,9 +83,19 @@ pub(super) fn programs(of: &Snapshot, names: &copy::Names) -> Vec<Vec<SharedStri
     struct Sum {
         name: Outside,
         count: usize,
-        memory: u64,
-        busy: f64,
+        memory: Option<u64>,
+        busy: Option<f64>,
     }
+    /// As far as it is known: of none it is not 0.
+    fn add<T: std::ops::Add<Output = T>>(to: &mut Option<T>, more: Shown<T>) {
+        if let Shown::Value(more) = more {
+            *to = Some(match to.take() {
+                Some(sum) => sum + more,
+                None => more,
+            });
+        }
+    }
+    let or_lack = |text: Option<SharedString>| text.unwrap_or_else(|| words::UNAVAILABLE.text());
     let mut all: std::collections::HashMap<String, Sum> = Default::default();
     for entry in &of.all {
         let sum = all
@@ -91,12 +103,12 @@ pub(super) fn programs(of: &Snapshot, names: &copy::Names) -> Vec<Vec<SharedStri
             .or_insert_with(|| Sum {
                 name: entry.of.name.as_ref().clone(),
                 count: 0,
-                memory: 0,
-                busy: 0.,
+                memory: None,
+                busy: None,
             });
         sum.count += 1;
-        sum.memory += entry.private.value().unwrap_or(0);
-        sum.busy += entry.of.processor.value().unwrap_or(0.);
+        add(&mut sum.memory, entry.private);
+        add(&mut sum.busy, entry.of.processor);
     }
     let mut all: Vec<Sum> = all.into_values().collect();
     all.sort_by(|a, b| {
@@ -104,7 +116,7 @@ pub(super) fn programs(of: &Snapshot, names: &copy::Names) -> Vec<Vec<SharedStri
             .cmp(&a.memory)
             .then(a.name.shown().cmp(&b.name.shown()))
     });
-    let busy = all.iter().skip(MOST).filter(|sum| sum.busy >= 0.01);
+    let busy = all.iter().skip(MOST).filter(|sum| sum.busy >= Some(0.01));
     all.iter()
         .take(MOST)
         .chain(busy)
@@ -112,8 +124,8 @@ pub(super) fn programs(of: &Snapshot, names: &copy::Names) -> Vec<Vec<SharedStri
             vec![
                 public(&sum.name.shown(), names),
                 sum.count.to_string().into(),
-                crate::performance::units::percent(sum.busy),
-                crate::performance::units::bytes(sum.memory as f64),
+                or_lack(sum.busy.map(units::percent)),
+                or_lack(sum.memory.map(|n| units::bytes(n as f64))),
             ]
         })
         .collect()

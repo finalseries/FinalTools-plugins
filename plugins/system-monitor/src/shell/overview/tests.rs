@@ -300,6 +300,21 @@ fn versions_are_not_taken_for_addresses_and_days_are_all_alike() {
     assert_eq!(clean(app), app);
     assert!(!clean(r"\\10.20.30.40\share\App.exe").contains("10.20"));
     assert!(!clean(r"C:\Users\1.2.3.4\App.exe").contains("1.2.3.4"));
+    // Only of the folder of a package it is known to be a version, and only of that part of it.
+    for path in [
+        r"C:\nodes\192.168.1.5\agent.exe",
+        r"C:\Program Files\WindowsApps\192.168.1.5\App.exe",
+        r"C:\Program Files\WindowsApps\App_1.2.3.4_x64\192.168.1.5\App.exe",
+    ] {
+        assert!(!clean(path).contains("192.168"), "{path}");
+    }
+    let others = copy::Names {
+        accounts: vec!["wang1.2".into(), "2.3".into()],
+        ..Default::default()
+    };
+    let clean = |path: &str| file(&Outside::of(path, SHORT), &others);
+    assert!(!clean(r"D:\Apps\wang1.2\x.exe").contains("wang1.2"));
+    assert!(!clean(app).contains("1.2.3.4"));
     for (from, to) in [
         ("7-22-2026", "2026-07-22"),
         ("09/14/2021", "2021-09-14"),
@@ -343,6 +358,82 @@ fn what_is_known_is_told_when_the_readings_do_not_come() {
     for part in ["### Card One", "1.2.3.4", "9 MB"] {
         assert!(text.contains(part), "{part}: {text}");
     }
+}
+
+fn home_of(computer: &Computer, second: u32) -> Home {
+    Readings {
+        hub: &computer.hub,
+        hardware: &hardware(),
+        names: &names(),
+        inventory: None,
+        programs: None,
+        build: 26100,
+        now: computer.at(second),
+    }
+    .home()
+}
+
+#[test]
+fn what_cannot_be_had_is_neither_being_read_nor_missing() {
+    use crate::source::Lack;
+    let mut computer = Computer::usual();
+    computer.read_with(0, |_| Now::None(Lack::Denied), GAP);
+    let at = computer.at(0);
+    let processors = &mut computer.hub.processors;
+    processors.give(Err(Lack::Denied), at, GAP);
+    let home = home_of(&computer, 0);
+    let (none, why) = (words::UNAVAILABLE.text(), words::LACK_DENIED.text());
+    assert_eq!((&home.processor.name, &home.processor.about), (&none, &why));
+    assert_eq!((&home.memory.unit, &home.memory.about), (&none, &why));
+    // The list of the disks is there before what is known of each.
+    let mut computer = Computer::usual();
+    computer.read(0, Now::Hangs);
+    let storage = home_of(&computer, 0).storage;
+    assert_eq!(storage.unit, words::READING.text());
+    // One that sleeps is not asked, and the others are not all there is.
+    computer.read(1, Now::Is(0.5));
+    let (at, disks) = (computer.at(1), computer.disks.clone());
+    let asleep = |computer: &mut Computer, n: usize| {
+        let source = computer.hub.disk(&disks[n].plugged);
+        source.give(Err(Lack::Asleep), at, GAP);
+    };
+    asleep(&mut computer, 1);
+    let storage = home_of(&computer, 1).storage;
+    assert_eq!(storage.about, words::SYS_DISKS_SOME.with(&["1", "2"]));
+    asleep(&mut computer, 0);
+    let storage = home_of(&computer, 1).storage;
+    assert_eq!(storage.unit, none);
+    assert_eq!(storage.about, words::LACK_ASLEEP.text());
+    computer.disks.clear();
+    computer.read(2, Now::Is(0.5));
+    let storage = home_of(&computer, 2).storage;
+    assert_eq!(storage.unit, words::NO_DISK.text());
+}
+
+const GAP: Duration = Duration::from_secs(10);
+
+/// A reading of one program, of which it is known what it does or not yet.
+fn give_program(computer: &mut Computer, processor: Shown<f64>) {
+    let mut process = crate::processes::tests::entry(7, "Busy.exe", 0).of;
+    process.processor = processor;
+    let list = crate::metrics::processes::List {
+        all: Arc::new(vec![process]),
+        has_sequences: true,
+    };
+    let at = computer.at(0);
+    computer.hub.processes.give(Ok(list), at, GAP);
+}
+
+#[test]
+fn what_a_program_does_is_not_0_before_it_is_known() {
+    let of = |processor| {
+        let mut computer = Computer::usual();
+        give_program(&mut computer, processor);
+        let all = Snapshot::read(&computer.hub, computer.at(0)).value();
+        running::programs(&all.unwrap(), &names())[0][2].clone()
+    };
+    assert_eq!(of(Shown::Reading), words::UNAVAILABLE.text());
+    assert_eq!(of(Shown::Value(0.5)), "50%");
 }
 
 fn colors_of(dark: bool) -> crate::theme::Palette {
@@ -426,9 +517,25 @@ fn the_pages_and_what_is_shared_are_reached_by_the_keyboard(cx: &mut gpui::TestA
         s.make_shared(cx);
     });
     cx.run_until_parked();
+    // Nor after the first reading of the programs, which does not say what they do.
+    for processor in [Shown::Reading, Shown::Value(0.5)] {
+        press(&shell, cx, "share-copy");
+        cx.run_until_parked();
+        assert_eq!(take(), "");
+        shell.update(cx, |s, cx| {
+            let mut computer = Computer::usual();
+            computer.read(0, Now::Is(0.4));
+            give_program(&mut computer, processor);
+            let at = computer.at(0);
+            s.reader.hub = Some(computer.hub);
+            s.share_programs(at, cx);
+        });
+        cx.run_until_parked();
+    }
     press(&shell, cx, "share-copy");
     until(&shell, cx, |_| !taken.lock().unwrap().is_empty());
     let text = take();
+    assert!(text.contains("| Busy.exe | 1 | 50% |"), "{text}");
     assert!(
         text.contains("Card One") && text.contains("Alpha"),
         "{text}"
@@ -466,6 +573,12 @@ fn the_pages_and_what_is_shared_are_reached_by_the_keyboard(cx: &mut gpui::TestA
     assert_eq!(take(), "");
     press(&shell, cx, "share-close");
     assert!(!shell.update(cx, |s, _| s.has_popup()));
+    // What ran then is not taken for what runs when it is copied later.
+    shell.update(cx, |s, cx| s.copy_overview(cx));
+    until(&shell, cx, |_| !taken.lock().unwrap().is_empty());
+    let text = take();
+    assert!(!text.contains("Busy.exe"), "{text}");
+    assert!(text.contains(&*words::SYS_NOT_READ.text()), "{text}");
     // Every page can be drawn, and copied by itself.
     for section in Section::ALL {
         if section != Section::Running {
@@ -610,13 +723,13 @@ fn write_this_computer() {
     let info = windows::inventory(&names, &awake);
     println!("inventory: {:?}", begin.elapsed());
     let now = Instant::now();
-    let programs = Snapshot::read(&hub, now).value();
+    let programs = Snapshot::read(&hub, now);
     let of = Readings {
         hub: &hub,
         hardware: &hardware,
         names: &names,
         inventory: Some(&info),
-        programs: programs.as_ref(),
+        programs: Some(programs.as_ref()),
         build: crate::system::build(),
         now,
     };

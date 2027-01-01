@@ -22,7 +22,8 @@ pub struct Readings<'a> {
     pub names: &'a Names,
     /// None while it is being read.
     pub inventory: Option<&'a Inventory>,
-    pub programs: Option<&'a Snapshot>,
+    /// None where they are not read for this.
+    pub programs: Option<Shown<&'a Snapshot>>,
     pub build: u32,
     pub now: Instant,
 }
@@ -600,12 +601,29 @@ impl<'a> Readings<'a> {
         }
     }
 
-    /// The size of all disks together, and how many say it.
-    pub fn stored(&self) -> Option<(u64, usize)> {
-        let disks = self.disks().value()?;
-        let sizes = disks.iter().filter_map(|d| d.value()?.size.value());
-        let (total, count) = sizes.fold((0, 0), |(all, n), size| (all + size, n + 1));
-        (count > 0).then_some((total, count))
+    /// The size of all disks together, and how many say it. Why, if none of them does. Without a disk it is nothing.
+    pub fn stored(&self) -> Shown<(u64, usize)> {
+        self.disks().and_then(|disks| {
+            let sizes: Vec<_> = disks.iter().map(|d| d.and_then(|d| d.size)).collect();
+            if sizes.contains(&Shown::Reading) {
+                return Shown::Reading;
+            }
+            let known = sizes.iter().filter_map(|size| size.value());
+            let (total, count) = known.fold((0, 0), |(all, n), size| (all + size, n + 1));
+            match sizes.first() {
+                Some(first) if count == 0 => first.map(|_| (0, 0)),
+                _ => Shown::Value((total, count)),
+            }
+        })
+    }
+
+    /// What is beside their size: which they are, or of how many it is, where some do not say theirs.
+    fn stored_of(&self, count: usize) -> SharedString {
+        let all = self.disks().value().map_or(0, |all| all.len());
+        match count == all {
+            true => self.disks_are(),
+            false => words::SYS_DISKS_SOME.with(&[&count.to_string(), &all.to_string()]),
+        }
     }
 
     /// Such as two NVMe solid state drives, if they are all alike.
@@ -625,7 +643,8 @@ impl<'a> Readings<'a> {
 
     fn storage(&self, sheet: &mut Sheet) {
         let disks = self.hub.disks(self.now);
-        if let Some((total, _)) = self.stored() {
+        let stored = self.stored().value().filter(|(_, count)| *count > 0);
+        if let Some((total, _)) = stored {
             sheet.title = bytes(total as f64);
         }
         let Shown::Value(disks) = disks else {
@@ -636,7 +655,10 @@ impl<'a> Readings<'a> {
             sheet.subtitle = words::NO_DISK.text();
             return;
         }
-        sheet.subtitle = self.disks_are();
+        sheet.subtitle = match stored {
+            Some((_, count)) => self.stored_of(count),
+            None => self.disks_are(),
+        };
         let volumes = self.hub.volumes(self.now).value().unwrap_or_default();
         let mut placed = vec![false; volumes.len()];
         for (n, disk) in disks.iter().enumerate() {
@@ -921,7 +943,15 @@ impl<'a> Readings<'a> {
             let title = words::SYS_SERVICES_ARE.with(&[&others]);
             sheet.table(title, &heads, info.services.clone());
         }
-        if let Some(of) = self.programs {
+        let lacking = match self.programs {
+            Some(Shown::Value(_)) => None,
+            Some(of) => Some(row(words::SYS_PROGRAM, of, |_| SharedString::default())),
+            None => Some(Row::of(words::SYS_PROGRAM, words::SYS_NOT_READ.text())),
+        };
+        if let Some(lacking) = lacking {
+            sheet.rows(words::SYS_BUSY.text(), vec![lacking]);
+        }
+        if let Some(Shown::Value(of)) = self.programs {
             let heads = [
                 words::SYS_PROGRAM,
                 words::SYS_COUNT,
@@ -1000,9 +1030,12 @@ impl Readings<'_> {
     }
 
     fn home_processor(&self) -> Wide {
-        let Some(cpu) = self.hub.processors.shown(self.now).value() else {
+        let cpu = self.hub.processors.shown(self.now);
+        let Shown::Value(cpu) = cpu else {
+            let why = row(words::PROCESSOR, cpu, |_| SharedString::default());
             return Wide {
-                name: words::READING.text(),
+                name: why.text,
+                about: why.why.unwrap_or_default(),
                 ..Wide::default()
             };
         };
@@ -1080,12 +1113,15 @@ impl Readings<'_> {
     }
 
     fn home_memory(&self) -> Large {
-        let now = self.hub.memory.shown(self.now).value();
+        let shown = self.hub.memory.shown(self.now);
+        let now = shown.value();
         let ram = self.inventory.map(|i| &i.ram);
         let total = ram.and_then(|r| r.total).or(now.map(|m| m.total));
         let Some(total) = total else {
+            let why = row(words::MEMORY, shown, |_| SharedString::default());
             return Large {
-                number: words::READING.text(),
+                unit: why.text,
+                about: why.why.unwrap_or_default(),
                 ..Large::default()
             };
         };
@@ -1139,9 +1175,10 @@ impl Readings<'_> {
             bars.truncate(2);
             bars.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        let Some((total, _)) = self.stored() else {
-            let (disks, none) = (self.disks(), SharedString::default());
-            let why = row(words::DISK, disks, |_| words::NO_DISK.text());
+        let stored = self.stored();
+        let Shown::Value((total, count @ 1..)) = stored else {
+            let none = SharedString::default();
+            let why = row(words::DISK, stored, |_| words::NO_DISK.text());
             return Large {
                 number: none.clone(),
                 unit: why.text,
@@ -1154,7 +1191,7 @@ impl Readings<'_> {
         Large {
             number,
             unit,
-            about: self.disks_are(),
+            about: self.stored_of(count),
             bars,
             rows: Vec::new(),
         }
