@@ -250,13 +250,42 @@ fn one_is_switched_off_and_on_again() {
         person.waits_without(&words::BY_US.text(), LONG);
         pause(HASTE);
     }
-    // The one of all accounts is not switched, with whatever rights (C9).
+    // The one of all accounts is not switched by this program, with whatever rights (C9, C20).
     person.presses_row("Computer");
     person.waits_for(&words::LOCKED_MACHINE.text(), LONG);
     person.tries_to_press(&t(words::SWITCH_OFF));
     pause(500);
     let of_all = Key::new(Origin::MachineRun, &units("Computer"));
     assert_eq!(case.roots.saved(&of_all), Ok(Saved::None));
+    person.closes();
+}
+
+/// C20: it is asked of what does it, and nothing of it is written by this program. What is asked for here is done by nobody.
+#[test]
+fn the_one_of_all_accounts_is_switched_by_an_administrator() {
+    let case = Case::new("switch-all");
+    case.place.wish("reader");
+    let person = case.page();
+    person.waits_for(&words::STARTUP_REMARK_ALL.text(), LONG);
+    person.presses_row("Computer");
+    person.waits_for(&words::IS_CHOSEN.with(&["\u{2068}Computer"]), LONG);
+    person.waits_without(&words::LOCKED_MACHINE.text(), LONG);
+    let asked = || case.place.said("acts-asked.txt");
+    person.presses(&t(words::SWITCH_OFF));
+    person.waits_to_hear(&words::HEAT_REFUSED.text(), LONG);
+    assert_eq!(asked().len(), 1);
+    case.place.wish_with("acts-answer", "0");
+    pause(HASTE);
+    person.presses(&t(words::SWITCH_OFF));
+    person.waits_to_hear("已停用", LONG);
+    let asked = asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0], asked[1]);
+    // Neither the command nor anything else that may be a secret is among it.
+    assert!(!asked[0].contains("secret") && !asked[0].contains("where"));
+    let of_all = Key::new(Origin::MachineRun, &units("Computer"));
+    assert_eq!(case.roots.saved(&of_all), Ok(Saved::None));
+    assert_eq!(case.record(), None);
     person.closes();
 }
 
