@@ -66,6 +66,7 @@
 //!
 //!   heat-tenths    there is a service for the temperature of the processor, and it says that number, in tenths of a degree.
 //!                  Without this file there is none
+//!   reader         the service is there without the driver: it says all else
 //!   heat-offer     it is offered as in what is shipped
 //!   heat-impossible    this processor is none for it
 //!   heat-answer    what becomes of it when it is to be put into place or taken away: the number the other program ends with.

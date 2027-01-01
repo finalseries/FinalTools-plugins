@@ -101,8 +101,8 @@ impl Drop for Alone {
     }
 }
 
-/// `own` is the program that runs.
-pub fn install(hands: &impl Hands, folder: &Path, own: &Path) -> Outcome {
+/// `own` is the program that runs. Without `with_driver` one that is there is left as it is.
+pub fn install(hands: &impl Hands, folder: &Path, own: &Path, with_driver: bool) -> Outcome {
     let _alone = match Alone::at(folder) {
         Ok(alone) => alone,
         Err(why) => return why,
@@ -118,6 +118,7 @@ pub fn install(hands: &impl Hands, folder: &Path, own: &Path) -> Outcome {
         program: folder.join(PROGRAM),
         old: folder.join(format!("{OLD}{}", std::process::id())),
         before,
+        with_driver,
         has_file: false,
         has_moved: false,
         has_service: false,
@@ -166,6 +167,7 @@ struct Change<'a, H: Hands> {
     program: PathBuf,
     old: PathBuf,
     before: Before,
+    with_driver: bool,
     /// The new program is in the place of the one before, if there was one.
     has_file: bool,
     /// The one before is called [`Change::old`].
@@ -182,7 +184,7 @@ impl<H: Hands> Change<'_, H> {
         let new = self.folder.join(NEW);
         copy(self.own, &new).map_err(files)?;
         let mut outcome = Outcome::Done;
-        if !self.before.driver {
+        if self.with_driver && !self.before.driver {
             // First, so that it is known whose it is even if this ends in the middle.
             hands.set_brought(true).map_err(|_| Outcome::Files)?;
             self.has_driver = true;
@@ -267,12 +269,22 @@ pub fn remove(hands: &impl Hands, folder: &Path, own: &Path) -> Outcome {
     }
 }
 
-/// The entry in the list of programs goes last, so that whatever fails can be tried again from there.
-fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, Outcome> {
-    let before = Before::look(hands)?;
+/// Only the driver, and only if it came with it.
+pub fn remove_driver(hands: &impl Hands, folder: &Path) -> Outcome {
+    let _alone = match Alone::at(folder) {
+        Ok(alone) => alone,
+        Err(why) => return why,
+    };
+    let done = Before::look(hands).and_then(|before| {
+        // It holds the driver. Whoever listens has it begin again.
+        hands.stop().map_err(|_| Outcome::Service)?;
+        take_driver_away(hands, folder, before)
+    });
+    done.unwrap_or_else(|why| why)
+}
+
+fn take_driver_away(hands: &impl Hands, folder: &Path, before: Before) -> Result<Outcome, Outcome> {
     let mut outcome = Outcome::Done;
-    let gone = hands.stop().and_then(|()| hands.delete());
-    gone.map_err(|_| Outcome::Service)?;
     if before.brought && before.driver {
         match hands.driver(folder, "-uninstall") {
             Ok(0) if !hands.has_driver().unwrap_or(true) => {}
@@ -284,6 +296,15 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
         // One that somebody else puts there from now on is not ours.
         hands.set_brought(false).map_err(|_| Outcome::Files)?;
     }
+    Ok(outcome)
+}
+
+/// The entry in the list of programs goes last, so that whatever fails can be tried again from there.
+fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, Outcome> {
+    let before = Before::look(hands)?;
+    let gone = hands.stop().and_then(|()| hands.delete());
+    gone.map_err(|_| Outcome::Service)?;
+    let outcome = take_driver_away(hands, folder, before)?;
     let files = |_: io::Error| Outcome::Files;
     let program = folder.join(PROGRAM);
     if own.starts_with(folder) {
@@ -484,7 +505,15 @@ mod tests {
         }
 
         fn install(&self) -> Outcome {
-            install(&self.made, &self.folder(), &self.own())
+            install(&self.made, &self.folder(), &self.own(), true)
+        }
+
+        fn install_reader(&self) -> Outcome {
+            install(&self.made, &self.folder(), &self.own(), false)
+        }
+
+        fn remove_driver(&self) -> Outcome {
+            remove_driver(&self.made, &self.folder())
         }
 
         fn remove(&self) -> Outcome {
@@ -553,6 +582,68 @@ mod tests {
             let is = (case.made.is(), case.files());
             assert_eq!(is, (ALL, program("old")), "{n}");
         }
+    }
+
+    const ALONE: Is = Is {
+        service: true,
+        driver: false,
+        listed: true,
+        brought: false,
+    };
+
+    #[test]
+    fn the_service_is_there_without_the_driver_and_after_it() {
+        let case = Case::new();
+        assert_eq!(case.install_reader(), Outcome::Done);
+        assert_eq!((case.made.is(), case.files()), (ALONE, program("new")));
+        assert_eq!(case.install(), Outcome::Done);
+        assert_eq!(case.made.is(), ALL);
+        // A new version of the service leaves the driver alone.
+        assert_eq!(case.install_reader(), Outcome::Done);
+        assert_eq!(case.made.is(), ALL);
+        assert_eq!(case.remove_driver(), Outcome::Done);
+        assert_eq!((case.made.is(), case.files()), (ALONE, program("new")));
+        // There is none any more, and that is no failure.
+        assert_eq!(case.remove_driver(), Outcome::Done);
+        assert_eq!(case.remove(), Outcome::Done);
+        assert!(case.is_all_gone());
+    }
+
+    #[test]
+    fn a_driver_that_fails_leaves_the_service_that_was_there() {
+        let steps = {
+            let case = Case::new();
+            case.install_reader();
+            case.made.steps.borrow_mut().clear();
+            assert_eq!(case.install(), Outcome::Done);
+            let steps = case.made.steps.borrow().len();
+            steps
+        };
+        for n in 1..=steps {
+            let case = Case::new();
+            case.install_reader();
+            case.made.steps.borrow_mut().clear();
+            case.made.fails.set(n);
+            assert!(!case.install().is_good(), "{n}");
+            assert_eq!(
+                (case.made.is(), case.files()),
+                (ALONE, program("new")),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_driver_that_came_with_it_goes_alone() {
+        let case = Case::new();
+        case.made.is.borrow_mut().driver = true;
+        case.install_reader();
+        assert_eq!(case.remove_driver(), Outcome::Done);
+        assert!(case.made.is().driver);
+        let case = Case::with_one();
+        case.made.driver_stays.set(true);
+        assert_eq!(case.remove_driver(), Outcome::KeptDriver);
+        assert_eq!(case.made.is(), ALL);
     }
 
     /// The one that runs is held, as by another person's window: nothing of it is lost.

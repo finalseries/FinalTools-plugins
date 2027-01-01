@@ -5,15 +5,22 @@ use super::PROGRAM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
+    /// The service and the driver.
     Install,
+    /// The service alone.
+    Reader,
     Remove,
+    /// The driver alone: the service stays for all else it says.
+    RemoveDriver,
 }
 
 impl Verb {
     pub fn word(self) -> &'static str {
         match self {
             Verb::Install => "install",
+            Verb::Reader => "install-reader",
             Verb::Remove => "remove",
+            Verb::RemoveDriver => "remove-driver",
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Puts the driver and the service into place, and takes them away again. It runs as an administrator, once for each time
-//! the person has agreed, and does one of these two and nothing else. In which order is [`plan`]'s.
+//! the person has agreed, and does one of these and nothing else. In which order is [`plan`]'s.
 //!
 //! All it needs is in this program itself, so nothing is taken from the folder of the plug-in, which any program of the
 //! person's can write to; and what stays is in a folder only administrators can write to. A driver that somebody else has
@@ -58,15 +58,25 @@ fn folder() -> Option<PathBuf> {
     }
 }
 
-pub fn install() -> Outcome {
-    go(plan::install)
+pub fn install(with_driver: bool) -> Outcome {
+    go(|hands, folder, own| plan::install(hands, folder, own, with_driver))
 }
 
 pub fn remove() -> Outcome {
     go(plan::remove)
 }
 
-fn go(does: fn(&Windows, &Path, &Path) -> Outcome) -> Outcome {
+pub fn remove_driver() -> Outcome {
+    go(|hands, folder, _| plan::remove_driver(hands, folder))
+}
+
+/// Whether the driver is there, and whether it came with the service. Anybody may see that. None when it cannot be told.
+pub fn driver() -> Option<(bool, bool)> {
+    let is = is_there(PAWNIO_KEY).ok()?;
+    Some((is, number(BROUGHT).ok()? == Some(1)))
+}
+
+fn go(does: impl FnOnce(&Windows, &Path, &Path) -> Outcome) -> Outcome {
     if !crate::system::is_elevated() {
         return Outcome::NotAdministrator;
     }
@@ -404,7 +414,7 @@ mod tests {
     #[test]
     fn without_the_rights_nothing_is_begun() {
         if !crate::system::is_elevated() {
-            assert_eq!(install(), Outcome::NotAdministrator);
+            assert_eq!(install(true), Outcome::NotAdministrator);
             assert_eq!(remove(), Outcome::NotAdministrator);
         }
     }

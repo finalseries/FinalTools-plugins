@@ -17,6 +17,7 @@ use super::sys::computer::Memory;
 use super::sys::plug::{self, Card, Plugged, Volume};
 use super::traffic::{Traffic, TrafficReader};
 use crate::diagnostics::{note, Event};
+use crate::flows::speed::Now;
 use crate::source::{Lack, Read, Shown, Source};
 
 /// What is read of the same again sooner than this says little of how much there is in a second.
@@ -189,6 +190,8 @@ pub struct Hub {
     pub network: Source<Networks>,
     pub processes: Source<List>,
     traffic: Source<Traffic>,
+    /// The same as the service counts it, which is exact. None when it does not.
+    counted: Option<Arc<Now>>,
     devices: Source<Devices>,
     disks: BTreeMap<Plugged, Source<Disk>>,
     volumes: BTreeMap<OnDisks, Source<Space>>,
@@ -256,6 +259,7 @@ impl Hub {
             battery: Source::new(|_| battery(), to()),
             network: Source::new(move |gap| network.read(gap), to()),
             processes: Source::new(move |gap| processes.read(gap), to()),
+            counted: None,
             traffic: Source::new(move |gap| traffic.read(&whom.known(), gap), to()),
             devices: Source::new(move |_| devices(only.as_deref()), to()),
             disks: BTreeMap::new(),
@@ -637,8 +641,15 @@ impl Hub {
         self.cards(now).map(|cards| used_of(&had_of(&cards, id)))
     }
 
+    pub fn set_counted(&mut self, all: Option<Arc<Now>>) {
+        self.counted = all;
+    }
+
     /// What it sends and receives in a second.
     pub fn traffic_of(&self, id: &Identity, now: Instant) -> Shown<f64> {
+        if let Some(all) = &self.counted {
+            return Shown::Value(all.owner(id.pid).both());
+        }
         let all = self.traffic.shown(now);
         // One that began after they were asked is there the next time.
         all.and_then(|all| all.get(id).copied().unwrap_or(Shown::Reading))

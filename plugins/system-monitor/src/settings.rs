@@ -55,15 +55,17 @@ pub const SHORTCUT: usize = 11;
 /// Whether what the computer does is written down (10), and how much of that stays.
 pub const HISTORY: usize = 12;
 pub const KEEP: usize = 13;
-/// Whether the person was asked about the temperature of the processor. It is not among those that are shown.
-pub const HEAT_ASKED: usize = 14;
-const HEAT_ASKED_KEY: &str = "heat_asked";
+/// Whether the person was told about the service and asked for it. It is not among those that are shown.
+pub const READER_ASKED: usize = 14;
+const READER_ASKED_KEY: &str = "administrator_asked";
+/// Whether the service is listened to, for what Windows tells an administrator only (C20).
+pub const ADMINISTRATOR: usize = 15;
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 15;
+pub const COLUMN: usize = 16;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 37] = [
+pub static ITEMS: [Item; 38] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -328,17 +330,33 @@ pub static ITEMS: [Item; 37] = [
         default: 1,
     },
     Item {
-        key: HEAT_ASKED_KEY,
-        name: words::HEAT_ASKED,
-        what: words::HEAT_ASKED,
+        key: READER_ASKED_KEY,
+        name: words::READER_ASKED,
+        what: words::READER_ASKED,
         choices: &[
             Choice {
                 raw: "false",
-                name: words::HEAT_ASKED_NOT,
+                name: words::READER_ASKED_NOT,
             },
             Choice {
                 raw: "true",
-                name: words::HEAT_ASKED_YES,
+                name: words::READER_ASKED_YES,
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "administrator",
+        name: words::READER,
+        what: words::READER_WHAT,
+        choices: &[
+            Choice {
+                raw: "true",
+                name: words::READER_ON,
+            },
+            Choice {
+                raw: "false",
+                name: words::READER_OFF,
             },
         ],
         default: 0,

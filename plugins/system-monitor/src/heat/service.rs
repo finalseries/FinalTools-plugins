@@ -23,7 +23,7 @@ use windows::Win32::System::Services::*;
 
 use super::driver::Driver;
 use super::{sensor, sys, Said, LONG, PIPE, SERVICE};
-use crate::flows;
+use crate::{facts, flows};
 
 /// How many can listen at once: each person who is signed in has one window.
 pub(crate) const LISTENERS: u32 = 4;
@@ -235,6 +235,7 @@ fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
         });
     }
     let traffic = flows::service::listen(flows::PIPE, WHO, flows::SESSION, listeners.clone())?;
+    facts::service::listen(facts::PIPE, WHO, listeners.clone())?;
     is_there();
     let mut last = Instant::now();
     while !ENDS.load(Ordering::Acquire) && last.elapsed() < ALONE {

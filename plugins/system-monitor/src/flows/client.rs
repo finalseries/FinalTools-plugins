@@ -1,27 +1,18 @@
 //! The window's part: listens to the service as long as somebody looks at the connections, on a thread of its own.
 
-use std::fs::File;
 use std::io::Read;
-use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use super::speed::{Now, Recent};
 use super::wire::{self, HEAD};
 use super::PIPE;
-use crate::heat::client::is_paused;
-use crate::heat::sys::{server_of, ticks, Service};
+use crate::ear::{open_service, Ear};
+use crate::heat::sys::ticks;
 use crate::source::{Lack, Shown};
 
 /// What was measured longer ago is not said to be so now (SM-SAFE-10). In milliseconds.
 const FRESH: u64 = 3500;
-const BEGINS: Duration = Duration::from_secs(10);
-/// How long it is waited before it is tried again.
-const AGAIN: Duration = Duration::from_secs(5);
-const STEP: Duration = Duration::from_millis(100);
-/// `SECURITY_ANONYMOUS`: whoever is at the other end learns nothing of the person.
-const NOBODY: u32 = 0;
 
 enum State {
     Begins,
@@ -29,34 +20,19 @@ enum State {
     Heard(Arc<Now>, u64),
 }
 
-struct Inner {
-    state: Mutex<State>,
-    ends: AtomicBool,
-}
+#[derive(Clone)]
+struct Kept(Arc<Mutex<State>>);
 
-impl Inner {
+impl Kept {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn ends(&self) -> bool {
-        self.ends.load(Ordering::Acquire)
-    }
-
-    fn wait(&self, long: Duration) {
-        for _ in 0..long.as_millis() / STEP.as_millis() {
-            if self.ends() {
-                return;
-            }
-            std::thread::sleep(STEP);
-        }
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Until it says nothing more.
-    fn hear(&self, mut pipe: impl Read, wake: &dyn Fn()) {
+    fn hear(&self, mut pipe: impl Read, ends: &AtomicBool, wake: &dyn Fn()) {
         let mut recent = Recent::default();
         let mut head = [0; HEAD];
-        while !self.ends() && pipe.read_exact(&mut head).is_ok() {
+        while !ends.load(Ordering::Acquire) && pipe.read_exact(&mut head).is_ok() {
             let Ok(heard) = wire::read(head, &mut pipe) else {
                 // Of another version, or not ours at all.
                 return;
@@ -91,42 +67,39 @@ fn is_fresh(at: u64, now: u64) -> bool {
 }
 
 /// Ends when it is let go of.
-pub struct Listening(Arc<Inner>);
+pub struct Listening {
+    kept: Kept,
+    _ear: Ear,
+}
 
 impl Listening {
     /// `wake` is called on another thread whenever there is something new.
     pub fn begin(wake: impl Fn() + Send + 'static) -> Listening {
-        Listening::to(open_service, wake)
+        Listening::to(|| open_service(PIPE), wake)
     }
 
     fn to(
-        open: impl Fn() -> Result<File, Lack> + Send + 'static,
+        open: impl Fn() -> Result<std::fs::File, Lack> + Send + 'static,
         wake: impl Fn() + Send + 'static,
     ) -> Listening {
-        let inner = Arc::new(Inner {
-            state: Mutex::new(State::Begins),
-            ends: AtomicBool::new(false),
+        let kept = Kept(Arc::new(Mutex::new(State::Begins)));
+        let own = kept.clone();
+        let ear = Ear::begin(open, move |pipe, ends| {
+            let lack = match pipe {
+                Ok(pipe) => {
+                    own.hear(pipe, ends, &wake);
+                    Lack::NoAnswer
+                }
+                Err(lack) => lack,
+            };
+            *own.state() = State::Lacking(lack);
+            wake();
         });
-        let own = inner.clone();
-        std::thread::spawn(move || {
-            while !own.ends() {
-                let lack = match open() {
-                    Ok(pipe) => {
-                        own.hear(pipe, &wake);
-                        Lack::NoAnswer
-                    }
-                    Err(lack) => lack,
-                };
-                *own.state() = State::Lacking(lack);
-                wake();
-                own.wait(AGAIN);
-            }
-        });
-        Listening(inner)
+        Listening { kept, _ear: ear }
     }
 
     pub fn now(&self) -> Shown<Arc<Now>> {
-        match &*self.0.state() {
+        match &*self.kept.state() {
             State::Begins => Shown::Reading,
             State::Lacking(lack) => Shown::Unavailable(*lack),
             State::Heard(_, at) if !is_fresh(*at, ticks()) => Shown::Unavailable(Lack::NoAnswer),
@@ -135,35 +108,13 @@ impl Listening {
     }
 }
 
-impl Drop for Listening {
-    fn drop(&mut self) {
-        self.0.ends.store(true, Ordering::Release);
-    }
-}
-
-fn open_service() -> Result<File, Lack> {
-    let service = Service::find().map_err(|_| Lack::NoAnswer)?;
-    let service = service.ok_or(Lack::NotInstalled)?;
-    if is_paused() {
-        return Err(Lack::NoAnswer);
-    }
-    let process = service.runs(BEGINS).ok_or(Lack::NoAnswer)?;
-    open(PIPE, process).ok_or(Lack::NoAnswer)
-}
-
-/// Only the service itself is believed, and not whoever has taken its name.
-fn open(pipe: &str, process: u32) -> Option<File> {
-    let mut options = File::options();
-    let pipe = options.read(true).security_qos_flags(NOBODY).open(pipe);
-    pipe.ok().filter(|pipe| server_of(pipe) == Some(process))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ear::open;
     use crate::flows::{service, trace};
     use std::sync::atomic::AtomicUsize;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn until<T>(mut of: impl FnMut() -> Option<T>) -> T {
         let began = Instant::now();

@@ -125,13 +125,14 @@ fn long(text: &str) -> f32 {
     text.chars().map(of).sum()
 }
 
-fn room(wide: f32, name: &str, pages: &[Page]) -> Room {
+/// `beside` is how wide what is at the name is.
+fn room(wide: f32, name: &str, beside: f32, pages: &[Page]) -> Room {
     let names: f32 = pages.iter().map(|p| long(&p.name().text())).sum();
     let count = pages.len() as f32;
     let (plain, pictures) = (names + count * 1.8, names + count * 3.3);
     // At the right, and as much at the left so that the pages are in the middle.
     let right = 2.5 + 3. * CAPTION;
-    let left = 1.1 + 1.5 + 0.5 + long(name) + 1.;
+    let left = 1.1 + 1.5 + 0.5 + long(name) + beside + 1.;
     match wide {
         _ if wide >= pictures + 2. * f32::max(right, left) => Room::All,
         _ if wide >= pictures + 3. + right => Room::NoName,
@@ -141,7 +142,7 @@ fn room(wide: f32, name: &str, pages: &[Page]) -> Room {
 }
 
 /// The picture of a page on its own colour.
-fn tile(page: Page, size: f32) -> gpui::Div {
+pub(super) fn tile(page: Page, size: f32) -> gpui::Div {
     let (name, from, to) = match page {
         Page::Processes => (icons::processes, 0x4aa8ff, 0x0a6cff),
         Page::Performance => (icons::performance, 0x5fe07f, 0x17a647),
@@ -151,6 +152,10 @@ fn tile(page: Page, size: f32) -> gpui::Div {
         Page::Links => (icons::links, 0x5ad8e6, 0x0093b8),
         _ => (icons::more, 0xa2a2aa, 0x66666e),
     };
+    badge_of(name, (from, to), size)
+}
+
+pub(super) fn badge_of(name: &'static str, (from, to): (u32, u32), size: f32) -> gpui::Div {
     let stop = |of: u32, at| linear_color_stop(color(of), at);
     div()
         .size(rems(size))
@@ -175,7 +180,12 @@ impl Shell {
         let pages: Vec<Page> = pages.copied().collect();
         let wide = window.viewport_size().width / window.rem_size();
         let name = title(self.elevated);
-        let room = room(wide, &name, &pages);
+        let badge = self.reader_badge();
+        let beside = match badge {
+            Some(_) => 2.4 + long(&words::READER_BADGE.text()),
+            None => 0.,
+        };
+        let room = room(wide, &name, beside, &pages);
         let has_name = matches!(room, Room::All | Room::Below);
         let tabs = pages.iter().enumerate().map(|(n, page)| {
             self.tab(*page, room < Room::Plain, cx)
@@ -198,6 +208,7 @@ impl Shell {
             .when(has_name, |d| {
                 let of = div().truncate().text_size(rems(0.875));
                 d.child(of.font_weight(FontWeight::SEMIBOLD).child(name))
+                    .children(badge)
             });
         let (above, below) = match room {
             Room::Below => (None, Some(tabs)),
@@ -670,11 +681,11 @@ impl Shell {
                 Some(words::END_CONFIRM),
                 words::CANCEL,
             ),
-            Question::Heat => (
-                words::HEAT_ASK,
-                words::HEAT_ASK_WHAT.text(),
-                Some(words::HEAT_INSTALL),
-                words::HEAT_LATER,
+            Question::Reader(_) => (
+                words::READER_ASK,
+                words::READER_ASK_WHAT.text(),
+                Some(words::READER_GO),
+                words::READER_LATER,
             ),
             Question::Leave(why) => {
                 let names: Vec<_> = self
@@ -733,7 +744,11 @@ impl Shell {
                 .child(self.long_text(command))
         });
         // The one the keyboard is at is the one that stands out.
-        let is_offer = asking.question == Question::Heat;
+        let reader = match &asking.question {
+            Question::Reader(with_heat) => Some(self.reader_lines(*with_heat, cx)),
+            _ => None,
+        };
+        let is_offer = reader.is_some();
         let cancel = self.control(
             CANCEL,
             cancel.text(),
@@ -800,7 +815,22 @@ impl Shell {
             _ => title.text(),
         };
         let title = ending.as_ref().map_or(title, |e| e.title.clone());
-        let whole = format!("{title} {what}");
+        let whole = match is_offer {
+            true => {
+                let all = [
+                    words::READER_ALL,
+                    words::READER_ALL_WHAT,
+                    words::READER_LINKS,
+                    words::READER_LINKS_WHAT,
+                    words::READER_ONLY,
+                    words::READER_ONLY_WHAT,
+                    words::READER_ONCE,
+                ];
+                let all: Vec<_> = all.iter().map(|w| w.text().to_string()).collect();
+                format!("{title} {what} {}", all.join(" "))
+            }
+            false => format!("{title} {what}"),
+        };
         // Narrator says the name of a dialog as it comes up, and not what describes it: of what is to be ended, all.
         let name = match &ending {
             Some(ending) => format!("{title}{} {what}", ending.spoken).into(),
@@ -849,6 +879,7 @@ impl Shell {
                     .child(self.heading("question-title", title))
                     .child(words_of("question-what", what))
                     .children(info)
+                    .children(reader)
                     .children(command),
             )
             .children(lines)

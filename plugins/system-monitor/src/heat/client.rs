@@ -39,12 +39,15 @@ struct State {
     looks: bool,
     /// Nobody is to listen: it is being taken away.
     pauses: bool,
+    /// The person does not want it read, or it is not known yet whether they do.
+    is_off: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     now: Now::Begins,
     looks: false,
     pauses: false,
+    is_off: true,
 });
 static NEWS: Condvar = Condvar::new();
 
@@ -80,8 +83,47 @@ fn made_up() -> Option<Now> {
     }
     Some(match crate::trial::number::<i16>("heat-tenths") {
         Some(tenths) => Now::Heard(Said::Degrees(tenths), ticks()),
+        None if crate::trial::wants("reader") => Now::Heard(Said::NoDriver, ticks()),
         None => Now::Missing,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Missing,
+    /// It came with the service and goes with it.
+    Own,
+    OfOthers,
+}
+
+/// None when it cannot be told.
+pub fn driver() -> Option<Driver> {
+    #[cfg(feature = "trial")]
+    if let Some(now) = made_up() {
+        return Some(match now {
+            Now::Heard(Said::Degrees(_), _) => Driver::Own,
+            _ => Driver::Missing,
+        });
+    }
+    Some(match super::setup::driver()? {
+        (false, _) => Driver::Missing,
+        (true, true) => Driver::Own,
+        (true, false) => Driver::OfOthers,
+    })
+}
+
+/// Whether the person wants it read. Without that the service is not begun.
+pub fn set_off(is: bool) {
+    let mut state = state();
+    if state.is_off != is {
+        state.is_off = is;
+        state.looks = true;
+        NEWS.notify_all();
+    }
+}
+
+pub fn is_off() -> bool {
+    state().is_off
 }
 
 fn is_now() -> Now {
@@ -112,7 +154,15 @@ pub fn is_in_place() -> bool {
 
 /// In degrees.
 pub fn now() -> Shown<f64> {
-    shown(is_now(), ticks())
+    #[cfg(not(feature = "trial"))]
+    if is_off() {
+        return Shown::Unavailable(Lack::Administrator);
+    }
+    let now = is_now();
+    if matches!(now, Now::Heard(Said::NoDriver, _)) && driver() == Some(Driver::Missing) {
+        return Shown::Unavailable(Lack::NotInstalled);
+    }
+    shown(now, ticks())
 }
 
 fn shown(now: Now, at: u64) -> Shown<f64> {
@@ -202,6 +252,9 @@ fn listen() -> Option<()> {
         Ok(None) => return None,
         Err(_) => return Some(()),
     };
+    if is_off() {
+        return Some(());
+    }
     let Some(process) = service.runs(BEGINS) else {
         return Some(());
     };
@@ -219,7 +272,7 @@ fn listen() -> Option<()> {
         // One of another version is as good as none: it is put into place anew.
         let (said, at) = Said::read(said)?;
         let mut state = state();
-        if state.pauses {
+        if state.pauses || state.is_off {
             break;
         }
         state.now = Now::Heard(said, at);

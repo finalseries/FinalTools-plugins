@@ -1,5 +1,5 @@
-//! The program with the rights the plug-in has not: it puts the driver and the service for the temperature of the processor
-//! into place, takes them away, and is that service. See `src/heat/mod.rs`.
+//! The program with the rights the plug-in has not: it puts the service that reads what only an administrator may into place,
+//! and the driver for the temperature of the processor, takes them away, and is that service. See `src/heat/mod.rs`.
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
@@ -20,7 +20,9 @@ fn main() {
             true => Outcome::Done,
             false => Outcome::Unknown,
         },
-        Some("install") => setup::install(),
+        Some("install") => setup::install(true),
+        Some("install-reader") => setup::install(false),
+        Some("remove-driver") => setup::remove_driver(),
         Some("remove") => setup::remove(),
         // From the list of programs of Windows, which does not ask the person itself.
         Some("uninstall") => have_own(Verb::Remove),

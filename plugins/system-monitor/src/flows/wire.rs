@@ -13,7 +13,7 @@ use crate::source::Lack;
 pub const HEAD: usize = 8;
 /// Its fifth byte, where the temperature has 0 to 3.
 pub const KIND: u8 = 4;
-const MARK: [u8; 4] = *b"FTR1";
+pub(crate) const MARK: [u8; 4] = *b"FTR1";
 
 const FRONT: usize = 40;
 const FLOW: usize = 60;
@@ -29,6 +29,16 @@ const LACKS: [(Lack, u8); 5] = [
     (Lack::Unknown, 5),
 ];
 
+/// Never 0, which stands for that nothing is lacking.
+pub(crate) fn number(of: Lack) -> u8 {
+    LACKS.iter().find(|(l, _)| *l == of).map_or(5, |(_, n)| *n)
+}
+
+pub(crate) fn lack(number: u8) -> Option<Lack> {
+    let of = LACKS.iter().find(|(_, n)| *n == number);
+    of.map(|(lack, _)| *lack)
+}
+
 /// What came within a time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Heard {
@@ -43,7 +53,7 @@ pub struct Heard {
 pub fn written(heard: &Result<Heard, Lack>) -> Vec<u8> {
     let why = match heard {
         Ok(_) => 0,
-        Err(lack) => LACKS.iter().find(|(l, _)| l == lack).map_or(5, |(_, n)| *n),
+        Err(lack) => number(*lack),
     };
     let mut all = [&MARK[..], &[KIND, why, 0, 0]].concat();
     let Ok(heard) = heard else { return all };
@@ -95,14 +105,13 @@ pub fn read(head: [u8; HEAD], from: &mut impl Read) -> io::Result<Result<Heard, 
         return Err(odd());
     }
     if why != 0 {
-        let lack = LACKS.iter().find(|(_, n)| *n == why);
-        return lack.map(|(lack, _)| Err(*lack)).ok_or_else(odd);
+        return lack(why).map(Err).ok_or_else(odd);
     }
     let mut front = [0; FRONT];
     from.read_exact(&mut front)?;
-    let number = |from| at(&front, from).map(u32::from_le_bytes).ok_or_else(odd);
-    let (over, is_short) = (number(0)?, number(4)? != 0);
-    let (flows, owners) = (number(8)? as usize, number(12)? as usize);
+    let word = |from| at(&front, from).map(u32::from_le_bytes).ok_or_else(odd);
+    let (over, is_short) = (word(0)?, word(4)? != 0);
+    let (flows, owners) = (word(8)? as usize, word(12)? as usize);
     if flows > MOST || owners > MOST_OWNERS {
         return Err(odd());
     }
