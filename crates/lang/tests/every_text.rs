@@ -334,15 +334,17 @@ fn flatten(
                 ));
             }
             TokenTree::Punct(mark) if mark.as_char() == '#' => {
-                // A comment for the documentation is an attribute too.
+                // A comment for the documentation is an attribute too, and in the same place as its mark.
                 trees.next_if(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '!'));
                 let doc = |t: &TokenTree| {
                     let TokenTree::Group(g) = t else { return false };
                     let first = g.stream().into_iter().next();
                     matches!(first, Some(TokenTree::Ident(i)) if i == "doc")
                 };
-                if trees.next_if(doc).is_none() {
-                    out.push((line, Token::Plain("#".into())));
+                match trees.next_if(doc).map(|t| place(t.span())) {
+                    Some(written) if written != at => literals.push(written),
+                    Some(_) => {}
+                    None => out.push((line, Token::Plain("#".into()))),
                 }
             }
             TokenTree::Ident(name) => out.push((line, Token::Plain(name.unraw().to_string()))),
@@ -364,7 +366,7 @@ const BEGINS: [&[&str]; 5] = [
     &["tr", "!", "("],
     &["trf", "!", "("],
     &["Text", ":", ":", "new", "("],
-    &["zh", ":", "("],
+    &["trf", "!", "(", "zh", ":", "("],
     &["Word", ":", ":", "new", "("],
 ];
 
@@ -801,6 +803,14 @@ fn what_is_found_and_what_is_not() {
         ["2 甲"],
         "nor is a text of a test a reason"
     );
+    for (doc, left) in [
+        ("#[doc = \"// One language: a\"]", 1),
+        ("/// One language: a", 0),
+    ] {
+        let source = format!("{doc}\nfn a() {{ f(\"甲\") }}");
+        assert_eq!(of(&source).len(), left, "{doc}");
+    }
+    assert_eq!(of("fn a() { A { zh: (\"甲\", 1) } }"), ["1 甲"]);
     assert!(of("trf!(zh: (\"{}共 {n} 项\", \"\\n\"), en: (\"{n} items\"))").is_empty());
     assert!(of("//! One language: data.\n\nfn a() { f(\"甲\") }").is_empty());
     assert_eq!(
