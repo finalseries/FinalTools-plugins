@@ -299,11 +299,8 @@ impl Desk {
     }
 
     /// Where another shot is, in the units of this one.
-    fn beside(&self, shot: usize) -> Area {
-        let shots = self.count();
-        let (x, y) = self
-            .frame()
-            .apart(self.on_wall(), self.slot.shot, shot, shots);
+    fn beside(&self, shot: usize, frame: &Frame, shots: usize) -> Area {
+        let (x, y) = frame.apart(self.on_wall(), self.slot.shot, shot, shots);
         Area {
             x,
             y,
@@ -317,8 +314,11 @@ impl Desk {
         if !some || self.film_seen().is_some() {
             return Vec::new();
         }
-        let all = (0..=self.count()).filter(|n| *n != self.slot.shot);
-        let all = all.map(|n| (n, self.place(self.beside(n))));
+        // Finding the height of the sound lanes can visit every shot.
+        let shots = self.count();
+        let frame = self.frame();
+        let all = (0..=shots).filter(|n| *n != self.slot.shot);
+        let all = all.map(|n| (n, self.place(self.beside(n, &frame, shots))));
         all.filter(|a| a.1.intersects(&self.bounds)).collect()
     }
 
@@ -331,11 +331,16 @@ impl Desk {
 
     /// The shot on the wall that is nearest to a place.
     pub(super) fn nearest_on_wall(&self, at: Point<Pixels>) -> Option<usize> {
+        let shots = self.count();
+        if shots == 1 {
+            return Some(0);
+        }
+        let frame = self.frame();
         let far = |n: &usize| {
-            let off = at - self.place(self.beside(*n)).center();
+            let off = at - self.place(self.beside(*n, &frame, shots)).center();
             f32::from(off.x).hypot(f32::from(off.y) * 1.5)
         };
-        (0..self.count()).min_by(|a, b| far(a).total_cmp(&far(b)))
+        (0..shots).min_by(|a, b| far(a).total_cmp(&far(b)))
     }
 
     /// The shot whose name is there, below it on the wall.
@@ -343,8 +348,10 @@ impl Desk {
         if !self.wall {
             return None;
         }
-        (0..self.count()).find(|n| {
-            let mut place = self.place(self.beside(*n));
+        let shots = self.count();
+        let frame = self.frame();
+        (0..shots).find(|n| {
+            let mut place = self.place(self.beside(*n, &frame, shots));
             place.origin.y += place.size.height + px(3.);
             place.size.height = px(31.);
             place.contains(&at)
