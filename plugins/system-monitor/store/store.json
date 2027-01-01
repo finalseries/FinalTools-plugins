@@ -1,6 +1,6 @@
 {
-  "version": "0.4.0",
-  "released": "2027-01-01",
+  "version": "0.5.0",
+  "released": "2027-01-02",
   "summary": "看看电脑在忙什么，也能回头查之前在忙什么",
   "category": "system",
   "online": false,
@@ -15,13 +15,12 @@
     "读不到就写明原因，不写成 0；不会为了读数唤醒休眠的硬盘或显卡"
   ],
   "changes": [
-    "新增系统概览：一页看完电脑配置，还能把全部资料整理成 Markdown 复制给别人或 AI，或把重点存成一张图片，不含账号、计算机名和 IP",
-    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
+    "新增系统概览：一页看完电脑配置，还能把全部资料整理成 Markdown 复制给别人或 AI，或把重点存成一张图片，不含账号、计算机名和 IP"
   ],
   "news": {
     "kind": "feature",
-    "since": "0.4.0",
-    "date": "2027-01-01",
+    "since": "0.5.0",
+    "date": "2027-01-02",
     "title": "电脑配置，一页看完",
     "lead": "还能整理成一份文字，直接贴给 AI 或帮你修电脑的人。",
     "cover": {
@@ -117,8 +116,7 @@
       "When something can’t be read, it says why instead of showing 0. It never wakes a sleeping disk or GPU to read it"
     ],
     "changes": [
-      "New Overview: see your PC’s specs on one page, copy them all as Markdown for others or AI, or save the highlights as an image. Leaves out accounts, the PC name, and IP addresses",
-      "Now in English, whenever FinalTools is"
+      "New Overview: see your PC’s specs on one page, copy them all as Markdown for others or AI, or save the highlights as an image. Leaves out accounts, the PC name, and IP addresses"
     ],
     "needs": "64-bit Windows 11 24H2 or later. Reads as administrator by default. Windows asks once at first, and it works without too. Staying in the background needs FinalTools 0.18.0 or later",
     "network": "Never goes online and accepts no connections",

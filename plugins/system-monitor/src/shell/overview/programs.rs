@@ -373,16 +373,16 @@ fn guards(rows: &mut Rows) {
         ("Private", "Standard"),
         ("Public", "Public"),
     ];
-    let kinds = kinds.map(|(rule, own)| {
+    let set = |(rule, own)| {
         let rule = format!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\{rule}Profile");
         let own = format!(
             r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\{own}Profile"
         );
         let on = |path: &str| number(LM, path, "EnableFirewall");
         on(&rule).or_else(|| on(&own))
-    });
+    };
     let other = told("Fw").filter(|word| *word == words::SYS_HEALTH_GOOD);
-    let firewall = other.or_else(|| own_firewall(runs("mpssvc"), kinds));
+    let firewall = other.or_else(|| own_firewall(runs("mpssvc"), kinds.map(set)));
     for (label, word) in [
         (words::SYS_ANTIVIRUS, told("Av")),
         (words::SYS_FIREWALL, firewall),
