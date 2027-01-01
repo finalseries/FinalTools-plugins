@@ -64,7 +64,9 @@ impl Here {
     /// Whether what came to it was for everybody near. An address that is not known may be one this computer has only just got.
     pub fn is_for_many(&self, address: IpAddr) -> bool {
         match address.to_canonical() {
-            IpAddr::V4(of) => of.is_multicast() || of.is_broadcast() || self.many.contains(&of),
+            IpAddr::V4(of) if of.is_multicast() || of.is_broadcast() => true,
+            // It may be the address of this computer in another of its networks.
+            IpAddr::V4(of) => self.many.contains(&of) && !self.own.contains(&of.into()),
             IpAddr::V6(of) => of.is_multicast(),
         }
     }
@@ -107,5 +109,11 @@ mod tests {
             let here = Here::of([(own.parse().unwrap(), long)]);
             assert_eq!(here.is_for_many(many.parse().unwrap()), is, "{own}/{long}");
         }
+        // What is that of everybody in one network is that of this computer alone in another.
+        let [one, other] = ["192.0.2.1", "192.0.2.127"].map(|of| of.parse().unwrap());
+        for both in [[(one, 25), (other, 32)], [(other, 32), (one, 25)]] {
+            assert!(!Here::of(both).is_for_many(other));
+        }
+        assert!(Here::of([(one, 25)]).is_for_many(other));
     }
 }

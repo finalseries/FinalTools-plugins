@@ -694,7 +694,8 @@ impl Hub {
 struct Met(HashMap<Identity, u64>);
 
 impl Met {
-    /// `all` are those that are there now, which is at `clock` by the time of day.
+    /// `all` are those that are there now, which is at `clock` by the time of day. One that cannot be told from the next with
+    /// its number is not among them: it is not known since when it is there.
     fn meet(&mut self, all: &[Identity], clock: u64, ticks: u64) {
         // Of those that were there before anybody looked only the time of day says since when. It is gone by this once, and
         // not again: it can be set while a process runs.
@@ -705,7 +706,7 @@ impl Met {
             ticks.saturating_sub(if is_first { age } else { 0 })
         };
         let met = |id: &Identity| (*id, before.get(id).copied().unwrap_or_else(|| began(id)));
-        self.0 = all.iter().map(met).collect();
+        self.0 = all.iter().filter(|id| id.is_known()).map(met).collect();
     }
 }
 
@@ -867,6 +868,14 @@ mod tests {
         assert_eq!((met.0[&old], met.0[&new]), (86_400_000, 90_002_000));
         met.meet(&[new], day - hour, 90_003_000);
         assert_eq!((met.0.len(), met.0[&new]), (1, 90_002_000));
+        // Of two that cannot be told from each other the second has nothing of the first.
+        let unknown = Identity {
+            created: None,
+            sequence: Sequence::Unread,
+            ..new
+        };
+        met.meet(&[new, unknown], day, 90_004_000);
+        assert!(!unknown.is_known() && !met.0.contains_key(&unknown));
         // The same at the first look: it is not there for longer than is known.
         let mut met = Met::default();
         met.meet(&[new], day - hour, 90_003_000);
