@@ -269,7 +269,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2"])]);
     // Of each card only where there are several, and only of those there are.
     let cards = plug::cards().expect("the cards").into_iter();
-    let cards = cards.filter(|c| !card::is_software(c).expect("which it is"));
+    let cards = cards.filter(|c| card::is_software(c) != Ok(true));
     let cards = match cards.count() {
         1 => 0,
         many => many,

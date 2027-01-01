@@ -524,7 +524,7 @@ fn the_pages_are_shown() {
 }
 
 /// Any of them as they are wanted, such as `performance,dark,640x480,12`: a page, the wishes, the size and the seconds
-/// until then. Several are parted by a space, and a space in a name is written `_`.
+/// until then. Several are parted by a space, and a space in a name is written `_`. What a wish needs follows a colon.
 #[test]
 #[ignore = "to be looked at"]
 fn pages_are_looked_at() {
@@ -574,7 +574,10 @@ fn pages_are_looked_at() {
                 place.wish_with("made-up.json", &made.to_string());
                 for wish in &parts[1..] {
                     if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=~".contains(c)) {
-                        place.wish(wish);
+                        match wish.split_once(':') {
+                            Some((name, of)) => place.wish_with(name, of),
+                            None => place.wish(wish),
+                        };
                     }
                 }
                 startup(&place);
@@ -603,7 +606,7 @@ fn pages_are_looked_at() {
                 let mut of = Command::new("python");
                 of.arg(root.join("tools/shots/window.py"))
                     .arg(person.pid.to_string());
-                of.arg(to.join(format!("{}.png", one.replace([',', '+', '='], "-"))));
+                of.arg(to.join(format!("{}.png", one.replace([',', '+', '=', ':'], "-"))));
                 assert!(of.args([wide, high]).status().unwrap().success());
             });
         }

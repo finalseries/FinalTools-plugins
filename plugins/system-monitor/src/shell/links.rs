@@ -16,6 +16,7 @@ use super::listed::{Fate, List};
 use super::processes::Pause;
 use super::services::lacking;
 use super::{Letter, Page, Shell, LINKS_ORDER, LINKS_SORT};
+use crate::flows::client::Listening;
 use crate::flows::groups::with_speeds;
 use crate::flows::speed::Now;
 use crate::links::hub::{Hub, Snapshot};
@@ -43,6 +44,8 @@ pub struct Links {
     pub by: By,
     /// How fast all are, which only the service can say.
     pub speeds: Shown<Arc<Now>>,
+    /// Only as long as somebody looks at the page: with nobody there the service hears nothing.
+    listening: Option<Listening>,
     /// What was read last, for when it is put together in another way.
     last: Option<Snapshot>,
     kinds: Vec<(Kind, Shown<()>)>,
@@ -72,6 +75,7 @@ impl Links {
             only: Only::default(),
             by: By::default(),
             speeds: Shown::Unavailable(Lack::Administrator),
+            listening: None,
             last: None,
             kinds: Vec::new(),
             programs: None,
@@ -136,6 +140,7 @@ impl Shell {
             self.links.page.left();
         }
         if !self.is_looking_at_links() {
+            self.links.listening = None;
             return;
         }
         #[cfg(test)]
@@ -153,6 +158,11 @@ impl Shell {
             Hub::new(move || mail.send(Letter::Links))
         });
         hub.begin_again(now);
+        // What the tests find is not to depend on the computer, and the trial shows what was made up.
+        if cfg!(not(any(test, feature = "trial"))) && self.links.listening.is_none() {
+            let wake = move || mail.send(Letter::Links);
+            self.links.listening = Some(Listening::begin(wake));
+        }
         self.show_links(now, cx);
         self.read_links(window, cx);
     }
@@ -173,7 +183,12 @@ impl Shell {
             cx.background_executor().timer(rest).await;
             let _ = this.update_in(cx, |this, window, cx| this.read_links(window, cx));
         }));
-        if is_new {
+        // That they came, or come no more, is not to wait for the connections to be read again.
+        let speeds = self.links.listening.as_ref().map(Listening::now);
+        let is_other = speeds.is_some_and(|speeds| {
+            std::mem::discriminant(&speeds) != std::mem::discriminant(&self.links.speeds)
+        });
+        if is_new || is_other {
             self.show_links(now, cx);
         }
     }
@@ -183,6 +198,9 @@ impl Shell {
         {
             let speeds = crate::trial::links::speeds().ok_or(Lack::Administrator);
             self.links.speeds = speeds.map(Arc::new).into();
+        }
+        if let Some(listening) = &self.links.listening {
+            self.links.speeds = listening.now();
         }
         if let Some(hub) = &self.links.hub {
             let snapshot = hub.snapshot(now);

@@ -15,7 +15,7 @@ pub const HEAD: usize = 8;
 pub const KIND: u8 = 4;
 const MARK: [u8; 4] = *b"FTR1";
 
-const FRONT: usize = 32;
+const FRONT: usize = 40;
 const FLOW: usize = 60;
 const OWNER: usize = 20;
 /// There are not so many processes. More are not believed.
@@ -34,6 +34,8 @@ const LACKS: [(Lack, u8); 5] = [
 pub struct Heard {
     pub tally: Tally,
     pub over: Duration,
+    /// When it ended, as [`super::trace::ticks`] says: what waited in the pipe for long is not of now.
+    pub at: u64,
     /// Something had no room in it, so that the sums are too low.
     pub is_short: bool,
 }
@@ -58,6 +60,7 @@ pub fn written(heard: &Result<Heard, Lack>) -> Vec<u8> {
         all.extend(number.to_le_bytes());
     }
     write_sums(&mut all, &tally.outside);
+    all.extend(heard.at.to_le_bytes());
     for (flow, sums) in &tally.flows {
         let is_four = flow.local.address.is_ipv4();
         all.extend([u8::from(flow.is_udp), u8::from(is_four), 0, 0]);
@@ -121,6 +124,7 @@ pub fn read(head: [u8; HEAD], from: &mut impl Read) -> io::Result<Result<Heard, 
     Ok(Ok(Heard {
         tally,
         over: Duration::from_millis(over.into()),
+        at: at(&front, 32).map(u64::from_le_bytes).ok_or_else(odd)?,
         is_short,
     }))
 }
@@ -195,6 +199,7 @@ mod tests {
         Heard {
             tally,
             over: Duration::from_millis(1003),
+            at: 987_654_321,
             is_short: true,
         }
     }

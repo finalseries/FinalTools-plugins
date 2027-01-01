@@ -11,6 +11,7 @@ pub mod disk;
 pub mod ending;
 pub mod flows;
 pub mod frame;
+pub mod heat;
 pub mod history;
 pub mod hosts;
 pub mod keys;

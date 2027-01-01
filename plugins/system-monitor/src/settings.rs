@@ -55,12 +55,15 @@ pub const SHORTCUT: usize = 11;
 /// Whether what the computer does is written down (10), and how much of that stays.
 pub const HISTORY: usize = 12;
 pub const KEEP: usize = 13;
+/// Whether the person was asked about the temperature of the processor. It is not among those that are shown.
+pub const HEAT_ASKED: usize = 14;
+const HEAT_ASKED_KEY: &str = "heat_asked";
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 14;
+pub const COLUMN: usize = 15;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 36] = [
+pub static ITEMS: [Item; 37] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -323,6 +326,22 @@ pub static ITEMS: [Item; 36] = [
             },
         ],
         default: 1,
+    },
+    Item {
+        key: HEAT_ASKED_KEY,
+        name: words::HEAT_ASKED,
+        what: words::HEAT_ASKED,
+        choices: &[
+            Choice {
+                raw: "false",
+                name: words::HEAT_ASKED_NOT,
+            },
+            Choice {
+                raw: "true",
+                name: words::HEAT_ASKED_YES,
+            },
+        ],
+        default: 0,
     },
     column("processes_show_pid", Field::Pid, true),
     column("processes_show_processor", Field::Processor, true),

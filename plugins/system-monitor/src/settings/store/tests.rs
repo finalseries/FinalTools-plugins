@@ -5,7 +5,7 @@ use std::{fs, io};
 use super::*;
 use crate::disk::tests::{leads, Temp};
 use crate::disk::Step;
-use crate::settings::{defaults, Choice, APPEARANCE, INTERVAL, ITEMS};
+use crate::settings::{defaults, Choice, APPEARANCE, HEAT_ASKED, INTERVAL, ITEMS};
 use crate::words;
 
 fn open(temp: &Temp) -> Store {
@@ -517,6 +517,18 @@ fn a_reset_leaves_what_is_not_known_and_can_be_read_again() {
     assert!(String::from_utf8(bytes(&temp, FILE))
         .unwrap()
         .contains(r#""later":2"#));
+}
+
+/// It is an answer and no setting (SPEC-ADAPTATIONS.md C19).
+#[test]
+fn whoever_did_not_want_the_driver_is_not_asked_again_after_a_reset() {
+    let temp = Temp::new();
+    let mut store = open(&temp);
+    change(&mut store, APPEARANCE, 1);
+    change(&mut store, HEAT_ASKED, 1);
+    store.reset(3).unwrap();
+    let values = ready(&open(&temp)).values;
+    assert_eq!((values[APPEARANCE], values[HEAT_ASKED]), (0, 1));
 }
 
 #[test]

@@ -2,7 +2,9 @@
 //! that, [`Event`] is one of it, and [`Tally`] adds up. Only how long something is and between which two ends is looked at;
 //! what is in it Windows does not say (SPEC-ADAPTATIONS.md C20).
 
+pub mod client;
 pub mod groups;
+pub mod service;
 pub mod speed;
 #[allow(unsafe_code)]
 pub mod trace;
@@ -16,6 +18,11 @@ use crate::links::{End, Key};
 /// What is asked for, by Windows' numbers: received and sent, of TCP and UDP, for IPv4 and IPv6. 18 and 34 are not: they
 /// say of what was received once more that it was handed on.
 pub const ASKED: [u16; 8] = [10, 11, 26, 27, 42, 43, 58, 59];
+
+/// Whoever reads from it is told once a second what came, and as long as nobody does nothing is heard (C20).
+pub const PIPE: &str = r"\\.\pipe\FinalTools.SystemMonitor.Flows";
+/// What the trace is called that Windows keeps, also after its process was ended.
+pub const SESSION: &str = "FinalTools.SystemMonitor.Flows";
 
 /// So many flows are told apart between two looks. What more there are is counted by its process only.
 const MOST: usize = 8192;
