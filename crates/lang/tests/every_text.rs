@@ -244,6 +244,9 @@ impl<'a> Visit<'a> for Seen {
         visit_stmt_macro: StmtMacro,
     }
 
+    /// What is within a path is of another module, whatever its name.
+    fn visit_use_path(&mut self, _: &'a syn::UsePath) {}
+
     fn visit_use_rename(&mut self, node: &'a syn::UseRename) {
         self.imports |= node.ident == "lang" && !self.tests;
     }
@@ -581,7 +584,13 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
         .filter_map(|(file, (tests, read))| (!tests).then_some((file, read)))
         .collect();
     let begun = all.iter().any(|(_, r)| {
-        let path = |at| follows(&r.tokens, at, &["lang", ":", ":"]);
+        // `a::lang::` is a module of `a`, `use ::lang::` is the crate.
+        let is_word = |t: &str| t.starts_with(|c: char| c == '_' || c.is_alphabetic());
+        let is_within = |at: usize| {
+            let before = at.checked_sub(3).map_or("", |at| plain(&r.tokens, at));
+            follows(&r.tokens, at, &[":", ":"]) && is_word(before) && before != "use"
+        };
+        let path = |at| follows(&r.tokens, at, &["lang", ":", ":"]) && !is_within(at - 3);
         r.imports || (0..=r.tokens.len()).any(path)
     });
     if !must && !begun {
@@ -666,6 +675,7 @@ fn a_plug_in_without_any_english_is_found() {
         "use lang ::tr;",
         "use lang as l;",
         "use ::lang as l;",
+        "use ::lang::tr;",
         "use {std::fmt, lang as l};",
         "extern crate lang;",
     ] {
@@ -685,6 +695,9 @@ fn a_plug_in_without_any_english_is_found() {
     );
     for only in [
         "// lang::tr!(\"乙\", \"B\")\nmod a;",
+        "use crate::settings::lang as l; mod a;",
+        "use crate::settings::lang::of; mod a;",
+        "use {std::fmt, crate::{settings::lang as l, lang as m}}; mod a;",
         "mod a; fn b(lang: &str) { tr!(\"乙\", \"B\") }",
         "mod a; fn b(lang: u8) -> usize { lang as usize }",
         "mod a; #[cfg(test)] mod tests { fn b() { lang::tr!(\"乙\", \"B\") } }",
