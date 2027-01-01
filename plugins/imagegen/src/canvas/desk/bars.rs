@@ -17,6 +17,43 @@ const HIGH: f32 = 40.;
 /// A picture on its way from the library.
 const GHOST: f32 = 96.;
 
+/// With no results and nothing missing, every drawing is due regardless of link order.
+/// Only count subscription drawings here, where there is no price to add up.
+fn draft_count(board: &Board, picked: Option<Id>) -> Option<u32> {
+    if !board.results.is_empty() {
+        return None;
+    }
+    let mut words = 0;
+    let mut longest = 0;
+    let mut count = 0;
+    let mut has_unpicked = false;
+    for node in &board.graph.nodes {
+        match &node.kind {
+            Kind::Words { text } => words += text.len() + 1,
+            Kind::Picture(given) => {
+                given.file.as_ref()?;
+            }
+            Kind::Draw(draw) => {
+                if draw.lane != Lane::Account
+                    || draw.paint.is_some()
+                    || draw.text.trim_start().is_empty()
+                {
+                    return None;
+                }
+                longest = longest.max(draw.text.len());
+                count += draw.count;
+                has_unpicked |= Some(node.id) != picked;
+            }
+        }
+    }
+    // Each words box can feed a drawing at most once. Counting all their bytes plus
+    // separators gives an upper bound on the character count checked by Graph::lacks.
+    if words + longest > crate::api::MAX_PROMPT {
+        return None;
+    }
+    Some(if has_unpicked { count } else { 0 })
+}
+
 impl Desk {
     fn library_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.shelf.open;
@@ -75,19 +112,23 @@ impl Desk {
     }
 
     /// Those that are to be drawn, unless it is only the one that is picked: that has its own button.
-    pub(super) fn due(&self) -> Vec<Id> {
-        let due = self.plan_all();
-        match (self.one(), &due[..]) {
-            (Some(one), [only]) if one == *only => Vec::new(),
-            _ => due,
+    fn due(&self) -> (u32, f64) {
+        if let Some(count) = draft_count(&self.board, self.one()) {
+            return (count, 0.);
         }
+        let due = self.plan_all();
+        if matches!(due.as_slice(), [only] if Some(*only) == self.one()) {
+            return (0, 0.);
+        }
+        let draws = due.iter().filter_map(|id| self.board.graph.draw(*id));
+        (self.count(&due), draws.filter_map(Draw::price).sum())
     }
 
     /// What is to be drawn on all of the canvas, or how much is on its way.
     fn due_button(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let going = self.queue.len();
-        let due = if going > 0 { Vec::new() } else { self.due() };
-        let shows = going > 0 || !due.is_empty();
+        let (count, price) = if going > 0 { (0, 0.) } else { self.due() };
+        let shows = going > 0 || count > 0;
         let there = self.moves.to(Key::Due, f32::from(u8::from(shows)));
         if !shows {
             return None;
@@ -138,8 +179,6 @@ impl Desk {
                 .children(stop);
             return Some(all.into_any_element());
         }
-        let draws = due.iter().filter_map(|id| self.board.graph.draw(*id));
-        let price: f64 = draws.filter_map(Draw::price).sum();
         let price = if price > 0. {
             format!(" · 约 {}", dollars(price))
         } else {
@@ -159,7 +198,7 @@ impl Desk {
                     .bg(theme::accent())
                     .group_hover("due", |s| s.bg(gpui::white())),
             )
-            .child(format!("画 {} 张{price}", self.count(&due)));
+            .child(format!("画 {count} 张{price}"));
         Some(all.into_any_element())
     }
 
@@ -490,5 +529,84 @@ impl Render for Desk {
             window.request_animation_frame();
         }
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::book::tests::made;
+    use crate::canvas::graph::tests::{draw, words};
+    use crate::canvas::work::tests::ways;
+    use crate::wallet::tests::Folder;
+
+    #[test]
+    fn draft_count_requires_every_drawing_to_be_ready() {
+        let mut g = Graph::default();
+        let w = g.add(0., 0., words("a"));
+        let a = g.add(0., 0., draw("b"));
+        g.link(w, a).unwrap();
+        let mut board = Board::new(g);
+        let count = |board: &Board| draft_count(board, None);
+        *board.graph.text_mut(a).unwrap() = "b".repeat(crate::api::MAX_PROMPT - 2);
+        assert_eq!(count(&board), Some(1));
+        board.graph.text_mut(w).unwrap().push('c');
+        assert_eq!(count(&board), None);
+        assert!(board.graph.lacks(a).is_some());
+        *board.graph.text_mut(a).unwrap() = "　".into();
+        assert_eq!(count(&board), None);
+        assert!(board.graph.lacks(a).is_none());
+        *board.graph.text_mut(a).unwrap() = "猫".into();
+        let p = board.graph.add(0., 0., Kind::Picture(Given::default()));
+        board.graph.link(p, a).unwrap();
+        assert_eq!(count(&board), None);
+        board.graph.remove(&[p]);
+        board.graph.draw_mut(a).unwrap().paint = Some(Default::default());
+        assert_eq!(count(&board), None);
+    }
+
+    #[gpui::test]
+    fn button_follows_the_current_plan(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let folder = Folder::new();
+        let ways = ways(&folder, |_, _, _| unreachable!());
+        let (desk, cx) = cx.add_window_view(|window, cx| Desk::new(ways, false, window, cx));
+        desk.update(cx, |d, cx| {
+            let mut g = Graph::default();
+            let a = g.add(0., 0., draw("猫"));
+            g.draw_mut(a).unwrap().count = 3;
+            d.put(folder.0.join("one"), Board::new(g));
+            assert_eq!(d.due(), (3, 0.));
+            d.pick(a);
+            assert!(d.due_button(cx).is_none());
+            d.keep(cx);
+            let b = d.board.graph.add(0., 0., draw("雪"));
+            d.board.graph.link(a, b).unwrap();
+            d.pick(a);
+            assert_eq!(d.plan_all(), [a, b]);
+            assert_eq!(d.due(), (4, 0.));
+            d.step(true, cx);
+            assert_eq!(d.due(), (0, 0.));
+            d.step(false, cx);
+            assert_eq!(d.due(), (4, 0.));
+            d.queue.add(&d.path, &d.board, &[a, b]);
+            assert!(d.due_button(cx).is_some());
+            d.queue.stop(None);
+            let recipe = d.board.recipe(a);
+            let results = d.board.results.entry(a).or_default();
+            results.add(made("first.png", &recipe), true);
+            results.add(made("old.png", "old"), false);
+            assert_eq!(d.due(), (1, 0.));
+            d.board.results.get_mut(&a).unwrap().at = 1;
+            assert_eq!(d.due(), (4, 0.));
+            let mut g = Graph::default();
+            let id = g.add(0., 0., draw("虎"));
+            g.draw_mut(id).unwrap().pay_with(Lane::Gemini);
+            let price = g.draw(id).unwrap().price().unwrap();
+            d.put(folder.0.join("two"), Board::new(g));
+            assert_eq!(d.due(), (1, price));
+            d.board.graph.text_mut(id).unwrap().clear();
+            assert!(d.due_button(cx).is_none());
+        });
     }
 }
