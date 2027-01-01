@@ -224,17 +224,49 @@ fn after_attribute(tokens: &[(usize, Token)], mut at: usize) -> usize {
     }
 }
 
-/// What begins a pair, as the tokens before its first text. The last two are of plug-ins with a way of their own: a word of
-/// `words!`, and `lang.say`.
-const BEGINS: [&[&str]; 7] = [
+/// What begins a pair, as the tokens before its first text. The last is of a plug-in with a way of its own.
+const BEGINS: [&[&str]; 5] = [
     &["tr", "!", "("],
     &["trf", "!", "("],
     &["zh", ":", "("],
     &["Text", ":", ":", "new", "("],
     &["Word", ":", ":", "new", "("],
-    &[".", "say", "("],
-    &[".", "say", "(", "format", "!", "("],
 ];
+
+/// Whether the tokens before `at` are these.
+fn follows(tokens: &[(usize, Token)], at: usize, begin: &[&str]) -> bool {
+    at >= begin.len()
+        && begin
+            .iter()
+            .enumerate()
+            .all(|(i, t)| plain(tokens, at - begin.len() + i) == *t)
+}
+
+/// Whether the text at `at` is the first of `lang.say("中文", "English")`, each of which may be a `format!`. Other things are
+/// said as well, `bar.say("中文", cx)`, so there has to be a second text.
+fn is_said_in_two(tokens: &[(usize, Token)], at: usize) -> bool {
+    let mut next = at + 1;
+    if follows(tokens, at, &[".", "say", "(", "format", "!", "("]) {
+        let mut deep = 1;
+        while deep > 0 && next < tokens.len() {
+            match plain(tokens, next) {
+                "(" | "[" | "{" => deep += 1,
+                ")" | "]" | "}" => deep -= 1,
+                _ => {}
+            }
+            next += 1;
+        }
+    } else if !follows(tokens, at, &[".", "say", "("]) {
+        return false;
+    }
+    let second = next
+        + if plain(tokens, next + 1) == "format" {
+            4
+        } else {
+            1
+        };
+    plain(tokens, next) == "," && matches!(tokens.get(second), Some((_, Token::Text(_))))
+}
 
 /// Every literal of `tokens` that is off, with its line and what is wrong.
 fn faults(read: &Read, tokens: &[(usize, Token)]) -> Vec<(usize, String)> {
@@ -242,14 +274,8 @@ fn faults(read: &Read, tokens: &[(usize, Token)]) -> Vec<(usize, String)> {
     if read.whole {
         return out;
     }
-    let begins = |at: usize| {
-        BEGINS.iter().any(|b| {
-            at >= b.len()
-                && b.iter()
-                    .enumerate()
-                    .all(|(i, t)| plain(tokens, at - b.len() + i) == *t)
-        })
-    };
+    let begins =
+        |at: usize| BEGINS.iter().any(|b| follows(tokens, at, b)) || is_said_in_two(tokens, at);
     for (at, (line, token)) in tokens.iter().enumerate() {
         let Token::Text(text) = token else { continue };
         if !lang::has_chinese(text) || read.excused.contains(line) || begins(at) {
@@ -368,6 +394,15 @@ fn of(source: &str) -> Vec<String> {
         .into_iter()
         .map(|(line, text)| format!("{line} {text}"))
         .collect()
+}
+
+#[test]
+fn what_is_said_is_a_pair_only_with_a_second_text() {
+    assert!(of("lang.say(\"甲\", \"A\")").is_empty());
+    assert!(of("lang.say(format!(\"{}甲\", f(a)), format!(\"{}\", a))").is_empty());
+    assert_eq!(of("bar.say(\"甲\", cx)"), ["1 甲"]);
+    assert_eq!(of("bar.say(format!(\"{}甲\", f(a)), cx)"), ["1 {}甲"]);
+    assert_eq!(of("bar.say(\"甲\")"), ["1 甲"]);
 }
 
 #[test]
