@@ -357,10 +357,7 @@ fn stop() -> windows::core::Result<()> {
         }
         if number != 0 && all.last().is_none_or(|(of, _)| *of != number) {
             if let Some(process) = Process::open(number)? {
-                // Opened after that was asked, its number may be another program's by then. It is its own if the service still
-                // has it, and may be if it has just stopped or begun anew: then it is told by its name.
-                let (is, of) = sys::state(own.0)?;
-                if (is != SERVICE_STOPPED && of == number) || process.is(PROGRAM)? {
+                if is_of_service(number, sys::state(own.0)?, || process.is(PROGRAM))? {
                     all.push((number, process));
                 }
             }
@@ -382,6 +379,21 @@ fn stop() -> windows::core::Result<()> {
     match all.iter().all(|(_, process)| process.ends(end)) {
         true => Ok(()),
         false => Err(late()),
+    }
+}
+
+/// Whether the process that was opened by `number` is to be waited for. Opened after that was asked, the number may be another
+/// program's by then. It is the service's own if that still has it, as `now` says, and may be if the service has just stopped or
+/// begun anew: then it is told by its name. One of anybody else is let go of.
+fn is_of_service(
+    number: u32,
+    now: (SERVICE_STATUS_CURRENT_STATE, u32),
+    is_named: impl FnOnce() -> windows::core::Result<bool>,
+) -> windows::core::Result<bool> {
+    let (state, of) = now;
+    match state != SERVICE_STOPPED && of == number {
+        true => Ok(true),
+        false => is_named(),
     }
 }
 
@@ -553,6 +565,24 @@ mod tests {
     use super::*;
 
     /// They are given on unchanged: the driver's setup as its maker published it, and the modules as they were signed.
+    #[test]
+    fn whoever_got_the_number_of_the_service_is_not_waited_for() {
+        let is = |now, is_named| is_of_service(7, now, || Ok(is_named)).unwrap();
+        // The service still has it: nobody needs to look at its name.
+        let asked = is_of_service(7, (SERVICE_RUNNING, 7), || panic!("asked"));
+        assert_eq!(asked, Ok(true));
+        // It runs in another one by now, or in none: what has the number may be anybody, and is only kept by its name.
+        for now in [
+            (SERVICE_RUNNING, 8),
+            (SERVICE_START_PENDING, 0),
+            (SERVICE_STOPPED, 0),
+            (SERVICE_STOPPED, 7),
+        ] {
+            assert!(!is(now, false), "{now:?}");
+            assert!(is(now, true), "{now:?}");
+        }
+    }
+
     #[test]
     fn what_is_brought_is_what_was_published() {
         use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
