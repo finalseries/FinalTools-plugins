@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::SharedString;
+use lang::Lang;
 
 use crate::metrics::cards::Load;
 use crate::metrics::computer::{Battery, Charge, Networks, Processors};
@@ -27,7 +28,7 @@ use crate::processes::field::{card_name, engine_name, Cell, Part, State};
 use crate::processes::is_separate;
 use crate::source::{Lack, Read, Shown};
 use crate::words::{self, Word};
-use items::{Class, Face, Fact, Item, Key, Place};
+use items::{Class, Face, Fact, Item, Key, Place, Told};
 use series::{Point, Series, Summary, Why, KEPT};
 use units::{bits_a_second, bytes, bytes_a_second, count, degrees, percent};
 
@@ -127,7 +128,7 @@ pub struct Model {
     /// Why it is not known which disks, interfaces, cards or battery there are.
     lists: [Shown<()>; 4],
     /// Volumes of which it is not known where they are.
-    lost: Vec<Fact>,
+    lost: [Vec<Fact>; 2],
     /// The place of each logical processor among the lines, by its group and its number there.
     seats: Vec<(u16, u16)>,
     /// When what is shown was put together. It is the right end of all curves.
@@ -144,7 +145,7 @@ impl Default for Model {
             next: 0,
             names: HashMap::new(),
             lists: [Shown::Reading; 4],
-            lost: Vec::new(),
+            lost: Default::default(),
             seats: Vec::new(),
             at: Instant::now(),
             told: None,
@@ -481,6 +482,12 @@ impl Model {
     /// Puts together what is shown from now on.
     pub fn look(&mut self, hub: &Hub, now: Instant) {
         self.at = now;
+        for language in [Lang::Zh, Lang::En] {
+            lang::with(language, || self.look_in_language(hub, now));
+        }
+    }
+
+    fn look_in_language(&mut self, hub: &Hub, now: Instant) {
         self.lists[0] = hub.list_of_disks(now);
         self.lists[2] = hub.list_of_cards(now);
         let (list_of_volumes, volumes) = self.volumes(hub, now);
@@ -526,7 +533,7 @@ impl Model {
                     // Only when it is known where all of them are (SM-REQ-607).
                     if has_none {
                         let none = match list_of_volumes {
-                            Shown::Value(_) if self.lost.is_empty() => {
+                            Shown::Value(_) if self.lost().is_empty() => {
                                 vec![Part::Own(words::NO_LETTER.text())]
                             }
                             Shown::Value(_) => vec![Part::Own(words::LETTER_UNSURE.text())],
@@ -566,9 +573,7 @@ impl Model {
                     item.most = [about.dedicated, about.shared].map(|n| n.map(|n| n as f64));
                 }
             }
-            item.face = face;
-            item.main = main;
-            item.facts = facts;
+            item.told[items::language()] = Told { face, main, facts };
             item.now = points.into_iter().map(Result::err).collect();
         }
     }
@@ -636,7 +641,7 @@ impl Model {
 
     /// Each volume with a letter and the disks it is on. Those of which that is not known are in `lost`, with the reason.
     fn volumes(&mut self, hub: &Hub, now: Instant) -> (Shown<()>, Vec<OnDisks>) {
-        self.lost.clear();
+        self.lost[items::language()].clear();
         let mut all = Vec::new();
         let rows = hub.volumes(now);
         let list = rows.as_ref().map(|_| ());
@@ -654,7 +659,7 @@ impl Model {
                         }
                         other => vec![Part::State(state(why(&other)))],
                     };
-                    self.lost.push(Fact::new(letter(row.of), cell));
+                    self.lost[items::language()].push(Fact::new(letter(row.of), cell));
                 }
             }
         }
@@ -792,7 +797,7 @@ impl Model {
 
     /// Volumes that are on no disk that is known.
     pub fn lost(&self) -> &[Fact] {
-        &self.lost
+        &self.lost[items::language()]
     }
 
     pub fn charts(&self, of: &Item, view: View) -> Vec<Chart> {
@@ -1348,19 +1353,21 @@ fn of_battery(of: Shown<Battery>) -> Said {
 /// An item as it begins.
 impl Item {
     fn new(id: u32, key: Key, now: Instant) -> Item {
-        let reading = vec![Part::State(State::Reading)];
+        let told = || Told {
+            face: Face::default(),
+            main: vec![Part::State(State::Reading)],
+            facts: Vec::new(),
+        };
         Item {
             id,
             key,
             name: None,
             number: 0,
             gone: None,
-            face: Face::default(),
+            told: [told(), told()],
             most: [None; 2],
             card: None,
             engines: Vec::new(),
-            main: reading,
-            facts: Vec::new(),
             now: Vec::new(),
             series: Series::new(now),
             noted: None,

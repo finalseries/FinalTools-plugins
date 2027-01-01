@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, rems, AnyElement, Bounds, Context, Pixels, ScrollHandle, SharedString, Window};
+use gpui::{div, rems, AnyElement, Bounds, Context, Pixels, ScrollHandle, Window};
 
 use super::controls::Region;
 use super::processes::time_of;
+use super::saying::Saying;
 use super::view::PAGE;
 use super::{Page, Shell};
 use crate::performance::items::{Item, Key};
@@ -56,7 +57,7 @@ pub struct Performance {
     row: Rc<Cell<Bounds<Pixels>>>,
     curve: Rc<Cell<Bounds<Pixels>>>,
     /// The last word on what was done here.
-    pub word: SharedString,
+    pub word: Saying,
 }
 
 impl Performance {
@@ -186,7 +187,7 @@ impl Shell {
             performance.probe = None;
             performance.engines = View::Whole;
             performance.seat = 0;
-            performance.word = SharedString::default();
+            performance.word = Saying::default();
             if is_split {
                 self.page_scroll.set_offset(gpui::Point::default());
             }

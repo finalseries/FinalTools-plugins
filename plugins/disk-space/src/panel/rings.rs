@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use ft_plugin_guest::core::ui::{Slice, HUES, WHOLE};
+use lang::{tr, trf, Text};
 
 use super::order::{Inside, Orders};
 use super::source::{Entry, Id, Kind, Reading};
@@ -37,7 +38,7 @@ pub fn parse(key: &str) -> Option<Id> {
 }
 
 pub fn small(files: u64) -> String {
-    words::count(files, "个小文件")
+    words::count(files, Text::new("个小文件", "small files"), "small file")
 }
 
 /// The folder that is open.
@@ -156,9 +157,13 @@ pub fn slices(
             }
         }
         let label = if inside.more {
-            "其余较小的".into()
+            tr!("其余较小的", "Other small items").into()
         } else {
-            format!("其余 {}", words::count(others, "项"))
+            trf!(
+                "其余 {}",
+                "{}",
+                words::count(others, Text::new("项", "other items"), "other item")
+            )
         };
         pieces.extend(grey(format!("r{}", folder.id.0), label, rest));
         if !first && slices.len() + pieces.len() > MOST {

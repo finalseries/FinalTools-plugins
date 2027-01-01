@@ -34,7 +34,7 @@ fn told(path: &str) -> Verdict {
     verdict(Path::new(path), &places())
 }
 
-fn all_never(why: &str, paths: &[&str]) {
+fn all_never(why: Text, paths: &[&str]) {
     for path in paths {
         match told(path) {
             Verdict::Never(told) => assert_eq!(told, why, "{path}"),
@@ -43,7 +43,7 @@ fn all_never(why: &str, paths: &[&str]) {
     }
 }
 
-fn all_careful(why: &str, paths: &[&str]) {
+fn all_careful(why: Text, paths: &[&str]) {
     for path in paths {
         match told(path) {
             Verdict::Careful(told) => assert_eq!(told, why, "{path}"),

@@ -195,7 +195,7 @@ impl Shell {
             about = format!("{} {about}", words::UNSAVED.text());
         }
         let title = self.title_of(name.clone(), unsaved);
-        let what = format!("{}{default}", item.what.text());
+        let what = format!("{}{}{default}", item.what.text(), lang::gap());
         let choices = match locked {
             true => div().flex().flex_wrap(),
             false => together(colors),
@@ -252,7 +252,7 @@ impl Shell {
         let default = words::DEFAULT_IS.with(&[&usual.join(&words::LIST.text())]);
         let name = words::COLUMNS.text();
         let title = self.title_of(name.clone(), unsaved);
-        let what = format!("{}{default}", words::COLUMNS_WHAT.text());
+        let what = format!("{}{}{default}", words::COLUMNS_WHAT.text(), lang::gap());
         div()
             .id("processes-columns-set")
             .role(Role::Group)
@@ -418,7 +418,7 @@ impl Shell {
             words::INFO_COPY.text(),
             Region::Page,
             cx,
-            |this, _, _| this.collect_info(),
+            |this, _, _| this.wants_info(),
         );
         div()
             .flex()

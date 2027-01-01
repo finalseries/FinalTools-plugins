@@ -283,7 +283,7 @@ impl Shell {
         all.push(row.into_any_element());
         // On its own page it is said at the top.
         if !history.word.is_empty() && self.page != Page::History {
-            let word = words_of(named("word"), history.word.clone());
+            let word = words_of(named("word"), history.word.text());
             let word = div().font_weight(FontWeight::SEMIBOLD).child(word);
             all.push(word.into_any_element());
         }
@@ -413,7 +413,7 @@ impl Shell {
 
     /// The word of what was done last, which is the first thing on the page.
     fn history_word(&self) -> Option<AnyElement> {
-        let word = self.history.word.clone();
+        let word = self.history.word.text();
         (!word.is_empty()).then(|| self.band("history-word", word).into_any_element())
     }
 

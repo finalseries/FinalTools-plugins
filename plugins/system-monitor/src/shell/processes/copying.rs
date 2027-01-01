@@ -7,8 +7,10 @@ use std::sync::mpsc::{channel, Sender};
 use gpui::{Context, SharedString, Window};
 
 use super::super::listed::on_pane;
+use super::super::saying::Saying;
 use super::super::{Letter, Page, Question, Shell};
-use super::name_of;
+use super::ends::name;
+use crate::metrics::identity::Identity;
 use crate::metrics::outside::Outside;
 use crate::processes::copy::{self, Copied as Done};
 use crate::processes::field::{cell, cell_of_group, Cell, Field};
@@ -33,7 +35,7 @@ pub enum NotCopied {
 /// A command line that is asked about: the very one that was shown (SM-EDGE-411).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandLine {
-    pub name: SharedString,
+    of: (Outside, Identity),
     text: Outside,
     marks: usize,
 }
@@ -56,6 +58,10 @@ impl Copying {
 }
 
 impl CommandLine {
+    pub fn name(&self) -> String {
+        name(&self.of.0, &self.of.1)
+    }
+
     fn has_zero(&self) -> bool {
         self.text.kept().contains(&0)
     }
@@ -67,7 +73,7 @@ impl CommandLine {
             what.push(words::COPY_COMMAND_CUT.text());
         }
         if self.marks == 0 {
-            return (what.concat().into(), Some(words::COPY_KEPT), None);
+            return (what.join(lang::gap()).into(), Some(words::COPY_KEPT), None);
         }
         what.push(words::COPY_COMMAND_MARKS.with(&[&self.marks.to_string()]));
         let original = match self.has_zero() {
@@ -77,7 +83,11 @@ impl CommandLine {
             }
             false => Some(words::COPY_ORIGINAL),
         };
-        (what.concat().into(), original, Some(words::COPY_MARKED))
+        (
+            what.join(lang::gap()).into(),
+            original,
+            Some(words::COPY_MARKED),
+        )
     }
 
     pub fn units(&self, with_marks: bool) -> Vec<u16> {
@@ -125,7 +135,7 @@ impl Shell {
 
     pub(super) fn copy_row(&mut self, cx: &mut Context<Self>) {
         let Some(of) = self.processes.table.chosen_one() else {
-            return self.say(words::NOTHING_CHOSEN.text(), cx);
+            return self.say(words::NOTHING_CHOSEN, cx);
         };
         let columns = self.columns();
         let cells: Vec<_> = columns
@@ -137,7 +147,7 @@ impl Shell {
 
     pub(super) fn copy_cell(&mut self, field: Field, cell: Cell, cx: &mut Context<Self>) {
         if field == Field::Command {
-            return self.say(words::NOT_COPIED_COMMAND.text(), cx);
+            return self.say(words::NOT_COPIED_COMMAND, cx);
         }
         if field.is_private() {
             let word = words::NOT_COPIED_PRIVATE.with(&[&field.name().text()]);
@@ -176,7 +186,7 @@ impl Shell {
         result: Result<Copied, NotCopied>,
         cx: &mut Context<Self>,
     ) {
-        let word = match result {
+        let word = Saying::of(move || match &result {
             Ok(done) => {
                 let mut word = words::COPIED.text().to_string();
                 if done.replaced > 0 {
@@ -191,7 +201,7 @@ impl Shell {
             }
             Err(NotCopied::Busy) => words::NOT_COPIED.text(),
             Err(NotCopied::NoNames) => words::NOT_COPIED_NAMES.text(),
-        };
+        });
         self.say_on(page, word, cx);
     }
 
@@ -209,7 +219,7 @@ impl Shell {
             return self.copy_command_line(text.kept().to_vec());
         }
         let of = CommandLine {
-            name: name_of(&Of::Process(closer.of.clone())).into(),
+            of: ((*closer.of.of.name).clone(), *closer.of.id()),
             text,
             marks,
         };
@@ -233,6 +243,6 @@ impl Shell {
             true => words::COMMAND_COPIED,
             false => words::NOT_COPIED,
         };
-        self.say_on(Page::Processes, word.text(), cx);
+        self.say_on(Page::Processes, word, cx);
     }
 }

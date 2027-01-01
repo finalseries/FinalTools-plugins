@@ -19,7 +19,12 @@ fn main() {
         .skip(1)
         .map(|of| of.to_string_lossy().into_owned())
         .collect();
-    let outcome = match with.first().map(String::as_str) {
+    let what = with.first().map(String::as_str);
+    if let (Some("install" | "install-reader"), Some(language)) = (what, with.get(1)) {
+        // It says no more than which of two names, both of this program itself, is given to what is put there.
+        lang::told(language);
+    }
+    let outcome = match what {
         Some("service") => match service::run() {
             true => Outcome::Done,
             false => Outcome::Unknown,

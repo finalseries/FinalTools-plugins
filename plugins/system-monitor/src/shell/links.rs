@@ -281,7 +281,7 @@ impl Shell {
             true => words::COPIED_REMOTE,
             false => words::NOT_COPIED,
         };
-        self.say_on(Page::Links, word.text(), cx);
+        self.say_on(Page::Links, word, cx);
     }
 
     /// Those of the process of the one that is looked at closer, one after the other.

@@ -1,6 +1,6 @@
 {
-  "version": "0.1.0",
-  "released": "2026-12-31",
+  "version": "0.2.0",
+  "released": "2027-01-01",
   "summary": "看看是什么占满了硬盘，把不要的移到回收站",
   "category": "system",
   "online": false,
@@ -15,7 +15,7 @@
     "算的是实际占用的空间，只在云端的文件不算"
   ],
   "changes": [
-    "第一版"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -43,5 +43,32 @@
     { "file": "drives.png", "title": "每个盘还剩多少" },
     { "file": "ask.png", "title": "移到回收站之前先问一次" },
     { "file": "moved.png", "title": "移完写明清空后腾出多少" }
-  ]
+  ],
+  "en": {
+    "summary": "See what’s filling up your disk, and move what you don’t need to the Recycle Bin",
+    "features": [
+      "See how much space is left on each drive, then scan a whole drive or just one folder",
+      "The ring chart shows up to four levels. The more space an item takes, the larger its piece. The list next to it is sorted by size",
+      "Click a folder to open it, and click the center to go back up. Type to find items by name",
+      "Look around while it’s still scanning. There’s no need to wait",
+      "Open where an item is, or move it to the Recycle Bin. You’re asked before anything is moved",
+      "Windows, your programs, and your main user folders are protected. The button is unavailable, and you see why",
+      "You get an extra warning for folders that sync with the cloud: moving them away deletes them there too",
+      "Counts the space that’s really used on the disk. Files that are only in the cloud don’t count"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "No administrator rights needed. The ring chart needs FinalTools 0.19.0 or later. Earlier versions show only the list",
+    "network": "Never goes online, and doesn’t save the results of a scan",
+    "running": "Scans only while the panel is open. Stops when you close it",
+    "cost": "Free",
+    "note": "Moving items to the Recycle Bin doesn’t free up space until you empty it. Parts you don’t have permission to view appear as “Other”",
+    "shots": [
+      { "file": "rings-en.png", "title": "See which folder takes the most space" },
+      { "file": "drives-en.png", "title": "How much is left on each drive" },
+      { "file": "ask-en.png", "title": "Asks before moving to the Recycle Bin" },
+      { "file": "moved-en.png", "title": "See how much emptying the bin will free up" }
+    ]
+  }
 }

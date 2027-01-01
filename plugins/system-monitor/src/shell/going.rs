@@ -8,6 +8,7 @@ use gpui::{Context, SharedString, Window};
 
 use super::listed::Pane;
 use super::processes::Pause;
+use super::saying::Saying;
 use super::services::{lacking, OfServices};
 use super::{Letter, Page, Shell};
 use crate::hosts::{Doubt, Host};
@@ -60,8 +61,8 @@ impl Shell {
         if self.going.checking.take().is_some() {
             // Nothing is looked at any more, so the page that is left does not say so.
             for word in [&mut self.services.page.word, &mut self.links.page.word] {
-                if *word == words::GOING_TO_PROCESS.text() {
-                    *word = SharedString::default();
+                if word.text() == words::GOING_TO_PROCESS.text() {
+                    *word = Saying::default();
                 }
             }
         }
@@ -111,7 +112,7 @@ impl Shell {
         self.going.count += 1;
         let number = self.going.count;
         self.going.checking = Some(number);
-        P::of_mut(self).word = words::GOING_TO_PROCESS.text();
+        P::of_mut(self).word = words::GOING_TO_PROCESS.into();
         let mail = self.mail.clone();
         std::thread::spawn(move || {
             #[cfg(feature = "trial")]
@@ -135,7 +136,7 @@ impl Shell {
         self.going.checking = None;
         let id = match result {
             Ok(id) => id,
-            Err(word) => return self.say(word.text(), cx),
+            Err(word) => return self.say(word, cx),
         };
         self.say_nothing(cx);
         let since = Instant::now();
@@ -143,7 +144,7 @@ impl Shell {
         self.forget_search(cx);
         if self.processes.pause == Pause::Yes {
             if !self.choose_process(&id, window, cx) {
-                self.say(words::PROCESS_NOT_LISTED.text(), cx);
+                self.say(words::PROCESS_NOT_LISTED, cx);
             }
         } else {
             self.going.process = Some((id, since));
@@ -156,7 +157,7 @@ impl Shell {
         self.go(Page::Services, window, cx);
         if self.services.page.pause == Pause::Yes {
             if !self.choose_listed::<OfServices>(&key, window, cx) {
-                self.say(words::SERVICE_NOT_LISTED.text(), cx);
+                self.say(words::SERVICE_NOT_LISTED, cx);
             }
         } else {
             self.going.service = Some(key);
@@ -169,11 +170,12 @@ impl Shell {
         if let Some((id, since)) = self.going.process {
             if let Some(why) = self.processes.why_none() {
                 self.going.process = None;
-                self.say(words::GO_TO_PROCESS_NOT.with(&[&why.whole()]), cx);
+                let word = move || words::GO_TO_PROCESS_NOT.with(&[&why.whole()]);
+                self.say(Saying::of(word), cx);
             } else if self.processes.has_since(since) {
                 self.going.process = None;
                 if !self.choose_process(&id, window, cx) {
-                    self.say(words::PROCESS_NOT_THERE.text(), cx);
+                    self.say(words::PROCESS_NOT_THERE, cx);
                 }
             }
         }
@@ -184,8 +186,11 @@ impl Shell {
         if let Some(key) = self.going.service.take() {
             let is_chosen = self.choose_listed::<OfServices>(&key, window, cx);
             match is_there {
-                Some(why) => self.say(words::GO_TO_SERVICE_NOT.with(&[&why.whole()]), cx),
-                None if !is_chosen => self.say(words::SERVICE_NOT_THERE.text(), cx),
+                Some(why) => {
+                    let word = move || words::GO_TO_SERVICE_NOT.with(&[&why.whole()]);
+                    self.say(Saying::of(word), cx)
+                }
+                None if !is_chosen => self.say(words::SERVICE_NOT_THERE, cx),
                 None => {}
             }
         }
@@ -193,7 +198,7 @@ impl Shell {
 
     /// What was waited for on this page has come, and is not said any more.
     fn say_nothing(&mut self, cx: &mut Context<Self>) {
-        super::listed::on_pane!(self.page, P => P::of_mut(self).word = SharedString::default(), _ => {});
+        super::listed::on_pane!(self.page, P => P::of_mut(self).word = Saying::default(), _ => {});
         cx.notify();
     }
 }

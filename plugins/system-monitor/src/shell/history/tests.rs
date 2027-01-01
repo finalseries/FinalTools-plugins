@@ -14,7 +14,9 @@ use crate::history::{Minute, FOLDER};
 use crate::originals::KEPT;
 use crate::settings::store::{State, Store};
 use crate::settings::{HISTORY, ITEMS, KEEP};
-use crate::shell::tests::{at, drawn, in_time, key, press, tab_to, Stage};
+use crate::shell::tests::{
+    at, drawn, in_english, in_english_but, in_time, key, press, tab_to, Stage,
+};
 use crate::shell::{Question, Start};
 
 /// The window and the other process, of which only the keeper of the history is there.
@@ -685,4 +687,39 @@ fn a_locked_setting_leaves_both_choices_alone(cx: &mut TestAppContext) {
     // All of it may be cleared nevertheless.
     both.press("history-clear");
     assert!(both.asked().is_some());
+}
+
+#[gpui::test]
+fn it_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let mut empty = Both::new(Stage::new(), Page::History, cx);
+        empty.until(|s| s.history.is_read);
+        assert!(in_english(empty.cx).contains("What Just Slowed Down Your PC?"));
+    });
+}
+
+#[gpui::test]
+fn what_was_recorded_is_told_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+        record(&stage.folder(), 300);
+        let mut both = Both::new(stage, Page::History, cx);
+        both.until(is_seen);
+        let shell = both.shell.clone();
+        shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(70), cx));
+        both.until(|s| matches!(&s.history.busiest, Some((70, Ok(_)))));
+        let all = in_english_but(both.cx, &["以太网", "程序"]);
+        for says in [
+            "average 27%, maximum 100%",
+            "boot 1",
+            "2 processes not counted",
+            "5 hours recorded",
+        ] {
+            assert!(all.contains(says), "{says}: {all}");
+        }
+        both.press("history-clear");
+        let all = in_english_but(both.cx, &["以太网", "程序"]);
+        assert!(all.contains("Clear All (5 hours)"), "{all}");
+    });
 }

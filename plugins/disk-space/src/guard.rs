@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use lang::Text;
+
 #[cfg(test)]
 mod tests;
 
@@ -16,10 +18,10 @@ mod places;
 pub enum Verdict {
     /// After one question.
     Allowed,
-    /// After a question that says what may stop working, for this reason (a short Chinese sentence for the person).
-    Careful(&'static str),
+    /// After a question that says what may stop working, for this reason (a short sentence for the person).
+    Careful(Text),
     /// Never, for this reason (the same).
-    Never(&'static str),
+    Never(Text),
 }
 
 /// The places of this computer the rules are about. The tests have others.
@@ -62,43 +64,101 @@ pub fn verdict(path: &Path, places: &Places) -> Verdict {
 }
 
 // Why never.
-const NOT_A_PATH: &str = "这不是普通的磁盘路径，不能删除。";
-const BAD_NAME: &str = "它的名称不合 Windows 的规则，没办法可靠地移到回收站。";
-pub(crate) const NETWORK: &str = "这是网络上的位置，没有回收站，不能在这里删除。";
-const DRIVE: &str = "这是整个磁盘，不能删除。";
-const WINDOWS: &str = "这是 Windows 的系统文件夹，不能删除。";
-const WINDOWS_FILE: &str = "这是 Windows 要用的系统文件，不能删除。";
-const WINDOWS_PART: &str = "这是 Windows 自带的部分，不能删除。";
-const STORE_APPS: &str = "这里是应用商店的应用，不能直接删除。请到系统设置里卸载。";
-const ALL_PROGRAMS: &str = "已安装的程序都在这个文件夹里，不能整个删除。";
-const ALL_DATA: &str = "很多程序的数据都在这个文件夹里，不能整个删除。可以打开它，挑里面的内容。";
-const ALL_PROFILES: &str = "所有用户的文件都在这个文件夹里，不能整个删除。";
-const A_PROFILE: &str = "这是用户的个人文件夹，不能整个删除。";
-const OTHERS: &str = "这是其他用户的文件，不能删除。";
-const PERSONAL: &str = "这是你的个人文件夹，不能整个删除。可以打开它，挑里面的内容。";
-const ACCOUNT: &str = "这是你的 Windows 账号的设置文件，不能删除。";
-const KEYS: &str = "这里有解开你的密码和证书要用的密钥，不能删除。";
-const OWN: &str = "这是 FinalTools 自己的文件夹，不能在这里删除。";
-const HOLDS: &str = "里面有系统、程序或个人文件夹，不能整个删除。";
+const NOT_A_PATH: Text = Text::new(
+    "这不是普通的磁盘路径，不能删除。",
+    "This isn’t a regular path on a drive. It can’t be deleted.",
+);
+const BAD_NAME: Text = Text::new(
+    "它的名称不合 Windows 的规则，没办法可靠地移到回收站。",
+    "Its name doesn’t follow the rules of Windows, so moving it to the Recycle Bin isn’t reliable.",
+);
+pub(crate) const NETWORK: Text = Text::new(
+    "这是网络上的位置，没有回收站，不能在这里删除。",
+    "This is a network location without a Recycle Bin. It can’t be deleted here.",
+);
+const DRIVE: Text = Text::new(
+    "这是整个磁盘，不能删除。",
+    "This is an entire drive. It can’t be deleted.",
+);
+const WINDOWS: Text = Text::new(
+    "这是 Windows 的系统文件夹，不能删除。",
+    "This is a Windows system folder. It can’t be deleted.",
+);
+const WINDOWS_FILE: Text = Text::new(
+    "这是 Windows 要用的系统文件，不能删除。",
+    "Windows needs this system file. It can’t be deleted.",
+);
+const WINDOWS_PART: Text = Text::new(
+    "这是 Windows 自带的部分，不能删除。",
+    "This is part of Windows. It can’t be deleted.",
+);
+const STORE_APPS: Text = Text::new(
+    "这里是应用商店的应用，不能直接删除。请到系统设置里卸载。",
+    "Microsoft Store apps are kept here and can’t be deleted directly. Uninstall them in Settings.",
+);
+const ALL_PROGRAMS: Text = Text::new(
+    "已安装的程序都在这个文件夹里，不能整个删除。",
+    "Installed apps are in this folder. It can’t be deleted as a whole.",
+);
+const ALL_DATA: Text = Text::new("很多程序的数据都在这个文件夹里，不能整个删除。可以打开它，挑里面的内容。", "Many apps keep their data in this folder. It can’t be deleted as a whole, but you can open it and choose items inside.");
+const ALL_PROFILES: Text = Text::new(
+    "所有用户的文件都在这个文件夹里，不能整个删除。",
+    "All users’ files are in this folder. It can’t be deleted as a whole.",
+);
+const A_PROFILE: Text = Text::new(
+    "这是用户的个人文件夹，不能整个删除。",
+    "This is a user’s personal folder. It can’t be deleted as a whole.",
+);
+const OTHERS: Text = Text::new(
+    "这是其他用户的文件，不能删除。",
+    "This belongs to another user. It can’t be deleted.",
+);
+const PERSONAL: Text = Text::new("这是你的个人文件夹，不能整个删除。可以打开它，挑里面的内容。", "This is one of your personal folders. It can’t be deleted as a whole, but you can open it and choose items inside.");
+const ACCOUNT: Text = Text::new(
+    "这是你的 Windows 账号的设置文件，不能删除。",
+    "This file holds the settings of your Windows account. It can’t be deleted.",
+);
+const KEYS: Text = Text::new(
+    "这里有解开你的密码和证书要用的密钥，不能删除。",
+    "This holds the keys that unlock your passwords and certificates. It can’t be deleted.",
+);
+const OWN: Text = Text::new(
+    "这是 FinalTools 自己的文件夹，不能在这里删除。",
+    "This folder belongs to FinalTools. It can’t be deleted here.",
+);
+const HOLDS: Text = Text::new(
+    "里面有系统、程序或个人文件夹，不能整个删除。",
+    "There are system, app, or personal folders inside. It can’t be deleted as a whole.",
+);
 
 // Why with care.
-const PROGRAM: &str = "这是已安装程序的文件夹，删掉后程序可能打不开。建议到系统设置里卸载。";
-const GAME: &str = "这是游戏平台安装的游戏，删掉后要重新下载。建议在游戏平台里卸载。";
-const SHARED_DATA: &str = "这是程序共用的数据，删掉后有些程序可能出错或丢失设置。";
-const INSTALLERS: &str = "这是程序的安装包，删掉后可能没办法修复、更新或卸载那些程序。";
-const DATA: &str = "这是程序的数据，删掉后程序的设置、登录状态或保存的内容可能丢失。";
-const CACHE: &str = "这像是程序的缓存，删掉后程序可能要重新下载或变慢一阵。请先关掉那个程序。";
-const DOT: &str = "这是程序存放设置的地方，里面可能有登录信息或密钥，删掉后可能要重新设置。";
-const GIT: &str = "这是 Git 仓库的记录，删掉后提交历史和没推送的内容都会丢失。";
+const PROGRAM: Text = Text::new("这是已安装程序的文件夹，删掉后程序可能打不开。建议到系统设置里卸载。", "This folder belongs to an installed app, which might not open without it. Uninstall the app in Settings instead.");
+const GAME: Text = Text::new("这是游戏平台安装的游戏，删掉后要重新下载。建议在游戏平台里卸载。", "This game was installed by a game store. If you delete it, you’ll have to download it again. Uninstall it in the store’s app instead.");
+const SHARED_DATA: Text = Text::new(
+    "这是程序共用的数据，删掉后有些程序可能出错或丢失设置。",
+    "Apps share this data. Without it, some might not work correctly or might lose their settings.",
+);
+const INSTALLERS: Text = Text::new("这是程序的安装包，删掉后可能没办法修复、更新或卸载那些程序。", "These are the installers of your apps. Without them, you might not be able to repair, update, or uninstall those apps.");
+const DATA: Text = Text::new("这是程序的数据，删掉后程序的设置、登录状态或保存的内容可能丢失。", "This is an app’s data. If you delete it, you might lose the app’s settings, its saved content, or your sign-in.");
+const CACHE: Text = Text::new("这像是程序的缓存，删掉后程序可能要重新下载或变慢一阵。请先关掉那个程序。", "This looks like an app’s cache. Without it, the app might download things again or be slow for a while. Quit the app first.");
+const DOT: Text = Text::new("这是程序存放设置的地方，里面可能有登录信息或密钥，删掉后可能要重新设置。", "An app keeps its settings here, possibly with sign-in details or keys. If you delete it, you might have to set up the app again.");
+const GIT: Text = Text::new("这是 Git 仓库的记录，删掉后提交历史和没推送的内容都会丢失。", "This is the record of a Git repository. If you delete it, you’ll lose the commit history and everything that hasn’t been pushed.");
 /// For what a provider such as OneDrive or Dropbox syncs. Public, for the panel to tell it from the others.
-pub const CLOUD: &str =
-    "这里由网盘同步：移走后，云端和其他设备上也会删除；没有下载到这台电脑的文件可能还原不了。";
-const PUBLIC: &str = "这是这台电脑的所有用户共用的，其他人也会看不到它。";
-const OLD_WINDOWS: &str =
-    "这是 Windows 升级用的文件，删掉后不能退回旧版本。建议到系统设置的“存储”里清理。";
-const BY_WINDOWS: &str = "这是 Windows 的组件建立的文件夹，删掉后有些功能可能出错。";
-const BACKUP: &str = "这是 Windows 的备份，删掉后就不能用它还原了。";
-const OTHER_USERS: &str = "这里可能有另一个 Windows 或其他用户的文件，请先确认不需要了。";
+pub const CLOUD: Text = Text::new("这里由网盘同步：移走后，云端和其他设备上也会删除；没有下载到这台电脑的文件可能还原不了。", "A cloud service syncs this. Moving it also deletes it in the cloud and on your other devices, and files that aren’t downloaded to this PC might not be restorable.");
+const PUBLIC: Text = Text::new(
+    "这是这台电脑的所有用户共用的，其他人也会看不到它。",
+    "All users of this PC share this. It will be gone for them, too.",
+);
+const OLD_WINDOWS: Text = Text::new("这是 Windows 升级用的文件，删掉后不能退回旧版本。建议到系统设置的“存储”里清理。", "These files are from a Windows upgrade. Without them, you can’t go back to the earlier version. Clean them up in Settings, under Storage, instead.");
+const BY_WINDOWS: Text = Text::new(
+    "这是 Windows 的组件建立的文件夹，删掉后有些功能可能出错。",
+    "A Windows component created this folder. Without it, some features might not work correctly.",
+);
+const BACKUP: Text = Text::new(
+    "这是 Windows 的备份，删掉后就不能用它还原了。",
+    "This is a Windows backup. If you delete it, you can’t restore from it anymore.",
+);
+const OTHER_USERS: Text = Text::new("这里可能有另一个 Windows 或其他用户的文件，请先确认不需要了。", "This might contain another copy of Windows or other users’ files. Make sure you don’t need it.");
 
 /// A path taken apart: the drive, and the names below it.
 #[derive(Clone, Debug)]
@@ -117,7 +177,7 @@ impl PartialEq for Parts {
 
 impl Parts {
     /// Of an absolute path on a drive with a letter, or why it is none that may go anywhere.
-    pub(crate) fn of(path: &Path) -> Result<Parts, &'static str> {
+    pub(crate) fn of(path: &Path) -> Result<Parts, Text> {
         // A name that is not valid Unicode could be mistaken for another one.
         let text = path.to_str().ok_or(BAD_NAME)?.replace('/', r"\");
         let text = match text.strip_prefix(r"\\?\") {
@@ -339,7 +399,7 @@ fn is_in(names: &[String], path: &str) -> bool {
         .all(|part| names.next().is_some_and(|name| name == part))
 }
 
-fn never(at: &Parts, places: &Known) -> Option<&'static str> {
+fn never(at: &Parts, places: &Known) -> Option<Text> {
     let Some((first, rest)) = at.folded.split_first() else {
         return Some(DRIVE);
     };
@@ -395,7 +455,7 @@ fn never(at: &Parts, places: &Known) -> Option<&'static str> {
 }
 
 /// Windows' own at the root of any drive: another drive may start the computer, or have another Windows.
-fn never_at_a_root(first: &str, rest: &[String]) -> Option<&'static str> {
+fn never_at_a_root(first: &str, rest: &[String]) -> Option<Text> {
     match first {
         "WINDOWS"
         | "SYSTEM VOLUME INFORMATION"
@@ -431,7 +491,7 @@ fn is_an_upgrade(first: &str) -> bool {
         || first == "$GETCURRENT"
 }
 
-fn never_in_programs(names: &[String]) -> Option<&'static str> {
+fn never_in_programs(names: &[String]) -> Option<Text> {
     const WITH_WINDOWS: [&str; 12] = [
         "INTERNET EXPLORER",
         "WINDOWS DEFENDER",
@@ -457,7 +517,7 @@ fn never_in_programs(names: &[String]) -> Option<&'static str> {
     }
 }
 
-fn never_in_program_data(names: &[String]) -> Option<&'static str> {
+fn never_in_program_data(names: &[String]) -> Option<Text> {
     const WITH_WINDOWS: [&str; 18] = [
         r"MICROSOFT\CRYPTO",
         r"MICROSOFT\DIAGNOSIS",
@@ -489,7 +549,7 @@ fn never_in_program_data(names: &[String]) -> Option<&'static str> {
 }
 
 /// `names` are below the folder of all profiles.
-fn never_in_others(names: &[String]) -> Option<&'static str> {
+fn never_in_others(names: &[String]) -> Option<Text> {
     const COMMON: [&str; 8] = [
         "ACCOUNTPICTURES",
         "DESKTOP",
@@ -511,7 +571,7 @@ fn never_in_others(names: &[String]) -> Option<&'static str> {
 }
 
 /// `names` are below the person's own profile.
-fn never_in_profile(names: &[String]) -> Option<&'static str> {
+fn never_in_profile(names: &[String]) -> Option<Text> {
     match names {
         [] => Some(A_PROFILE),
         [one] if one.starts_with("NTUSER.") => Some(ACCOUNT),
@@ -520,7 +580,7 @@ fn never_in_profile(names: &[String]) -> Option<&'static str> {
 }
 
 /// `names` are below `AppData`, as [`Known::in_app_data`] has them.
-fn never_in_app_data(names: &[String]) -> Option<&'static str> {
+fn never_in_app_data(names: &[String]) -> Option<Text> {
     // Themselves: what is in them is told apart.
     const WHOLE: [&str; 13] = [
         "LOCAL",
@@ -555,7 +615,7 @@ fn never_in_app_data(names: &[String]) -> Option<&'static str> {
 }
 
 /// For what [`never`] let through.
-fn careful(at: &Parts, places: &Known) -> Option<&'static str> {
+fn careful(at: &Parts, places: &Known) -> Option<Text> {
     let has = |name: &str| at.folded.iter().any(|n| n == name);
     if has(".GIT") {
         return Some(GIT);
@@ -600,6 +660,7 @@ fn careful(at: &Parts, places: &Known) -> Option<&'static str> {
 
 /// The name a provider gives its folder. Windows is asked too, but not every provider tells it.
 fn is_synced(name: &str) -> bool {
+    // One language: the names the providers give.
     const NAMES: [&str; 11] = [
         "GOOGLE DRIVE",
         "MY DRIVE",
@@ -617,7 +678,7 @@ fn is_synced(name: &str) -> bool {
 }
 
 /// `left_behind`: it is on the drive of this Windows, and yet not in the person's profile.
-fn careful_at_a_root(first: &str, depth: usize, left_behind: bool) -> Option<&'static str> {
+fn careful_at_a_root(first: &str, depth: usize, left_behind: bool) -> Option<Text> {
     match first {
         _ if is_an_upgrade(first) => Some(OLD_WINDOWS),
         "XBOXGAMES" => Some(GAME),
@@ -631,7 +692,7 @@ fn careful_at_a_root(first: &str, depth: usize, left_behind: bool) -> Option<&'s
 }
 
 /// `names` are below `AppData`, as [`Known::in_app_data`] has them.
-fn careful_in_app_data(names: &[String]) -> Option<&'static str> {
+fn careful_in_app_data(names: &[String]) -> Option<Text> {
     // Made to be thrown away: what is in use there cannot be moved.
     const SAFE: [&str; 3] = [r"LOCAL\TEMP", r"LOCAL\CRASHDUMPS", r"LOCAL\D3DSCACHE"];
     // Of Chromium and most others. Some programs keep what they cannot get again in a folder called so.

@@ -5,11 +5,15 @@ use disk_smart::verdict::{verdict, Grade, Unknown, Verdict};
 use disk_smart::worker::{Places, Report};
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::ui::Event;
+use lang::Text;
 
 use crate::desktop::Heard;
 
 /// As many disks are asked at the same time.
 const AT_ONCE: usize = 2;
+
+/// What a disk is called that has no name.
+const UNNAMED: Text = Text::new("没有名称的硬盘", "Unnamed Disk");
 
 /// Something that takes a while.
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +41,7 @@ pub struct State {
     pub failed: bool,
     pub disks: Vec<Disk>,
     pub view: View,
-    pub said: Option<(&'static str, Level)>,
+    pub said: Option<(Text, Level)>,
     typed: String,
     ids: u32,
 }
@@ -112,12 +116,14 @@ impl Disk {
     }
 
     pub fn model(&self) -> &str {
+        self.name().unwrap_or(UNNAMED.s())
+    }
+
+    /// What it says it is, or else what Windows calls it.
+    fn name(&self) -> Option<&str> {
         let seen = self.seen.as_ref().map(|s| s.report.identity.model.as_str());
-        let seen = seen.filter(|m| !m.is_empty());
-        seen.unwrap_or(match self.found.name.as_str() {
-            "" => "没有名称的硬盘",
-            name => name,
-        })
+        let mut names = [seen.unwrap_or_default(), &self.found.name].into_iter();
+        names.find(|name| !name.is_empty())
     }
 
     /// It sleeps, or may: only the person can have it asked.
@@ -193,7 +199,10 @@ impl State {
         if let View::One(id) | View::Wake(id) = self.view {
             if self.disk(id).is_none() {
                 self.view = View::All;
-                self.said = Some(("这块硬盘已经不在了", Level::Warning));
+                self.said = Some((
+                    Text::new("这块硬盘已经不在了", "This disk is no longer there."),
+                    Level::Warning,
+                ));
             }
         }
     }
@@ -255,9 +264,18 @@ impl State {
 
     pub fn copied(&mut self, done: bool) {
         self.said = Some(match done {
-            true => ("已复制，里面没有序列号和电脑名称", Level::Info),
+            true => (
+                Text::new(
+                    "已复制，里面没有序列号和电脑名称",
+                    "Copied, without serial numbers or the name of this PC",
+                ),
+                Level::Info,
+            ),
             false => (
-                "没能复制，剪贴板正被别的程序使用，请再试一次",
+                Text::new(
+                    "没能复制，剪贴板正被别的程序使用，请再试一次",
+                    "Couldn’t copy. Another app is using the clipboard. Try again.",
+                ),
                 Level::Warning,
             ),
         });
@@ -284,12 +302,14 @@ impl State {
             }
         }
         let says = |d: &&Disk| {
-            let bus = d
-                .seen
-                .as_ref()
-                .map(|s| super::words::bus(s.report.identity.bus));
-            let all = [d.model(), &d.found.name, bus.unwrap_or_default()];
-            all.iter().any(|t| t.to_lowercase().contains(&typed))
+            let seen = d.seen.as_ref();
+            // In either language, whichever the panel is in.
+            let bus = seen.map_or([""; 2], |s| super::words::bus(s.report.identity.bus).both());
+            let name = d
+                .name()
+                .map_or(UNNAMED.both(), |name| [name, &d.found.name]);
+            let mut all = name.into_iter().chain(bus);
+            all.any(|t| t.to_lowercase().contains(&typed))
         };
         self.disks.iter().filter(says).collect()
     }

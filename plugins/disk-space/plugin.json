@@ -2,11 +2,15 @@
   "api": 2,
   "id": "disk-space",
   "name": "磁盘空间",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "FinalTools",
   "description": "看看是什么占满了硬盘：扫描一个盘或文件夹，用环形图和列表按大小列出来，一层一层点进去；可以打开所在位置，或把不要的移到回收站。系统和程序的文件夹有保护，不会被误删。不需要管理员权限，不联网。",
   "keywords": ["磁盘空间", "磁盘", "空间分析", "清理", "cipan", "disk"],
   "entry": "disk-space.exe",
   "large": true,
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "Disk Space",
+    "description": "See what’s filling up your disk. Scan a drive or a folder, and see everything by size in a ring chart and a list. Click a folder to go deeper. Open where an item is, or move what you don’t need to the Recycle Bin. System and program folders are protected, so they can’t be deleted by mistake. It needs no administrator rights and never goes online."
+  }
 }

@@ -107,7 +107,7 @@ fn the_switch_shows_what_there_is_and_not_what_was_pressed(cx: &mut TestAppConte
     // FinalTools could not keep it.
     press(&shell, cx, SWITCH);
     hears(&shell, cx, ToWindow::Now(heard(4)));
-    let said = shell.update(cx, |s, _| s.background.of_stay.clone());
+    let said = shell.update(cx, |s, _| s.background.of_stay.text());
     assert_eq!(said, words::BACKGROUND_NOT_DONE.text());
 }
 
@@ -328,7 +328,8 @@ fn a_reset_turns_all_of_it_off(cx: &mut TestAppContext) {
         key(cx, "tab");
         key(cx, "enter");
     };
-    let done = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.done.clone());
+    let done =
+        |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.done.as_ref().map(|d| d.text()));
     // What cannot be kept changes none of the three (SM-REQ-904).
     stage.is_full(true);
     reset(cx);
@@ -372,7 +373,8 @@ fn a_reset_waits_for_a_background_that_is_being_turned_off(cx: &mut TestAppConte
         key(cx, "enter");
         wait(&shell, cx);
     };
-    let done = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.done.clone());
+    let done =
+        |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.done.as_ref().map(|d| d.text()));
     let heard = |heard, on| Now { heard, ..stays(on) };
     press(&shell, cx, SWITCH);
     assert_eq!(said(&stage), [ToResident::Stay(1, false)]);
@@ -608,7 +610,7 @@ fn the_information_says_that_there_are_keys_and_not_which(cx: &mut TestAppContex
         ..stays(true)
     };
     let (shell, cx) = start(&stage, cx, now);
-    shell.update(cx, |s, _| s.collect_info());
+    shell.update(cx, |s, _| s.wants_info());
     until(&shell, cx, |s| s.asking.is_some());
     let Some(Question::CopyInfo(text)) = asks(&shell, cx) else {
         panic!()

@@ -27,6 +27,7 @@ use super::{Dismiss, End, Home};
 use crate::disk::Folder;
 use crate::frame::{middle, Screen};
 use crate::heat::ask::Outcome;
+use crate::heat::setup::listed_as;
 use crate::mail::Mail;
 use crate::metrics::outside::{Outside, LONG};
 use crate::own_data;
@@ -620,10 +621,13 @@ impl Render for Farewell {
                 Vec::new(),
             ),
             Step::HeatLeft(outcome) => {
-                let why = why_not(outcome).map(Word::text).unwrap_or_default();
+                let why = why_not(outcome).unwrap_or_default();
                 let inside = vec![
                     self.heading("title", words::REMOVE_HEAT_LEFT.text()),
-                    self.line("heat-left", words::REMOVE_HEAT_LEFT_WHAT.with(&[&why])),
+                    self.line(
+                        "heat-left",
+                        words::REMOVE_HEAT_LEFT_WHAT.with(&[&why, &listed_as()]),
+                    ),
                 ];
                 let buttons = [
                     (CANCEL, words::CANCEL, Kind::Button),

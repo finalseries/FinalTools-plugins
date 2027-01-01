@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{div, relative, rems, AnyElement, Context, Div, SharedString, Window};
+use lang::Lang;
 
 use super::super::controls::{dot, Dot, Region};
 use super::super::going::HasHost;
@@ -186,7 +187,10 @@ impl Pane for OfLinks {
             Field::Pid => of.flex_none().w(rems(5.)),
             Field::Protocol => of.flex_none().w(rems(6.5)),
             Field::Received | Field::Sent => of.flex_none().w(rems(6.)),
-            Field::State => of.flex_none().w(rems(7.5)),
+            Field::State => of.flex_none().w(rems(match lang::current() {
+                Lang::Zh => 7.5,
+                Lang::En => 10.,
+            })),
             Field::Process => of.flex_basis(relative(0.4)).flex_grow(1.).min_w_0(),
             _ => of.flex_basis(relative(0.26)).flex_grow(1.).min_w_0(),
         }
@@ -246,7 +250,7 @@ impl Pane for OfLinks {
             Some((true, None)) => words::NOT_COPIED_NO_REMOTE,
             Some((true, Some(_))) => words::NOT_COPIED_REMOTE,
         };
-        shell.say(word.text(), cx);
+        shell.say(word, cx);
     }
 
     fn short(shell: &Shell, row: &Arc<Link>, field: Field, fate: Fate) -> Cell {
@@ -387,7 +391,7 @@ impl Pane for OfLinks {
             By::Program => words::LINKS_PROGRAMS,
             By::Address => words::LINKS_ADDRESSES,
         };
-        format!("{}{remark}", word.with(&[&count_of(all)])).into()
+        format!("{}{}{remark}", word.with(&[&count_of(all)]), lang::gap()).into()
     }
 
     fn beside_headline(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {

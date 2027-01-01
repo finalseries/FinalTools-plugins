@@ -678,7 +678,7 @@ impl Group {
 /// What is between a part and the one before it, where all of a cell is one text: a state after an answer says why.
 pub fn before(cell: &Cell, n: usize) -> SharedString {
     match (n.checked_sub(1).map(|n| &cell[n]), &cell[n]) {
-        // Not after the name of what it is the state of.
+        // Not after the name of what it is the state of. One language: the colon of either is looked for.
         (Some(Part::Own(text)), Part::State(_)) if !text.ends_with([' ', '\u{ff1a}']) => {
             words::AND.text()
         }

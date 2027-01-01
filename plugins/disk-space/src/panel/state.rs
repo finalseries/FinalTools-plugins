@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::ui::Event;
+use lang::{tr, trf, Text};
 
 use super::rings::{parse, Extra};
 use super::shot::Shot;
@@ -41,7 +42,7 @@ pub enum Work {
         path: PathBuf,
         seen: Seen,
         /// Why it had better stay, as the question said.
-        told: Option<&'static str>,
+        told: Option<Text>,
     },
 }
 
@@ -101,7 +102,7 @@ pub struct Target {
     pub files: u64,
     pub folder: bool,
     /// Why it had better stay.
-    pub careful: Option<&'static str>,
+    pub careful: Option<Text>,
     /// What it was when the question was put.
     pub seen: Seen,
 }
@@ -113,6 +114,22 @@ pub enum Meant {
     Place(PathBuf),
     NoDrive(char),
     Unknown,
+}
+
+/// What the person is told, kept as what it is about: the language may change meanwhile.
+enum Said {
+    /// It may not be moved.
+    Never(Text),
+    /// The thing with this name is not there any more.
+    Missing(String),
+    /// This place could not be opened.
+    Closed(PathBuf),
+    Moved {
+        name: String,
+        size: u64,
+        /// None: it did not begin.
+        binned: Option<Binned>,
+    },
 }
 
 pub struct State {
@@ -132,7 +149,7 @@ pub struct State {
     /// Which scan of this panel this is.
     turn: u32,
     /// What came of the last thing the person did, until the next one.
-    said: Option<(String, Level)>,
+    said: Option<Said>,
     /// The scans nobody looks at any more.
     over: Vec<Arc<dyn Reading>>,
 }
@@ -160,12 +177,33 @@ impl State {
         std::mem::take(&mut self.over)
     }
 
-    pub fn said(&self) -> Option<&(String, Level)> {
-        self.said.as_ref()
+    pub fn said(&self) -> Option<(String, Level)> {
+        let text = match self.said.as_ref()? {
+            Said::Moved { name, size, binned } => return Some(moved(name, *size, *binned)),
+            Said::Never(why) => why.to_string(),
+            Said::Missing(name) => {
+                let name = words::quoted(name);
+                trf!(
+                    "找不到{name}了，请重新扫描后再看",
+                    "Couldn’t find {name}. Scan again to see what’s there now"
+                )
+            }
+            Said::Closed(root) => {
+                let what = words::quoted(&self.title(root));
+                trf!(
+                    "打不开{what}，它可能不在了，或没有权限",
+                    "Couldn’t open {what}. It might be gone, or you might not have permission"
+                )
+            }
+        };
+        Some((text, Level::Warning))
     }
 
-    fn say(&mut self, text: impl Into<String>, level: Level) {
-        self.said = Some((text.into(), level));
+    /// What is kept of a scan has names in the language it was made in.
+    pub fn language(&mut self) {
+        if let View::Look(look) = &mut self.view {
+            look.shot.forget();
+        }
     }
 
     pub fn turn(&self) -> u32 {
@@ -262,8 +300,8 @@ impl State {
         }
         let label = self.drive(root).map_or("", |d| d.label.trim());
         let name = match label {
-            _ if self.is_system(root) => "系统盘",
-            "" => "本地磁盘",
+            _ if self.is_system(root) => tr!("系统盘", "System Drive"),
+            "" => tr!("本地磁盘", "Local Disk"),
             label => label,
         };
         words::title(&format!("{name} ({place})"))
@@ -498,16 +536,21 @@ impl State {
             None => return,
             Some(Verdict::Allowed) => None,
             Some(Verdict::Careful(why)) => Some(why),
-            Some(Verdict::Never(why)) => return self.say(why, Level::Warning),
+            Some(Verdict::Never(why)) => {
+                self.said = Some(Said::Never(why));
+                return;
+            }
         };
         let Some(seen) = self.desktop.seen(&target.path) else {
-            let name = words::quoted(&target.name);
-            return self.say(format!("找不到{name}了，请重新扫描后再看"), Level::Warning);
+            self.said = Some(Said::Missing(target.name));
+            return;
         };
         // Something else has its name by now, and what the question would say is of the one before.
         if seen.is_folder() != target.folder {
-            let (said, level) = moved(&target.name, 0, Some(Binned::Changed));
-            return self.say(said, level);
+            let binned = Some(Binned::Changed);
+            let (name, size) = (target.name, 0);
+            self.said = Some(Said::Moved { name, size, binned });
+            return;
         }
         // Of a file as it is now. A further name of one that the scan has counted takes up nothing.
         let counted = target.size > 0 || !seen.is_shared();
@@ -565,15 +608,10 @@ impl State {
             }
             Err(_) => {
                 let root = look.root.clone();
-                let title = self.title(&root);
                 self.view = View::Start;
                 // What was typed is still there to be put right.
                 self.spent = None;
-                let what = words::quoted(&title);
-                self.say(
-                    format!("打不开{what}，它可能不在了，或没有权限"),
-                    Level::Warning,
-                );
+                self.said = Some(Said::Closed(root));
                 Some(Work::Drives)
             }
         }
@@ -590,9 +628,11 @@ impl State {
         // It may have grown while it was being read.
         let size = reading.entry(id).map_or(target.size, |e| e.size);
         let settled = look.settled;
-        let was = if target.folder { size } else { target.size };
-        let (said, level) = moved(&target.name, was, binned);
-        self.say(said, level);
+        self.said = Some(Said::Moved {
+            size: if target.folder { size } else { target.size },
+            name: target.name,
+            binned,
+        });
         if !matches!(binned, Some(Binned::Done | Binned::Gone | Binned::Deleted)) {
             self.aim();
             return None;
@@ -692,7 +732,7 @@ impl State {
         if entry.id == ROOT {
             self.title(&look.root)
         } else if is_drive(&look.root) && entry.name.eq_ignore_ascii_case("$Recycle.Bin") {
-            "回收站".into()
+            tr!("回收站", "Recycle Bin").into()
         } else {
             words::title(&entry.name)
         }
@@ -714,8 +754,11 @@ impl State {
             if other > used / 100 {
                 extras.push(Extra {
                     id: "other",
-                    label: "其他占用",
-                    about: "系统保留或没有权限查看",
+                    label: tr!("其他占用", "Other"),
+                    about: tr!(
+                        "系统保留或没有权限查看",
+                        "Reserved by Windows, or you don’t have permission to see it"
+                    ),
                     size: other,
                 });
             }
@@ -723,8 +766,8 @@ impl State {
         if look.binned > 0 && is_drive(&look.root) {
             extras.push(Extra {
                 id: "binned",
-                label: "刚移到回收站的",
-                about: "清空后才会腾出空间",
+                label: tr!("刚移到回收站的", "Just moved to Recycle Bin"),
+                about: tr!("清空后才会腾出空间", "Empty it to free the space"),
                 size: look.binned,
             });
         }
@@ -761,25 +804,25 @@ impl Look {
 /// What came of a move, and whether that is as it was meant.
 fn moved(name: &str, size: u64, binned: Option<Binned>) -> (String, Level) {
     let name = words::quoted(name);
-    let not = |why: &str| (format!("没有移走：{why}"), Level::Warning);
+    let not = |why: &str| (trf!("没有移走：{why}", "Not moved: {why}"), Level::Warning);
     match binned {
         Some(Binned::Done) => {
             let size = words::size(size);
-            let said = format!("{name}已移到回收站，清空后腾出 {size}");
+            let said = trf!("{name}已移到回收站，清空后腾出 {size}", "{name} is in the Recycle Bin. Empty it to free {size}");
             (said, Level::Info)
         }
-        Some(Binned::Gone) => (format!("{name}已经不在了，已从这里去掉"), Level::Info),
+        Some(Binned::Gone) => (trf!("{name}已经不在了，已从这里去掉", "{name} no longer exists and was removed from here"), Level::Info),
         Some(Binned::Deleted) => {
-            let said = format!("{name}没有进回收站，已经被直接删除，不能还原");
+            let said = trf!("{name}没有进回收站，已经被直接删除，不能还原", "{name} was deleted permanently, not moved to the Recycle Bin. It can’t be restored");
             (said, Level::Warning)
         }
         Some(Binned::WouldDelete) => {
-            not("回收站放不下它，删掉就找不回来了。真的要删，请打开所在位置自己删")
+            not(tr!("回收站放不下它，删掉就找不回来了。真的要删，请打开所在位置自己删", "the Recycle Bin can’t hold it, so you couldn’t restore it. To delete it anyway, use File Explorer"))
         }
-        Some(Binned::Changed) => not("它和扫描时不一样了，请重新扫描后再看"),
-        Some(Binned::Warned) => not("现在有了新的提醒，请再按一次，看过再决定"),
-        Some(Binned::Refused) => not("它正在使用，或没有权限。关掉用到它的程序再试一次"),
-        None => ("上一次还没移完，请等一会儿再试".into(), Level::Warning),
+        Some(Binned::Changed) => not(tr!("它和扫描时不一样了，请重新扫描后再看", "it has changed since the scan. Scan again to see it as it is now")),
+        Some(Binned::Warned) => not(tr!("现在有了新的提醒，请再按一次，看过再决定", "there’s a new warning. Choose the command again and read it before you decide")),
+        Some(Binned::Refused) => not(tr!("它正在使用，或没有权限。关掉用到它的程序再试一次", "it’s in use, or you don’t have permission. Quit the app that uses it, then try again")),
+        None => (tr!("上一次还没移完，请等一会儿再试", "The last move isn’t finished. Try again in a moment").into(), Level::Warning),
     }
 }
 

@@ -836,7 +836,7 @@ impl Shell {
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(colors.text))
-                .child(words_of(format!("{}-word", P::KEY), own.word.clone()))
+                .child(words_of(format!("{}-word", P::KEY), own.word.text()))
         });
         div()
             .flex_none()

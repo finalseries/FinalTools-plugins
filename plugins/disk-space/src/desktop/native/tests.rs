@@ -499,7 +499,7 @@ fn what_a_provider_syncs_is_told_by_windows() {
     assert_eq!(Windows.verdict(&folder.join(r"sub\b.txt")), cloud);
     assert_eq!(Windows.verdict(&folder.join("sub")), cloud);
     // The question was put before that.
-    let (file, other) = (folder.join("a.txt"), Some("another reason"));
+    let (file, other) = (folder.join("a.txt"), Some(A_SYNC_ROOT));
     let seen = Windows.seen(&file).unwrap();
     for told in [None, other] {
         assert_eq!(Windows.recycle(&file, &seen, told), Binned::Warned);

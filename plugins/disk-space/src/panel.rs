@@ -180,6 +180,18 @@ impl Plugin for DiskSpace {
         }
     }
 
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        self.change(|s| {
+            s.language();
+            None
+        });
+    }
+
     fn quit(&mut self, _: &mut Host) {
         self.close();
         self.wait_for_moves();

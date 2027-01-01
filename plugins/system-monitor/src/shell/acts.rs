@@ -7,7 +7,7 @@ use super::Shell;
 use crate::acts::Outcome;
 use crate::words;
 
-/// By the numbers of Windows', what people can do something with. None when it was done, or is not known not to be.
+/// By the numbers of Windows', what people can do something with, as a sentence without its stop. None when it was done, or is not known not to be.
 pub(super) fn why_not_done(of: Outcome) -> Option<SharedString> {
     let word = match of {
         Outcome::Done | Outcome::StillAtIt | Outcome::Ended => return None,
@@ -20,7 +20,7 @@ pub(super) fn why_not_done(of: Outcome) -> Option<SharedString> {
         Outcome::Busy => words::SWITCH_WHY_BUSY,
         // Of processes it is told of each ([`crate::stop::beyond`]).
         Outcome::NotDone | Outcome::Before | Outcome::Mixed | Outcome::Process(..) => {
-            words::LACK_UNKNOWN
+            return Some(words::sentence(&words::LACK_UNKNOWN.text()).into())
         }
         Outcome::Failed(5) => words::ACT_DENIED,
         Outcome::Failed(1051) => words::SERVICE_NEEDED_BY_SOME,

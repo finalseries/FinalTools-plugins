@@ -2,11 +2,15 @@
   "api": 2,
   "id": "disk-health",
   "name": "硬盘健康",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "FinalTools",
   "description": "看看硬盘快坏了没有：读出固态硬盘自己记录的寿命、温度、读写量、错误和异常断电，用一句话说明有没有问题、该怎么办。不需要管理员权限，不写入硬盘，不联网。支持直接装在电脑里的 NVMe 和 SATA 硬盘，机械硬盘会看有没有坏扇区。",
-  "keywords": ["硬盘健康", "硬盘寿命", "硬盘温度", "坏扇区", "SMART", "NVMe", "ypjk"],
+  "keywords": ["硬盘健康", "硬盘寿命", "硬盘温度", "坏扇区", "SMART", "NVMe", "ypjk", "disk"],
   "entry": "disk-health.exe",
   "large": true,
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "Disk Health",
+    "description": "Find out whether a disk is about to fail. See the life used, temperature, data read and written, errors, and unsafe shutdowns that your SSD records, with one plain sentence on whether there’s a problem and what to do. It needs no administrator rights, writes nothing to the disk, and doesn’t go online. Works with NVMe and SATA disks installed inside your PC, and checks hard drives for bad sectors."
+  }
 }

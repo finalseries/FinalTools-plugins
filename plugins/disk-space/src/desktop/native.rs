@@ -50,6 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+use lang::{tr, Text};
+
 use super::recycle::on_a_thread;
 use super::{Binned, Desktop, Drive, Kind, Seen, Windows};
 use crate::guard::{self, Parts, Places, Verdict};
@@ -57,12 +59,20 @@ use crate::guard::{self, Parts, Places, Verdict};
 #[cfg(test)]
 mod tests;
 
-const UNSURE: &str = "没能确认它在磁盘上的真实位置，不能删除。";
-const A_LINK_OF_WINDOWS: &str = "这是 Windows 自己用的链接，不能删除。";
-const A_DRIVE_HERE: &str = "这里连着另一个磁盘，不能删除。";
-const A_SYNC_ROOT: &str = "这是网盘的同步文件夹，不能整个删除。要停止同步，请在网盘的设置里操作。";
-const ONLINE: &str =
-    "它只在云端，没有下载到这台电脑，移到回收站后还原不了。请先下载，或到网盘里删除。";
+const UNSURE: Text = Text::new(
+    "没能确认它在磁盘上的真实位置，不能删除。",
+    "Its actual location on the drive couldn’t be confirmed. It can’t be deleted.",
+);
+const A_LINK_OF_WINDOWS: Text = Text::new(
+    "这是 Windows 自己用的链接，不能删除。",
+    "This is a link that Windows uses. It can’t be deleted.",
+);
+const A_DRIVE_HERE: Text = Text::new(
+    "这里连着另一个磁盘，不能删除。",
+    "Another drive is connected here. It can’t be deleted.",
+);
+const A_SYNC_ROOT: Text = Text::new("这是网盘的同步文件夹，不能整个删除。要停止同步，请在网盘的设置里操作。", "This is the folder a cloud service syncs. It can’t be deleted as a whole. To stop syncing, go to the settings of that service.");
+const ONLINE: Text = Text::new("它只在云端，没有下载到这台电脑，移到回收站后还原不了。请先下载，或到网盘里删除。", "This is only in the cloud, not on this PC, so it couldn’t be restored from the Recycle Bin. Download it first, or delete it in the cloud service.");
 
 /// Opens a link, not what it leads to.
 const ITSELF: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
@@ -119,7 +129,7 @@ impl Desktop for Windows {
         see(&open(&at, FILE_READ_ATTRIBUTES.0, ITSELF).ok()?)
     }
 
-    fn recycle(&self, path: &Path, seen: &Seen, told: Option<&'static str>) -> Binned {
+    fn recycle(&self, path: &Path, seen: &Seen, told: Option<Text>) -> Binned {
         on_a_thread(|| put_in_bin(path, seen, told).0).unwrap_or(Binned::Refused)
     }
 }
@@ -248,7 +258,7 @@ fn sync_root(at: &Parts) -> Option<u64> {
 }
 
 /// Moves the thing itself, never what a link leads to, and says where in the bin it is. Needs a thread with an apartment.
-fn put_in_bin(path: &Path, seen: &Seen, told: Option<&'static str>) -> (Binned, Option<Parts>) {
+fn put_in_bin(path: &Path, seen: &Seen, told: Option<Text>) -> (Binned, Option<Parts>) {
     let stays = |why| (why, None);
     let Ok(asked) = Parts::of(path) else {
         return stays(Binned::Refused);
@@ -600,7 +610,10 @@ fn choose() -> Result<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("选择要查看的文件夹"))?;
+        dialog.SetTitle(&HSTRING::from(tr!(
+            "选择要查看的文件夹",
+            "Choose a Folder to Scan"
+        )))?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
         dialog.Show(Some(owner.0))?;
         let chosen = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;

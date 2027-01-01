@@ -7,10 +7,12 @@ use gpui::{div, rems, AnyElement, Context, FontWeight, Role, SharedString, Windo
 
 use super::controls::{switch, Region};
 use super::icons::{self, icon};
+use super::saying::Saying;
 use super::view::{badge_of, words_of};
 use super::{Letter, Page, Question, Shell};
 use crate::heat::ask::{self, Outcome, Verb};
 use crate::heat::client::{self, Driver};
+use crate::heat::setup;
 use crate::performance::units::degrees;
 use crate::processes::field::why;
 use crate::settings::{ADMINISTRATOR, READER_ASKED};
@@ -27,9 +29,9 @@ pub(super) struct Heat {
     opens: bool,
 }
 
-/// Why it was not done, for the person. None when it was.
-pub(super) fn why_not(of: Outcome) -> Option<Word> {
-    Some(match of {
+/// Why it was not done, for the person, as a sentence without its stop. None when it was.
+pub(super) fn why_not(of: Outcome) -> Option<SharedString> {
+    let word = match of {
         Outcome::Done | Outcome::NeedsRestart => return None,
         Outcome::Refused => words::HEAT_REFUSED,
         Outcome::NotAdministrator => words::HEAT_NOT_ADMINISTRATOR,
@@ -42,8 +44,9 @@ pub(super) fn why_not(of: Outcome) -> Option<Word> {
         Outcome::NotRestored => words::HEAT_NOT_RESTORED,
         Outcome::NotRestoredRestart => words::HEAT_NOT_RESTORED_RESTART,
         Outcome::BackAtRestart => words::HEAT_BACK_AT_RESTART,
-        Outcome::Unknown => words::LACK_UNKNOWN,
-    })
+        Outcome::Unknown => return Some(words::sentence(&words::LACK_UNKNOWN.text()).into()),
+    };
+    Some(word.with(&[&setup::listed_as()]))
 }
 
 /// What comes after the person agrees.
@@ -55,7 +58,11 @@ pub(super) fn once(is_there: bool) -> Word {
 }
 
 /// `opens`: it was so that the service comes.
-fn said(verb: Verb, opens: bool, outcome: Outcome) -> SharedString {
+fn said(verb: Verb, opens: bool, outcome: Outcome) -> Saying {
+    Saying::of(move || text_of(verb, opens, outcome))
+}
+
+fn text_of(verb: Verb, opens: bool, outcome: Outcome) -> SharedString {
     let failed = match verb {
         _ if opens => words::READER_NOT,
         Verb::Install => words::HEAT_NOT_INSTALLED,
@@ -64,7 +71,7 @@ fn said(verb: Verb, opens: bool, outcome: Outcome) -> SharedString {
         Verb::RemoveDriver => words::HEAT_NOT_REMOVED,
     };
     match (why_not(outcome), verb) {
-        (Some(why), _) => failed.with(&[&why.text()]),
+        (Some(why), _) => failed.with(&[&why]),
         (None, _) if outcome == Outcome::NeedsRestart => words::HEAT_RESTART.text(),
         (None, _) if opens => words::READER_INSTALLED.text(),
         (None, Verb::Install) => words::HEAT_INSTALLED.text(),
@@ -144,7 +151,7 @@ impl Shell {
     pub(super) fn reader_refused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.change(READER_ASKED, 1, window, cx);
         self.change(ADMINISTRATOR, 1, window, cx);
-        self.is_done(words::READER_LATER_SAID.text());
+        self.is_done(words::READER_LATER_SAID);
     }
 
     pub(super) fn reader_agreed(
@@ -162,7 +169,7 @@ impl Shell {
         self.change(READER_ASKED, 1, window, cx);
         // Nothing is to be put there, and Windows has nothing to ask.
         if is_of_now {
-            return self.is_done(words::READER_INSTALLED.text());
+            return self.is_done(words::READER_INSTALLED);
         }
         let verb = match with_heat {
             true => Verb::Install,
@@ -187,12 +194,12 @@ impl Shell {
                 self.change(ADMINISTRATOR, 0, window, cx);
             }
             if client::is_of_now() {
-                return self.is_done(words::READER_INSTALLED.text());
+                return self.is_done(words::READER_INSTALLED);
             }
             return self.open_reader(Verb::Reader, window, cx);
         }
         self.change(ADMINISTRATOR, 1, window, cx);
-        self.is_done(words::READER_OFF_SAID.text());
+        self.is_done(words::READER_OFF_SAID);
     }
 
     fn have_heat(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) {
@@ -427,7 +434,7 @@ impl Shell {
             let does = |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
                 this.switch_reader(window, cx)
             };
-            let label = words::READER_ON.text();
+            let label = words::READER_TURN_ON.text();
             let open = self.button("reader-open", label, Region::Page, cx, does);
             let colors = self.colors();
             self.ground()
@@ -484,7 +491,7 @@ mod tests {
         ];
         for (verb, opens) in all {
             for outcome in ALL {
-                let said = said(verb, opens, outcome);
+                let said = text_of(verb, opens, outcome);
                 let is_good = good.iter().any(|w| w.text() == said);
                 assert_eq!(is_good, outcome.is_good(), "{outcome:?}: {said}");
             }
