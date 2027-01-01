@@ -205,19 +205,31 @@ fn the_keyboard_comes_to_everything_and_back(cx: &mut TestAppContext) {
         press(&shell, cx, page.key());
         assert_eq!(shell.update(cx, |s, _| s.page), *page);
         let first = at(&shell, cx);
-        let mut seen = vec![first.clone()];
-        loop {
-            cx.simulate_keystrokes("tab");
-            cx.run_until_parked();
-            let now = at(&shell, cx);
-            if now == first {
-                break;
+        // What is read comes when it comes, and brings its own, such as the tiles above the processes. A round in which that
+        // happened says nothing: another is made.
+        let seen = (0..20).find_map(|_| {
+            let all = |cx: &mut VisualTestContext| {
+                shell.update(cx, |s, _| s.controls.borrow().names().len())
+            };
+            let before = all(cx);
+            let mut seen = vec![first.clone()];
+            loop {
+                cx.simulate_keystrokes("tab");
+                cx.run_until_parked();
+                let now = at(&shell, cx);
+                if now == first {
+                    break;
+                }
+                assert!(!seen.contains(&now), "{now} twice in {seen:?}");
+                seen.push(now);
             }
-            assert!(!seen.contains(&now), "{now} twice in {seen:?}");
-            seen.push(now);
-        }
-        let all: Vec<_> = shell.update(cx, |s, _| s.controls.borrow().names());
-        assert_eq!(seen.len(), all.len(), "{seen:?} of {all:?}");
+            if all(cx) != before {
+                return None;
+            }
+            assert_eq!(seen.len(), before, "{seen:?}");
+            Some(seen)
+        });
+        let seen = seen.expect("a round in which nothing comes");
         for name in seen.iter().rev() {
             cx.simulate_keystrokes("shift-tab");
             cx.run_until_parked();
