@@ -505,6 +505,9 @@ fn the_pages_are_shown() {
                 place.wish("as-released");
                 place.wish_with("processes.json", &processes().to_string());
                 place.wish_with("links.json", &links().to_string());
+                place.wish_with("flows.json", &flows().to_string());
+                // As it is for whoever has agreed to it.
+                place.wish_with("heat-tenths", "520");
                 place.wish_with("made-up.json", &computer().to_string());
                 if page == "performance" {
                     place.wish("dark");

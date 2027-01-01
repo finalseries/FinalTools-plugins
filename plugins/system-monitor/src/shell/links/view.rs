@@ -291,6 +291,17 @@ impl Pane for OfLinks {
         !matches!(field, Field::Received | Field::Sent) || has_speed(row)
     }
 
+    /// Most of them send and get nothing at any one time.
+    fn is_faint(row: &Arc<Link>, field: Field) -> bool {
+        let speed = row.speed.value();
+        let of = match field {
+            Field::Received => speed.map(|speed| speed.received),
+            Field::Sent => speed.map(|speed| speed.sent),
+            _ => None,
+        };
+        of.is_some_and(|of| of < 1.)
+    }
+
     fn mark(
         shell: &Shell,
         row: &Arc<Link>,

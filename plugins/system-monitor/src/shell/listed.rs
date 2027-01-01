@@ -185,6 +185,10 @@ pub trait Pane: Sized + 'static {
     fn is_said(_: &Self::Row, _: Self::Field) -> bool {
         true
     }
+    /// Whether it is nothing much, so that it does not stand out among the others.
+    fn is_faint(_: &Self::Row, _: Self::Field) -> bool {
+        false
+    }
     fn beside(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Vec<Beside>;
     /// A picture before a value, and what is at the end of a row. Neither says anything that is not said in words, too.
     fn mark(_: &Shell, _: &Self::Row, _: Self::Field, _: Fate, _: Palette) -> Option<AnyElement> {

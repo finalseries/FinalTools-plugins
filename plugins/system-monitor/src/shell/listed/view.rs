@@ -796,6 +796,9 @@ impl Shell {
             .gap(rems(0.4))
             .overflow_hidden()
             .when(is_first, |d| d.font_weight(FontWeight::MEDIUM))
+            .when(P::is_faint(&row.row, field), |d| {
+                d.text_color(color(colors.faint))
+            })
             .children(self.in_line(&value, field.is_of_others(), colors))
             .children(file)
             .tooltip(self.tip_of(whole, what));
