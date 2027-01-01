@@ -12,11 +12,12 @@ use ft_plugin_guest::core::protocol::{FromPlugin, PictureId};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 use ring_link::{Taken, CONVERT};
 
 use crate::apps::{self, App};
 use crate::panel::{self, Look};
-use crate::store::{name_of, Item, Program, Store, WAYS};
+use crate::store::{name_of, Item, Program, Store, Trouble, WAYS};
 use crate::win::{self, Dots};
 use crate::{keys, page};
 
@@ -37,6 +38,8 @@ pub enum Word {
     Event(Event),
     Close,
     Dark(bool),
+    /// The person changed it: what is shown is said again, which it is after every word.
+    Language,
     Page(Sender<Page>),
     Set(String, Value, Claim, Sender<Result<(), String>>),
     /// The programs Windows lists.
@@ -141,7 +144,10 @@ struct Hub {
     /// Others keep their rings closed for as long as it is there.
     here: Option<ring_link::Here>,
     now: Arc<Mutex<Now>>,
-    trouble: Option<String>,
+    /// Why there is no ring. Nothing that is done here brings it.
+    no_ring: Option<Trouble>,
+    /// What went wrong last.
+    trouble: Option<Trouble>,
     /// Of files that were looked at, whether or not they have one.
     pictures: HashMap<PathBuf, Option<Dots>>,
     /// The ring as it is, for the settings.
@@ -173,6 +179,7 @@ impl Hub {
             ring: None,
             here: None,
             now: Arc::default(),
+            no_ring: None,
             trouble: None,
             pictures: HashMap::new(),
             drawn_ring: None,
@@ -254,28 +261,35 @@ impl Hub {
             }
             Word::Set(id, value, claim, answer) => {
                 if claim.is_first() {
-                    let _ = answer.send(self.set(&id, &value));
+                    let done = self.set(&id, &value);
+                    let _ = answer.send(done.map_err(|t| t.says()));
                 }
             }
             Word::Nothing => {
                 self.says(Say::Failed {
-                    what: "还没有应用".into(),
-                    then: "打开「快捷圆环」放几个上来".into(),
+                    what: tr!("还没有应用", "No apps yet").into(),
+                    then: tr!("打开「快捷圆环」放几个上来", "Add some in Quick Ring").into(),
                 });
             }
             Word::Opens(item) => self.open(&item),
             Word::Opened(name, Err(why)) => {
                 if let Some(ring) = &self.ring {
                     ring.say(Say::Failed {
-                        what: format!("没有打开 {name}"),
+                        what: trf!("没有打开 {name}", "Couldn’t open {name}"),
                         then: why,
                     });
                 }
             }
             Word::Lost(taken) => {
                 let (what, then) = match taken {
-                    Taken::Unknown => ("没有回应", "先看看原文件旁边有没有结果"),
-                    _ => ("没有转", "「格式转换」没有接，请再试一次"),
+                    Taken::Unknown => (
+                        tr!("没有回应", "No response"),
+                        tr!("先看看原文件旁边有没有结果", "Check next to the original"),
+                    ),
+                    _ => (
+                        tr!("没有转", "Not converted"),
+                        tr!("「格式转换」没有接，请再试一次", "Drop the files again"),
+                    ),
                 };
                 if let Some(ring) = &self.ring {
                     ring.say(Say::Failed {
@@ -284,7 +298,7 @@ impl Hub {
                     });
                 }
             }
-            Word::Opened(_, Ok(())) | Word::End(_) => {}
+            Word::Language | Word::Opened(_, Ok(())) | Word::End(_) => {}
         }
     }
 
@@ -297,7 +311,7 @@ impl Hub {
     }
 
     /// None if it was about nothing.
-    fn event(&mut self, event: Event) -> Option<Result<(), String>> {
+    fn event(&mut self, event: Event) -> Option<Result<(), Trouble>> {
         match event {
             Event::Dropped { files, .. } => {
                 let mut done = Ok(());
@@ -329,13 +343,13 @@ impl Hub {
         }
     }
 
-    fn add(&mut self, name: &str, path: &Path) -> Result<(), String> {
+    fn add(&mut self, name: &str, path: &Path) -> Result<(), Trouble> {
         self.store.add(name, path)?;
         self.show();
         Ok(())
     }
 
-    fn set(&mut self, id: &str, value: &Value) -> Result<(), String> {
+    fn set(&mut self, id: &str, value: &Value) -> Result<(), Trouble> {
         let mut now = self.store.now.clone();
         let text = value.text().unwrap_or_default();
         match (id, value.on()) {
@@ -350,7 +364,10 @@ impl Hub {
             }
             (page::KEYS, _) => {
                 if text.is_empty() {
-                    return Err("要有一个键。不想用的话，把「启动圆环」关掉".into());
+                    return Err(Text::new(
+                        "要有一个键。不想用的话，把「启动圆环」关掉",
+                        "A shortcut is required. If you don’t want one, turn off “Use the ring to open apps”."
+                    ).into());
                 }
                 keys::read(text)?;
                 (now.keys, now.is_chosen) = (text.into(), true);
@@ -368,7 +385,10 @@ impl Hub {
             (id, Some(on)) if id.starts_with(page::NOT_IN) => {
                 let number = id[page::NOT_IN.len()..].parse().ok();
                 let program = number.and_then(|n: usize| self.programs.get(n));
-                let program = program.ok_or("没有找到这个程序，重新打开这一页再试")?;
+                let program = program.ok_or(Text::new(
+                    "没有找到这个程序，重新打开这一页再试",
+                    "Couldn’t find this app. Reopen this page and try again.",
+                ))?;
                 now.not_in.retain(|p| p.file != program.file);
                 if on {
                     now.not_in.push(program.clone());
@@ -389,7 +409,7 @@ impl Hub {
         Ok(())
     }
 
-    fn set_item(&mut self, id: &str, text: &str) -> Result<(), String> {
+    fn set_item(&mut self, id: &str, text: &str) -> Result<(), Trouble> {
         let number = |before: &str| id.strip_prefix(before).and_then(|n| n.parse().ok());
         if let Some(number) = number(page::NAME) {
             self.store.rename(number, text)?;
@@ -410,19 +430,23 @@ impl Hub {
             now: self.now.clone(),
             held: Mutex::default(),
         };
-        match Ring::start(ear) {
+        self.begin(Ring::start(ear));
+    }
+
+    fn begin(&mut self, ring: std::io::Result<Ring>) {
+        match ring {
             Ok(ring) => {
                 self.ring = Some(ring);
                 self.here = ring_link::here().ok();
                 self.trouble = self.holds().err();
             }
-            Err(e) => self.trouble = Some(format!("现在没有圆环（{e}）")),
+            Err(e) => self.no_ring = Some(Trouble::NoRing(e.into())),
         }
         self.show();
     }
 
     /// The same, or with the first keys that no other program has where there are none yet. They stay empty if there is no such.
-    fn hold_any(&mut self) -> Result<(), String> {
+    fn hold_any(&mut self) -> Result<(), Trouble> {
         let settings = &self.store.now;
         // Without a ring nobody knows which are free.
         if self.ring.is_none() || !settings.launch || !settings.keys.is_empty() {
@@ -439,7 +463,7 @@ impl Hub {
     }
 
     /// As it is set. What was found is the same from now on.
-    fn holds(&mut self) -> Result<(), String> {
+    fn holds(&mut self) -> Result<(), Trouble> {
         let had = self.store.now.keys.is_empty();
         self.hold_any()?;
         if had && !self.store.now.keys.is_empty() {
@@ -471,7 +495,7 @@ impl Hub {
     }
 
     /// The hotkey is as it is set, or not there.
-    fn hold(&self) -> Result<(), String> {
+    fn hold(&self) -> Result<(), Trouble> {
         let Some(ring) = &self.ring else {
             return Ok(());
         };
@@ -482,13 +506,12 @@ impl Hub {
         let not_in = settings.not_in.iter().map(|p| p.file.clone()).collect();
         match ring.hold(keys, settings.full, not_in) || keys.is_none() {
             true => Ok(()),
-            false if settings.keys == keys::TWICE => {
-                Err("现在听不到键盘，重新打开 FinalTools 再试".into())
-            }
-            false => Err(format!(
-                "{} 已被别的程序占用，换一个键",
-                keys::says(&settings.keys)
-            )),
+            false if settings.keys == keys::TWICE => Err(Text::new(
+                "现在听不到键盘，重新打开 FinalTools 再试",
+                "The ring can’t detect Ctrl right now. Reopen FinalTools and try again.",
+            )
+            .into()),
+            false => Err(Trouble::Taken(settings.keys.clone())),
         }
     }
 
@@ -583,7 +606,8 @@ impl Hub {
             }
         }
         let more: Vec<_> = rows.into_iter().map(|n| (n, &panel.shown[n])).collect();
-        let trouble = self.trouble.clone();
+        let trouble = self.trouble.as_ref().or(self.no_ring.as_ref());
+        let trouble = trouble.map(Trouble::says);
         let look = Look {
             settings: &settings,
             typed: &panel.typed,

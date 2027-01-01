@@ -5,6 +5,7 @@ use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, px, size, AnyElement, Bounds,
     BoxShadow, ClickEvent, Context, Corners, Div, FontWeight, Stateful, Window,
 };
+use lang::{tr, trf};
 
 use std::time::Duration;
 
@@ -128,7 +129,7 @@ impl Board {
 
     pub fn open_outside(&mut self, what: &str, cx: &mut Context<Self>) {
         if !self.test && !esde::open(what) {
-            self.say("没能打开", cx);
+            self.say(|| tr!("没能打开", "Couldn’t open it"), cx);
         }
     }
 
@@ -199,7 +200,10 @@ impl Board {
                 BoxShadow::new(px(0.), px(0.), theme::accent()).spread_radius(px(5.5)),
                 BoxShadow::new(px(0.), px(0.), theme::ground()).spread_radius(px(2.5)),
             ];
-            let count = format!("{} 个游戏", shelf.games.len());
+            let count = trf!(
+                zh: ("{} 个游戏", shelf.games.len()),
+                en: ("{}", lang::count(shelf.games.len(), "game", "games"))
+            );
             let called = self.called(&shelf.name).to_owned();
             let name = shelf.name;
             all.push(
@@ -268,10 +272,10 @@ impl Board {
                     .absolute()
                     .left(px(76.))
                     .top(px(25.))
-                    .child("主机"),
+                    .child(tr!("主机", "Consoles")),
             )
             .when(self.roms.is_some(), |d| {
-                let words = Some("打开游戏文件夹".into());
+                let words = Some(tr!("打开游戏文件夹", "Open Games Folder").into());
                 let button = parts::other("roms", parts::folder, words, On::Library)
                     .on_click(cx.listener(|b, _, _, cx| b.open_roms(cx)));
                 d.child(div().absolute().right(px(28.)).top(px(20.)).child(button))
@@ -373,14 +377,17 @@ impl Board {
 
     fn bare_page(&mut self, cx: &mut Context<Self>) -> Div {
         let words = match self.roms {
-            Some(_) => "打开游戏文件夹",
-            None => "建一个游戏文件夹",
+            Some(_) => tr!("打开游戏文件夹", "Open Games Folder"),
+            None => tr!("建一个游戏文件夹", "Create Games Folder"),
         };
         let button = main("next", parts::folder, words, On::Library)
             .on_click(cx.listener(|b, _, _, cx| b.open_roms(cx)));
         // Where there is less room, all of it goes up a little.
         let up = (self.size.1 - own_window::hosted::LARGE.1) * 0.5;
-        let more = "也可以自己放：每台主机一个文件夹，比如 PSP 的放进 psp";
+        let more = tr!(
+            "也可以自己放：每台主机一个文件夹，比如 PSP 的放进 psp",
+            "You can also put games in yourself. Each console has its own folder, such as psp for PSP"
+        );
         layer()
             .flex()
             .flex_col()
@@ -392,7 +399,10 @@ impl Board {
                     .h(px(168.))
                     .child(self.windows()),
             )
-            .child(title(32.).mt(px(34.)).child("其他主机的游戏，也拖进来"))
+            .child(title(32.).mt(px(34.)).child(tr!(
+                "其他主机的游戏，也拖进来",
+                "Drag in games for other consoles, too"
+            )))
             .child(
                 div()
                     .mt(px(8.))
@@ -402,7 +412,10 @@ impl Board {
                     .line_height(px(23.))
                     .text_color(theme::dim())
                     .child(
-                        "PSP、PS2、NDS 等都可以：会帮你放进对的文件夹，再用电脑上的模拟器打开。",
+                        tr!(
+                            "PSP、PS2、NDS 等都可以：会帮你放进对的文件夹，再用电脑上的模拟器打开。",
+                            "PSP, PS2, NDS, and more. Each game goes in the right folder and opens in an emulator."
+                        ),
                     ),
             )
             .child(div().mt(px(26.)).h(px(44.)).child(button))

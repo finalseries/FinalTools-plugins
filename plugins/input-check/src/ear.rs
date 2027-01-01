@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Instant;
 
+use lang::Text;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -245,9 +246,18 @@ impl Thread {
         };
         self.book.warn(match (self.hook.is_some(), registered) {
             (true, true) => None,
-            (false, true) => Some("无法检测键盘，系统快捷键仍然有效"),
-            (true, false) => Some("无法检测鼠标和部分手柄，请重新打开窗口"),
-            (false, false) => Some("无法检测键鼠和部分手柄，系统快捷键仍然有效"),
+            (false, true) => Some(Text::new(
+                "无法检测键盘，系统快捷键仍然有效",
+                "Couldn’t test the keyboard. System shortcuts still work"
+            )),
+            (true, false) => Some(Text::new(
+                "无法检测鼠标和部分手柄，请重新打开窗口",
+                "Couldn’t test the mouse and some controllers. Reopen the window"
+            )),
+            (false, false) => Some(Text::new(
+                "无法检测键鼠和部分手柄，系统快捷键仍然有效",
+                "Couldn’t test the keyboard, mouse, and some controllers. System shortcuts still work"
+            )),
         });
     }
 
@@ -340,9 +350,7 @@ impl Thread {
         }
         // Held from before, as the Enter that began the test may be, it only repeats itself.
         if let Some(code) = code.filter(|_| !held) {
-            let other = keys::on_board(code)
-                .is_none()
-                .then(|| keys::beside(virtual_key).unwrap_or_else(|| format!("键 {code:X}")));
+            let other = keys::on_board(code).is_none().then_some(virtual_key);
             self.book.write(|s| s.key_down(code, other, when));
         }
         true

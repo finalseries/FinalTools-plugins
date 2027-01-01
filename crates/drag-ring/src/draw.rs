@@ -546,8 +546,9 @@ impl On<'_> {
                 part,
                 what,
             } if *part == 0.0 => {
+                let size = 15.0_f32.min(110.0 / ems(what).max(1.0));
                 let at = self.at(0.0, 0.0);
-                self.write(what, at, 15.0, true, WHITE, covers);
+                self.write(what, at, size, true, WHITE, covers);
             }
             Say::Going { count, part, what } => {
                 let (done, all) = match count {

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use lang::Text;
 use mgba_core::{Game, RATE};
 
 use crate::find;
@@ -36,7 +37,11 @@ const SAVE: u64 = 132 << 10;
 const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_millis(150);
 
-const LOST: &str = "读不出上次停下的地方。为了不弄丢它，先不开始。可以在「···」里选「从头开始」";
+const UNREAD: Text = Text::new("读不出这个存档", "Couldn’t read this save");
+const LOST: Text = Text::new(
+    "读不出上次停下的地方。为了不弄丢它，先不开始。可以在「···」里选「从头开始」",
+    "Couldn’t read where you left off. The game didn’t start, to keep your progress safe. To play from the beginning, choose Start Over in the “···” menu"
+);
 
 /// Where a game begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +84,7 @@ pub struct Now {
     pub buttons: u16,
     /// For how long it was played, in seconds.
     pub seconds: u64,
-    pub trouble: Option<String>,
+    pub trouble: Option<Text>,
 }
 
 enum Tell {
@@ -123,8 +128,11 @@ impl Play {
             let writer = std::thread::spawn(move || {
                 for job in writes {
                     if job().is_err() {
-                        let words = "没能写下进度，磁盘可能满了或不能写入";
-                        lock(&told).trouble = Some(words.into());
+                        let words = Text::new(
+                            "没能写下进度，磁盘可能满了或不能写入",
+                            "Couldn’t save your progress. The disk may be full or read-only",
+                        );
+                        lock(&told).trouble = Some(words);
                     }
                 }
             });
@@ -139,7 +147,7 @@ impl Play {
                 }
                 Err(words) => {
                     let mut now = lock(&now);
-                    (now.state, now.trouble) = (State::Fails, Some(words.into()));
+                    (now.state, now.trouble) = (State::Fails, Some(words));
                 }
             }
             let _ = writer.join();
@@ -157,7 +165,7 @@ impl Play {
     }
 
     /// Takes what went wrong, to be said once.
-    pub fn trouble(&self) -> Option<String> {
+    pub fn trouble(&self) -> Option<Text> {
         let mut now = lock(&self.shared);
         match now.state {
             State::Fails => None,
@@ -192,7 +200,7 @@ impl Play {
     }
 
     /// Ends it, and waits until all of it is written down. What could not be.
-    pub fn end(mut self) -> Option<String> {
+    pub fn end(mut self) -> Option<Text> {
         self.finish();
         self.trouble()
     }
@@ -288,28 +296,40 @@ enum Next {
 }
 
 /// The game with what it saved, and how much of that is written down here.
-fn open(order: &Order) -> Result<(Game, Vec<u8>), &'static str> {
+fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
     let Order {
         path, id, folder, ..
     } = order;
     let rom = find::read(path).ok().flatten();
-    let rom = rom.ok_or("打不开这个游戏的文件，它可能被移走了")?;
+    let rom = rom.ok_or(Text::new(
+        "打不开这个游戏的文件，它可能被移走了",
+        "Couldn’t open this game’s file. It may have been moved",
+    ))?;
     if find::id(&rom) != *id {
-        return Err("这个文件已经换成了别的游戏，所以没有开始");
+        return Err(Text::new(
+            "这个文件已经换成了别的游戏，所以没有开始",
+            "This file is a different game now, so it didn’t start",
+        ));
     }
-    let unreadable = "读不出这个游戏的存档。为了不弄丢它，先不开始";
+    let unreadable = Text::new(
+        "读不出这个游戏的存档。为了不弄丢它，先不开始",
+        "Couldn’t read this game’s save. The game didn’t start, to keep the save safe",
+    );
     let kept = folder.save(id).map_err(|_| unreadable)?;
     // One of another emulator is not written down here yet: nothing was asked for it.
     let (saved, asked) = match kept.is_empty() {
         true => (beside(path).map_err(|_| unreadable)?, Vec::new()),
         false => (kept.clone(), kept),
     };
-    let game = Game::open(rom, &saved).ok_or("这个文件不是能玩的游戏")?;
+    let game = Game::open(rom, &saved).ok_or(Text::new(
+        "这个文件不是能玩的游戏",
+        "This file isn’t a game that can be played",
+    ))?;
     Ok((game, asked))
 }
 
 /// Whether the game of this order can go to a moment. An error says why it cannot even be opened.
-pub fn fits(order: &Order, moment: &[u8]) -> Result<bool, &'static str> {
+pub fn fits(order: &Order, moment: &[u8]) -> Result<bool, Text> {
     let (mut game, _) = open(order)?;
     Ok(game.go_to(moment, false))
 }
@@ -336,7 +356,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         tube: &'a Tube,
         write: Sender<Job>,
         hands: H,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, Text> {
         let (mut game, asked) = open(order)?;
         let Order {
             id, from, folder, ..
@@ -344,13 +364,13 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         let moment = match from {
             From::Start => None,
             From::Left => folder.left(id).map_err(|_| LOST)?,
-            From::Spot(n) => Some(folder.spot(id, *n).ok_or("读不出这个存档")?),
+            From::Spot(n) => Some(folder.spot(id, *n).ok_or(UNREAD)?),
         };
         if let Some(moment) = moment {
             // What the game saved since is newer than what it had there.
             if !game.go_to(&moment, false) {
                 return Err(match from {
-                    From::Spot(_) => "读不出这个存档",
+                    From::Spot(_) => UNREAD,
                     // It would be written over soon.
                     _ => LOST,
                 });
@@ -554,7 +574,10 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             if moment.is_some_and(|m| self.game.go_to(&m, true)) {
                 self.past.truncate(at + 1);
             } else {
-                lock(self.shared).trouble = Some("没能回到那里，从停下的地方继续".into());
+                lock(self.shared).trouble = Some(Text::new(
+                    "没能回到那里，从停下的地方继续",
+                    "Couldn’t go back to that point. Continuing from where you paused",
+                ));
             }
         }
         // It is put there again as soon as the game stands.

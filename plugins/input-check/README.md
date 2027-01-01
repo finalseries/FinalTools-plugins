@@ -53,7 +53,7 @@ cargo run -p input-check -- --alone [--dark]                        # 不经过 
 cargo run -p input-check -- --alone [--dark] --look keyboard        # 虚构的内容，不监听；商店截图也用它
 ```
 
-`--look` 后面是 `start`、`keyboard`、`mouse`、`pad` 或 `open`（解锁后的结果），可以加 `,panel`（面板里的样子）、`,fine`（没有毛病）、`,list`（明细）、`,other`（不是 Xbox 手柄）、`,none`（没接手柄）。
+`--look` 后面是 `start`、`keyboard`、`mouse`、`pad` 或 `open`（解锁后的结果），可以加 `,panel`（面板里的样子）、`,fine`（没有毛病）、`,list`（明细）、`,other`（不是 Xbox 手柄）、`,none`（没接手柄）。商店截图是 `keyboard,panel`、`mouse,panel`、`pad,panel`、`open,panel` 和加了 `--dark` 的第一个，上面接 FinalTools 的输入栏。英文的（`<名字>-en.png`）先设环境变量 `FT_PLUGIN_LANGUAGE=en`，其余一样。
 
 - `src/state.rs` 是全部判断，不认识 Windows；`src/say.rs` 是说出来的话；`src/keys.rs` 是那 104 个键。
 - `src/ear.rs` 在一个线程上听键盘（低级钩子）、鼠标和其他手柄（Raw Input），`src/hid.rs` 读懂其他手柄的报告；`src/pads.rs` 在另一个线程上每毫秒问一次 XInput。

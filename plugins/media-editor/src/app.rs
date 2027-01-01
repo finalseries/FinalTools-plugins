@@ -12,15 +12,21 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions,
 };
 
+use lang::Text;
+
 use crate::desk::{Desk, What};
 use crate::mail::Mail;
 use crate::{clip, theme};
+
+const TITLE: Text = Text::new("图片与视频编辑", "Image & Video Editor");
 
 /// What another thread asks of the one with the window.
 enum Ask {
     /// The plug-in was chosen.
     Show(bool),
     Theme(bool),
+    /// The language is another one.
+    Language,
 }
 
 static MAIL: Mutex<Option<Mail<Ask>>> = Mutex::new(None);
@@ -45,8 +51,17 @@ impl Plugin for Guest {
         }
     }
 
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
     fn theme(&mut self, dark: bool, _: &mut Host) {
         Guest::send(Ask::Theme(dark));
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        Guest::send(Ask::Language);
     }
 }
 
@@ -115,6 +130,14 @@ fn answer(ask: Ask, cx: &mut AsyncApp) {
                     });
                 }
             }
+            Ask::Language => {
+                if let Some(desk) = shown {
+                    let _ = desk.update(cx, |desk, window, cx| {
+                        window.set_window_title(&TITLE);
+                        desk.language(cx);
+                    });
+                }
+            }
         }
     });
 }
@@ -134,7 +157,7 @@ fn open(file: Option<PathBuf>, front: bool, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size_, cx))),
         window_min_size: Some(size(px(720.), px(480.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("图片与视频编辑".into()),
+            title: Some(TITLE.s().into()),
             ..Default::default()
         }),
         focus: front,

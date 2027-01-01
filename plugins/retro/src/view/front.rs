@@ -9,6 +9,7 @@ use ft_plugin_guest::core::ui::{Kind, Node, Tree};
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{div, px, Context, FontWeight, Task, Window};
+use lang::tr;
 use own_window::hosted::{Stand, LARGE};
 
 use super::parts::{main, other, On};
@@ -192,7 +193,10 @@ impl Desk {
 
     fn wall(&mut self) {
         if self.folder.set_front(Front::Wall).is_err() {
-            let words = "没能记下这个选择，下次还会打开 ES-DE";
+            let words = tr!(
+                "没能记下这个选择，下次还会打开 ES-DE",
+                "Couldn’t save this choice. ES-DE will open again next time."
+            );
             self.remote.notify(words, Level::Warning);
         }
         // The wall comes now, whatever could be written down.
@@ -204,10 +208,10 @@ impl Render for Desk {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let failed = self.state == State::Failed;
         let words = match self.state {
-            State::Failed => "没能打开 ES-DE",
+            State::Failed => tr!("没能打开 ES-DE", "Couldn’t open ES-DE"),
             // It is there before it could be read.
             State::Asleep => "",
-            _ => "正在打开 ES-DE…",
+            _ => tr!("正在打开 ES-DE…", "Opening ES-DE…"),
         };
         let all = div()
             .size_full()
@@ -222,10 +226,15 @@ impl Render for Desk {
             .when(failed, |d| d.font_weight(FontWeight::SEMIBOLD))
             .child(words)
             .when(failed, |d| {
-                let again = main("again", "again", "再试一次", On::Game)
+                let again = main("again", "again", tr!("再试一次", "Try Again"), On::Game)
                     .on_click(cx.listener(|d, _, _, cx| d.again(cx)));
-                let wall = other("wall", "grid", Some("用照片墙".into()), On::Game)
-                    .on_click(cx.listener(|d, _, _, _| d.wall()));
+                let wall = other(
+                    "wall",
+                    "grid",
+                    Some(tr!("用照片墙", "Use Photo Wall").into()),
+                    On::Game,
+                )
+                .on_click(cx.listener(|d, _, _, _| d.wall()));
                 d.child(div().flex().gap(px(12.)).child(again).child(wall))
             });
         match &self.stand {

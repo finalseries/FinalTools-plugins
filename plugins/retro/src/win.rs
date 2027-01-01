@@ -5,6 +5,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use lang::tr;
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::System::Com::*;
@@ -414,10 +415,11 @@ fn choose(several: bool) -> windows::core::Result<Vec<PathBuf>> {
         let mut at = RECT::default();
         // On the screen where the person is. It belongs to an unseen window of ours, in front as FinalTools' may be.
         let _ = GetWindowRect(GetForegroundWindow(), &mut at);
+        let name = windows::core::HSTRING::from(tr!("复古游戏", "Retro Games"));
         let owner = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             w!("STATIC"),
-            w!("复古游戏"),
+            &name,
             WS_POPUP,
             at.left,
             at.top,
@@ -431,7 +433,10 @@ fn choose(several: bool) -> windows::core::Result<Vec<PathBuf>> {
         let ask = || {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetTitle(w!("选择放游戏的文件夹"))?;
+            dialog.SetTitle(&windows::core::HSTRING::from(tr!(
+                "选择放游戏的文件夹",
+                "Choose a Folder with Games"
+            )))?;
             let mut how = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
             if several {
                 how |= FOS_ALLOWMULTISELECT;

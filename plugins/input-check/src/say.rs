@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use lang::{tr, trf, Text};
+
 use crate::keys::{self, KEYS};
 use crate::state::{button, Battery, Button, Device, Mouse, Pad, Press, State, Stick, Trigger};
 
@@ -24,9 +26,9 @@ pub enum Verdict {
 impl Verdict {
     pub fn word(self) -> &'static str {
         match self {
-            Verdict::Works => "正常",
-            Verdict::Look => "注意",
-            Verdict::Untried => "还没测",
+            Verdict::Works => tr!("正常", "OK"),
+            Verdict::Look => tr!("注意", "Check"),
+            Verdict::Untried => tr!("还没测", "Not tested"),
         }
     }
 }
@@ -65,53 +67,73 @@ fn row(name: impl Into<String>, under: impl Into<String>, verdict: Verdict) -> R
 
 pub fn device(device: Device) -> &'static str {
     match device {
-        Device::Keyboard => "键盘",
-        Device::Mouse => "鼠标",
-        Device::Pad => "手柄",
+        Device::Keyboard => tr!("键盘", "Keyboard"),
+        Device::Mouse => tr!("鼠标", "Mouse"),
+        Device::Pad => tr!("手柄", "Controller"),
     }
 }
 
 pub fn mouse_button(button: Button) -> &'static str {
     match button {
-        Button::Left => "左键",
-        Button::Right => "右键",
-        Button::Middle => "中键",
-        Button::Back => "后退侧键",
-        Button::Forward => "前进侧键",
+        Button::Left => tr!("左键", "Left button"),
+        Button::Right => tr!("右键", "Right button"),
+        Button::Middle => tr!("中键", "Middle button"),
+        Button::Back => tr!("后退侧键", "Back button"),
+        Button::Forward => tr!("前进侧键", "Forward button"),
     }
 }
 
 pub fn pad_button(button: u8) -> String {
     let name = match button {
-        button::UP => "十字键上",
-        button::DOWN => "十字键下",
-        button::LEFT => "十字键左",
-        button::RIGHT => "十字键右",
-        button::MENU => "菜单",
-        button::VIEW => "视图",
-        button::LS => "按下左摇杆",
-        button::RS => "按下右摇杆",
-        button::LB => "LB",
-        button::RB => "RB",
+        button::UP => tr!("十字键上", "D-pad up"),
+        button::DOWN => tr!("十字键下", "D-pad down"),
+        button::LEFT => tr!("十字键左", "D-pad left"),
+        button::RIGHT => tr!("十字键右", "D-pad right"),
+        button::MENU => tr!("菜单", "Menu"),
+        button::VIEW => tr!("视图", "View"),
+        button::LS => tr!("按下左摇杆", "Left stick button"),
+        button::RS => tr!("按下右摇杆", "Right stick button"),
+        button::LB => tr!("LB", "Left bumper"),
+        button::RB => tr!("RB", "Right bumper"),
         button::A => "A",
         button::B => "B",
         button::X => "X",
         button::Y => "Y",
-        other => return format!("{} 号键", other.saturating_sub(button::OTHER) + 1),
+        other => {
+            return trf!(
+                "{} 号键",
+                "Button {}",
+                other.saturating_sub(button::OTHER) + 1
+            )
+        }
     };
     name.into()
 }
 
 fn key(code: keys::Code, state: &State) -> String {
     match state.others.get(&code) {
-        Some(name) => name.clone(),
+        Some(virtual_key) => keys::other(code, *virtual_key),
         None => keys::name(code),
+    }
+}
+
+/// The same at the start of a sentence.
+fn keyed(code: keys::Code, state: &State) -> String {
+    let name = key(code, state);
+    // Some are called a key already.
+    match name.starts_with("Key ") {
+        true => name,
+        false => trf!("{name} 键", "{name} key"),
     }
 }
 
 /// `18 毫秒`. Less than one is not nothing.
 fn ms(gap: Duration) -> String {
-    format!("{:.0} 毫秒", (gap.as_secs_f32() * 1000.).max(1.))
+    trf!(
+        "{:.0} 毫秒",
+        "{:.0} ms",
+        (gap.as_secs_f32() * 1000.).max(1.)
+    )
 }
 
 /// Per cent, with one digit after the point where that says more.
@@ -127,24 +149,28 @@ pub fn per_cent(part: f32) -> String {
 /// The two lines about those that make two of one press: `named` is the worst of them.
 fn twice(named: &str, press: &Press, all: usize) -> Headline {
     let title = match all {
-        1 => format!("{named}按一次，有时会出两次"),
-        _ => format!("{named}等 {all} 个，按一次有时会出两次"),
+        1 => trf!(
+            "{named}按一次，有时会出两次",
+            "{named} sometimes registers twice"
+        ),
+        _ => trf!(
+            zh: ("{named}等 {all} 个，按一次有时会出两次"),
+            en: ("{named} and {} sometimes register twice", lang::count(all - 1, "other", "others"))
+        ),
     };
-    let under = format!(
-        "按了 {} 次，多出 {} 次，相隔只有 {}",
-        press.times,
-        press.extra,
-        ms(press.gap)
+    let (times, extra, gap) = (press.times, press.extra, ms(press.gap));
+    let under = trf!(
+        zh: ("按了 {times} 次，多出 {extra} 次，相隔只有 {gap}"),
+        en: ("{}, {extra} extra, only {gap} apart", lang::count(times, "press", "presses"))
     );
     say(Mark::Look, title, under)
 }
 
 fn twice_row(name: String, press: &Press) -> Row {
-    let under = format!(
-        "按 {} 次，多出 {} 次，最短相隔 {}",
-        press.times,
-        press.extra,
-        ms(press.gap)
+    let (times, extra, gap) = (press.times, press.extra, ms(press.gap));
+    let under = trf!(
+        zh: ("按 {times} 次，多出 {extra} 次，最短相隔 {gap}"),
+        en: ("{}, {extra} extra, as little as {gap} apart", lang::count(times, "press", "presses"))
     );
     row(name, under, Verdict::Look)
 }
@@ -152,8 +178,11 @@ fn twice_row(name: String, press: &Press) -> Row {
 pub fn start() -> Headline {
     say(
         Mark::None,
-        "碰一下，就开始",
-        "按任意键，点一下鼠标，或者动一动手柄",
+        tr!("碰一下，就开始", "Touch a device to start"),
+        tr!(
+            "按任意键，点一下鼠标，或者动一动手柄",
+            "Press any key, click the mouse, or use the controller"
+        ),
     )
 }
 
@@ -171,15 +200,32 @@ pub fn results(state: &State) -> Headline {
     let tried = Device::ALL.into_iter().filter(|d| tried(*d, state));
     let all: Vec<_> = tried.flat_map(|d| rows(d, state)).collect();
     let bad = all.iter().filter(|r| r.verdict == Verdict::Look).count();
-    let under = "检测停下了，键盘已经还给电脑";
+    let under = tr!(
+        "检测停下了，键盘已经还给电脑",
+        "The test has stopped, and the keyboard works as usual again"
+    );
     match (all.is_empty(), bad) {
         (true, _) => say(
             Mark::None,
-            "还没有测过什么",
-            "按 Enter 或「继续检测」，再碰一下设备",
+            tr!("还没有测过什么", "Nothing tested yet"),
+            tr!(
+                "按 Enter 或「继续检测」，再碰一下设备",
+                "Press Enter or click Keep Testing, and then touch a device"
+            ),
         ),
-        (_, 0) => say(Mark::Done, "测过的都正常", under),
-        (_, n) => say(Mark::Look, format!("有 {n} 个地方要注意"), under),
+        (_, 0) => say(
+            Mark::Done,
+            tr!("测过的都正常", "Everything you tested works"),
+            under,
+        ),
+        (_, n) => say(
+            Mark::Look,
+            trf!(
+                zh: ("有 {n} 个地方要注意"),
+                en: ("{} to check", lang::count(n, "thing", "things"))
+            ),
+            under,
+        ),
     }
 }
 
@@ -211,15 +257,26 @@ pub fn on_board(state: &State) -> usize {
 fn keyboard(state: &State) -> Headline {
     let bad = state.keys.bad();
     if let Some((code, press)) = bad.first() {
-        return twice(&format!("{} 键", key(*code, state)), press, bad.len());
+        return twice(&keyed(*code, state), press, bad.len());
     }
     match on_board(state) {
-        0 if state.others.is_empty() => say(Mark::None, "把每个键都按一遍", "亮起来，就是有反应"),
-        n if n == KEYS.len() => say(Mark::Done, "键盘没有问题", "每个键都有反应"),
+        0 if state.others.is_empty() => say(
+            Mark::None,
+            tr!("把每个键都按一遍", "Press every key once"),
+            tr!("亮起来，就是有反应", "A key that lights up works"),
+        ),
+        n if n == KEYS.len() => say(
+            Mark::Done,
+            tr!("键盘没有问题", "Your keyboard works"),
+            tr!("每个键都有反应", "Every key responds"),
+        ),
         _ => say(
             Mark::None,
-            "按过的键都正常",
-            "把其余的键也按一遍，亮起来就是有反应",
+            tr!("按过的键都正常", "All good so far"),
+            tr!(
+                "把其余的键也按一遍，亮起来就是有反应",
+                "Press the other keys, too. A key that lights up works"
+            ),
         ),
     }
 }
@@ -238,45 +295,89 @@ fn mouse(mouse: &Mouse) -> Headline {
         return twice(mouse_button(*button), press, bad.len());
     }
     if mouse.slips > 0 {
-        let under = format!("一直往一个方向滚，中间反了 {} 次", mouse.slips);
-        return say(Mark::Look, "滚轮有时会往回跳", under);
+        let under = trf!(
+            zh: ("一直往一个方向滚，中间反了 {} 次", mouse.slips),
+            en: ("It reversed {} while you scrolled one way", lang::count(mouse.slips, "time", "times"))
+        );
+        return say(
+            Mark::Look,
+            tr!("滚轮有时会往回跳", "The wheel sometimes jumps back"),
+            under,
+        );
     }
     let wheel = mouse.up > 0 && mouse.down > 0;
     let all = MOUSE_BUTTONS.into_iter().all(|b| mouse.buttons.seen(b));
     if all && wheel && mouse.rate.hertz().is_some() {
-        return say(Mark::Done, "鼠标没有问题", "每个键和滚轮都有反应");
+        return say(
+            Mark::Done,
+            tr!("鼠标没有问题", "Your mouse works"),
+            tr!("每个键和滚轮都有反应", "Every button and the wheel respond"),
+        );
     }
     if mouse.touched() {
-        let under = "侧键和滚轮也试试，再快速移动几下";
-        return say(Mark::None, "到目前为止都正常", under);
+        let under = tr!(
+            "侧键和滚轮也试试，再快速移动几下",
+            "Try the side buttons and the wheel, too, and then move the mouse quickly"
+        );
+        return say(
+            Mark::None,
+            tr!("到目前为止都正常", "All good so far"),
+            under,
+        );
     }
     say(
         Mark::None,
-        "每个键点几下，滚一滚",
-        "再快速移动几下，看看回报率",
+        tr!("每个键点几下，滚一滚", "Click each button and scroll"),
+        tr!(
+            "再快速移动几下，看看回报率",
+            "Then move the mouse quickly to see its polling rate"
+        ),
     )
 }
 
-const STICKS: [&str; 2] = ["左摇杆", "右摇杆"];
-const TRIGGERS: [&str; 2] = ["左扳机", "右扳机"];
+pub const STICKS: [Text; 2] = [
+    Text::new("左摇杆", "Left stick"),
+    Text::new("右摇杆", "Right stick"),
+];
+const TRIGGERS: [Text; 2] = [
+    Text::new("左扳机", "Left trigger"),
+    Text::new("右扳机", "Right trigger"),
+];
 
 fn pad(pad: Option<&Pad>) -> Headline {
     let Some(pad) = pad else {
-        let under = "插上线，或者打开它的电源，和电脑配对";
-        return say(Mark::None, "还没有接上手柄", under);
+        let under = tr!(
+            "插上线，或者打开它的电源，和电脑配对",
+            "Plug it in, or turn it on and pair it with this PC"
+        );
+        return say(
+            Mark::None,
+            tr!("还没有接上手柄", "No controller connected"),
+            under,
+        );
     };
     for (stick, name) in pad.sticks.iter().zip(STICKS) {
         if let (true, Some(off)) = (stick.drifts(), stick.off()) {
-            let title = format!("{name}松手后，没有回到中间");
+            let title = trf!(
+                "{name}松手后，没有回到中间",
+                "{name} doesn’t return to the center"
+            );
             let off = per_cent(off);
-            let under = format!("停在 {off} 的位置，游戏里可能会自己走动");
+            let under = trf!(
+                "停在 {off} 的位置，游戏里可能会自己走动",
+                "It rests {off} off center, which can cause stick drift in games"
+            );
             return say(Mark::Look, title, under);
         }
     }
     for (trigger, name) in pad.triggers.iter().zip(TRIGGERS) {
         if let (true, Some(rest)) = (trigger.sticks(), trigger.rest) {
-            let title = format!("{name}松手后，没有回到底");
-            return say(Mark::Look, title, format!("还停在 {}", per_cent(rest)));
+            let title = trf!("{name}松手后，没有回到底", "{name} doesn’t release fully");
+            return say(
+                Mark::Look,
+                title,
+                trf!("还停在 {}", "It still rests at {}", per_cent(rest)),
+            );
         }
     }
     let bad = pad.buttons.bad();
@@ -284,25 +385,42 @@ fn pad(pad: Option<&Pad>) -> Headline {
         let name = pad_button(*button);
         // `A 键`, but `菜单键` and `3 号键`.
         let name = match *button {
-            button::LB..=button::Y => format!("{name} 键"),
-            button::MENU | button::VIEW => format!("{name}键"),
+            button::A..=button::Y => trf!("{name} 键", "{name} button"),
+            button::LB | button::RB => trf!("{name} 键", "{name}"),
+            button::MENU | button::VIEW => trf!("{name}键", "{name} button"),
             _ => name,
         };
         return twice(&name, press, bad.len());
     }
     if !pad.there {
-        return say(Mark::None, "手柄断开了", "刚才测到的还在，重新接上可以继续");
+        return say(
+            Mark::None,
+            tr!("手柄断开了", "Controller disconnected"),
+            tr!(
+                "刚才测到的还在，重新接上可以继续",
+                "The results so far are kept. Reconnect it to continue"
+            ),
+        );
     }
     let has_stick = pad.parts.sticks.contains(&true);
     if !pad.touched() {
         let under = match pad.parts.triggers {
-            true => "扳机也要按到底",
-            false => "按到哪个，哪个就亮起来",
+            true => tr!("扳机也要按到底", "Pull the triggers all the way, too"),
+            false => tr!(
+                "按到哪个，哪个就亮起来",
+                "Each button lights up when you press it"
+            ),
         };
         let title = match pad.parts.sticks {
-            [true, true] => "每个键按一下，两个摇杆各转一圈",
-            [false, false] => "每个键按一下",
-            _ => "每个键按一下，摇杆转一圈",
+            [true, true] => tr!(
+                "每个键按一下，两个摇杆各转一圈",
+                "Press each button and rotate both sticks"
+            ),
+            [false, false] => tr!("每个键按一下", "Press each button"),
+            _ => tr!(
+                "每个键按一下，摇杆转一圈",
+                "Press each button and rotate the stick"
+            ),
         };
         return say(Mark::None, title, under);
     }
@@ -311,40 +429,60 @@ fn pad(pad: Option<&Pad>) -> Headline {
     let triggers = !pad.parts.triggers || pad.triggers.iter().all(Trigger::whole);
     if sticks && triggers && pad.all().iter().all(|b| pad.buttons.seen(*b)) {
         let under = if has_stick {
-            "每个键都有反应，摇杆松手后会回到中间"
+            tr!(
+                "每个键都有反应，摇杆松手后会回到中间",
+                "Every button responds, and the sticks return to the center"
+            )
         } else {
-            "每个键都有反应"
+            tr!("每个键都有反应", "Every button responds")
         };
-        return say(Mark::Done, "手柄没有问题", under);
+        return say(
+            Mark::Done,
+            tr!("手柄没有问题", "Your controller works"),
+            under,
+        );
     }
     let under = match (has_stick, pad.parts.triggers) {
-        (true, true) => "其余的键也按一下，扳机按到底，摇杆转一圈再松手",
-        (true, false) => "其余的键也按一下，摇杆转一圈再松手",
-        (false, true) => "其余的键也按一下，扳机按到底再松手",
-        (false, false) => "其余的键也按一下",
+        (true, true) => tr!(
+            "其余的键也按一下，扳机按到底，摇杆转一圈再松手",
+            "Press the other buttons, pull the triggers all the way, and rotate the sticks and let go"
+        ),
+        (true, false) => tr!(
+            "其余的键也按一下，摇杆转一圈再松手",
+            "Press the other buttons, and rotate the sticks and let go"
+        ),
+        (false, true) => tr!(
+            "其余的键也按一下，扳机按到底再松手",
+            "Press the other buttons, and pull the triggers all the way and let go"
+        ),
+        (false, false) => tr!("其余的键也按一下", "Press the other buttons, too"),
     };
-    say(Mark::None, "到目前为止都正常", under)
+    say(
+        Mark::None,
+        tr!("到目前为止都正常", "All good so far"),
+        under,
+    )
 }
 
 /// What is written under the picture of a stick.
 pub fn stick(stick: &Stick) -> String {
     match (stick.off(), stick.error()) {
-        (Some(off), _) if stick.drifts() => format!("偏了 {}", per_cent(off)),
-        (Some(_), Some(_)) => "回中正常".into(),
-        (Some(_), None) => "回中正常，再转一圈".into(),
-        (None, Some(_)) => "松开手看看".into(),
-        (None, None) => "转一圈，再松手".into(),
+        (Some(off), _) if stick.drifts() => trf!("偏了 {}", "Off by {}", per_cent(off)),
+        (Some(_), Some(_)) => tr!("回中正常", "Centers fine").into(),
+        (Some(_), None) => tr!("回中正常，再转一圈", "Centers fine, rotate it").into(),
+        (None, Some(_)) => tr!("松开手看看", "Let go of it").into(),
+        (None, None) => tr!("转一圈，再松手", "Rotate it, then let go").into(),
     }
 }
 
 pub fn battery(battery: Battery) -> Option<&'static str> {
     match battery {
         Battery::Unknown => None,
-        Battery::Wired => Some("有线"),
-        Battery::Level(0) => Some("快没电了"),
-        Battery::Level(1) => Some("低"),
-        Battery::Level(2) => Some("中"),
-        Battery::Level(_) => Some("满"),
+        Battery::Wired => Some(tr!("有线", "Wired")),
+        Battery::Level(0) => Some(tr!("快没电了", "Almost empty")),
+        Battery::Level(1) => Some(tr!("低", "Low")),
+        Battery::Level(2) => Some(tr!("中", "Medium")),
+        Battery::Level(_) => Some(tr!("满", "Full")),
     }
 }
 
@@ -357,30 +495,68 @@ pub fn rows(device: Device, state: &State) -> Vec<Row> {
     }
 }
 
+/// So many of them, or so many others. English has a key for a keyboard, and a button for a pad.
+fn some(n: usize, others: bool, one: &str, many: &str) -> String {
+    let named = |word: &str| match others {
+        true => format!("other {word}"),
+        false => word.to_owned(),
+    };
+    let many = lang::count(n, &named(one), &named(many));
+    match others {
+        true => trf!("其他 {n} 个键", "{many}"),
+        false => trf!("{n} 个键", "{many}"),
+    }
+}
+
 fn keyboard_rows(state: &State) -> Vec<Row> {
     let bad = state.keys.bad();
     let mut rows: Vec<_> = bad
         .iter()
-        .map(|(code, press)| twice_row(format!("{} 键", key(*code, state)), press))
+        .map(|(code, press)| twice_row(keyed(*code, state), press))
         .collect();
     let fine = state.keys.iter().filter(|(_, p)| p.extra == 0).count();
     if fine > 0 {
-        let other = if bad.is_empty() { "" } else { "其他 " };
         let is_fine = |code: &keys::Code| state.keys.get(*code).is_some_and(|p| p.extra == 0);
         let names = state.others.iter().filter(|(code, _)| is_fine(code));
-        let names: Vec<_> = names.map(|(_, name)| name.as_str()).collect();
+        let names: Vec<_> = names
+            .map(|(code, virtual_key)| keys::other(*code, *virtual_key))
+            .collect();
         let under = match names.is_empty() {
-            true => "按一次出一次".into(),
-            false => format!("按一次出一次。图上没有的：{}", names.join("、")),
+            true => tr!("按一次出一次", "No double presses").into(),
+            false => trf!(
+                "按一次出一次。图上没有的：{}",
+                "No double presses. Not in the picture: {}",
+                names.join(lang::comma())
+            ),
         };
-        rows.push(row(format!("{other}{fine} 个键"), under, Verdict::Works));
+        rows.push(row(
+            some(fine, !bad.is_empty(), "key", "keys"),
+            under,
+            Verdict::Works,
+        ));
     }
     let left = KEYS.len() - on_board(state);
     if left > 0 {
-        let under = "没按过不代表坏了，你的键盘也可能没有这些键。Fn 键 Windows 看不到";
-        rows.push(row(format!("{left} 个键"), under, Verdict::Untried));
+        let under = tr!(
+            "没按过不代表坏了，你的键盘也可能没有这些键。Fn 键 Windows 看不到",
+            "Not pressed doesn’t mean broken, and your keyboard may not have these keys. Windows can’t detect the Fn key"
+        );
+        rows.push(row(
+            some(left, false, "key", "keys"),
+            under,
+            Verdict::Untried,
+        ));
     }
     rows
+}
+
+pub fn clicks(n: u32) -> String {
+    trf!(zh: ("{n} 次"), en: ("{}", lang::count(n, "click", "clicks")))
+}
+
+/// How far the wheel was turned.
+pub fn turned(mouse: &Mouse) -> String {
+    trf!("上 {} 格，下 {} 格", "{} up, {} down", mouse.up, mouse.down)
 }
 
 fn mouse_rows(mouse: &Mouse) -> Vec<Row> {
@@ -390,27 +566,38 @@ fn mouse_rows(mouse: &Mouse) -> Vec<Row> {
         let name = mouse_button(button);
         match mouse.buttons.get(button) {
             Some(press) if press.extra > 0 => rows.push(twice_row(name.into(), press)),
-            Some(press) => later.push(row(name, format!("{} 次", press.times), Verdict::Works)),
+            Some(press) => later.push(row(name, clicks(press.times), Verdict::Works)),
             None => later.push(row(name, "", Verdict::Untried)),
         }
     }
-    let turned = format!("上 {} 格，下 {} 格", mouse.up, mouse.down);
+    let turned = turned(mouse);
     if mouse.slips > 0 {
-        let under = format!("{turned}，中间反了 {} 次", mouse.slips);
-        rows.push(row("滚轮", under, Verdict::Look));
+        let under = trf!(
+            zh: ("{turned}，中间反了 {} 次", mouse.slips),
+            en: ("{turned}, reversed {}", lang::count(mouse.slips, "time", "times"))
+        );
+        rows.push(row(tr!("滚轮", "Scroll wheel"), under, Verdict::Look));
     } else if mouse.up > 0 && mouse.down > 0 {
-        later.push(row("滚轮", turned, Verdict::Works));
+        later.push(row(tr!("滚轮", "Scroll wheel"), turned, Verdict::Works));
     } else {
         let under = match mouse.up + mouse.down {
             0 => "",
-            _ => "两个方向都要滚一滚",
+            _ => tr!("两个方向都要滚一滚", "Scroll in both directions"),
         };
-        later.push(row("滚轮", under, Verdict::Untried));
+        later.push(row(tr!("滚轮", "Scroll wheel"), under, Verdict::Untried));
     }
     rows.append(&mut later);
     rows.push(match mouse.rate.hertz() {
-        Some(hertz) => row("回报率", format!("{hertz} Hz"), Verdict::Works),
-        None => row("回报率", "快速移动几下", Verdict::Untried),
+        Some(hertz) => row(
+            tr!("回报率", "Polling rate"),
+            format!("{hertz} Hz"),
+            Verdict::Works,
+        ),
+        None => row(
+            tr!("回报率", "Polling rate"),
+            tr!("快速移动几下", "Move the mouse quickly"),
+            Verdict::Untried,
+        ),
     });
     rows
 }
@@ -424,28 +611,52 @@ fn pad_rows(pad: &Pad) -> Vec<Row> {
         }
         let round = stick
             .error()
-            .map(|e| format!("，圆度误差 {}", per_cent(e)))
+            .map(|e| trf!("，圆度误差 {}", ", circularity error {}", per_cent(e)))
             .unwrap_or_default();
         match stick.off() {
             Some(off) if stick.drifts() => {
-                let under = format!("松手后偏了 {}{round}", per_cent(off));
+                let under = trf!(
+                    "松手后偏了 {}{round}",
+                    "Rests {} off center{round}",
+                    per_cent(off)
+                );
                 rows.push(row(name, under, Verdict::Look));
             }
             Some(_) => {
-                later.push(row(name, format!("没有测到漂移{round}"), Verdict::Works));
+                later.push(row(
+                    name,
+                    trf!("没有测到漂移{round}", "No drift detected{round}"),
+                    Verdict::Works,
+                ));
             }
-            None => later.push(row(name, "转一圈，再松手", Verdict::Untried)),
+            None => later.push(row(
+                name,
+                tr!("转一圈，再松手", "Rotate it, then let go"),
+                Verdict::Untried,
+            )),
         }
     }
     if pad.parts.triggers {
         for (trigger, name) in pad.triggers.iter().zip(TRIGGERS) {
             if let (true, Some(rest)) = (trigger.sticks(), trigger.rest) {
-                let under = format!("松手后还停在 {}", per_cent(rest));
+                let under = trf!(
+                    "松手后还停在 {}",
+                    "Rests at {} when released",
+                    per_cent(rest)
+                );
                 rows.push(row(name, under, Verdict::Look));
             } else if trigger.whole() {
-                later.push(row(name, "能从 0 到 100%", Verdict::Works));
+                later.push(row(
+                    name,
+                    tr!("能从 0 到 100%", "Goes from 0 to 100%"),
+                    Verdict::Works,
+                ));
             } else if trigger.most > 0.02 {
-                let under = format!("最多按到 {}，再按到底试试", per_cent(trigger.most));
+                let under = trf!(
+                    "最多按到 {}，再按到底试试",
+                    "Reached {} at most. Try pulling it all the way",
+                    per_cent(trigger.most)
+                );
                 later.push(row(name, under, Verdict::Untried));
             } else {
                 later.push(row(name, "", Verdict::Untried));
@@ -461,10 +672,9 @@ fn pad_rows(pad: &Pad) -> Vec<Row> {
     let all = pad.all();
     let fine = pad.buttons.iter().filter(|(_, p)| p.extra == 0).count();
     if fine > 0 {
-        let other = if bad.is_empty() { "" } else { "其他 " };
         rows.push(row(
-            format!("{other}{fine} 个键"),
-            "按一次出一次",
+            some(fine, !bad.is_empty(), "button", "buttons"),
+            tr!("按一次出一次", "No double presses"),
             Verdict::Works,
         ));
     }
@@ -473,26 +683,33 @@ fn pad_rows(pad: &Pad) -> Vec<Row> {
         .collect();
     if !left.is_empty() {
         let names: Vec<_> = left.iter().take(6).map(|b| pad_button(*b)).collect();
-        let more = if left.len() > 6 { " 等" } else { "" };
-        let under = format!("{}{more}", names.join("、"));
-        rows.push(row(format!("{} 个键", left.len()), under, Verdict::Untried));
+        let names = names.join(lang::comma());
+        let under = match left.len() > 6 {
+            true => trf!("{names} 等", "{names}, and more"),
+            false => names,
+        };
+        rows.push(row(
+            some(left.len(), false, "button", "buttons"),
+            under,
+            Verdict::Untried,
+        ));
     }
     rows
 }
 
 /// All of it as plain text, for a message to somebody.
 pub fn text(state: &State) -> String {
-    let mut text = String::from("键鼠手柄检测");
+    let mut text = String::from(tr!("键鼠手柄检测", "Input Test"));
     let mut about = |of: Device, facts: Vec<String>| {
         let headline = headline(of, state);
-        text += &format!("\n\n【{}】{}", device(of), headline.title);
+        text += &trf!("\n\n【{}】{}", "\n\n[{}] {}", device(of), headline.title);
         if headline.mark == Mark::Look {
-            text += &format!("（{}）", headline.under);
+            text += &trf!("（{}）", " ({})", headline.under);
         }
         for row in rows(of, state) {
-            text += &format!("\n{}：{}", row.name, row.verdict.word());
+            text += &trf!("\n{}：{}", "\n{}: {}", row.name, row.verdict.word());
             if !row.under.is_empty() {
-                text += &format!("（{}）", row.under);
+                text += &trf!("（{}）", " ({})", row.under);
             }
         }
         for fact in facts {
@@ -500,7 +717,11 @@ pub fn text(state: &State) -> String {
         }
     };
     if state.keys.iter().next().is_some() {
-        let most = format!("最多同时按下：{} 个键", state.most);
+        let most = trf!(
+            "最多同时按下：{} 个键",
+            "Most keys held at once: {}",
+            state.most
+        );
         about(Device::Keyboard, vec![most]);
     }
     if state.mouse.touched() || state.mouse.rate.hertz().is_some() {
@@ -509,10 +730,10 @@ pub fn text(state: &State) -> String {
     if let Some(pad) = state.pad().filter(|p| p.touched()) {
         let mut facts = Vec::new();
         if let Some(hertz) = pad.rate.hertz() {
-            facts.push(format!("回报率：{hertz} Hz"));
+            facts.push(trf!("回报率：{hertz} Hz", "Polling rate: {hertz} Hz"));
         }
         if let Some(battery) = battery(pad.battery) {
-            facts.push(format!("电量：{battery}"));
+            facts.push(trf!("电量：{battery}", "Battery: {battery}"));
         }
         about(Device::Pad, facts);
     }
@@ -558,7 +779,7 @@ mod tests {
     fn what_was_not_tried_is_not_called_broken() {
         let (mut state, mut t) = (State::default(), Clock::new());
         press(&mut state, &mut t, 0x1e, 100.);
-        state.key_down(0xe030, Some("音量 +".into()), t.after(100.));
+        state.key_down(0xe030, Some(0xaf), t.after(100.));
         let rows = rows(Device::Keyboard, &state);
         assert_eq!(rows[0].name, "2 个键");
         assert!(rows[0].under.contains("音量 +"));

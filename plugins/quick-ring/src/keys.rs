@@ -1,6 +1,7 @@
 //! The keys that are held, as FinalTools writes them (`alt+q`), as the ring takes them, and as people read them.
 
 use drag_ring::Keys;
+use lang::{tr, trf, Text};
 
 /// Ctrl pressed twice: what is held until the person chooses something else. Keys with Alt are for the abilities in many games.
 pub const TWICE: &str = "ctrl+ctrl";
@@ -15,24 +16,27 @@ const MODS: [(&str, &str, u32); 4] = [
 ];
 const CTRL: u32 = 2;
 const SHIFT: u32 = 4;
-const NAMED: [(&str, &str, u16); 11] = [
-    ("space", "空格", 0x20),
-    ("pageup", "PageUp", 0x21),
-    ("pagedown", "PageDown", 0x22),
-    ("end", "End", 0x23),
-    ("home", "Home", 0x24),
-    ("left", "←", 0x25),
-    ("up", "↑", 0x26),
-    ("right", "→", 0x27),
-    ("down", "↓", 0x28),
-    ("insert", "Insert", 0x2D),
-    ("delete", "Delete", 0x2E),
+const NAMED: [(&str, Text, u16); 11] = [
+    ("space", Text::new("空格", "Space"), 0x20),
+    ("pageup", Text::same("PageUp"), 0x21),
+    ("pagedown", Text::same("PageDown"), 0x22),
+    ("end", Text::same("End"), 0x23),
+    ("home", Text::same("Home"), 0x24),
+    ("left", Text::same("←"), 0x25),
+    ("up", Text::same("↑"), 0x26),
+    ("right", Text::same("→"), 0x27),
+    ("down", Text::same("↓"), 0x28),
+    ("insert", Text::same("Insert"), 0x2D),
+    ("delete", Text::same("Delete"), 0x2E),
 ];
 /// F1's.
 const F: u16 = 0x70;
 
-pub fn read(typed: &str) -> Result<Keys, &'static str> {
-    const NO: &str = "这个键不能用，换一个";
+pub fn read(typed: &str) -> Result<Keys, Text> {
+    const NO: Text = Text::new(
+        "这个键不能用，换一个",
+        "This key can’t be used. Choose another.",
+    );
     if typed == TWICE {
         return Ok(Keys::CtrlTwice);
     }
@@ -45,7 +49,10 @@ pub fn read(typed: &str) -> Result<Keys, &'static str> {
     // Programs have these for themselves, such as Ctrl+C, or they type.
     let is_theirs = [0, CTRL, SHIFT, CTRL | SHIFT].contains(&mods);
     if is_theirs && !(F..F + 24).contains(&code) {
-        return Err("要有 Alt 或 Win，不然会和别的程序的快捷键冲突");
+        return Err(Text::new(
+            "要有 Alt 或 Win，不然会和别的程序的快捷键冲突",
+            "Include Alt or Win, so the shortcut doesn’t conflict with other apps.",
+        ));
     }
     Ok(Keys::Together { mods, key: code })
 }
@@ -53,8 +60,8 @@ pub fn read(typed: &str) -> Result<Keys, &'static str> {
 /// What the person is to do.
 pub fn how(typed: &str) -> String {
     match typed == TWICE {
-        true => "连按两下 Ctrl，第二下按住不放".into(),
-        false => format!("按住 {}", says(typed)),
+        true => tr!("连按两下 Ctrl，第二下按住不放", "Press Ctrl twice and hold").into(),
+        false => trf!("按住 {}", "Hold {}", says(typed)),
     }
 }
 

@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf};
 use windows::core::BOOL;
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, LPARAM, SIZE, WIN32_ERROR,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_BAD_EXE_FORMAT,
+    ERROR_CANCELLED, ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
+    ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_VIRUS_INFECTED,
+    HWND, LPARAM, SIZE, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
@@ -338,7 +342,7 @@ pub fn open(what: &OsStr) -> ! {
 pub fn start(path: &Path) -> Result<(), String> {
     let failed = |e: std::io::Error| match e.raw_os_error() {
         Some(code) => because(code),
-        None => e.to_string(),
+        None => tr!("出了意外的错误", "Something unexpected went wrong").into(),
     };
     let mut command = Command::new(std::env::current_exe().map_err(failed)?);
     command.arg(OPEN).arg(path);
@@ -368,15 +372,30 @@ pub fn start(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Windows would say it in its own language, which may be another one than FinalTools is in.
 fn because(code: i32) -> String {
-    if [ERROR_FILE_NOT_FOUND.0 as i32, 3].contains(&code) {
-        return "找不到它，可能已经删除或移动".into();
-    }
-    let says = WIN32_ERROR(code as u32).to_hresult().message();
-    let says = says.trim().trim_end_matches('。');
-    match says.is_empty() {
-        true => format!("Windows 错误 {code}"),
-        false => says.into(),
+    let code = code.cast_unsigned();
+    match WIN32_ERROR(code) {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
+            tr!("找不到它，可能已经删除或移动", "It was moved or deleted").into()
+        }
+        ERROR_ACCESS_DENIED => tr!("没有权限", "You don’t have permission").into(),
+        ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION => {
+            tr!("它正被别的程序占用", "Another app is using it").into()
+        }
+        ERROR_NO_ASSOCIATION => tr!("没有能打开它的程序", "No app can open it").into(),
+        ERROR_BAD_EXE_FORMAT | ERROR_EXE_MACHINE_TYPE_MISMATCH => {
+            tr!("它不能在这台电脑上运行", "It can’t run on this PC").into()
+        }
+        ERROR_VIRUS_INFECTED => {
+            tr!("Windows 安全中心拦住了它", "Windows Security blocked it").into()
+        }
+        ERROR_ACCESS_DISABLED_BY_POLICY => tr!(
+            "这台电脑的管理员不允许",
+            "Your administrator doesn’t allow it"
+        )
+        .into(),
+        _ => trf!("Windows 错误 {code}", "Windows error {code}"),
     }
 }
 
@@ -422,7 +441,12 @@ mod tests {
         for program in running() {
             assert!(!program.name.is_empty() && program.file == program.file.to_lowercase());
         }
-        println!("{:?}", because(2));
-        assert!(!because(5).is_empty());
+    }
+
+    #[test]
+    fn why_something_did_not_open_is_said_in_the_language_of_finaltools() {
+        let both = |code| [lang::Lang::Zh, lang::Lang::En].map(|l| lang::with(l, || because(code)));
+        assert_eq!(both(5), ["没有权限", "You don’t have permission"]);
+        assert_eq!(both(1816), ["Windows 错误 1816", "Windows error 1816"]);
     }
 }

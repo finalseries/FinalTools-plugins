@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::settings::{Confirm, Group, Kind, Page, Preview, Row, Style, Value};
+use lang::{tr, trf, Text};
 use sha2::{Digest, Sha256};
 
 use crate::esde;
@@ -14,15 +15,21 @@ use crate::setup::{self, Setup};
 use crate::win;
 
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
-const MADE: &str = "复古游戏";
+const MADE: Text = Text::new("复古游戏", "Retro Games");
 /// What says there which folder is for what: their names are those of every other program, and not of people.
-const ABOUT: &str = "哪个文件夹放哪台主机.txt";
+const ABOUT: Text = Text::new(
+    "哪个文件夹放哪台主机.txt",
+    "Which folder is for which console.txt",
+);
 /// How many folders are shown at a time.
 const SHOWN: usize = 30;
 /// What it means that a folder is not read any more.
-const FORGET: &str = "不再读取";
-const FORGETS: &str =
-    "文件、存档和进度都不会删除，再添加就回来了。别的文件夹里也有的游戏，会继续留在游戏库。";
+const FORGET: Text = Text::new("不再读取", "Stop Reading");
+const FORGETS: Text =
+    Text::new(
+        "文件、存档和进度都不会删除，再添加就回来了。别的文件夹里也有的游戏，会继续留在游戏库。",
+        "Your files, saves, and progress aren’t deleted. To bring the games back, add the folder again. Games that are also in another folder stay in the library."
+    );
 
 /// What a row asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,22 +46,32 @@ pub enum Wish {
 
 /// The folder for whoever has none. None when Windows does not say where the documents are.
 pub fn made(documents: Option<&Path>) -> Option<PathBuf> {
-    documents.map(|d| d.join(MADE))
+    documents.map(|d| {
+        // One that was made in another language is the person's all the same.
+        let made = MADE.both().map(|name| d.join(name));
+        let there = made.into_iter().find(|m| m.is_dir());
+        there.unwrap_or_else(|| d.join(MADE.s()))
+    })
 }
 
 /// Makes that folder, or finds it there, and has it read from now on.
-pub fn make(folder: &Folder, made: Option<PathBuf>) -> Result<PathBuf, String> {
-    let made = made.ok_or("找不到「文档」文件夹，请用「添加文件夹」选一个")?;
+pub fn make(folder: &Folder, made: Option<PathBuf>) -> Result<PathBuf, Text> {
+    let made = made.ok_or(Text::new(
+        "找不到「文档」文件夹，请用「添加文件夹」选一个",
+        "Couldn’t find your Documents folder. Use Add Folder to choose one",
+    ))?;
     // For every program that shows it: with the mark in front, and lines as Windows has them.
-    let mut about = String::from("\u{feff}把游戏放进对应的文件夹，打开复古游戏就会出现。\r\n\r\n");
+    let mut about = String::from(tr!(
+        "\u{feff}把游戏放进对应的文件夹，打开复古游戏就会出现。\r\n\r\n",
+        "\u{feff}Put each game in the folder for its console. It shows up when you open Retro Games.\r\n\r\n"
+    ));
     let make = || {
         for (console, called) in setup::folders() {
             std::fs::create_dir_all(made.join(console))?;
             about += &format!("{console}\t{called}\r\n");
         }
-        let file = made.join(ABOUT);
-        if !file.exists() {
-            std::fs::write(file, about)?;
+        if !ABOUT.both().iter().any(|name| made.join(name).exists()) {
+            std::fs::write(made.join(ABOUT.s()), about)?;
         }
         folder.add_places(std::slice::from_ref(&made))
     };
@@ -99,7 +116,7 @@ fn row(id: String, title: &str, detail: &str, kind: Kind) -> Row {
     }
 }
 
-const FRONT: &str = "打开时显示";
+const FRONT: Text = Text::new("打开时显示", "Show when opened");
 const WALL: &str = "wall";
 const ES_DE: &str = "es-de";
 
@@ -126,7 +143,11 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
         };
         let kind = Kind::Styles {
             options: vec![
-                style(WALL, "照片墙", Preview::picture(light, Some(dark))),
+                style(
+                    WALL,
+                    tr!("照片墙", "Photo wall"),
+                    Preview::picture(light, Some(dark)),
+                ),
                 style(ES_DE, "ES-DE", Preview::picture(es_de, None)),
             ],
             chosen: match folder.front() {
@@ -137,8 +158,11 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
         };
         page.groups.push(Group {
             title: FRONT.into(),
-            rows: vec![row("front".into(), FRONT, "", kind)],
-            note: "照片墙里的 GBA、GB、GBC 游戏直接在面板里玩。ES-DE 照你原来的主题和设置，游戏都由它自己的模拟器打开。"
+            rows: vec![row("front".into(), FRONT.s(), "", kind)],
+            note: tr!(
+                "照片墙里的 GBA、GB、GBC 游戏直接在面板里玩。ES-DE 照你原来的主题和设置，游戏都由它自己的模拟器打开。",
+                "On the photo wall, GBA, GB, and GBC games play right in the panel. ES-DE keeps your theme and settings, and opens every game in its own emulators."
+            )
                 .into(),
             ..Group::default()
         });
@@ -147,10 +171,10 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
     let roms = esde::roms(setup);
     if let Some(roms) = &roms {
         let words = match setup.deck {
-            Some(_) => "EmuDeck（自动找到）",
-            None => "ES-DE（自动找到）",
+            Some(_) => tr!("EmuDeck（自动找到）", "EmuDeck (found automatically)"),
+            None => tr!("ES-DE（自动找到）", "ES-DE (found automatically)"),
         };
-        let open = button("打开文件夹");
+        let open = button(tr!("打开文件夹", "Open Folder"));
         rows.push(row("emudeck".into(), words, &roms.to_string_lossy(), open));
     }
     let (files, folders): (Vec<_>, Vec<_>) = folder
@@ -165,7 +189,7 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
         let name = name.unwrap_or_else(|| path.clone());
         let gone = win::is_gone(place);
         let (value, level) = match gone {
-            true => ("找不到", Level::Warning),
+            true => (tr!("找不到", "Not found"), Level::Warning),
             false => ("", Level::Info),
         };
         let link = Kind::Link {
@@ -174,10 +198,15 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
             level,
         };
         rows.push(row(format!("place-{mark}"), &name, &path, link));
-        let mut open = row(format!("open-{mark}"), "打开文件夹", &path, button("打开"));
+        let mut open = row(
+            format!("open-{mark}"),
+            tr!("打开文件夹", "Open folder"),
+            &path,
+            button(tr!("打开", "Open")),
+        );
         open.off = gone;
         let change = Kind::Button {
-            label: "选择…".into(),
+            label: tr!("选择…", "Choose…").into(),
             danger: false,
             busy: now.asks,
             confirm: None,
@@ -191,13 +220,21 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
                 action: FORGET.into(),
             }),
         };
-        let words = "游戏搬到别处了，或想改用另一个文件夹";
+        let words = tr!(
+            "游戏搬到别处了，或想改用另一个文件夹",
+            "If you moved your games, or want to use a different folder"
+        );
         let groups = [
             vec![
                 open,
-                row(format!("change-{mark}"), "更换文件夹", words, change),
+                row(
+                    format!("change-{mark}"),
+                    tr!("更换文件夹", "Change folder"),
+                    words,
+                    change,
+                ),
             ],
-            vec![row(format!("forget-{mark}"), FORGET, "", forget)],
+            vec![row(format!("forget-{mark}"), FORGET.s(), "", forget)],
         ];
         let groups = groups.map(|rows| Group {
             rows,
@@ -207,36 +244,78 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
     }
     if parts > 1 {
         let last = folders.len().min(first + SHOWN);
-        let title = format!("第 {}–{last} 个，一共 {} 个", first + 1, folders.len());
-        rows.push(row("next".into(), &title, "", button("看后面的")));
+        let title = trf!(
+            "第 {}–{last} 个，一共 {} 个",
+            "Folders {}–{last} of {}",
+            first + 1,
+            folders.len()
+        );
+        rows.push(row(
+            "next".into(),
+            &title,
+            "",
+            button(tr!("看后面的", "Show Next")),
+        ));
     }
     let add = Kind::Button {
-        label: "添加…".into(),
+        label: tr!("添加…", "Add…").into(),
         danger: false,
         busy: now.asks,
         confirm: None,
     };
-    let words = "放在哪里、叫什么名字都可以，里面的文件夹也会一起找";
-    rows.push(row("add".into(), "添加文件夹", words, add));
+    let words = tr!(
+        "放在哪里、叫什么名字都可以，里面的文件夹也会一起找",
+        "It can be anywhere and have any name. Folders inside it are searched, too"
+    );
+    rows.push(row(
+        "add".into(),
+        tr!("添加文件夹", "Add folder"),
+        words,
+        add,
+    ));
     if roms.is_none() && folders.is_empty() {
-        let words = "在「文档」里建好「复古游戏」，里面每台主机一个文件夹，把游戏放进去就行";
+        // One that is there already may be called as in the other language.
+        let name = setup.made.as_ref().and_then(|m| m.file_name());
+        let name = name.map_or(MADE.s().into(), |n| n.to_string_lossy());
+        let words = trf!(
+            "在「文档」里建好「{name}」，里面每台主机一个文件夹，把游戏放进去就行",
+            "Creates “{name}” in Documents, with a folder for each console. Then put your games in"
+        );
         rows.push(row(
             "make".into(),
-            "还没有游戏文件夹？",
-            words,
-            button("建一个"),
+            tr!("还没有游戏文件夹？", "No games folder yet?"),
+            &words,
+            button(tr!("建一个", "Create")),
         ));
     }
-    let mut note = String::from("新放进去的游戏，下次打开就会出现。");
+    let mut note = vec![String::from(tr!(
+        "新放进去的游戏，下次打开就会出现。",
+        "New games show up the next time you open the panel."
+    ))];
     if !files.is_empty() {
-        note += &format!("另外还读取单独加入的 {} 个游戏文件。", files.len());
+        note.push(trf!(
+            zh: ("另外还读取单独加入的 {} 个游戏文件。", files.len()),
+            en: (
+                "{} you added one by one {} read, too.",
+                lang::count(files.len(), "game file", "game files"),
+                if files.len() == 1 { "is" } else { "are" }
+            )
+        ));
     }
-    note += "PSP、PS2 等其他主机的游戏，拖进面板就会问你要不要移到对的文件夹。";
+    note.push(tr!(
+        "PSP、PS2 等其他主机的游戏，拖进面板就会问你要不要移到对的文件夹。",
+        "When you drag in games for PSP, PS2, and other consoles, you’re asked whether to move them to the right folder."
+    ).into());
     if setup.deck.is_none() {
-        note += "它们用你电脑上的模拟器打开，还没装的会告诉你去哪里装。";
+        let words = tr!(
+            "它们用你电脑上的模拟器打开，还没装的会告诉你去哪里装。",
+            "They open in the emulators on this PC. If one is missing, you’re told where to get it."
+        );
+        note.push(words.into());
     }
+    let note = note.join(lang::gap());
     page.groups.push(Group {
-        title: "游戏文件夹".into(),
+        title: tr!("游戏文件夹", "Games folders").into(),
         rows,
         note,
         ..Group::default()
@@ -298,7 +377,7 @@ mod tests {
         let documents = own.0.join("Documents");
         let place = make(&folder, made(Some(&documents))).unwrap();
         assert!(place.starts_with(&documents) && place.join("gbc").is_dir());
-        let about = std::fs::read_to_string(place.join(ABOUT)).unwrap();
+        let about = std::fs::read_to_string(place.join(ABOUT.s())).unwrap();
         assert!(place.join("psx").is_dir() && about.contains("psx\tPS1\r\n"));
         // Once more is the same one.
         std::fs::write(place.join("gba/mine.gba"), b"x").unwrap();
@@ -309,6 +388,35 @@ mod tests {
             titles(&page(&folder, &Setup::default(), &Now::default())),
             ["复古游戏", "添加文件夹"]
         );
+    }
+
+    /// What was made in another language is used, and called what it is called.
+    #[test]
+    fn the_folder_that_is_made_is_the_one_that_is_named() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let documents = own.0.join("Documents");
+        let named = |lang| {
+            lang::with(lang, || {
+                let setup = Setup {
+                    made: made(Some(&documents)),
+                    ..Setup::default()
+                };
+                let page = page(&folder, &setup, &Now::default());
+                page.row("make").unwrap().detail.clone()
+            })
+        };
+        let (zh, en) = (lang::Lang::Zh, lang::Lang::En);
+        assert!(named(zh).starts_with("在「文档」里建好「复古游戏」，"));
+        assert!(named(en).starts_with("Creates “Retro Games” in"));
+        for (there, other) in [("复古游戏", "Retro Games"), ("Retro Games", "复古游戏")] {
+            std::fs::create_dir_all(documents.join(there)).unwrap();
+            for lang in [zh, en] {
+                let said = named(lang);
+                assert!(said.contains(there) && !said.contains(other), "{said}");
+            }
+            std::fs::remove_dir(documents.join(there)).unwrap();
+        }
     }
 
     #[test]
@@ -467,5 +575,54 @@ mod tests {
     fn a_long_path_keeps_its_end() {
         assert_eq!(line("abcdef", 6), "abcdef");
         assert_eq!(line("abcdef\n", 4), "…def");
+    }
+
+    #[test]
+    fn the_page_and_the_folder_are_in_english_too() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let documents = own.0.join("Documents");
+        let said = |folder: &Folder, setup: &Setup, now: &Now| {
+            let page = page(folder, setup, now);
+            let sizes = page.pictures.iter().map(|p| p.len() as u32).collect();
+            let all = page.pictures.iter().map(Vec::len).sum();
+            let sent = Page {
+                images: sizes,
+                ..page
+            };
+            assert_eq!(sent.check(all), Ok(()));
+            let said = format!("{sent:?}");
+            // The folder the test is in may be called anything.
+            let own = format!("{:?}", own.0);
+            let ours = said.replace(own.trim_matches('"'), "");
+            assert!(!lang::has_chinese(&ours), "{said}");
+            said
+        };
+        let place = lang::with(lang::Lang::En, || {
+            said(&folder, &Setup::default(), &Now::default());
+            let place = make(&folder, made(Some(&documents))).unwrap();
+            assert!(place.ends_with("Retro Games"));
+            let about = std::fs::read_to_string(place.join(ABOUT.s())).unwrap();
+            assert!(about.contains("snes\tSNES\r\n") && !lang::has_chinese(&about));
+            let all: Vec<_> = (0..40).map(|n| own.0.join(n.to_string())).collect();
+            folder.add_places(&all).unwrap();
+            folder.add_places(&[own.0.join("Alone.gba")]).unwrap();
+            let deck = crate::esde::tests::deck(&own);
+            let has = Now {
+                looks: Some(Looks {
+                    wall: [vec![1], vec![2; 2]].map(Arc::new),
+                    es_de: Arc::new(vec![3; 3]),
+                }),
+                ..Now::default()
+            };
+            let words = said(&folder, &(&deck).into(), &has);
+            assert!(words.contains("Folders 1–30 of 41"), "{words}");
+            assert!(words.contains("1 game file you added one by one is read, too. When"));
+            place
+        });
+        // In another language it is the same folder, with one file about it.
+        assert_eq!(made(Some(&documents)), Some(place.clone()));
+        make(&folder, made(Some(&documents))).unwrap();
+        assert!(!place.join(ABOUT.both()[0]).exists());
     }
 }

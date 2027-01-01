@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf};
 use mgba_core::button;
 use windows::Win32::UI::Input::XboxController::*;
 
@@ -58,17 +59,17 @@ impl Button {
 
     pub fn name(self) -> &'static str {
         match self {
-            Button::Up => "上",
-            Button::Down => "下",
-            Button::Left => "左",
-            Button::Right => "右",
+            Button::Up => tr!("上", "Up"),
+            Button::Down => tr!("下", "Down"),
+            Button::Left => tr!("左", "Left"),
+            Button::Right => tr!("右", "Right"),
             Button::A => "A",
             Button::B => "B",
-            Button::L => "左肩键",
-            Button::R => "右肩键",
-            Button::Start => "开始",
-            Button::Select => "选择",
-            Button::Fast => "按住快进",
+            Button::L => tr!("左肩键", "L"),
+            Button::R => tr!("右肩键", "R"),
+            Button::Start => tr!("开始", "Start"),
+            Button::Select => tr!("选择", "Select"),
+            Button::Fast => tr!("按住快进", "Fast-forward (hold)"),
         }
     }
 
@@ -205,10 +206,10 @@ fn is_ours(key: u16) -> bool {
 /// What is said of a key.
 pub fn key_name(key: u32) -> String {
     let name = match key {
-        0x08 => "退格",
+        0x08 => tr!("退格", "Backspace"),
         0x09 => "Tab",
         0x0d => "Enter",
-        0x20 => "空格",
+        0x20 => tr!("空格", "Space"),
         0x21 => "PgUp",
         0x22 => "PgDn",
         0x23 => "End",
@@ -219,15 +220,17 @@ pub fn key_name(key: u32) -> String {
         0x28 => "↓",
         0x2d => "Ins",
         0x2e => "Del",
-        0xa0 => "左 Shift",
-        0xa1 => "右 Shift",
-        0xa2 => "左 Ctrl",
-        0xa3 => "右 Ctrl",
-        0x60..=0x69 => return format!("小键盘 {}", key - 0x60),
+        0xa0 => tr!("左 Shift", "Left Shift"),
+        0xa1 => tr!("右 Shift", "Right Shift"),
+        0xa2 => tr!("左 Ctrl", "Left Ctrl"),
+        0xa3 => tr!("右 Ctrl", "Right Ctrl"),
+        0x60..=0x69 => return trf!("小键盘 {}", "Numpad {}", key - 0x60),
         0x70..=0x87 => return format!("F{}", key - 0x6f),
         _ => {
             let letter = written(key as u16);
-            return letter.map_or(format!("键 {key}"), |c| c.to_uppercase().collect());
+            return letter.map_or(trf!("键 {key}", "Key {key}"), |c| {
+                c.to_uppercase().collect()
+            });
         }
     };
     name.into()
@@ -240,10 +243,10 @@ pub fn pad_name(key: u32) -> &'static str {
         0x0002 => "↓",
         0x0004 => "←",
         0x0008 => "→",
-        0x0010 => "菜单",
-        0x0020 => "视图",
-        0x0040 => "左摇杆",
-        0x0080 => "右摇杆",
+        0x0010 => tr!("菜单", "Menu"),
+        0x0020 => tr!("视图", "View"),
+        0x0040 => tr!("左摇杆", "Left Stick"),
+        0x0080 => tr!("右摇杆", "Right Stick"),
         0x0100 => "LB",
         0x0200 => "RB",
         0x1000 => "A",
@@ -412,11 +415,27 @@ mod tests {
     #[test]
     fn keys_have_names() {
         let keys = Keys::keyboard(&Chosen::new());
-        let names = Button::ALL.map(|b| key_name(keys.of(b)));
+        let names = lang::with(lang::Lang::Zh, || Button::ALL.map(|b| key_name(keys.of(b))));
         assert_eq!(names[..4], ["↑", "↓", "←", "→"]);
         assert_eq!(names[8..], ["Enter", "右 Shift", "Tab"]);
         let pad = Keys::pad(&Chosen::new());
-        let names = Button::ALL.map(|b| pad_name(pad.of(b)));
+        let names = lang::with(lang::Lang::Zh, || Button::ALL.map(|b| pad_name(pad.of(b))));
         assert_eq!(names[4..], ["A", "B", "LB", "RB", "菜单", "视图", "RT"]);
+    }
+
+    #[test]
+    fn keys_and_buttons_have_english_names_too() {
+        lang::with(lang::Lang::En, || {
+            let keys = (1..0xff)
+                .map(key_name)
+                .chain((0..18).map(|n| pad_name(1 << n).into()));
+            let all: Vec<_> = keys.chain(Button::ALL.map(|b| b.name().into())).collect();
+            let all = all.join(" ");
+            assert!(!lang::has_chinese(&all), "{all}");
+            assert_eq!(
+                [0x20, 0xa1, 0x63].map(key_name),
+                ["Space", "Right Shift", "Numpad 3"]
+            );
+        });
     }
 }

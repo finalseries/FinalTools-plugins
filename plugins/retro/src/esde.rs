@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use ft_plugin_guest::outlive;
+use lang::Text;
 use sha2::{Digest, Sha256};
 
 use crate::find::{self, EmuDeck};
@@ -1321,12 +1322,12 @@ pub enum Trouble {
     /// There is nothing on this computer that plays it.
     NoEmulator,
     /// What to say to the person.
-    Words(String),
+    Words(Text),
 }
 
-impl From<&str> for Trouble {
-    fn from(words: &str) -> Trouble {
-        Trouble::Words(words.into())
+impl From<Text> for Trouble {
+    fn from(words: Text) -> Trouble {
+        Trouble::Words(words)
     }
 }
 
@@ -1334,10 +1335,17 @@ impl From<&str> for Trouble {
 pub fn ready(setup: &Setup, system: &str, rom: &Path) -> Result<Command, Trouble> {
     let desk = Desk::of(setup);
     if !rom.exists() {
-        return Err("找不到这个游戏的文件，它可能被移走了".into());
+        return Err(Text::new(
+            "找不到这个游戏的文件，它可能被移走了",
+            "Couldn’t find this game’s file. It may have been moved",
+        )
+        .into());
     }
     let system = desk.systems().into_iter().find(|s| s.name == system);
-    let system = system.ok_or("现在认不出这台主机了，请重新打开复古游戏")?;
+    let system = system.ok_or(Text::new(
+        "现在认不出这台主机了，请重新打开复古游戏",
+        "This console isn’t recognized anymore. Close Retro Games and open it again",
+    ))?;
     let start = choose(&desk, &system, rom).ok_or(Trouble::NoEmulator)?;
     Ok(command(setup.deck.as_ref(), start))
 }
@@ -1345,7 +1353,8 @@ pub fn ready(setup: &Setup, system: &str, rom: &Path) -> Result<Command, Trouble
 pub fn start(setup: &Setup, system: &str, rom: &Path) -> Result<(), Trouble> {
     let mut command = ready(setup, system, rom)?;
     let done = outlive(&mut command, NO_WINDOW).spawn();
-    done.map(drop).map_err(|_| "没能打开模拟器".into())
+    done.map(drop)
+        .map_err(|_| Text::new("没能打开模拟器", "Couldn’t open the emulator").into())
 }
 
 /// No black window for what has only words to say. A program with a window of its own has it all the same.

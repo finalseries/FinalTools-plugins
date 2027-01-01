@@ -2,11 +2,15 @@
   "api": 2,
   "id": "media-editor",
   "name": "图片与视频编辑",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "FinalTools",
   "description": "把图片改一下就能发出去：裁剪、旋转、画笔、箭头、方框、文字，用实色或马赛克盖住不想给人看的地方，再改一改尺寸。拖进来或按 Ctrl+V 贴上刚截的图就能开始。原来的文件不会被动到，改好的存在它旁边，不带拍摄地点和相机信息。不联网。现在先能改图片，剪视频随后加上。",
   "keywords": ["图片编辑", "裁剪", "打码", "马赛克", "标注", "箭头", "crop", "annotate"],
   "entry": "media-editor.exe",
   "icon": "icon.png",
-  "panel": false
+  "panel": false,
+  "en": {
+    "name": "Image & Video Editor",
+    "description": "Touch up an image and send it on. Crop, rotate, draw, add arrows, boxes, and text, cover what others shouldn’t see with a solid color or pixelation, and change the size. Drag in an image, or press Ctrl+V to paste a screenshot, and start. The original never changes. The edited image is saved next to it, without the location or camera information. It never goes online. For now it edits images. Video trimming comes later."
+  }
 }

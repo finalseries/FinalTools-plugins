@@ -124,6 +124,7 @@ pub fn id(rom: &[u8]) -> String {
 /// The game's name out of its file's: without where it was sold and what else collectors write there.
 pub fn name(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    // One language: both kinds of brackets are in the names of files.
     let end = stem
         .char_indices()
         .find(|(at, c)| *at > 0 && matches!(c, '(' | '[' | '（' | '【'))

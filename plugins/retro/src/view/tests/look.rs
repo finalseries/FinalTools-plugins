@@ -1,6 +1,7 @@
 //! Pictures of the window, for looking at it: drawn by the graphics card as they would be in the panel, and never on the screen.
 //! `FT_GAMES` is a folder with games, for none are in this repository. Without it, those of an EmuDeck in
 //! `FT_DECK`; without both, the page about EmuDeck. With `FT_STORE` too, those of the store: `tools/shots/retro.py`.
+//! `FT_PLUGIN_LANGUAGE=en` has all of them in English.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,7 +47,10 @@ impl Look {
                 deck: std::env::var_os("FT_DECK").and_then(|deck| {
                     crate::find::EmuDeck::find(|name| (name == "APPDATA").then(|| (&deck).into()))
                 }),
-                made: Some(kept.0.join("Documents/复古游戏")),
+                made: Some(kept.0.join(format!(
+                    "Documents/{}",
+                    lang::tr!("复古游戏", "Retro Games")
+                ))),
                 ..Setup::default()
             },
             test: true,
@@ -186,7 +190,12 @@ async fn all(folder: PathBuf, games: PathBuf, cx: &mut AsyncApp) {
         cx,
     )
     .await;
-    look.shows("none", |b, cx| b.typed("没有的", cx), cx).await;
+    look.shows(
+        "none",
+        |b, cx| b.typed(lang::tr!("没有的", "Nothing like it"), cx),
+        cx,
+    )
+    .await;
     look.window
         .update(cx, |b, _, cx| {
             b.typed("", cx);
@@ -352,7 +361,7 @@ async fn others(folder: PathBuf, cx: &mut AsyncApp) {
         let name = b.games[game].found.name.clone();
         b.say_for(
             Duration::from_secs(60),
-            crate::view::starting(&name, true),
+            move || crate::view::starting(&name, true),
             cx,
         );
     };
@@ -517,6 +526,7 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
 #[test]
 #[ignore = "starts the ES-DE in FT_ES_DE"]
 fn es_de() {
+    lang::inherit();
     let program = PathBuf::from(std::env::var_os("FT_ES_DE").expect("FT_ES_DE is a program"));
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
     Application::with_platform(Rc::new(platform))
@@ -548,6 +558,7 @@ fn es_de() {
 #[test]
 #[ignore = "writes pictures to the folder in FT_LOOK"]
 fn pictures() {
+    lang::inherit();
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
     let games = std::env::var_os("FT_GAMES").map(PathBuf::from);
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();

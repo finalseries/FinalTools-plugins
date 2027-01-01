@@ -73,13 +73,13 @@ fn keyboard(s: &mut State, hand: &mut Hand, fine: bool) {
     for code in [0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31] {
         s.key_up(code, hand.after(20.));
     }
-    for (code, name) in [
-        (0xe030, Some("音量 +".into())),
+    for (code, other) in [
+        (0xe030, Some(0xaf)),
         (0x1e, None),
         (0x1f, None),
         (0x20, None),
     ] {
-        s.key_down(code, name, hand.after(50.));
+        s.key_down(code, other, hand.after(50.));
         if code == 0xe030 {
             s.key_up(code, hand.after(50.));
         }

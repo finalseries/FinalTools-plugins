@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Context, PathPromptOptions, Task};
+use lang::{tr, trf, Text};
 
 use super::consoles::short;
 use super::pages::title;
@@ -26,8 +27,9 @@ pub struct Needs {
     game: Arc<str>,
     name: String,
     path: PathBuf,
-    /// The console, by ES-DE's name and as it is called here.
+    /// The console, by ES-DE's name, as it is called here, and as ES-DE does.
     system: String,
+    called: Option<Text>,
     console: String,
     with: Option<Emulator>,
     /// There is one now.
@@ -46,7 +48,15 @@ impl Board {
         };
         // Whoever went on to something else meanwhile is not taken away from it.
         if !matches!(self.page, Page::Wall | Page::Results) {
-            return self.say("这台电脑上还没有能玩它的模拟器", cx);
+            return self.say(
+                || {
+                    tr!(
+                        "这台电脑上还没有能玩它的模拟器",
+                        "There’s no emulator for it on this PC yet"
+                    )
+                },
+                cx,
+            );
         }
         let called = setup::folders().find(|(system, _)| *system == away.system);
         let looks = cx.spawn(async move |board, cx| loop {
@@ -63,9 +73,8 @@ impl Board {
             game,
             name: found.name.clone(),
             path: found.path.clone(),
-            console: called
-                .map_or(short(&away.console), |(_, called)| called)
-                .into(),
+            called: called.map(|(_, called)| called),
+            console: short(&away.console).into(),
             with: setup::emulator_for(&away.system),
             system: away.system.clone(),
             ready: false,
@@ -152,13 +161,23 @@ impl Board {
             let _ = board.update(cx, |board, cx| {
                 let Some(shown) = shown else {
                     let with = board.needs.as_ref().and_then(|n| n.with);
-                    let which = with.map_or("模拟器".into(), |e| format!(" {} ", e.called));
-                    let words = format!("它打不开这个游戏。请选{which}自己的程序（.exe）");
+                    let words = move || match with {
+                        Some(e) => trf!(
+                            "它打不开这个游戏。请选 {} 自己的程序（.exe）",
+                            "It can’t open this game. Choose the {} app itself (.exe)",
+                            e.called
+                        ),
+                        None => tr!(
+                            "它打不开这个游戏。请选模拟器自己的程序（.exe）",
+                            "It can’t open this game. Choose the emulator app itself (.exe)"
+                        )
+                        .into(),
+                    };
                     return board.say(words, cx);
                 };
                 match board.folder.add_emulator(shown) {
                     Ok(()) => board.look_around(),
-                    Err(_) => return board.say(CANNOT, cx),
+                    Err(_) => return board.say(|| CANNOT.s(), cx),
                 }
                 board.has_emulator(cx);
             });
@@ -177,30 +196,36 @@ impl Board {
         let Some(needs) = &self.needs else {
             return layer().into_any_element();
         };
-        let (name, console) = (&needs.name, &needs.console);
+        let name = &needs.name;
+        let console = needs.called.as_ref().map_or(&*needs.console, |c| c.s());
         let (head, words, go) = match (needs.ready, needs.with) {
             (true, _) => (
-                "可以玩了".into(),
-                format!("已经找到 {console} 的模拟器。"),
-                (parts::play, "打开游戏".to_string()),
+                tr!("可以玩了", "Ready to play").into(),
+                trf!("已经找到 {console} 的模拟器。", "An emulator for {console} was found."),
+                (parts::play, tr!("打开游戏", "Open Game").to_string()),
             ),
             (false, Some(e)) => (
-                format!("还差一个 {console} 模拟器"),
-                format!(
+                trf!("还差一个 {console} 模拟器", "{console} emulator needed"),
+                trf!(
                     "「{name}」可以用 {} 玩，免费。装好再回来，这里会自己认出它。",
+                    "“{name}” plays in {}, which is free. Once it’s installed, it’s found automatically.",
                     e.called
                 ),
-                (parts::out, format!("去 {} 官网", e.called)),
+                (parts::out, trf!("去 {} 官网", "Open {} Website", e.called)),
             ),
             (false, None) => (
-                format!("还差一个 {console} 模拟器"),
-                format!("「{name}」要用模拟器打开，这台电脑上还没有找到。"),
-                (parts::out, "去 EmuDeck 官网".into()),
+                trf!("还差一个 {console} 模拟器", "{console} emulator needed"),
+                trf!(
+                    "「{name}」要用模拟器打开，这台电脑上还没有找到。",
+                    "“{name}” opens in an emulator, and none was found on this PC."
+                ),
+                (parts::out, tr!("去 EmuDeck 官网", "Open EmuDeck Website").into()),
             ),
         };
         let bios = needs.with.filter(|e| e.bios && !needs.ready).map(|e| {
-            format!(
+            trf!(
                 "第一次打开 {} 时，它会要 {console} 自己的系统文件（BIOS），请从你自己的主机里取。",
+                "The first time you open {}, it asks for the {console} system files (BIOS). Get them from your own console.",
                 e.called
             )
         });
@@ -217,15 +242,20 @@ impl Board {
             other(
                 "has",
                 parts::file,
-                Some("已经装了，我来选…".into()),
+                Some(tr!("已经装了，我来选…", "Choose Installed Emulator…").into()),
                 On::Library,
             )
             .on_click(cx.listener(|b, _, _, cx| b.ask_for_emulator(cx)))
         });
         let more = (!needs.ready && needs.with.is_some()).then(|| match &self.setup.deck {
-            Some(_) => {
-                small("在 EmuDeck 的「Manage Emulators」里装也可以。".into()).into_any_element()
-            }
+            Some(_) => small(
+                tr!(
+                    "在 EmuDeck 的「Manage Emulators」里装也可以。",
+                    "You can also install it in EmuDeck, under Manage Emulators."
+                )
+                .into(),
+            )
+            .into_any_element(),
             None => div()
                 .id("emudeck")
                 .px(px(12.))
@@ -240,7 +270,10 @@ impl Board {
                 .hover(|d| d.bg(theme::well_on()))
                 .active(|d| d.opacity(0.75))
                 .on_click(cx.listener(|b, _, _, cx| b.open_outside(EMUDECK, cx)))
-                .child("想一次装好很多主机的模拟器，也可以用 EmuDeck")
+                .child(tr!(
+                    "想一次装好很多主机的模拟器，也可以用 EmuDeck",
+                    "To install emulators for many consoles at once, you can also use EmuDeck"
+                ))
                 .child(icon(parts::onward, 14., theme::dim()))
                 .into_any_element(),
         });
@@ -283,8 +316,13 @@ impl Board {
                     )
                     .children(has)
                     .child(
-                        other("not", parts::close, Some("先不要".into()), On::Library)
-                            .on_click(cx.listener(|b, _, _, cx| b.close_needs(cx))),
+                        other(
+                            "not",
+                            parts::close,
+                            Some(tr!("先不要", "Not Now").into()),
+                            On::Library,
+                        )
+                        .on_click(cx.listener(|b, _, _, cx| b.close_needs(cx))),
                     ),
             )
             .child(div().mt(px(26.)).h(px(28.)).children(more))

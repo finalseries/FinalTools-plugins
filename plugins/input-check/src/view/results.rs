@@ -2,9 +2,10 @@
 
 use gpui::prelude::*;
 use gpui::{div, px, BoxShadow, Div, FontWeight};
+use lang::tr;
 
 use super::{keyboard, list, mouse, pad, shadow};
-use crate::say;
+use crate::say::{self, Verdict};
 use crate::state::{Device, State};
 use crate::theme;
 
@@ -22,9 +23,9 @@ pub fn results(state: &State, wide: f32, high: f32) -> Div {
 fn card(device: Device, state: &State) -> Div {
     let tried = say::tried(device, state);
     let (says, color) = match (tried, say::has_issue(device, state)) {
-        (false, _) => ("还没测", theme::dim()),
-        (_, true) => ("注意", theme::orange()),
-        (_, false) => ("正常", theme::green()),
+        (false, _) => (Verdict::Untried.word(), theme::dim()),
+        (_, true) => (Verdict::Look.word(), theme::orange()),
+        (_, false) => (Verdict::Works.word(), theme::green()),
     };
     let head = div()
         .flex_none()
@@ -69,10 +70,10 @@ fn card(device: Device, state: &State) -> Div {
 fn untried(device: Device, state: &State) -> Div {
     let there = state.pad().is_some_and(|p| p.there);
     let (picture, says) = match device {
-        Device::Keyboard => (keyboard::small(0.22), "没碰过"),
-        Device::Mouse => (mouse::picture(None, 110.), "没碰过"),
-        Device::Pad if there => (pad::picture(None, 150.), "没碰过"),
-        Device::Pad => (pad::picture(None, 150.), "没有接上"),
+        Device::Keyboard => (keyboard::small(0.22), tr!("没碰过", "Not touched")),
+        Device::Mouse => (mouse::picture(None, 110.), tr!("没碰过", "Not touched")),
+        Device::Pad if there => (pad::picture(None, 150.), tr!("没碰过", "Not touched")),
+        Device::Pad => (pad::picture(None, 150.), tr!("没有接上", "Not connected")),
     };
     div()
         .flex_1()

@@ -12,6 +12,7 @@ use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{App, Application, AsyncApp, QuitMode, WindowHandle};
+use lang::tr;
 use own_window::hosted::{self, LARGE};
 
 use crate::esde;
@@ -37,6 +38,8 @@ pub enum Ask {
     Typed(String),
     Event(Event),
     Theme(bool),
+    /// The person changed it: all that is shown is drawn in it.
+    Language,
     /// Which folders are read is another now. With what was given just then.
     Look(Vec<PathBuf>),
     /// The panel was closed.
@@ -140,6 +143,13 @@ impl Desk {
                 theme::set_dark(dark);
                 self.tell(cx, |_, cx| cx.notify());
             }
+            Ask::Language => {
+                let _ = match &self.window {
+                    Some(Shown::Wall(w)) => w.update(cx, |_, _, cx| cx.notify()),
+                    Some(Shown::EsDe(w)) => w.update(cx, |_, _, cx| cx.notify()),
+                    None => Ok(()),
+                };
+            }
             Ask::Look(given) => self.tell(cx, |board, cx| board.other_places(given, cx)),
             Ask::Leave => self.leave(cx),
             Ask::End(_done) => {
@@ -211,7 +221,13 @@ impl Desk {
             return;
         }
         self.leave(cx);
-        remote.notify("没能打开复古游戏，请再试一次", Level::Warning);
+        remote.notify(
+            tr!(
+                "没能打开复古游戏，请再试一次",
+                "Couldn’t open Retro Games. Try again."
+            ),
+            Level::Warning,
+        );
         remote.close();
     }
 

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{div, px, relative, BoxShadow, Context, Div, FontWeight, SharedString, Task};
+use lang::{tr, trf};
 
 use super::pages::title;
 use super::parts::{self, icon, main, other, On};
@@ -102,13 +103,21 @@ impl Board {
         if !own.is_empty() {
             if new {
                 if self.folder.add_places(&own).is_err() {
-                    return self.say(CANNOT, cx);
+                    return self.say(|| CANNOT.s(), cx);
                 }
                 // The settings may be open beside it.
                 crate::tell(&self.folder, &self.remote, None);
             }
             if self.session.is_some() {
-                self.say("正在读取。回到游戏库就能看到", cx);
+                self.say(
+                    || {
+                        tr!(
+                            "正在读取。回到游戏库就能看到",
+                            "Loading. You’ll see the new games when you go back to the library"
+                        )
+                    },
+                    cx,
+                );
             }
         }
         self.fresh.extend(own.into_iter().chain(there));
@@ -121,7 +130,10 @@ impl Board {
                 self.ask_console(cx);
             }
         } else if nothing {
-            self.say("里面没有认得出来的游戏", cx);
+            self.say(
+                || tr!("里面没有认得出来的游戏", "No games were recognized"),
+                cx,
+            );
         }
         self.changed(cx);
     }
@@ -185,8 +197,10 @@ impl Board {
         let (folder, loads) = (console.folder.clone(), batch.loads.clone());
         // The first game of whoever has no folder for them yet.
         if self.roms.is_none() {
-            if let Err(words) = settings::make(&self.folder, self.setup.made.clone()) {
-                return self.say(words, cx);
+            // The one it goes to: what is made now may be called otherwise, in another language.
+            let games = folder.parent().map(Into::into);
+            if let Err(words) = settings::make(&self.folder, games) {
+                return self.say(move || words.s(), cx);
             }
             crate::tell(&self.folder, &self.remote, None);
             self.look_around();
@@ -275,17 +289,24 @@ impl Board {
             .into_iter()
             .partition(|t| matches!(t.1, Trouble::Apart(_) | Trouble::Left(_)));
         let long = if apart.is_empty() { LONG } else { LONGER };
-        let more = match others.len() {
-            0 | 1 => String::new(),
-            n => format!("。另外还有 {} 个也没有移好", n - 1),
-        };
-        let shown = apart.iter().chain(others.first());
-        let words: Vec<_> = shown
-            .map(|(name, trouble)| format!("「{name}」：{}", why(trouble)))
-            .collect();
-        if !words.is_empty() {
-            self.say_for(long, words.join("。") + &more, cx);
+        if apart.is_empty() && others.is_empty() {
+            return;
         }
+        let words = move || {
+            let more = match others.len() {
+                0 | 1 => String::new(),
+                n => trf!(
+                    zh: ("。另外还有 {} 个也没有移好", n - 1),
+                    en: (". {} also couldn’t be moved", lang::count(n - 1, "other", "others"))
+                ),
+            };
+            let shown = apart.iter().chain(others.first());
+            let words: Vec<_> = shown
+                .map(|(name, trouble)| trf!("「{name}」：{}", "“{name}”: {}", why(trouble)))
+                .collect();
+            words.join(tr!("。", ". ")) + &more
+        };
+        self.say_for(long, words, cx);
     }
 
     /// A game may be in two places since the last time: this was ended in between. It is said until the person has it together.
@@ -295,7 +316,8 @@ impl Board {
         cx.spawn(async move |board, cx| {
             let apart = apart.await;
             if !apart.is_empty() {
-                let words = format!("上次移动游戏时{}", why(&Trouble::Apart(apart)));
+                let apart = Trouble::Apart(apart);
+                let words = move || trf!("上次移动游戏时{}", "From the last move: {}", why(&apart));
                 let _ = board.update(cx, |board, cx| board.say_for(LONGER, words, cx));
             }
         })
@@ -347,11 +369,12 @@ impl Board {
     fn about_batch(batch: &Batch) -> SharedString {
         let names = batch.loads.iter().take(3).map(|l| {
             let name = l.main.file_name().unwrap_or_default().to_string_lossy();
-            format!("「{name}」")
+            trf!("「{name}」", "“{name}”")
         });
-        let names: String = names.collect();
+        let names: Vec<_> = names.collect();
+        let names = names.join(tr!("", ", "));
         let more = match batch.loads.len() {
-            n if n > 3 => format!("等 {n} 个游戏"),
+            n if n > 3 => trf!(zh: ("等 {n} 个游戏"), en: (", and {} more", n - 3)),
             _ => String::new(),
         };
         let size = batch.loads.iter().map(|l| l.size).sum();
@@ -383,17 +406,26 @@ impl Board {
                 let done = moving.way.done.load(Ordering::Relaxed);
                 let part = (done as f32 / moving.all.max(1) as f32).min(1.);
                 let words = match done {
-                    0 => "马上就好".into(),
-                    _ => format!("{:.0}%。移完之前先别关面板", part * 100.),
+                    0 => tr!("马上就好", "Just a moment").into(),
+                    _ => trf!(
+                        "{:.0}%。移完之前先别关面板",
+                        "{:.0}%. Keep the panel open until it’s done",
+                        part * 100.
+                    ),
                 };
-                let stop = other("stop", parts::close, Some("停止".into()), On::Library)
-                    .on_click(cx.listener(|b, _, _, _| b.stop_moving()));
+                let stop = other(
+                    "stop",
+                    parts::close,
+                    Some(tr!("停止", "Stop").into()),
+                    On::Library,
+                )
+                .on_click(cx.listener(|b, _, _, _| b.stop_moving()));
                 page.child(badge())
-                    .child(
-                        title(30.)
-                            .mt(px(26.))
-                            .child(format!("正在移到 {}…", console.called)),
-                    )
+                    .child(title(30.).mt(px(26.)).child(trf!(
+                        "正在移到 {}…",
+                        "Moving to {}…",
+                        console.called
+                    )))
                     .child(about)
                     .child(
                         div()
@@ -422,14 +454,17 @@ impl Board {
             (Some(console), None) => {
                 let missing = (self.sorting.ready == Some(false)).then(|| {
                     let called = console.called;
-                    format!("这台电脑上还没有 {called} 的模拟器。先放好，打开时会告诉你装哪个")
+                    trf!(
+                        "这台电脑上还没有 {called} 的模拟器。先放好，打开时会告诉你装哪个",
+                        "There’s no {called} emulator on this PC yet. You can move it now, and find out which one to install when you open it"
+                    )
                 });
                 page.child(badge())
-                    .child(
-                        title(30.)
-                            .mt(px(26.))
-                            .child(format!("移到 {} 文件夹？", console.called)),
-                    )
+                    .child(title(30.).mt(px(26.)).child(trf!(
+                        "移到 {} 文件夹？",
+                        "Move to the {} folder?",
+                        console.called
+                    )))
                     .child(about)
                     .child(self.place(&console.folder))
                     .children(missing.map(|words| {
@@ -445,14 +480,17 @@ impl Board {
                             .flex()
                             .gap(px(10.))
                             .child(
-                                main("move", parts::folder, "移过去", On::Library)
+                                main("move", parts::folder, tr!("移过去", "Move"), On::Library)
                                     .on_click(cx.listener(|b, _, _, cx| b.move_there(cx))),
                             )
                             .child(
-                                other("which", parts::grid, Some("选别的主机".into()), On::Library)
-                                    .on_click(
-                                        cx.listener(|b, _, _, cx| b.choose_console(None, cx)),
-                                    ),
+                                other(
+                                    "which",
+                                    parts::grid,
+                                    Some(tr!("选别的主机", "Choose Another Console").into()),
+                                    On::Library,
+                                )
+                                .on_click(cx.listener(|b, _, _, cx| b.choose_console(None, cx))),
                             )
                             .child(not_now(cx)),
                     )
@@ -480,22 +518,24 @@ impl Board {
                         .hover(|d| d.bg(theme::well_on()))
                         .active(|d| d.opacity(0.75))
                         .on_click(cx.listener(move |b, _, _, cx| b.choose_console(Some(n), cx)))
-                        .child(console.called)
+                        .child(console.called.s())
                 });
                 let all: Vec<_> = all.collect();
-                page.child(title(28.).child("这是哪台主机的游戏？"))
-                    .child(about)
-                    .child(
-                        div()
-                            .mt(px(26.))
-                            .w(px(144. * ACROSS as f32 + 12. * (ACROSS - 1) as f32))
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap(px(12.))
-                            .children(all),
-                    )
-                    .child(div().mt(px(26.)).child(not_now(cx)))
+                page.child(
+                    title(28.).child(tr!("这是哪台主机的游戏？", "Which console is this for?")),
+                )
+                .child(about)
+                .child(
+                    div()
+                        .mt(px(26.))
+                        .w(px(144. * ACROSS as f32 + 12. * (ACROSS - 1) as f32))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(12.))
+                        .children(all),
+                )
+                .child(div().mt(px(26.)).child(not_now(cx)))
             }
         };
         page.into_any_element()
@@ -512,7 +552,10 @@ impl Board {
             .text_size(px(13.5))
             .line_height(px(20.))
             .text_color(theme::dim())
-            .child("文件会移过去，不再留在原来的地方")
+            .child(tr!(
+                "文件会移过去，不再留在原来的地方",
+                "The files are moved there, not copied"
+            ))
             .child(
                 div()
                     .max_w(px(760.))
@@ -523,8 +566,13 @@ impl Board {
 }
 
 fn not_now(cx: &mut Context<Board>) -> impl IntoElement {
-    other("not", parts::close, Some("先不要".into()), On::Library)
-        .on_click(cx.listener(|b, _, _, cx| b.next_batch(cx)))
+    other(
+        "not",
+        parts::close,
+        Some(tr!("先不要", "Not Now").into()),
+        On::Library,
+    )
+    .on_click(cx.listener(|b, _, _, cx| b.next_batch(cx)))
 }
 
 fn badge() -> Div {
