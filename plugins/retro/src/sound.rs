@@ -42,6 +42,8 @@ struct Inside {
     was: f32,
     /// That sample.
     last: Sample,
+    /// What is left of a sound that had no more.
+    rest: Sample,
 }
 
 #[derive(Default)]
@@ -87,36 +89,50 @@ impl Tube {
         inside.heard.then(|| inside.samples.len() + inside.waiting)
     }
 
-    /// `short`: Windows has nothing else in hand, so when there is no more here it is to go quiet, and not to break off.
-    fn take(&self, to: &mut [Sample], short: bool) -> usize {
+    /// `need`: as many have to be given for Windows not to run out. With fewer here it goes quiet, and does not break off.
+    fn take(&self, to: &mut [Sample], need: usize) -> usize {
         let mut inside = self.lock();
         let count = to.len().min(inside.samples.len());
-        let (mut was, loud) = (inside.was, inside.loud);
-        let mut last = inside.last;
-        for (to, sample) in to.iter_mut().zip(inside.samples.drain(..count)) {
+        let Inside {
+            samples,
+            loud,
+            was,
+            last,
+            rest,
+            ..
+        } = &mut *inside;
+        for (to, sample) in to.iter_mut().zip(samples.drain(..count)) {
             // Nothing is as loud at any loudness: what comes after it is to begin softly.
             if sample != [0.; 2] {
-                was += (loud - was) * SOFT;
+                *was += (*loud - *was) * SOFT;
             }
-            last = sample.map(|v| v * was);
-            *to = last;
+            *last = [0, 1].map(|side| sample[side] * *was + rest[side]);
+            *to = *last;
+            *rest = fade(*rest);
         }
         let mut given = count;
-        if short && last != [0.; 2] {
+        if count < need && *last != [0.; 2] {
+            // What comes next begins softly too, and on top of what is left of this.
+            (*rest, *was) = (*last, 0.);
             for to in &mut to[count..] {
-                last = last.map(|v| v * (1. - FADE));
-                if last.iter().all(|v| v.abs() < 1e-4) {
-                    last = [0.; 2];
+                *rest = fade(*rest);
+                *last = *rest;
+                if *rest == [0.; 2] {
                     break;
                 }
-                *to = last;
+                *to = *rest;
                 given += 1;
             }
-            // What comes next begins as softly.
-            was = 0.;
         }
-        (inside.was, inside.last) = (was, last);
         given
+    }
+}
+
+/// The sample after this one on the way to silence.
+fn fade(sample: Sample) -> Sample {
+    match sample.map(|v| v * (1. - FADE)) {
+        soft if soft.iter().all(|v| v.abs() < 1e-4) => [0.; 2],
+        soft => soft,
     }
 }
 
@@ -150,6 +166,7 @@ pub fn convert(
             *last = *sample;
         }
     }
+    *last = from.last().copied().unwrap_or(*last);
 }
 
 /// The thread, for a tube with `rate` samples a second. It ends with [`Tube::end`].
@@ -338,8 +355,8 @@ fn song(tube: &Tube, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
     loop {
         let waiting = out.waiting()?;
         // It asks every hundredth of a second: with less than one and a half in hand it may have none the next time.
-        let short = waiting < rate / 64;
-        out.give(out.size - waiting, |to| tube.take(to, short))?;
+        let need = (rate / 64).saturating_sub(waiting) as usize;
+        out.give(out.size - waiting, |to| tube.take(to, need))?;
         let waiting = out.waiting()?;
         {
             let mut inside = tube.lock();
@@ -374,7 +391,7 @@ mod tests {
         tube.lock().heard = true;
         assert_eq!(tube.left(), Some(6));
         let mut to = [[9.; 2]; 8];
-        assert_eq!(tube.take(&mut to, false), 6);
+        assert_eq!(tube.take(&mut to, 0), 6);
         assert_eq!(to[0], [4000. / 32768., 0.]);
         assert_eq!(to[6], [9.; 2]);
         assert_eq!(tube.left(), Some(0));
@@ -386,7 +403,7 @@ mod tests {
         tube.loud(100);
         tube.put((0..4000).map(|_| [i16::MIN; 2]), 9999);
         let mut to = vec![[0.; 2]; 4000];
-        tube.take(&mut to, false);
+        tube.take(&mut to, 0);
         assert!(steepest(&to) < 0.005);
         assert!(to[3999][0] < -0.99);
     }
@@ -404,20 +421,45 @@ mod tests {
         tube.put(some(), 9999);
         let mut to = vec![[0.; 2]; 5000];
         // Windows has enough: there may be more before it is needed.
-        assert_eq!(tube.take(&mut to[..3000], false), 3000);
-        assert_eq!(tube.take(&mut [[0.; 2]; 10], false), 0);
-        let given = 3000 + tube.take(&mut to[3000..], true);
+        assert_eq!(tube.take(&mut to[..3000], 1000), 3000);
+        assert_eq!(tube.take(&mut [[0.; 2]; 10], 0), 0);
+        let given = 3000 + tube.take(&mut to[3000..], 1000);
         assert!((3400..4500).contains(&given), "{given}");
         assert!(steepest(&to) < 0.011);
         // Then there is nothing to be given.
-        assert_eq!(tube.take(&mut [[0.; 2]; 10], true), 0);
+        assert_eq!(tube.take(&mut [[0.; 2]; 10], 10), 0);
         // As when it goes on: nothing at first, and then the sound in the middle of a wave.
         tube.put(std::iter::repeat_n([0; 2], 900).chain(some()), 9999);
         to.truncate(given);
         to.resize(given + 3000, [0.; 2]);
-        assert_eq!(tube.take(&mut to[given..], false), 3000);
+        assert_eq!(tube.take(&mut to[given..], 0), 3000);
         assert!(to[given + 2999][0] > 0.99);
         assert!(steepest(&to) < 0.011);
+    }
+
+    #[test]
+    fn it_has_no_click_however_late_the_sound_comes() {
+        let tube = Tube::default();
+        tube.loud(100);
+        let mut all = Vec::new();
+        // How much came, how much Windows takes and how much of that it needs.
+        for (came, room, need) in [
+            (6000, 3000, 1000),
+            (0, 3000, 1000),
+            (600, 1000, 500),
+            (0, 1005, 1000),
+            (3000, 1000, 1000),
+            (0, 2005, 2005),
+            (2000, 2000, 1000),
+        ] {
+            tube.put((0..came).map(|_| [i16::MAX; 2]), 9999);
+            let mut to = vec![[0.; 2]; room];
+            let given = tube.take(&mut to, need);
+            all.extend_from_slice(&to[..given]);
+        }
+        assert!(steepest(&all) < 0.015, "{}", steepest(&all));
+        // With enough for what is needed it stays as loud.
+        assert!(all[3000..6000].iter().all(|s| s[0] > 0.99));
     }
 
     #[test]
@@ -437,5 +479,7 @@ mod tests {
         to.clear();
         convert(&[[i16::MAX, i16::MIN]; 16], 16, &mut to, 1, &mut last);
         assert_eq!(to, [[i16::MAX, i16::MIN]]);
+        // The next begins from the last of these.
+        assert_eq!(last, [i16::MAX, i16::MIN]);
     }
 }
