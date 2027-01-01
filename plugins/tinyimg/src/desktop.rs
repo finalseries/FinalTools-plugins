@@ -39,7 +39,8 @@ mod windows_desktop {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use windows::core::{w, Result, HSTRING};
+    use lang::tr;
+    use windows::core::{w, Result, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
     use windows::Win32::Storage::FileSystem::{
         GetVolumeInformationByHandleW, MoveFileExW, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -196,8 +197,10 @@ mod windows_desktop {
 
     fn choose() -> Result<Vec<PathBuf>> {
         let owner = Owner::new()?;
+        let name = HSTRING::from(tr!("图片", "Images"));
+        let title = HSTRING::from(tr!("选择要压缩的图片", "Choose Images to Compress"));
         let types = [COMDLG_FILTERSPEC {
-            pszName: w!("图片"),
+            pszName: PCWSTR(name.as_ptr()),
             pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp"),
         }];
         // SAFETY: COM is there on this thread, and every string given lives through its call.
@@ -205,7 +208,7 @@ mod windows_desktop {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetFileTypes(&types)?;
-            dialog.SetTitle(w!("选择要压缩的图片"))?;
+            dialog.SetTitle(&title)?;
             let options = FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
             dialog.SetOptions(dialog.GetOptions()? | options)?;
             dialog.Show(Some(owner.0))?;

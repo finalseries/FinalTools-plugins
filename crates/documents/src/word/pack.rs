@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::rc::Rc;
 
+use lang::{Spoken, Text};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -68,14 +69,22 @@ fn resolve(from: &str, target: &str) -> String {
 }
 
 impl Pack {
-    pub fn open(bytes: Rc<[u8]>) -> Result<Pack, String> {
+    pub fn open(bytes: Rc<[u8]>) -> Result<Pack, Spoken> {
         if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
             return Err(
-                "是旧的 .doc 格式，或者设了密码。请先在 Word 或 WPS 里另存成没有密码的 .docx"
+                Text::new(
+                    "是旧的 .doc 格式，或者设了密码。请先在 Word 或 WPS 里另存成没有密码的 .docx",
+                    "This is an old .doc file, or it has a password. Save it in Word or WPS as a .docx without a password first"
+                )
                     .into(),
             );
         }
-        let broken = || String::from("不是完整的 Word 文件");
+        let broken = || {
+            Spoken::from(Text::new(
+                "不是完整的 Word 文件",
+                "This isn’t a complete Word document",
+            ))
+        };
         let mut zip = archive(&bytes).ok_or_else(broken)?;
         let mut whole = 0u64;
         let mut signed = false;
@@ -85,7 +94,7 @@ impl Pack {
             signed |= part.name().is_ok_and(|n| n.starts_with("_xmlsignatures/"));
         }
         if whole > LARGEST {
-            return Err("里面的内容太大了".into());
+            return Err(Text::new("里面的内容太大了", "What’s inside is too large").into());
         }
         drop(zip);
         let mut pack = Pack {

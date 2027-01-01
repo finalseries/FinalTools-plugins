@@ -5,8 +5,14 @@
 #[cfg(windows)]
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some(convert::WORK) => convert::work(),
-        Some(convert::ASK) => convert::ask(),
+        Some(convert::WORK) => {
+            lang::inherit();
+            convert::work()
+        }
+        Some(convert::ASK) => {
+            lang::inherit();
+            convert::ask()
+        }
         _ => ft_plugin_guest::run::<convert::Convert>(),
     }
 }

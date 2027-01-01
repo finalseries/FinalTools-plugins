@@ -4,6 +4,7 @@ use std::io::Write;
 
 use hayro::kurbo::{Affine, Point, Rect, Vec2};
 use image::DynamicImage;
+use lang::{Spoken, Text};
 use lopdf::{Dictionary, Object, ObjectId};
 
 use super::fonts::{self, Set, Style};
@@ -50,6 +51,9 @@ impl Default for Look {
         }
     }
 }
+
+/// What was to be changed is not there any more.
+const GONE: Text = Text::new("找不到这个批注", "This annotation can’t be found");
 
 #[derive(Clone, Debug)]
 pub struct Note {
@@ -242,7 +246,7 @@ impl Paper {
         Style::known(&called, flags)
     }
 
-    fn set_notes(&mut self, page: usize, notes: Vec<Object>) -> Result<(), String> {
+    fn set_notes(&mut self, page: usize, notes: Vec<Object>) -> Result<(), Spoken> {
         self.page(page, |d| {
             if notes.is_empty() {
                 d.remove(b"Annots");
@@ -253,7 +257,7 @@ impl Paper {
         self.renew(page)
     }
 
-    fn add_note(&mut self, page: usize, mut note: Dictionary) -> Result<usize, String> {
+    fn add_note(&mut self, page: usize, mut note: Dictionary) -> Result<usize, Spoken> {
         note.set("Type", name("Annot"));
         // It is printed, too.
         note.set("F", 4);
@@ -272,7 +276,7 @@ impl Paper {
     }
 
     /// Changes the dictionary of a note, which gets a number of its own when it has none.
-    fn alter(&mut self, page: usize, nth: usize, note: Dictionary) -> Result<(), String> {
+    fn alter(&mut self, page: usize, nth: usize, note: Dictionary) -> Result<(), Spoken> {
         let mut notes = self.raw(page);
         match notes.get(nth) {
             Some(Object::Reference(id)) => {
@@ -284,7 +288,7 @@ impl Paper {
                 notes[nth] = Object::Reference(self.add(note));
                 self.set_notes(page, notes)
             }
-            None => Err("找不到这个批注".into()),
+            None => Err(GONE.into()),
         }
     }
 
@@ -307,9 +311,9 @@ impl Paper {
     }
 
     /// Marks parts of a text with a colour.
-    pub fn highlight(&mut self, page: usize, boxes: &[Rect], c: [f64; 3]) -> Result<usize, String> {
+    pub fn highlight(&mut self, page: usize, boxes: &[Rect], c: [f64; 3]) -> Result<usize, Spoken> {
         let Some(all) = boxes.iter().copied().reduce(|a, b| a.union(b)) else {
-            return Err("没有选中文字".into());
+            return Err(Text::new("没有选中文字", "No text is selected").into());
         };
         self.change(page, |p| {
             let mut points = Vec::new();
@@ -329,11 +333,11 @@ impl Paper {
     }
 
     /// Replies and popups refer to the mark itself. Change only its colour and appearance.
-    pub(super) fn recolor(&mut self, page: usize, mark: &Note, c: [f64; 3]) -> Result<(), String> {
+    pub(super) fn recolor(&mut self, page: usize, mark: &Note, c: [f64; 3]) -> Result<(), Spoken> {
         self.change(page, |p| {
             let notes = p.raw(page);
             let old = notes.get(mark.nth).and_then(|n| p.note_of(n));
-            let mut note = old.ok_or("找不到这个批注")?.clone();
+            let mut note = old.ok_or(GONE)?.clone();
             p.paint_mark(page, &mut note, mark.rect, &mark.boxes, c)?;
             note.set("M", now());
             p.alter(page, mark.nth, note)
@@ -347,7 +351,7 @@ impl Paper {
         all: Rect,
         boxes: &[Rect],
         c: [f64; 3],
-    ) -> Result<(), String> {
+    ) -> Result<(), Spoken> {
         let points = note
             .get_deref(b"QuadPoints", &self.doc)
             .and_then(Object::as_array);
@@ -358,7 +362,11 @@ impl Paper {
                 .chain([&all])
                 .any(|b| !b.is_finite() || b.width() <= 0. || b.height() <= 0.)
         {
-            return Err("批注的位置不完整，不能改变颜色".into());
+            return Err(Text::new(
+                "批注的位置不完整，不能改变颜色",
+                "This annotation’s position is incomplete, so its color can’t be changed",
+            )
+            .into());
         }
         let mut draw = String::from("/G gs ");
         let fill = is(note, b"Subtype", b"Highlight");
@@ -409,7 +417,7 @@ impl Paper {
     }
 
     /// Words with their upper left corner at `at`, as the dictionary of a note.
-    fn words(&mut self, page: usize, at: Point, look: &Look) -> Result<Dictionary, String> {
+    fn words(&mut self, page: usize, at: Point, look: &Look) -> Result<Dictionary, Spoken> {
         let mut set = Set::new(look.style);
         let (lines, widest) = lines(&mut set, look);
         let (up, down) = set.height();
@@ -473,7 +481,7 @@ impl Paper {
         Ok(note)
     }
 
-    pub fn write_words(&mut self, page: usize, at: Point, look: &Look) -> Result<usize, String> {
+    pub fn write_words(&mut self, page: usize, at: Point, look: &Look) -> Result<usize, Spoken> {
         self.change(page, |p| {
             let note = p.words(page, at, look)?;
             p.add_note(page, note)
@@ -487,11 +495,11 @@ impl Paper {
         nth: usize,
         at: Point,
         look: &Look,
-    ) -> Result<(), String> {
+    ) -> Result<(), Spoken> {
         self.change(page, |p| {
             let notes = p.raw(page);
             let old = notes.get(nth).and_then(|n| p.note_of(n)).cloned();
-            let mut old = old.ok_or("找不到这个批注")?;
+            let mut old = old.ok_or(GONE)?;
             p.forget_face(&old);
             let new = p.words(page, at, look)?;
             for key in [&b"C"[..], b"FTWide", b"RC", b"DS", b"RD", b"CL", b"BE"] {
@@ -516,9 +524,12 @@ impl Paper {
     }
 
     /// Puts a picture on a page.
-    pub fn stick(&mut self, page: usize, area: Rect, bytes: &[u8]) -> Result<usize, String> {
+    pub fn stick(&mut self, page: usize, area: Rect, bytes: &[u8]) -> Result<usize, Spoken> {
         self.change(page, |p| {
-            let picture = p.picture(bytes).ok_or("这不是能放进来的图片")?;
+            let picture = p.picture(bytes).ok_or(Text::new(
+                "这不是能放进来的图片",
+                "This isn’t an image that can be added",
+            ))?;
             let mut pictures = Dictionary::new();
             pictures.set("P", picture);
             let mut with = Dictionary::new();
@@ -575,9 +586,9 @@ impl Paper {
     }
 
     /// Moves a note, or makes a picture another size. Words get lines of another width.
-    pub fn place(&mut self, page: usize, nth: usize, to: Rect) -> Result<(), String> {
+    pub fn place(&mut self, page: usize, nth: usize, to: Rect) -> Result<(), Spoken> {
         let note = self.notes(page).into_iter().find(|n| n.nth == nth);
-        let note = note.ok_or("找不到这个批注")?;
+        let note = note.ok_or(GONE)?;
         let by = to.origin() - note.rect.origin();
         let same = (to.size() - note.rect.size()).to_vec2().hypot() < 0.01;
         if let (Some(look), false) = (&note.look, same) {
@@ -588,12 +599,16 @@ impl Paper {
             return self.rewrite(page, nth, to.origin(), &look);
         }
         if note.kind != Kind::Picture && !same {
-            return Err("这个批注只能整个移动".into());
+            return Err(Text::new(
+                "这个批注只能整个移动",
+                "This annotation can only be moved as a whole",
+            )
+            .into());
         }
         self.change(page, |p| {
             let notes = p.raw(page);
             let old = notes.get(nth).and_then(|n| p.note_of(n)).cloned();
-            let mut dict = old.ok_or("找不到这个批注")?;
+            let mut dict = old.ok_or(GONE)?;
             if same {
                 let view = p.leaves()[page].view;
                 let on = view.inverse() * Affine::translate(by) * view;
@@ -617,11 +632,11 @@ impl Paper {
     }
 
     /// Takes a note away.
-    pub fn unnote(&mut self, page: usize, nth: usize) -> Result<(), String> {
+    pub fn unnote(&mut self, page: usize, nth: usize) -> Result<(), Spoken> {
         self.change(page, |p| {
             let mut notes = p.raw(page);
             if nth >= notes.len() {
-                return Err("找不到这个批注".into());
+                return Err(GONE.into());
             }
             let gone = notes.remove(nth);
             match &gone {

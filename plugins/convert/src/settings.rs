@@ -3,6 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use convert_core::Spoken;
+use lang::trf;
 use serde::{Deserialize, Serialize};
 
 const NAME: &str = "settings.json";
@@ -42,13 +44,21 @@ impl Store {
     }
 
     /// Both what counts and what is in the file, or neither.
-    pub fn change(&mut self, now: Settings) -> Result<(), String> {
+    pub fn change(&mut self, now: Settings) -> Result<(), Spoken> {
         let write = || -> io::Result<()> {
             let new = self.file.with_extension("json.new");
             std::fs::write(&new, serde_json::to_vec_pretty(&now)?)?;
             std::fs::rename(&new, &self.file)
         };
-        write().map_err(|e| format!("设置没有保存：{}", crate::work::say(&e)))?;
+        write().map_err(|e| {
+            Spoken::of(|| {
+                trf!(
+                    "设置没有保存：{}",
+                    "Your settings weren’t saved. {}",
+                    crate::work::say(&e)
+                )
+            })
+        })?;
         self.now = now;
         Ok(())
     }

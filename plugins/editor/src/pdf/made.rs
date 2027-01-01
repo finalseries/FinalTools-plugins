@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Rect;
+use lang::{trf, Spoken};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::fonts::{Set, Style};
@@ -53,7 +54,7 @@ fn ink(color: u32) -> String {
 }
 
 /// A file of one empty page, to begin with.
-fn empty(size: (f64, f64)) -> Result<Vec<u8>, String> {
+fn empty(size: (f64, f64)) -> Result<Vec<u8>, Spoken> {
     let mut doc = Document::with_version("1.7");
     let pages = doc.new_object_id();
     let mut page = Dictionary::new();
@@ -72,7 +73,8 @@ fn empty(size: (f64, f64)) -> Result<Vec<u8>, String> {
     let root = doc.add_object(root);
     doc.trailer.set("Root", root);
     let mut bytes = Vec::new();
-    doc.save_to(&mut bytes).map_err(|e| e.to_string())?;
+    doc.save_to(&mut bytes)
+        .map_err(|e| Spoken::of(|| e.to_string()))?;
     Ok(bytes)
 }
 
@@ -180,8 +182,11 @@ impl Press {
 
 impl Drawn {
     /// The file, and what is not in it.
-    pub fn write(&self) -> Result<(Vec<u8>, Missing), String> {
-        let first = self.sizes.first().ok_or("写不出 PDF")?;
+    pub fn write(&self) -> Result<(Vec<u8>, Missing), Spoken> {
+        let first = self
+            .sizes
+            .first()
+            .ok_or(lang::Text::new("写不出 PDF", "Couldn’t make the PDF"))?;
         let mut paper = Paper::open(empty(*first)?)?;
         let first = paper.leaves()[0].id;
         let mut press = Press {
@@ -192,10 +197,13 @@ impl Drawn {
         paper.change(0, |p| self.fill(p, first, &mut press))?;
         let mut bytes = Vec::new();
         let done = paper.doc.save_to(&mut bytes);
-        done.map_err(|e| format!("写不出 PDF：{e}"))?;
+        done.map_err(|e| Spoken::of(|| trf!("写不出 PDF：{e}", "Couldn’t make the PDF: {e}")))?;
         // It is read again, as others will.
         let bytes = Arc::new(bytes);
-        let wrong = "写出来的 PDF 和排好的不一样，没有导出";
+        let wrong = lang::Text::new(
+            "写出来的 PDF 和排好的不一样，没有导出",
+            "Not exported, because the PDF that was written doesn’t match the layout",
+        );
         let made = Pdf::new(bytes.clone()).map_err(|_| wrong)?;
         let pages = made.pages();
         let same = |(page, count): (_, &usize)| Text::of(page).letters.len() == *count;
@@ -207,7 +215,7 @@ impl Drawn {
         Ok((bytes, press.missing))
     }
 
-    fn fill(&self, p: &mut Paper, first: ObjectId, press: &mut Press) -> Result<(), String> {
+    fn fill(&self, p: &mut Paper, first: ObjectId, press: &mut Press) -> Result<(), Spoken> {
         let mut pictures = Dictionary::new();
         let mut there = Vec::new();
         for (n, bytes) in self.pictures.iter().enumerate() {
@@ -220,7 +228,7 @@ impl Drawn {
         let root = p
             .dict(first)
             .and_then(|d| d.get(b"Parent").ok()?.as_reference().ok());
-        let root = root.ok_or("写不出 PDF")?;
+        let root = root.ok_or(lang::Text::new("写不出 PDF", "Couldn’t make the PDF"))?;
         let with = p.add(Dictionary::new());
         let mut kids = Vec::new();
         for (things, size) in self.pages.iter().zip(&self.sizes) {

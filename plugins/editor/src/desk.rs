@@ -21,6 +21,7 @@ use gpui::{
     KeyDownEvent, PathPromptOptions, ScrollDelta, ScrollEvent, SharedString, Subscription, Task,
     Window,
 };
+use lang::{tr, trf, Spoken, Text};
 
 use crate::app::{self, Shared};
 use crate::file::{self, hash, File, Kind, SaveError, Whole};
@@ -58,8 +59,16 @@ enum Page {
     Pdf(Entity<PdfView>),
 }
 
-const OTHER: &str = "文件已经重新打开过，没有放进去，请再选一次";
-const NO_PICTURE: &str = "这不是能放进来的图片";
+const OTHER: Text = Text::new(
+    "文件已经重新打开过，没有放进去，请再选一次",
+    "The file was opened again in the meantime, so nothing was added. Choose it again",
+);
+const NO_PICTURE: Text = Text::new(
+    "这不是能放进来的图片",
+    "This isn’t an image that can be added",
+);
+
+const CANCEL: Text = Text::new("取消", "Cancel");
 
 /// Where a file that is nowhere yet is offered a place.
 fn documents() -> PathBuf {
@@ -124,10 +133,10 @@ struct Order {
 }
 
 struct Question {
-    text: String,
-    detail: String,
+    text: Spoken,
+    detail: Option<Text>,
     /// The first is for Enter, the last for Escape.
-    answers: Vec<(&'static str, Then)>,
+    answers: Vec<(Text, Then)>,
 }
 
 pub struct Desk {
@@ -138,7 +147,7 @@ pub struct Desk {
     /// The revision that is in the file, and the text of it.
     clean: Option<u64>,
     saved: u64,
-    status: SharedString,
+    status: Spoken,
     /// It is something that went wrong.
     alarm: bool,
     /// It is about the change that is told of next, which does not take it away.
@@ -192,7 +201,7 @@ impl Desk {
             kind: Kind::Markdown,
             clean: None,
             saved: hash(b""),
-            status: SharedString::default(),
+            status: Spoken::default(),
             alarm: false,
             told: false,
             question: None,
@@ -258,12 +267,12 @@ impl Desk {
         self.file.path.as_deref()
     }
 
-    fn say(&mut self, what: impl Into<SharedString>) {
+    fn say(&mut self, what: impl Into<Spoken>) {
         self.status = what.into();
         self.alarm = false;
     }
 
-    fn warn(&mut self, what: impl Into<SharedString>) {
+    fn warn(&mut self, what: impl Into<Spoken>) {
         self.status = what.into();
         self.alarm = true;
     }
@@ -312,7 +321,7 @@ impl Desk {
 
     /// The document as it would be in the file: a text, or the bytes of another kind of file. With it the beginnings of
     /// the paragraphs that lose a mark there.
-    fn whole(&self, cx: &App) -> Result<(Body, Vec<String>), String> {
+    fn whole(&self, cx: &App) -> Result<(Body, Vec<String>), Spoken> {
         if let Page::Word(view) = &self.page {
             let bytes = view.read(cx).editor.write()?;
             return Ok((Body::Bytes(bytes.into()), Vec::new()));
@@ -323,13 +332,16 @@ impl Desk {
         }
         match self.text(cx) {
             Ok((text, lost)) => Ok((Body::Text(text), lost)),
-            Err(where_) => Err(format!(
-                "没有保存：Markdown 写不出“{where_}”这一段现在的样子，请改一下它再保存"
-            )),
+            Err(where_) => Err(Spoken::of(|| {
+                trf!(
+                    "没有保存：Markdown 写不出“{where_}”这一段现在的样子，请改一下它再保存",
+                    "Not saved, because Markdown can’t express the part “{where_}” as it is now. Change it, then save"
+                )
+            })),
         }
     }
 
-    /// A text as it would be in the file.
+    /// A text as it would be in the file, or the beginning of the paragraph that cannot be written.
     fn text(&self, cx: &App) -> Result<(String, Vec<String>), String> {
         match &self.page {
             Page::Start | Page::Word(_) | Page::Pdf(_) => Ok(Default::default()),
@@ -403,7 +415,10 @@ impl Desk {
             .push(cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()));
         self.watch.push(
             cx.subscribe(&view, |desk, _, _: &crate::word::view::PartFailed, cx| {
-                desk.warn("无法更新 Word 文件中的相关内容，修改未完成");
+                desk.warn(Text::new(
+                    "无法更新 Word 文件中的相关内容，修改未完成",
+                    "Couldn’t update the related parts of the Word document, so the change wasn’t made"
+                ));
                 cx.notify();
             }),
         );
@@ -452,8 +467,14 @@ impl Desk {
             cx.subscribe_in(&view, window, |desk, _, why: &Refused, window, cx| {
                 desk.ask(
                     why.0.clone(),
-                    "可以在原处盖一块底色，再写上新的字。看上去是改好了，但原来的字还在文件里，能被搜到或复制出来。",
-                    vec![("盖住再写", Then::Cover), ("回去改", Then::Nothing)],
+                    Some(Text::new(
+                        "可以在原处盖一块底色，再写上新的字。看上去是改好了，但原来的字还在文件里，能被搜到或复制出来。",
+                        "You can cover the old text with a background color and write the new text on top. It looks changed, but the old text is still in the file, where it can be found and copied."
+                    )),
+                    vec![(Text::new("盖住再写", "Cover and Write"), Then::Cover), (Text::new(
+                        "回去改",
+                        "Keep Editing"
+                    ), Then::Nothing)],
                     window,
                     cx,
                 );
@@ -486,7 +507,7 @@ impl Desk {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("插入 PDF".into()),
+            prompt: Some(tr!("插入 PDF", "Insert PDF").into()),
         });
         cx.spawn_in(window, async move |desk, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
@@ -502,7 +523,9 @@ impl Desk {
                     // The person may have gone on meanwhile.
                     Ok(_) if desk.shown() != Some(view.entity_id()) => desk.warn(OTHER),
                     Ok(bytes) => view.update(cx, |v, cx| v.insert(after, &bytes, cx)),
-                    Err(why) => desk.warn(format!("插入不了：{why}")),
+                    Err(why) => desk.warn(Spoken::of(|| {
+                        trf!("插入不了：{why}", "Couldn’t insert the PDF. {why}")
+                    })),
                 }
                 cx.notify();
             });
@@ -586,7 +609,9 @@ impl Desk {
         };
         if let Err(why) = &done {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            self.warn(format!("打不开“{name}”：{why}"));
+            self.warn(Spoken::of(|| {
+                trf!("打不开“{name}”：{why}", "Couldn’t open “{name}”. {why}")
+            }));
             cx.notify();
             return false;
         }
@@ -596,8 +621,13 @@ impl Desk {
 
     /// Says why a file may only be looked at.
     fn say_locked(&mut self) {
-        self.say(self.file.locked.map_or(String::new(), |why| {
-            format!("{why}，只能查看，可以另存一份")
+        self.say(self.file.locked.map_or(Spoken::default(), |why| {
+            Spoken::of(|| {
+                trf!(
+                    "{why}，只能查看，可以另存一份",
+                    "{why}. You can only view it, but you can save a copy"
+                )
+            })
         }));
     }
 
@@ -606,11 +636,14 @@ impl Desk {
         path: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Spoken> {
         let (mut file, bytes) = File::load(path)?;
         let editor = Editor::open(bytes.into())?;
         let signed = editor.signed();
-        file.locked = signed.then_some("文件有数字签名，改了签名就失效");
+        file.locked = signed.then_some(Text::new(
+            "文件有数字签名，改了签名就失效",
+            "This file has a digital signature, which any change would break",
+        ));
         self.kind = Kind::Word;
         self.file = file;
         self.say_locked();
@@ -623,7 +656,7 @@ impl Desk {
         path: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Spoken> {
         let (mut file, bytes) = File::load(path)?;
         let paper = Paper::open(bytes)?;
         file.locked = paper.locked;
@@ -640,7 +673,7 @@ impl Desk {
         kind: Kind,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Spoken> {
         let (file, text) = File::open(path)?;
         self.kind = kind;
         let rich = kind == Kind::Markdown && file.locked.is_none();
@@ -650,11 +683,16 @@ impl Desk {
         self.show(&text, rich && !long, true, window, cx);
         if rich && matches!(self.page, Page::Plain(_)) {
             let why = if long {
-                "文件很长"
+                Text::new("文件很长", "This file is very long")
             } else {
-                "有排版视图显示不全的写法"
+                Text::new(
+                    "有排版视图显示不全的写法",
+                    "The formatted view can’t show everything in this file",
+                )
             };
-            self.say(format!("{why}，用源码打开"));
+            self.say(Spoken::of(|| {
+                trf!("{why}，用源码打开", "{why}, so it opened as source")
+            }));
         }
         Ok(())
     }
@@ -684,14 +722,17 @@ impl Desk {
             Body::Bytes(_) => false,
         };
         if !shown {
-            self.warn("这份草稿打不开");
+            self.warn(Text::new("这份草稿打不开", "This draft can’t be opened"));
             return self.home(cx);
         }
         self.saved = 0;
         if let (Page::Pdf(view), false) = (&self.page, draft.typing.is_null()) {
             view.update(cx, |v, cx| v.go_on(&draft.typing, window, cx));
         }
-        self.say("恢复了没有保存的修改，还没有写进文件");
+        self.say(Text::new(
+            "恢复了没有保存的修改，还没有写进文件",
+            "Your unsaved changes are back. They aren’t in the file yet",
+        ));
         if self.keep_latest(cx) && self.kept {
             Store::unkeep(place);
         }
@@ -718,10 +759,14 @@ impl Desk {
     /// The name in the title bar.
     fn name(&self, window: &mut Window, cx: &App) {
         let title = match self.page {
-            Page::Start => "文件编辑器".into(),
+            Page::Start => tr!("文件编辑器", "File Editor").into(),
             _ => {
                 let mark = if self.dirty(cx) { "● " } else { "" };
-                format!("{mark}{} - 文件编辑器", self.file.name())
+                trf!(
+                    "{mark}{} - 文件编辑器",
+                    "{mark}{} - File Editor",
+                    self.file.name()
+                )
             }
         };
         window.set_window_title(&title);
@@ -731,7 +776,7 @@ impl Desk {
     fn touched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.seen = self.revision(cx);
         if !self.alarm && !std::mem::take(&mut self.told) {
-            self.status = SharedString::default();
+            self.status = Spoken::default();
         }
         self.name(window, cx);
         if self.keeping.is_none() {
@@ -759,20 +804,25 @@ impl Desk {
 
     /// `kept` may still refer to a previous draft when this attempt fails.
     pub(crate) fn keep_latest(&mut self, cx: &mut Context<Self>) -> bool {
-        const FAILED: &str = "最新修改没有存成草稿";
+        const FAILED: Text = Text::new(
+            "最新修改没有存成草稿",
+            "Your latest changes weren’t kept as a draft",
+        );
         if let Err(why) = self.write_draft(cx) {
-            self.warn(format!("{FAILED}：{why}"));
+            self.warn(Spoken::of(|| trf!("{FAILED}：{why}", "{FAILED}. {why}")));
             cx.notify();
             return false;
         }
-        if self.alarm && self.status.starts_with(FAILED) {
-            self.say("");
+        // Both in one language, whichever is in use.
+        let failed = || self.status.starts_with(FAILED.s());
+        if self.alarm && lang::with(lang::Lang::Zh, failed) {
+            self.say(Spoken::default());
             cx.notify();
         }
         true
     }
 
-    fn write_draft(&mut self, cx: &App) -> Result<(), String> {
+    fn write_draft(&mut self, cx: &App) -> Result<(), Spoken> {
         if !self.dirty(cx) {
             self.unkeep();
             return Ok(());
@@ -804,7 +854,11 @@ impl Desk {
             body,
         };
         if !cx.global::<Shared>().store.keep(&self.place, &draft) {
-            return Err("写不进草稿文件夹，请手动保存文件".into());
+            return Err(Text::new(
+                "写不进草稿文件夹，请手动保存文件",
+                "The drafts folder can’t be written to, so save the file yourself",
+            )
+            .into());
         }
         self.kept = true;
         Ok(())
@@ -822,7 +876,10 @@ impl Desk {
             return;
         }
         if self.differs(cx) {
-            self.warn("别的程序改了这个文件；保存时会先问您");
+            self.warn(Text::new(
+                "别的程序改了这个文件；保存时会先问您",
+                "Another app changed this file. You’ll be asked before it’s saved",
+            ));
             return cx.notify();
         }
         let source = matches!(self.page, Page::Plain(_)) && self.kind == Kind::Markdown;
@@ -833,7 +890,10 @@ impl Desk {
             if source && matches!(self.page, Page::Rich { .. }) {
                 self.turn(window, cx);
             }
-            self.say("别的程序改了这个文件，已重新读取");
+            self.say(Text::new(
+                "别的程序改了这个文件，已重新读取",
+                "Another app changed this file, so it was opened again",
+            ));
             self.focus_page(window, cx);
         }
     }
@@ -894,12 +954,19 @@ impl Desk {
             Err(SaveError::Changed) => {
                 self.asked = order;
                 self.ask(
-                    format!("“{}”刚被别的程序改过", self.file.name()),
-                    "覆盖会丢掉那边的修改。那一份会先留在备份文件夹里。",
+                    Spoken::of(|| trf!(
+                        "“{}”刚被别的程序改过",
+                        "Another app just changed “{}”",
+                        self.file.name()
+                    )),
+                    Some(Text::new(
+                        "覆盖会丢掉那边的修改。那一份会先留在备份文件夹里。",
+                        "If you replace it, those changes are gone from the file. That version goes to the backups folder first."
+                    )),
                     vec![
-                        ("另存一份", Then::SaveAs),
-                        ("覆盖", Then::Over),
-                        ("取消", Then::Nothing),
+                        (Text::new("另存一份", "Save a Copy"), Then::SaveAs),
+                        (Text::new("覆盖", "Replace"), Then::Over),
+                        (CANCEL, Then::Nothing),
                     ],
                     window,
                     cx,
@@ -908,9 +975,20 @@ impl Desk {
             Err(SaveError::Unknown(c)) => {
                 self.asked = order;
                 self.ask(
-                    format!("这个文件的编码写不了“{c}”"),
-                    "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
-                    vec![("用 UTF-8 保存", Then::Utf8), ("取消", Then::Nothing)],
+                    Spoken::of(|| {
+                        trf!(
+                            "这个文件的编码写不了“{c}”",
+                            "This file’s encoding has no “{c}”"
+                        )
+                    }),
+                    Some(Text::new(
+                        "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
+                        "UTF-8 does, and almost every app can read it.",
+                    )),
+                    vec![
+                        (Text::new("用 UTF-8 保存", "Save as UTF-8"), Then::Utf8),
+                        (CANCEL, Then::Nothing),
+                    ],
                     window,
                     cx,
                 );
@@ -927,11 +1005,17 @@ impl Desk {
         self.clean = Some(self.revision(cx));
         self.unkeep();
         match lost {
-            [] => self.say("已保存"),
-            [one, ..] => self.warn(format!(
-                "已保存。“{one}”等 {} 处有格式在 Markdown 里写不出来，文件里没有它",
-                lost.len()
-            )),
+            [] => self.say(Text::new("已保存", "Saved")),
+            [one, ..] => self.warn(Spoken::of(|| trf!(
+                zh: (
+                    "已保存。“{one}”等 {} 处有格式在 Markdown 里写不出来，文件里没有它",
+                    lost.len()
+                ),
+                en: (
+                    "Saved, without some formatting that Markdown can’t express. It’s in {}, starting with “{one}”",
+                    lang::count(lost.len(), "place", "places")
+                )
+            ))),
         }
         if let Page::Plain(view) = &self.page {
             view.update(cx, |v, _| v.locked = false);
@@ -950,7 +1034,7 @@ impl Desk {
         let end = self.kind.end();
         let (folder, name) = match self.path() {
             Some(path) => (path.parent().unwrap_or(path).to_owned(), self.file.name()),
-            None => (documents(), format!("未命名.{end}")),
+            None => (documents(), trf!("未命名.{end}", "Untitled.{end}")),
         };
         let path = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn_in(window, async move |desk, cx| {
@@ -971,7 +1055,10 @@ impl Desk {
                         .is_some_and(|w| w.window_id() != window.window_handle().window_id())
                     {
                         desk.closing = false;
-                        desk.warn("这个文件正在另一个窗口里打开，没有保存");
+                        desk.warn(Text::new(
+                            "这个文件正在另一个窗口里打开，没有保存",
+                            "Not saved, because this file is open in another window",
+                        ));
                         return cx.notify();
                     }
                     if other {
@@ -1009,15 +1096,18 @@ impl Desk {
         };
         *there = file::seen(path);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let text = format!("“{name}”已经存在");
+        let text = Spoken::of(|| trf!("“{name}”已经存在", "“{name}” already exists"));
         self.asked = order;
         self.ask(
             text,
-            "覆盖后，原来的那一份会留在备份文件夹里。",
+            Some(Text::new(
+                "覆盖后，原来的那一份会留在备份文件夹里。",
+                "If you replace it, the old version stays in the backups folder.",
+            )),
             vec![
-                ("换个名字", Then::SaveAs),
-                ("覆盖", Then::Replace),
-                ("取消", Then::Nothing),
+                (Text::new("换个名字", "Choose Another Name"), Then::SaveAs),
+                (Text::new("覆盖", "Replace"), Then::Replace),
+                (CANCEL, Then::Nothing),
             ],
             window,
             cx,
@@ -1026,15 +1116,15 @@ impl Desk {
 
     fn ask(
         &mut self,
-        text: String,
-        detail: &str,
-        answers: Vec<(&'static str, Then)>,
+        text: Spoken,
+        detail: Option<Text>,
+        answers: Vec<(Text, Then)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.question = Some(Question {
             text,
-            detail: detail.into(),
+            detail,
             answers,
         });
         window.focus(&self.focus, cx);
@@ -1101,12 +1191,18 @@ impl Desk {
         }
         self.closing = true;
         self.ask(
-            format!("要保存对“{}”的修改吗？", self.file.name()),
-            "",
+            Spoken::of(|| {
+                trf!(
+                    "要保存对“{}”的修改吗？",
+                    "Do you want to save the changes to “{}”?",
+                    self.file.name()
+                )
+            }),
+            None,
             vec![
-                ("保存", Then::Save),
-                ("不保存", Then::Discard),
-                ("取消", Then::Nothing),
+                (Text::new("保存", "Save"), Then::Save),
+                (Text::new("不保存", "Don’t Save"), Then::Discard),
+                (CANCEL, Then::Nothing),
             ],
             window,
             cx,
@@ -1178,9 +1274,12 @@ impl Desk {
         let text = match self.text(cx) {
             Ok((text, _)) => text,
             Err(where_) => {
-                self.warn(format!(
-                    "Markdown 写不出“{where_}”这一段现在的样子，请先改一下它"
-                ));
+                self.warn(Spoken::of(|| {
+                    trf!(
+                        "Markdown 写不出“{where_}”这一段现在的样子，请先改一下它",
+                        "Markdown can’t express the part “{where_}” as it is now. Change it first"
+                    )
+                }));
                 return cx.notify();
             }
         };
@@ -1208,7 +1307,10 @@ impl Desk {
                 let at = lines.map(str::len).sum::<usize>() + caret.at;
                 self.show(&text, true, clean, window, cx);
                 let Page::Rich { view, source } = &self.page else {
-                    self.warn("有排版视图显示不全的写法，只能看源码");
+                    self.warn(Text::new(
+                        "有排版视图显示不全的写法，只能看源码",
+                        "The formatted view can’t show everything in this file, so only the source is available"
+                    ));
                     return self.focus_page(window, cx);
                 };
                 let nth = source
@@ -1305,6 +1407,24 @@ impl Desk {
             Page::Rich { view, .. } => view.update(cx, |_, cx| cx.notify()),
             Page::Plain(view) => view.update(cx, |v, cx| v.redraw(cx)),
             Page::Word(view) => view.update(cx, |_, cx| cx.notify()),
+            Page::Pdf(view) => view.update(cx, |_, cx| cx.notify()),
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    /// The interface is in another language.
+    pub fn reword(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name(window, cx);
+        // It has the tools there was no room for, which are others now.
+        if matches!(self.menu, Some((menus::Menu::More(_), _))) {
+            self.menu = None;
+        }
+        match &self.page {
+            Page::Start => {}
+            Page::Rich { view, .. } => view.update(cx, |_, cx| cx.notify()),
+            Page::Plain(view) => view.update(cx, |_, cx| cx.notify()),
+            Page::Word(view) => view.update(cx, |v, cx| v.reword(cx)),
             Page::Pdf(view) => view.update(cx, |_, cx| cx.notify()),
         }
         window.refresh();
@@ -1471,7 +1591,10 @@ impl Desk {
         if done {
             self.leave(window, cx);
         } else {
-            self.warn("这个地址不能做链接");
+            self.warn(Text::new(
+                "这个地址不能做链接",
+                "This address can’t be a link",
+            ));
             cx.notify();
         }
     }
@@ -1502,7 +1625,7 @@ impl Desk {
                     v.find(forward, cx)
                 });
                 let Some(found) = found else {
-                    self.say("正在找…");
+                    self.say(Text::new("正在找…", "Searching…"));
                     return cx.notify();
                 };
                 found
@@ -1514,9 +1637,9 @@ impl Desk {
 
     fn found(&mut self, nth: Option<(usize, usize)>) {
         if nth.is_some() {
-            self.say("");
+            self.say(Spoken::default());
         } else {
-            self.warn("没有找到");
+            self.warn(Text::new("没有找到", "Not found"));
         }
         if let Some(entry) = &mut self.entry {
             entry.nth = nth.or(Some((0, 0)));
@@ -1551,9 +1674,17 @@ impl Desk {
                 Page::Start | Page::Pdf(_) => return,
             };
             match count {
-                0 => self.warn("没有找到"),
+                0 => self.warn(Text::new("没有找到", "Not found")),
                 n => {
-                    self.say(format!("已替换 {n} 处，Ctrl+Z 可以一次撤销"));
+                    self.say(Spoken::of(|| {
+                        trf!(
+                            zh: ("已替换 {n} 处，Ctrl+Z 可以一次撤销"),
+                            en: (
+                                "Replaced {}. Undo it all with Ctrl+Z",
+                                lang::count(n, "match", "matches")
+                            )
+                        )
+                    }));
                     self.told = true;
                 }
             }
@@ -1604,7 +1735,7 @@ impl Desk {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择图片".into()),
+            prompt: Some(tr!("选择图片", "Choose Image").into()),
         });
         cx.spawn_in(window, async move |desk, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
@@ -1635,7 +1766,10 @@ impl Desk {
                     let done = match &desk.page {
                         // Where the caret was has moved with what was typed since.
                         Page::Word(_) if now.as_ref().map(|n| n.0) != was.as_ref().map(|w| w.0) => {
-                            return desk.warn("读图片时文档改过了，没有放进去，请再选一次");
+                            return desk.warn(Text::new(
+                                "读图片时文档改过了，没有放进去，请再选一次",
+                                "The document changed while the image was being read, so it wasn’t added. Choose it again"
+                            ));
                         }
                         Page::Word(view) => view.update(cx, |v, cx| {
                             if let Some((_, (a, b))) = was {

@@ -2,16 +2,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use lang::{Spoken, Text};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::fonts;
-use super::paper::{is, references, signed, Paper, INHERITED};
+use super::paper::{is, references, signed, Paper, DAMAGED, INHERITED};
 use super::tokens;
 use super::words::escaped;
 
 impl Paper {
     /// Turns a page by quarters, to the right.
-    pub fn turn(&mut self, nth: usize, quarters: i64) -> Result<(), String> {
+    pub fn turn(&mut self, nth: usize, quarters: i64) -> Result<(), Spoken> {
         self.change(nth, |p| {
             let id = p.leaves()[nth].id;
             let now = p.inherited(id, b"Rotate");
@@ -23,9 +24,13 @@ impl Paper {
     }
 
     /// Takes a page out. The last one stays.
-    pub fn remove(&mut self, nth: usize) -> Result<(), String> {
+    pub fn remove(&mut self, nth: usize) -> Result<(), Spoken> {
         if self.leaves().len() < 2 {
-            return Err("只剩一页了，不能删".into());
+            return Err(Text::new(
+                "只剩一页了，不能删",
+                "This is the only page, so it can’t be deleted",
+            )
+            .into());
         }
         self.change(nth, |p| {
             let root = p.flatten()?;
@@ -37,7 +42,7 @@ impl Paper {
     }
 
     /// Puts a page elsewhere: before the one that is at `to` now.
-    pub fn shift(&mut self, nth: usize, to: usize) -> Result<(), String> {
+    pub fn shift(&mut self, nth: usize, to: usize) -> Result<(), Spoken> {
         let to = if to > nth { to - 1 } else { to };
         if to == nth {
             return Ok(());
@@ -52,13 +57,18 @@ impl Paper {
     }
 
     /// Puts the pages of another file before the one at `at`. Gives how many there were.
-    pub fn insert(&mut self, at: usize, bytes: &[u8]) -> Result<usize, String> {
-        let mut other = Document::load_mem(bytes).map_err(|_| "不是 PDF，或已经损坏")?;
+    pub fn insert(&mut self, at: usize, bytes: &[u8]) -> Result<usize, Spoken> {
+        let mut other = Document::load_mem(bytes)
+            .map_err(|_| Text::new("不是 PDF，或已经损坏", "It isn’t a PDF, or it’s damaged"))?;
         if other.is_encrypted() || other.was_encrypted() {
-            return Err("那个文件加了密".into());
+            return Err(Text::new("那个文件加了密", "That file is encrypted").into());
         }
         if signed(&other) {
-            return Err("那个文件有数字签名，插进来签名就失效".into());
+            return Err(Text::new(
+                "那个文件有数字签名，插进来签名就失效",
+                "That file has a digital signature, which inserting it would break",
+            )
+            .into());
         }
         resolve(&mut other);
         self.change(at, |p| {
@@ -66,7 +76,7 @@ impl Paper {
             other.renumber_objects_with(p.doc.max_id + 1);
             let pages: Vec<ObjectId> = other.page_iter().collect();
             if pages.is_empty() {
-                return Err("里面没有一页".into());
+                return Err(Text::new("里面没有一页", "It has no pages").into());
             }
             p.doc.max_id = other.max_id.max(p.doc.max_id);
             // Only what the pages need, not what else was in that file.
@@ -74,7 +84,9 @@ impl Paper {
                 let up = |key: &[u8]| above(&other, *id, key);
                 let own = INHERITED.map(|k| (k, up(k.as_bytes())));
                 let Ok(page) = other.get_dictionary_mut(*id) else {
-                    return Err("里面有一页读不出来".into());
+                    return Err(
+                        Text::new("里面有一页读不出来", "One of its pages can’t be read").into(),
+                    );
                 };
                 for (key, value) in own {
                     if let Some(value) = value {
@@ -117,7 +129,7 @@ impl Paper {
 
 impl Paper {
     /// Makes the fields of another file's form some of this one's. Gives what they need besides themselves.
-    fn join_form(&mut self, other: &mut Document) -> Result<Vec<Object>, String> {
+    fn join_form(&mut self, other: &mut Document) -> Result<Vec<Object>, Spoken> {
         let form = other.catalog().ok().and_then(|c| {
             let form = c.get_deref(b"AcroForm", other).ok()?;
             form.as_dict().ok().cloned()
@@ -131,7 +143,11 @@ impl Paper {
             return Ok(Vec::new());
         };
         if form.has(b"XFA") {
-            return Err("那个文件的表单是 XFA 的，插进来会丢掉里面的数据".into());
+            return Err(Text::new(
+                "那个文件的表单是 XFA 的，插进来会丢掉里面的数据",
+                "That file has an XFA form, and its data would be lost if it were inserted",
+            )
+            .into());
         }
         let fields = list(other, &form, b"Fields");
         if fields.is_empty() {
@@ -140,14 +156,17 @@ impl Paper {
         let root = self.doc.trailer.get(b"Root");
         let root = root.and_then(Object::as_reference).ok();
         let catalog = root.and_then(|id| Some((id, self.dict(id)?.clone())));
-        let (root, mut catalog) = catalog.ok_or("文件的结构有损坏")?;
+        let (root, mut catalog) = catalog.ok_or(DAMAGED)?;
         let there = catalog.get(b"AcroForm").cloned().ok();
         let own = there.as_ref().and_then(|f| {
             let form = self.doc.dereference(f).ok()?.1;
             form.as_dict().ok().cloned()
         });
         if own.as_ref().is_some_and(|f| f.has(b"XFA")) {
-            return Err("这个文件的表单是 XFA 的，插入别的表单会丢掉里面的数据".into());
+            return Err(Text::new(
+                "这个文件的表单是 XFA 的，插入别的表单会丢掉里面的数据",
+                "This file has an XFA form, and its data would be lost if another form were inserted"
+            ).into());
         }
         let own = own.filter(|f| !list(&self.doc, f, b"Fields").is_empty());
         let Some(mut own) = own else {

@@ -334,6 +334,7 @@ fn is_apart(one: char, other: char, far: f32, writing: Writing) -> bool {
 fn numbers(text: &str) -> String {
     let all: Vec<char> = text.chars().collect();
     let is_digit = |n: Option<usize>| n.and_then(|n| all.get(n)).is_some_and(char::is_ascii_digit);
+    // One language: what was read from the picture.
     let one = |(n, c): (usize, &char)| match c {
         '，' if is_digit(n.checked_sub(1)) && is_digit(Some(n + 1)) => ',',
         '．' | '·' if is_digit(n.checked_sub(1)) && is_digit(Some(n + 1)) => '.',

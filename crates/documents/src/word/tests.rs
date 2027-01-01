@@ -1546,3 +1546,69 @@ fn controls_in_controls_are_copied() {
         assert_eq!(made.matches("<w:tbl>").count(), tables, "{made}");
     }
 }
+
+#[test]
+fn what_is_said_is_in_english_too() {
+    use super::edit::style_name;
+    use super::model::What;
+    lang::with(lang::Lang::En, || {
+        let names = [
+            "Normal",
+            "Title",
+            "Subtitle",
+            "List Paragraph",
+            "No Spacing",
+            "Quote",
+            "Caption",
+            "Body Text",
+            "Header",
+            "Footer",
+            "Heading 2",
+            "TOC 1",
+        ];
+        for name in names {
+            assert_eq!(style_name(&name.to_lowercase()), name);
+        }
+        let long = "a:b".repeat(20);
+        let editor = open(&format!(
+            "<w:p><m:oMath><m:r><m:t>{long}</m:t></m:r></m:oMath></w:p>{}",
+            p("x")
+        ));
+        assert_eq!(editor.here().style, "Normal");
+        let par = editor.par(&[0]).unwrap();
+        let shown = par.items.iter().find_map(|i| match &i.what {
+            What::Object(object) => Some(object.short()),
+            _ => None,
+        });
+        // The room is for the text, whatever the kind before it is called.
+        let shown = shown.unwrap();
+        assert!(shown.starts_with("Equation: a:ba:b") && shown.ends_with('…'));
+        assert!(shown.chars().count() < 40, "{shown}");
+        // The space after the kind takes no room either.
+        for (long, end) in [(24, 'x'), (25, '…')] {
+            let text = "x".repeat(long);
+            let editor = open(&format!(
+                "<w:p><m:oMath><m:r><m:t>{text}</m:t></m:r></m:oMath></w:p>"
+            ));
+            let par = editor.par(&[0]).unwrap();
+            let shown = par.items.iter().find_map(|i| match &i.what {
+                What::Object(object) => Some(object.short()),
+                _ => None,
+            });
+            assert_eq!(shown.unwrap().chars().last(), Some(end));
+        }
+        // Regression: in a document that is open it stayed in the language that was in use when it was read.
+        lang::with(lang::Lang::Zh, || {
+            let shown = par.items.iter().find_map(|i| match &i.what {
+                What::Object(object) => Some(object.short()),
+                _ => None,
+            });
+            assert!(shown.unwrap().starts_with("公式：a:ba:b"));
+        });
+        for bytes in [&b"\xD0\xCF\x11\xE0"[..], b"x"] {
+            let why = Editor::open(bytes.into()).err().unwrap();
+            assert!(!lang::has_chinese(&why), "{why}");
+            lang::with(lang::Lang::Zh, || assert!(lang::has_chinese(&why)));
+        }
+    });
+}

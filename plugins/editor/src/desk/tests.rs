@@ -1098,7 +1098,7 @@ fn pages_come_where_they_were_asked_for(cx: &mut TestAppContext) {
         assert!(d.load(&path, window, cx));
     });
     cx.run_until_parked();
-    desk.update(cx, |d, _| assert_eq!(d.status, OTHER));
+    desk.update(cx, |d, _| assert_eq!(d.status, OTHER.s()));
 }
 
 #[gpui::test]
@@ -1157,7 +1157,7 @@ fn the_page_that_was_chosen_stays_so(cx: &mut TestAppContext) {
         assert!(v.tool == Tool::Look && v.paper.notes(0).len() == 1)
     });
     // One that is none, and one that is too large, are told of.
-    for (size, why) in [(9, NO_PICTURE), (65 << 20, "图片有 65 MB，太大了")] {
+    for (size, why) in [(9, NO_PICTURE.s()), (65 << 20, "图片有 65 MB，太大了")] {
         fs::File::create(&file).unwrap().set_len(size).unwrap();
         desk.update_in(cx, |d, window, cx| d.picture(&file, window, cx));
         cx.run_until_parked();
@@ -1410,4 +1410,198 @@ fn words_of_a_pdf_and_a_word_file_come_out(cx: &mut TestAppContext) {
     assert_eq!(export(&desk, "md", &to, cx), "已导出 c.md");
     let text = fs::read_to_string(&to).unwrap();
     assert_eq!(text.trim(), words(&desk, cx).replace('\n', "\n\n"));
+}
+
+/// No Chinese in what is said, with the words to find where it was.
+#[track_caller]
+fn english(all: &[&str]) {
+    for said in all {
+        assert!(!lang::has_chinese(said), "{said}");
+    }
+}
+
+/// The buttons of a window and what is below them.
+fn buttons(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> Vec<String> {
+    desk.update(cx, |d, cx| {
+        let mut all = d.rest(0, cx);
+        all.extend(d.right(cx));
+        let mut out = vec![d.facts(cx), d.status.to_string()];
+        for tool in all {
+            out.extend([tool.name.into(), tool.keys.into()]);
+            match tool.face {
+                tools::Face::Words(words, _) => out.push(words.into()),
+                tools::Face::Both(_, words) => out.push(words.into()),
+                _ => {}
+            }
+        }
+        english(&out.iter().map(String::as_str).collect::<Vec<_>>());
+        out
+    })
+}
+
+#[gpui::test]
+fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, HELLO};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    lang::with(lang::Lang::En, || {
+        let folder = Folder::new("english");
+        let (desk, cx) = folder.open(Begin::New(Kind::Word), cx);
+        for menu in [
+            menus::Menu::Export,
+            menus::Menu::Style,
+            menus::Menu::Font,
+            menus::Menu::Size,
+            menus::Menu::Table,
+            menus::Menu::More(0),
+        ] {
+            desk.update(cx, |d, cx| {
+                d.toggle(menu, 100.);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("escape");
+        }
+        // In another language there is room for others.
+        desk.update_in(cx, |d, window, cx| {
+            d.toggle(menus::Menu::More(3), 100.);
+            d.reword(window, cx);
+            assert!(d.menu.is_none());
+        });
+        cx.simulate_input("one");
+        let said = buttons(&desk, cx);
+        assert_eq!(said[0], "1 word");
+        assert!(said.iter().any(|s| s == "Normal"));
+        cx.simulate_input(" two");
+        assert_eq!(buttons(&desk, cx)[0], "2 words");
+        assert_eq!(tools::size_name(24), "12");
+        assert_eq!(menus::font_name("宋体"), "SimSun");
+        assert_eq!(menus::font_name("simsun"), "SimSun");
+
+        // The question when it is closed.
+        desk.update_in(cx, |d, window, cx| {
+            assert!(!d.may_close(window, cx));
+            let question = d.question.as_ref().unwrap();
+            assert_eq!(
+                question.text,
+                "Do you want to save the changes to “Untitled”?"
+            );
+            let answers: Vec<_> = question.answers.iter().map(|a| a.0).collect();
+            assert_eq!(answers, ["Save", "Don’t Save", "Cancel"]);
+            // Regression: it stayed in the language it was asked in.
+            lang::with(lang::Lang::Zh, || {
+                d.reword(window, cx);
+                let question = d.question.as_ref().unwrap();
+                assert_eq!(question.text, "要保存对“未命名”的修改吗？");
+                let answers: Vec<_> = question.answers.iter().map(|a| a.0).collect();
+                assert_eq!(answers, ["保存", "不保存", "取消"]);
+            });
+            d.answer(Then::Nothing, window, cx);
+            d.say_locked();
+        });
+
+        // A text of each kind, and what is found and put in the place of it.
+        let text = folder.file("a.txt", "x x\n");
+        desk.update_in(cx, |d, window, cx| {
+            assert!(d.load(&text, window, cx));
+            d.enter_replace(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        desk.update_in(cx, |d, window, cx| {
+            d.replace(true, window, cx);
+            assert_eq!(d.status, "Replaced 2 matches. Undo it all with Ctrl+Z");
+            d.leave(window, cx);
+        });
+        let marked = folder.file("a.md", "# x\n\n- y\n");
+        desk.update_in(cx, |d, window, cx| {
+            assert!(d.load(&marked, window, cx));
+            d.focus_page(window, cx);
+        });
+        cx.run_until_parked();
+        let said = buttons(&desk, cx);
+        assert!(said.iter().any(|s| s == "Heading 1"), "{said:?}");
+
+        // A PDF and its tools.
+        let path = folder.0.join("a.pdf");
+        fs::write(&path, sample(&[HELLO], 0)).unwrap();
+        desk.update_in(cx, |d, window, cx| assert!(d.load(&path, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(buttons(&desk, cx)[0], "Page 1 of 1");
+        let view = pdf(&desk, cx);
+        for tool in [Tool::Mark, Tool::Write, Tool::Retype] {
+            view.update(cx, |v, cx| v.set_tool(tool, cx));
+            cx.run_until_parked();
+            assert!(!buttons(&desk, cx)[1].is_empty());
+        }
+        view.update(cx, |v, cx| v.remove_page(cx));
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            assert_eq!(d.status, "This is the only page, so it can’t be deleted");
+            lang::with(lang::Lang::Zh, || assert!(lang::has_chinese(&d.status)));
+        });
+
+        // What cannot be opened, and a draft that cannot be kept.
+        let gone = folder.0.join("gone.txt");
+        let broken = folder.file("broken.docx", "no");
+        for path in [&gone, &folder.0, &broken] {
+            desk.update_in(cx, |d, window, cx| {
+                assert!(!d.load(path, window, cx));
+                assert!(d.status.starts_with("Couldn’t open “"), "{}", d.status);
+                english(&[&d.status]);
+                // Regression: why something does not work stayed in the language it was said in.
+                lang::with(lang::Lang::Zh, || {
+                    assert!(d.status.starts_with("打不开“"), "{}", d.status);
+                });
+            });
+        }
+        let blocked = folder.file("blocked", "");
+        desk.update_in(cx, |d, window, cx| {
+            d.begin(Begin::New(Kind::Text), window, cx);
+            d.place = blocked.join("draft.json");
+        });
+        cx.simulate_input("new");
+        desk.update(cx, |d, cx| {
+            assert!(!d.keep_latest(cx));
+            english(&[&d.status]);
+            d.place = cx.global::<Shared>().store.place();
+        });
+        // Said in one language, it is taken back in the other.
+        lang::with(lang::Lang::Zh, || {
+            desk.update_in(cx, |d, window, cx| {
+                d.reword(window, cx);
+                assert!(d.keep_latest(cx) && d.status.is_empty());
+            });
+        });
+    });
+}
+
+/// Regression: nothing was, and no note moved, while the pages were shown beside it.
+#[gpui::test]
+fn what_the_highlighter_is_drawn_over_is_highlighted(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, HELLO};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("pdf-marker");
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, sample(&[HELLO], 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = pdf(&desk, cx);
+    view.update(cx, |v, cx| {
+        v.panel = true;
+        v.set_tool(Tool::Mark, cx);
+    });
+    cx.run_until_parked();
+    let word = view.update(cx, |v, _| v.place_of(0, "wide").unwrap());
+    let none = gpui::Modifiers::default();
+    let (left, middle) = (word.left(), word.center().y);
+    let [from, to] = [left + px(1.), word.right() - px(1.)].map(|x| gpui::point(x, middle));
+    let button = gpui::MouseButton::Left;
+    cx.simulate_mouse_down(from, button, none);
+    for by in 1..=8 {
+        cx.simulate_mouse_move(from + (to - from) * (by as f32 / 8.), button, none);
+    }
+    cx.simulate_mouse_up(to, button, none);
+    view.update(cx, |v, _| assert_eq!(v.paper.notes(0).len(), 1));
 }

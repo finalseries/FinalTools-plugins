@@ -2,6 +2,7 @@
 //! key, the answer names where the result is, and the result comes back from there with the same key.
 
 use ft_plugin_guest::core::protocol::{FromPlugin, Header, Method, RequestId};
+use lang::{trf, Spoken, Text};
 use tinyimg_core::Probe;
 
 use crate::work::{Fail, Made};
@@ -98,17 +99,48 @@ fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
 }
 
 /// What a status means, in the person's words; the body's `message` when it has one.
-pub fn refusal(status: u16, body: &[u8]) -> String {
-    let detail = message(body).map(|m| format!("（{m}）"));
-    let detail = detail.unwrap_or_default();
+pub fn refusal(status: u16, body: &[u8]) -> Spoken {
+    let detail = message(body);
+    let detail = || {
+        let detail = detail.as_ref().map(|m| trf!("（{m}）", ": {m}"));
+        detail.unwrap_or_default()
+    };
     match status {
-        400 => format!("Tinify 不接受这个文件{detail}"),
-        401 => "Tinify API 密钥无效".into(),
-        404 => "Tinify 的下载地址已过期".into(),
-        415 => "Tinify 不支持这种图片".into(),
-        429 => "Tinify 本月额度已用完，或请求太快".into(),
-        500..=599 => "Tinify 暂时出错，请稍后再试".into(),
-        _ => format!("Tinify 回应 {status}{detail}"),
+        400 => Spoken::of(|| {
+            trf!(
+                "Tinify 不接受这个文件{}",
+                "Tinify didn’t accept this file{}",
+                detail()
+            )
+        }),
+        401 => Text::new("Tinify API 密钥无效", "The Tinify API key isn’t valid.").into(),
+        404 => Text::new(
+            "Tinify 的下载地址已过期",
+            "The download address from Tinify has expired.",
+        )
+        .into(),
+        415 => Text::new(
+            "Tinify 不支持这种图片",
+            "Tinify doesn’t support this kind of image.",
+        )
+        .into(),
+        429 => Text::new(
+            "Tinify 本月额度已用完，或请求太快",
+            "This month’s Tinify compressions are used up, or requests were sent too quickly.",
+        )
+        .into(),
+        500..=599 => Text::new(
+            "Tinify 暂时出错，请稍后再试",
+            "Tinify is having a problem. Try again later.",
+        )
+        .into(),
+        _ => Spoken::of(|| {
+            trf!(
+                "Tinify 回应 {status}{}",
+                "Tinify responded with {status}{}",
+                detail()
+            )
+        }),
     }
 }
 
@@ -129,11 +161,24 @@ pub fn check<R>(
     room: impl FnOnce() -> R,
 ) -> Result<Option<Made>, Fail> {
     if body.is_empty() {
-        return Err(Fail::again("Tinify 回传了空内容"));
+        return Err(Fail::again(Text::new(
+            "Tinify 回传了空内容",
+            "Tinify sent back an empty file.",
+        )));
     }
-    let broken = |_| Fail::again("Tinify 回传的文件不完整或无法解码");
+    let broken = |_| {
+        Fail::again(Text::new(
+            "Tinify 回传的文件不完整或无法解码",
+            "The file from Tinify is incomplete or can’t be read.",
+        ))
+    };
     let same = |back: Probe| {
-        let other = || Fail::again("Tinify 回传的图片格式或尺寸与原图不符");
+        let other = || {
+            Fail::again(Text::new(
+                "Tinify 回传的图片格式或尺寸与原图不符",
+                "The image from Tinify has a different format or size than the original.",
+            ))
+        };
         (back == original).then_some(back).ok_or_else(other)
     };
     same(tinyimg_core::probe(&body).map_err(broken)?)?;
@@ -224,7 +269,8 @@ mod tests {
         body.extend_from_slice(&png[png.len() - 12..]);
         assert_eq!(tinyimg_core::probe(&body), Ok(original));
         let failure = check(body, original, png.len() as u64, || ()).unwrap_err();
-        assert_eq!(failure, Fail::again("Tinify 回传的文件不完整或无法解码"));
+        assert_eq!(failure.why, "Tinify 回传的文件不完整或无法解码");
+        assert!(failure.retry);
     }
 
     #[test]

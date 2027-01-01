@@ -10,6 +10,7 @@ use gpui::{
 };
 use hayro::kurbo::{Point, Rect};
 use image::{Frame, RgbaImage};
+use lang::{tr, trf, Spoken, Text};
 use lopdf::ObjectId;
 
 use super::paper::Leaf;
@@ -101,18 +102,35 @@ impl PdfView {
         match done {
             Done::Unavailable => {
                 self.waiting = None;
-                self.tell("无法启动 PDF 处理线程，请重新打开文件", true, cx);
+                self.tell(
+                    Text::new(
+                        "无法启动 PDF 处理线程，请重新打开文件",
+                        "The PDF engine couldn’t start. Open the file again",
+                    ),
+                    true,
+                    cx,
+                );
             }
             Done::Failed(key) => {
                 let (rev, why) = match key {
-                    Key::Draw(shot) => (shot.rev, "无法显示"),
-                    Key::Read(rev) => (rev, "无法读取文字，不能完成查找"),
+                    Key::Draw(shot) => (shot.rev, Text::new("无法显示", "can’t be shown")),
+                    Key::Read(rev) => (
+                        rev,
+                        Text::new(
+                            "无法读取文字，不能完成查找",
+                            "has text that can’t be read, so the search isn’t complete",
+                        ),
+                    ),
                 };
                 if let Some(n) = self.paper.leaves().iter().position(|l| l.rev == rev) {
                     if matches!(key, Key::Read(_)) {
                         self.waiting = None;
                     }
-                    self.tell(format!("PDF 第 {} 页{why}", n + 1), true, cx);
+                    self.tell(
+                        Spoken::of(|| trf!("PDF 第 {} 页{why}", "Page {} of the PDF {why}", n + 1)),
+                        true,
+                        cx,
+                    );
                 }
             }
             Done::Drawn(shot, pixels) => {
@@ -563,18 +581,29 @@ impl PdfView {
         );
         type Act = fn(&mut PdfView, &mut Context<PdfView>);
         let all: [(&'static str, &'static str, Act); 4] = [
-            (icons::TURN_LEFT, "这一页向左转", |v, cx| {
-                v.turn(-1, cx)
-            }),
-            (icons::TURN_RIGHT, "这一页向右转", |v, cx| {
-                v.turn(1, cx)
-            }),
+            (
+                icons::TURN_LEFT,
+                tr!("这一页向左转", "Rotate Page Left"),
+                |v, cx| v.turn(-1, cx),
+            ),
+            (
+                icons::TURN_RIGHT,
+                tr!("这一页向右转", "Rotate Page Right"),
+                |v, cx| v.turn(1, cx),
+            ),
             (
                 icons::PLUS,
-                "在这一页后面插入另一个 PDF",
+                tr!(
+                    "在这一页后面插入另一个 PDF",
+                    "Insert Another PDF After This Page"
+                ),
                 |_, cx| cx.emit(Insert),
             ),
-            (icons::DELETE, "删除这一页", |v, cx| v.remove_page(cx)),
+            (
+                icons::DELETE,
+                tr!("删除这一页", "Delete Page"),
+                |v, cx| v.remove_page(cx),
+            ),
         ];
         let free = !self.locked();
         let buttons = all.into_iter().filter(|_| free).map(|(data, words, act)| {

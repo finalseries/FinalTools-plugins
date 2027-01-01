@@ -23,13 +23,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 
-use convert_core::{film_seen, kind, kit, seen, Dots, Kind, To};
+use convert_core::{film_seen, kind, kit, seen, Dots, Kind, Spoken, To};
 use gpui::prelude::*;
 use gpui::{
     point, px, size, App, Application, AsyncApp, Bounds, Entity, Pixels, QuitMode, Render, Size,
     TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
     WindowOptions,
 };
+use lang::trf;
 use serde::{Deserialize, Serialize};
 
 use crate::work::{because, name, NO_WINDOW};
@@ -81,6 +82,11 @@ impl Asking {
     pub fn dark(&mut self, dark: bool) {
         let _ = tell(&mut self.to, &dark);
     }
+
+    /// It is the one of this process from now on.
+    pub fn language(&mut self) {
+        let _ = tell(&mut self.to, &lang::tag());
+    }
 }
 
 impl Drop for Asking {
@@ -108,6 +114,7 @@ pub fn start(
 ) -> io::Result<Asking> {
     let mut window = Command::new(std::env::current_exe()?)
         .arg(ASK)
+        .env(lang::VARIABLE, lang::tag())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -137,8 +144,10 @@ pub fn start(
 /// What the thread with the windows hears from others.
 enum Heard {
     Dark(bool),
+    /// It is another one now.
+    Language,
     /// The size of the first picture and some of its dots, or why there are none.
-    Seen(Result<((u32, u32), Dots), String>),
+    Seen(Result<((u32, u32), Dots), Spoken>),
     /// It is a film, and there is no FFmpeg yet that reads it.
     Unknown,
 }
@@ -165,6 +174,9 @@ pub fn run() {
             let Ok(line) = line else { break };
             if let Ok(dark) = serde_json::from_str(&line) {
                 to.send(Heard::Dark(dark));
+            } else if let Ok(tag) = serde_json::from_str::<String>(&line) {
+                lang::told(&tag);
+                to.send(Heard::Language);
             }
         }
         win::end();
@@ -231,13 +243,14 @@ async fn number(
             cx.new(|cx| Card::new(ask, &files, Rc::new(done), window, cx))
         })
     });
-    let hears = |card: &mut Card, heard, cx: &mut gpui::Context<Card>| match heard {
+    let hears = |card: &mut Card, heard, _: &mut _, cx: &mut gpui::Context<Card>| match heard {
         Heard::Dark(_) => cx.notify(),
+        Heard::Language => card.reword(cx),
         Heard::Seen(Ok((size, dots))) => card.seen(size, &dots, cx),
         Heard::Seen(Err(why)) => card.unseen(why, cx),
         Heard::Unknown => card.unknown(cx),
     };
-    shows(opening.await.ok(), mail, hears, |_| (), cx).await;
+    shows(opening.await.ok(), mail, hears, cx).await;
 }
 
 async fn colour(files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut AsyncApp) {
@@ -250,12 +263,19 @@ async fn colour(files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut AsyncApp) {
             cx.new(|cx| Pick::new(name, Rc::new(|| done(None)), window, cx))
         })
     });
-    let hears = |pick: &mut Pick, heard, cx: &mut gpui::Context<Pick>| match heard {
-        Heard::Dark(_) => pick.again(cx),
+    let hears = |pick: &mut Pick,
+                 heard,
+                 window: &mut gpui::Window,
+                 cx: &mut gpui::Context<Pick>| match heard {
+        Heard::Dark(_) => {
+            dress(window);
+            cx.notify();
+        }
+        Heard::Language => pick.reword(window, cx),
         Heard::Seen(seen) => pick.seen(seen.map(|s| s.1), cx),
         Heard::Unknown => {}
     };
-    shows(opening.await.ok(), mail, hears, dress, cx).await;
+    shows(opening.await.ok(), mail, hears, cx).await;
 }
 
 fn dress(window: &gpui::Window) {
@@ -266,8 +286,7 @@ fn dress(window: &gpui::Window) {
 async fn shows<V: Render>(
     window: Option<WindowHandle<V>>,
     mail: &Mail<Heard>,
-    hears: impl Fn(&mut V, Heard, &mut gpui::Context<V>),
-    dress: impl Fn(&gpui::Window),
+    hears: impl Fn(&mut V, Heard, &mut gpui::Window, &mut gpui::Context<V>),
     cx: &mut AsyncApp,
 ) {
     let Some(window) = window else { return };
@@ -282,10 +301,7 @@ async fn shows<V: Render>(
             theme::set_dark(dark);
         }
         let told = window.update(cx, |view: &mut V, window, cx| {
-            if matches!(heard, Heard::Dark(_)) {
-                dress(window);
-            }
-            hears(view, heard, cx);
+            hears(view, heard, window, cx);
         });
         if told.is_err() {
             return;
@@ -337,14 +353,19 @@ fn placed(
     )
 }
 
-/// A window like any other.
-fn framed(title: &str, cx: &App) -> WindowOptions {
+/// Of the window for a colour in a file of this name.
+fn title(name: &str) -> String {
+    trf!("{name} - 取色器", "{name} - Color Picker")
+}
+
+/// A window like any other, for a file of this name.
+fn framed(name: &str, cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(pick::WIDE), px(pick::HIGH)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(560.), px(360.))),
         titlebar: Some(TitlebarOptions {
-            title: Some(format!("{title} - 取色器").into()),
+            title: Some(title(name).into()),
             appears_transparent: true,
             ..Default::default()
         }),

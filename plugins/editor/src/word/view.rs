@@ -226,6 +226,13 @@ impl WordView {
 
     // ---- what is on the sheet ----
 
+    /// Lays it out again: a few words on it are of the interface.
+    pub fn reword(&mut self, cx: &mut Context<Self>) {
+        self.layouter.reset(self.zoom);
+        self.laid = None;
+        cx.notify();
+    }
+
     fn lay(&mut self, window: &Window) {
         let state = (
             self.editor.revision(),
@@ -1059,6 +1066,7 @@ impl WordView {
 }
 
 /// The sizes Chinese documents name, and the usual ones in points; in half points.
+// One language: names that only Chinese has. In English a size is shown in points.
 pub const SIZES: &[(&str, u32)] = &[
     ("初号", 84),
     ("小初", 72),

@@ -12,6 +12,7 @@ use ft_plugin_guest::core::protocol::{
 };
 use ft_plugin_guest::core::settings::Page;
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Spoken, Text};
 use tinyimg_core::{size_text, Probe};
 
 use crate::files::Known;
@@ -85,7 +86,7 @@ pub struct Entry {
     /// The result is to take the original's place.
     pub replace: bool,
     /// What the person is to know of where the result is.
-    pub note: Option<String>,
+    pub note: Option<Spoken>,
     /// It was handed in again: there may be another picture under the old name.
     pub handed_in_again: bool,
     pub phase: Phase,
@@ -342,7 +343,10 @@ impl State {
         let key = value.trim();
         let usable = tinify::key_ok(key);
         if !key.is_empty() && !usable {
-            self.warn("Tinify 密钥只能是英文字母、数字和符号");
+            self.warn(tr!(
+                "Tinify 密钥只能是英文字母、数字和符号",
+                "A Tinify key has only letters, numbers, and symbols"
+            ));
         }
         self.settings.key = if usable { key.into() } else { String::new() };
         self.key_draft = value;
@@ -379,7 +383,10 @@ impl State {
             if outcome == SaveOutcome::Saved {
                 self.confirmed_key = Settings::decode(&self.saved).key;
             } else {
-                self.warn("设置没有保存下来，下次打开要重新选");
+                self.warn(tr!(
+                    "设置没有保存下来，下次打开要重新选",
+                    "Your settings weren’t saved. You’ll need to choose them again next time"
+                ));
             }
         }
     }
@@ -403,7 +410,10 @@ impl State {
             return None;
         }
         if !asked.leads_where(&self.order()) {
-            self.warn("没有添加：选择图片时改了上传或存放的设置，请再选一次");
+            self.warn(tr!(
+                "没有添加：选择图片时改了上传或存放的设置，请再选一次",
+                "Nothing was added because the settings changed while you were choosing. Choose the images again"
+            ));
             return None;
         }
         Some(asked)
@@ -456,7 +466,10 @@ impl State {
                 continue;
             }
             let phase = if path.as_os_str().is_empty() {
-                Phase::Failed(Fail::for_good("路径里有无法识别的字符，改名后再试"))
+                Phase::Failed(Fail::for_good(Text::new(
+                    "路径里有无法识别的字符，改名后再试",
+                    "The path has characters that can’t be read. Rename it and try again.",
+                )))
             } else if f.size > MAX_FILE_BYTES {
                 Phase::Failed(Fail::too_large(f.size))
             } else {
@@ -486,8 +499,9 @@ impl State {
             self.next_file += 1;
         }
         if left_out > 0 {
-            self.warn(&format!(
-                "一次最多 {MAX_FILES} 张，有 {left_out} 张没有加入；清空后再添加"
+            self.warn(&trf!(
+                zh: ("一次最多 {MAX_FILES} 张，有 {left_out} 张没有加入；清空后再添加"),
+                en: ("Couldn’t add {}. The limit is {MAX_FILES} at a time. Clear the list to add more", lang::count(left_out, "image", "images"))
             ));
         }
     }
@@ -650,7 +664,10 @@ impl State {
             .is_some_and(|before| !before.same(&read));
         if other && entry.written.is_some() {
             entry.location = None;
-            let why = "原图已经改过，保留了之前的结果；要压缩现在的，请重新添加";
+            let why = Text::new(
+                "原图已经改过，保留了之前的结果；要压缩现在的，请重新添加",
+                "The original has changed, so the earlier result was kept. To compress the new version, add it again."
+            );
             entry.fail(Fail::for_good(why));
             return false;
         }
@@ -679,9 +696,17 @@ impl State {
         let up = matches!(entry.phase, Phase::Uploading(_));
         let (status, headers) = match outcome {
             HttpOutcome::Response { status, headers } => (status, headers),
-            HttpOutcome::TooLarge => return entry.fail(Fail::again("Tinify 的回应太大")),
+            HttpOutcome::TooLarge => {
+                return entry.fail(Fail::again(Text::new(
+                    "Tinify 的回应太大",
+                    "The response from Tinify is too large.",
+                )))
+            }
             HttpOutcome::Unreachable | HttpOutcome::Refused => {
-                return entry.fail(Fail::again("连不上 Tinify"))
+                return entry.fail(Fail::again(Text::new(
+                    "连不上 Tinify",
+                    "Couldn’t connect to Tinify.",
+                )))
             }
         };
         let Job::Cloud(key) = entry.job.clone() else {
@@ -695,7 +720,10 @@ impl State {
                     self.asked.push(next);
                     self.remote.send(&tinify::download(next, at, &key), &[]);
                 }
-                None => entry.fail(Fail::again("Tinify 没有给出下载地址")),
+                None => entry.fail(Fail::again(Text::new(
+                    "Tinify 没有给出下载地址",
+                    "Tinify didn’t provide a download address.",
+                ))),
             },
             (false, 200) => {
                 entry.phase = Phase::Checking;
@@ -772,7 +800,7 @@ impl Entry {
     }
 
     /// The original is not the one that was read any more: what Tinify has of it is of no use.
-    pub fn changed(&mut self, why: &str) {
+    pub fn changed(&mut self, why: impl Into<Spoken>) {
         self.location = None;
         self.fail(Fail::again(why));
     }
@@ -803,10 +831,12 @@ impl Entry {
     /// What the button on a failed picture does under the settings of now.
     pub fn retry_label(&self, job: &Job) -> &'static str {
         match (job, &self.job) {
-            _ if self.location.is_some() && self.job == *job => "重新从 Tinify 下载",
-            (Job::Cloud(_), _) => "重新上传到 Tinify",
-            (Job::Local(_), Job::Cloud(_)) => "改在本机压缩",
-            (Job::Local(_), Job::Local(_)) => "重试",
+            _ if self.location.is_some() && self.job == *job => {
+                tr!("重新从 Tinify 下载", "Download from Tinify Again")
+            }
+            (Job::Cloud(_), _) => tr!("重新上传到 Tinify", "Upload to Tinify Again"),
+            (Job::Local(_), Job::Cloud(_)) => tr!("改在本机压缩", "Compress on This PC"),
+            (Job::Local(_), Job::Local(_)) => tr!("重试", "Try Again"),
         }
     }
 
@@ -821,7 +851,7 @@ impl Entry {
 
 impl Fail {
     /// Worth trying again.
-    pub fn again(why: &str) -> Fail {
+    pub fn again(why: impl Into<Spoken>) -> Fail {
         Fail {
             why: why.into(),
             retry: true,
@@ -829,7 +859,7 @@ impl Fail {
     }
 
     /// The file itself is the reason.
-    pub fn for_good(why: &str) -> Fail {
+    pub fn for_good(why: impl Into<Spoken>) -> Fail {
         Fail {
             why: why.into(),
             retry: false,
@@ -838,6 +868,11 @@ impl Fail {
 
     pub fn too_large(size: u64) -> Fail {
         let (size, limit) = (size_text(size), size_text(MAX_FILE_BYTES));
-        Fail::for_good(&format!("文件太大（{size}，上限 {limit}）"))
+        Fail::for_good(Spoken::of(|| {
+            trf!(
+                "文件太大（{size}，上限 {limit}）",
+                "The file is too large ({size}; the limit is {limit})."
+            )
+        }))
     }
 }

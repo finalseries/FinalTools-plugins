@@ -1,4 +1,5 @@
 //! Blocks as plain text: what they say, with the marks of lists and none of the rest.
+use lang::{tr, trf};
 
 use crate::blocks::flat;
 use crate::md::{Block, Inline, Kind, List, What};
@@ -81,7 +82,7 @@ pub fn words(runs: &[Inline]) -> String {
             What::Break => out.push('\n'),
             What::Raw(text) if text == "<br>" => out.push('\n'),
             What::Raw(text) => out += text,
-            What::Image { alt, .. } if alt.is_empty() => out += "[图片]",
+            What::Image { alt, .. } if alt.is_empty() => out += tr!("[图片]", "[Image]"),
             What::Image { alt, .. } => out += &format!("[{alt}]"),
         }
         // The address comes once, after all the words that lead there.
@@ -106,7 +107,7 @@ pub fn words(runs: &[Inline]) -> String {
         let said = said.concat();
         let bare = link.href.trim_start_matches("mailto:");
         if said != link.href && said != bare && !link.href.starts_with('#') {
-            out += &format!("（{}）", link.href);
+            out += &trf!("（{}）", " ({})", link.href);
         }
     }
     out

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use lang::{trf, Spoken, Text};
 use lopdf::{Dictionary, Object, ObjectId, StringFormat};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::raw::tables::os2::SelectionFlags;
@@ -32,6 +33,7 @@ const fn one(
     }
 }
 
+// One language: the names fonts have in files.
 const FAMILIES: &[Family] = &[
     one(
         &["microsoftyahei", "msyh", "微软雅黑"],
@@ -455,13 +457,16 @@ impl Set {
     }
 
     /// Puts the fonts into a file: by which of the set they are.
-    pub fn embed(&self, paper: &mut Paper) -> Result<BTreeMap<usize, ObjectId>, String> {
+    pub fn embed(&self, paper: &mut Paper) -> Result<BTreeMap<usize, ObjectId>, Spoken> {
         let mut out = BTreeMap::new();
         for (family, loaded) in &self.loaded {
             let Some(loaded) = loaded.as_ref().filter(|l| !l.letters.is_empty()) else {
                 continue;
             };
-            let id = loaded.embed(paper).ok_or("这个字体放不进 PDF")?;
+            let id = loaded.embed(paper).ok_or(Text::new(
+                "这个字体放不进 PDF",
+                "This font can’t be added to a PDF",
+            ))?;
             out.insert(*family, id);
         }
         Ok(out)
@@ -476,12 +481,17 @@ fn joined(c: char) -> bool {
 }
 
 /// Why a letter cannot be written.
-pub fn why(c: char) -> String {
-    if joined(c) {
-        format!("“{c}”这种文字的连写和方向这里排不出来")
-    } else {
-        format!("没有字体写得出“{c}”")
-    }
+pub fn why(c: char) -> Spoken {
+    Spoken::of(|| {
+        if joined(c) {
+            trf!(
+                "“{c}”这种文字的连写和方向这里排不出来",
+                "File Editor can’t set the joined or right-to-left letters that “{c}” is one of"
+            )
+        } else {
+            trf!("没有字体写得出“{c}”", "No font has “{c}”")
+        }
+    })
 }
 
 impl Loaded {

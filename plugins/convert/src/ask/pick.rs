@@ -4,13 +4,14 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use convert_core::Dots;
+use convert_core::{Dots, Spoken};
 use gpui::prelude::*;
 use gpui::{
     div, img, point, px, rgb as plain, AnyElement, ClipboardItem, Context, Div, FocusHandle, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollEvent, SharedString, Task, Window, WindowControlArea,
 };
+use lang::{tr, trf};
 
 use super::draw::{hex, hsl, rgb, Colour, Ground, Picture};
 use super::parts::{letters, shadow, tap};
@@ -41,7 +42,7 @@ enum State {
     Reading,
     There(Picture),
     /// It cannot be read, and why.
-    Bad(SharedString),
+    Bad(Spoken),
 }
 
 /// The place for the picture, in dots of the screen.
@@ -115,7 +116,7 @@ impl Pick {
         }
     }
 
-    pub fn seen(&mut self, seen: Result<Dots, String>, cx: &mut Context<Self>) {
+    pub fn seen(&mut self, seen: Result<Dots, Spoken>, cx: &mut Context<Self>) {
         self.state = match seen {
             Ok(dots) => {
                 let (wide, high) = dots.size;
@@ -123,13 +124,14 @@ impl Pick {
                 self.middle = (f64::from(wide) / 2., f64::from(high) / 2.);
                 State::There(Picture::new(dots))
             }
-            Err(why) => State::Bad(why.into()),
+            Err(why) => State::Bad(why),
         };
         cx.notify();
     }
 
-    /// In other colours.
-    pub fn again(&mut self, cx: &mut Context<Self>) {
+    /// Windows has the title as it was handed over.
+    pub fn reword(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&super::title(&self.name));
         cx.notify();
     }
 
@@ -402,7 +404,7 @@ impl Pick {
     fn head(&self) -> Div {
         let size = self.picture().map(|p| super::worth::sides(p.size()));
         let close = self.close.clone();
-        let cross = tap("close", "关闭", move |_, _| close())
+        let cross = tap("close", tr!("关闭", "Close"), move |_, _| close())
             .w(px(46.))
             .h_full()
             .text_color(theme::ink2())
@@ -446,8 +448,8 @@ impl Pick {
         let place = div().flex_1().min_h_0().bg(theme::ground());
         let says = match &self.state {
             State::There(_) => None,
-            State::Reading => Some("正在打开…".into()),
-            State::Bad(why) => Some(why.clone()),
+            State::Reading => Some(tr!("正在打开…", "Opening…").into()),
+            State::Bad(why) => Some(why.to_string()),
         };
         if let Some(says) = says {
             return place
@@ -554,7 +556,7 @@ impl Pick {
             .text_color(gpui::white())
             .text_size(px(12.5))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child(colour.map_or("透明".into(), hex));
+            .child(colour.map_or(tr!("透明", "Transparent").into(), hex));
         Some(div().absolute().inset_0().child(round).child(label))
     }
 
@@ -570,12 +572,12 @@ impl Pick {
         let ways = WAYS.iter().enumerate().map(|(n, (id, name, write))| {
             let says = self.copied.as_ref().filter(|c| c.0 == n).map(|c| c.1);
             let (word, tint) = match says {
-                Some(true) => ("已复制", theme::blue()),
-                Some(false) => ("没复制成", theme::ink()),
+                Some(true) => (tr!("已复制", "Copied"), theme::blue()),
+                Some(false) => (tr!("没复制成", "Not copied"), theme::ink()),
                 None => (*name, theme::ink2()),
             };
             let pick = cx.entity();
-            tap(*id, format!("复制 {name}"), move |_, cx| {
+            tap(*id, trf!("复制 {name}", "Copy {name}"), move |_, cx| {
                 pick.update(cx, |pick, cx| pick.copy(n, cx));
             })
             .h(px(36.))

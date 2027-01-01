@@ -1,5 +1,6 @@
 //! One file on disk: reading it, and writing it so that neither a crash nor another program's change loses anything.
 
+use lang::{tr, trf, Spoken, Text};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
@@ -8,6 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::reason;
 use crate::text::{self, Code, End, Form};
 
 /// How many files' backups are kept, and how many bytes they have together at most.
@@ -89,7 +91,7 @@ pub struct File {
     pub path: Option<PathBuf>,
     pub form: Form,
     /// Why it may only be looked at.
-    pub locked: Option<&'static str>,
+    pub locked: Option<Text>,
     /// What the file was when it was read or written last.
     stamp: Stamp,
     hash: u64,
@@ -104,19 +106,16 @@ pub enum SaveError {
     NeedsPath,
     /// The encoding of the file does not have this character.
     Unknown(char),
-    Failed(String),
+    Failed(Spoken),
 }
 
-fn failed(what: &str) -> impl Fn(std::io::Error) -> SaveError + '_ {
-    move |e| {
-        let why = match e.kind() {
-            ErrorKind::PermissionDenied => "没有写入的权限，或文件正被别的程序占用".into(),
-            ErrorKind::StorageFull => "磁盘满了".into(),
-            ErrorKind::NotFound => "找不到这个位置".into(),
-            _ => e.to_string(),
-        };
-        SaveError::Failed(format!("{what}：{why}"))
-    }
+const NO_BACKUP: Text = Text::new(
+    "留不下备份，没有保存",
+    "Not saved, because a backup couldn’t be made",
+);
+
+fn failed(what: Text) -> impl Fn(std::io::Error) -> SaveError {
+    move |e| SaveError::Failed(Spoken::of(|| trf!("{what}：{}", "{what}. {}", reason(&e))))
 }
 
 fn stamp(path: &Path) -> Stamp {
@@ -149,25 +148,37 @@ impl File {
     }
 
     /// Reads a file that is no text.
-    pub fn load(path: &Path) -> Result<(File, Vec<u8>), String> {
-        let size = fs::metadata(path).map_err(|e| match failed("打不开")(e) {
-            SaveError::Failed(why) => why,
-            _ => String::new(),
-        })?;
+    pub fn load(path: &Path) -> Result<(File, Vec<u8>), Spoken> {
+        let size =
+            fs::metadata(path).map_err(|e| Spoken::of(|| trf!("打不开：{}", "{}", reason(&e))))?;
         if size.is_dir() {
-            return Err("这是一个文件夹".into());
+            return Err(Text::new("这是一个文件夹", "This is a folder").into());
         }
         let kind = Kind::of(path);
         if size.len() > kind.largest() {
-            return Err(format!("有 {} MB，太大了", size.len() >> 20));
+            return Err(Spoken::of(|| {
+                trf!(
+                    "有 {} MB，太大了",
+                    "It’s {} MB, which is too large",
+                    size.len() >> 20
+                )
+            }));
         }
         let stamp = stamp(path);
-        let bytes = fs::read(path).map_err(|e| format!("读不了：{e}"))?;
+        let bytes = fs::read(path).map_err(|e| {
+            Spoken::of(|| trf!("读不了：{}", "It couldn’t be read. {}", reason(&e)))
+        })?;
         // What Word wrote before 2007, and what it locks with a password.
         if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
             return Err(match kind {
-                Kind::Word => "有密码，或是旧格式改了名字，请先用 Word 另存为没有密码的 .docx",
-                _ => "是旧的 Office 格式，请先用 Word 或 WPS 另存为 .docx",
+                Kind::Word => Text::new(
+                    "有密码，或是旧格式改了名字，请先用 Word 另存为没有密码的 .docx",
+                    "It has a password, or it’s an old file with a new name. Save it in Word as a .docx without a password first"
+                ),
+                _ => Text::new(
+                    "是旧的 Office 格式，请先用 Word 或 WPS 另存为 .docx",
+                    "It’s in an old Office format. Save it as a .docx in Word or WPS first"
+                ),
             }
             .into());
         }
@@ -178,11 +189,17 @@ impl File {
         Ok((file, bytes))
     }
 
-    pub fn open(path: &Path) -> Result<(File, String), String> {
+    pub fn open(path: &Path) -> Result<(File, String), Spoken> {
         let (mut file, bytes) = File::load(path)?;
-        let read = text::read(&bytes).ok_or("不是这里能打开的文件")?;
+        let read = text::read(&bytes).ok_or(Text::new(
+            "不是这里能打开的文件",
+            "File Editor doesn’t open this kind of file",
+        ))?;
         file.form = read.form;
-        file.locked = read.damaged.then_some("有几个字节不是文字，保存会改掉它们");
+        file.locked = read.damaged.then_some(Text::new(
+            "有几个字节不是文字，保存会改掉它们",
+            "A few bytes in this file aren’t text, and saving would change them",
+        ));
         Ok((file, read.text))
     }
 
@@ -199,7 +216,9 @@ impl File {
 
     pub fn name(&self) -> String {
         let name = self.path.as_deref().and_then(Path::file_name);
-        name.map_or("未命名".into(), |n| n.to_string_lossy().into())
+        name.map_or(tr!("未命名", "Untitled").into(), |n| {
+            n.to_string_lossy().into()
+        })
     }
 
     /// What the file was read or written as last, to know it again.
@@ -244,7 +263,7 @@ impl File {
             return Ok(());
         }
         if let Some(before) = before.filter(|_| !self.backed_up || over) {
-            backup(&path, &before, backups).map_err(failed("留不下备份，没有保存"))?;
+            backup(&path, &before, backups).map_err(failed(NO_BACKUP))?;
         }
         replace(&path, &bytes)?;
         self.note(&path, &bytes);
@@ -267,7 +286,7 @@ impl File {
             return Err(SaveError::Changed);
         }
         if let Some(before) = before {
-            backup(&place, &before, backups).map_err(failed("留不下备份，没有保存"))?;
+            backup(&place, &before, backups).map_err(failed(NO_BACKUP))?;
         }
         replace(&place, &bytes)?;
         self.path = Some(to.into());
@@ -308,7 +327,10 @@ fn held(path: &Path) -> Result<Option<Vec<u8>>, SaveError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(failed("读不了原来的文件，没有保存")(e)),
+        Err(e) => Err(failed(Text::new(
+            "读不了原来的文件，没有保存",
+            "Not saved, because the existing file couldn’t be read",
+        ))(e)),
     }
 }
 
@@ -336,9 +358,18 @@ fn backup(path: &Path, bytes: &[u8], folder: &Path) -> std::io::Result<()> {
 
 /// Writes beside the file, reads that back and swaps the two, so a crash leaves the old file or the new one.
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
-    let what = "写不进去，原文件没有动";
+    let what = Text::new(
+        "写不进去，原文件没有动",
+        "Couldn’t write the file. The original is unchanged",
+    );
     if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
-        return Err(SaveError::Failed("这个文件是只读的，可以另存一份".into()));
+        return Err(SaveError::Failed(
+            Text::new(
+                "这个文件是只读的，可以另存一份",
+                "This file is read-only. You can save a copy",
+            )
+            .into(),
+        ));
     }
     let (mut file, temp) = beside(path).map_err(failed(what))?;
     let done = (|| {
@@ -346,7 +377,10 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
         file.sync_all()?;
         drop(file);
         if fs::read(&temp)? != bytes {
-            return Err(std::io::Error::other("读回来的内容不一样"));
+            return Err(std::io::Error::other(Spoken::from(Text::new(
+                "读回来的内容不一样",
+                "What was read back is different",
+            ))));
         }
         swap(&temp, path)
     })();

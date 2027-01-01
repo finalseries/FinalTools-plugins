@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use convert_core::{extensions, Kind, To, BARE, SMALLER};
 use file_menu::{Group, Item, Menu, Owner, Told};
+use lang::tr;
 
 use crate::ask::Ask;
-use crate::work::{into as said, label, number};
+use crate::work::{does as said, label, number};
 
 pub const TITLE: &str = "FinalTools";
 /// Beside the program.
@@ -57,7 +58,7 @@ fn other(to: To, is: &[&str]) -> Item {
 }
 
 fn into(items: Vec<Item>) -> Item {
-    Item::more("转换", items)
+    Item::more(tr!("转换", "Convert"), items)
 }
 
 fn group(kind: Kind, items: Vec<Item>) -> Group {
@@ -69,8 +70,8 @@ fn group(kind: Kind, items: Vec<Item>) -> Group {
 
 fn sizes() -> Item {
     let mut sizes = Vec::from([50, 25].map(|n| item(To::Scaled(n))));
-    sizes.push(asks(Ask::Size, "自定义…").line());
-    Item::more("调整尺寸", sizes)
+    sizes.push(asks(Ask::Size, tr!("自定义…", "Custom…")).line());
+    Item::more(tr!("调整尺寸", "Resize"), sizes)
 }
 
 /// In no more than so many megabytes.
@@ -81,14 +82,14 @@ fn smaller(most: [u32; 4]) -> Item {
     });
     let mut smaller = vec![item(To::Smaller(None))];
     smaller.extend(limits);
-    smaller.push(asks(Ask::Bytes, "自定义…").line());
+    smaller.push(asks(Ask::Bytes, tr!("自定义…", "Custom…")).line());
     smaller[1].line = true;
-    Item::more("压缩", smaller)
+    Item::more(tr!("压缩", "Compress"), smaller)
 }
 
 fn turns() -> Item {
     let turns = [90, 270, 180, 45].map(|n| item(To::Turned(n)));
-    Item::more("旋转", turns.into())
+    Item::more(tr!("旋转", "Rotate"), turns.into())
 }
 
 /// In the order of Flect's.
@@ -114,10 +115,10 @@ fn pictures() -> Vec<Item> {
         item(To::Read),
         item(To::Bare).only(&BARE),
         Item::more(
-            "去除纯色背景",
+            tr!("去除纯色背景", "Remove Solid Background"),
             [false, true].map(|i| item(To::Cut(i))).into(),
         ),
-        asks(Ask::Colour, "取色器").single(),
+        asks(Ask::Colour, tr!("取色器", "Color Picker")).single(),
     ]
 }
 
@@ -162,7 +163,7 @@ fn groups() -> Vec<Group> {
                     other(To::Flv, &["flv"]),
                     item(To::Gif),
                 ]),
-                Item::more("提取音频", sounds(true)),
+                Item::more(tr!("提取音频", "Extract Audio"), sounds(true)),
             ],
         ),
         group(Sound, vec![into(sounds(false))]),
@@ -224,5 +225,11 @@ mod tests {
             assert!(of.iter().all(|e| all.iter().any(|a| a == e)), "{kind:?}");
         }
         groups.iter().for_each(|group| check(&group.items));
+        lang::with(lang::Lang::En, || {
+            let groups = self::groups();
+            groups.iter().for_each(|group| check(&group.items));
+            let all = format!("{groups:?}");
+            assert!(!lang::has_chinese(&all), "{all}");
+        });
     }
 }

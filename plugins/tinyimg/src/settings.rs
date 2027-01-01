@@ -1,6 +1,7 @@
 //! What the person set. [`Settings`] are theirs and are kept from one opening to the next; the limits typed after the
 //! keyword ([`Typed`]) belong to the task at hand and are not.
 
+use lang::tr;
 use serde::{Deserialize, Serialize};
 use tinyimg_core::{Mode, Options};
 
@@ -30,17 +31,23 @@ impl Level {
 
     pub fn label(self) -> &'static str {
         match self {
-            Level::Balanced => "均衡",
-            Level::Smaller => "更小",
-            Level::Lossless => "无损",
+            Level::Balanced => tr!("均衡", "Balanced"),
+            Level::Smaller => tr!("更小", "Smaller"),
+            Level::Lossless => tr!("无损", "Lossless"),
         }
     }
 
     pub fn meaning(self) -> &'static str {
         match self {
-            Level::Balanced => "几乎看不出差别",
-            Level::Smaller => "体积更小，放大看会有差别",
-            Level::Lossless => "像素完全不变，JPG 会跳过",
+            Level::Balanced => tr!("几乎看不出差别", "Looks almost the same"),
+            Level::Smaller => tr!(
+                "体积更小，放大看会有差别",
+                "Smaller files, with differences when zoomed in"
+            ),
+            Level::Lossless => tr!(
+                "像素完全不变，JPG 会跳过",
+                "Every pixel stays the same. JPGs are skipped."
+            ),
         }
     }
 }

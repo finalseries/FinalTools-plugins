@@ -1,8 +1,9 @@
 //! What opens below a button: styles, fonts, colours, the size of a new table.
 
 use gpui::{AnyElement, Div, ElementId, Stateful};
+use lang::{tr, trf, Lang};
 
-use super::tools::{icon, size_name, Does, Face, Tool, ROW};
+use super::tools::{icon, room, size_name, Does, Face, Tool, ROW};
 use super::*;
 use crate::icons;
 use crate::word::edit::{style_name, Heading, Line};
@@ -45,6 +46,7 @@ const INKS: &[Option<u32>] = &[
 /// Behind words: what these are called in a file.
 const MARKERS: &[&str] = &["yellow", "green", "cyan", "magenta", "red", "lightGray"];
 /// The fonts Chinese documents have most. The ones this computer lacks are left out.
+// One language: the names a font has in files, in Chinese and not. `font_name` gives the one to show.
 const FONTS: &[(&str, &str)] = &[
     ("微软雅黑", "Microsoft YaHei"),
     ("宋体", "SimSun"),
@@ -57,10 +59,14 @@ const FONTS: &[(&str, &str)] = &[
     ("Calibri", "Calibri"),
     ("Consolas", "Consolas"),
 ];
-/// What a font is called in Chinese, however a file calls it.
+/// What a font is called in the language in use, however a file calls it.
 pub(super) fn font_name(name: &str) -> &str {
-    let known = FONTS.iter().find(|f| f.1.eq_ignore_ascii_case(name));
-    known.map_or(name, |f| f.0)
+    let same = |f: &&(&str, &str)| f.0 == name || f.1.eq_ignore_ascii_case(name);
+    let known = FONTS.iter().find(same);
+    known.map_or(name, |f| match lang::current() {
+        Lang::Zh => f.0,
+        Lang::En => f.1,
+    })
 }
 
 /// Rows and columns of a new table at most.
@@ -166,11 +172,16 @@ impl Desk {
         };
         let here = here.unwrap_or_default();
         match menu {
-            Menu::Export => (220., self.formats(cx)),
+            Menu::Export => (room(220., 280.), self.formats(cx)),
             Menu::Style => (190., self.styles(&here.style, cx)),
             Menu::Font => (210., self.fonts(&here.look.east, window, cx)),
             Menu::Size => {
-                let all = word::SIZES.iter().map(|&(_, size)| {
+                let mut all: Vec<u32> = word::SIZES.iter().map(|s| s.1).collect();
+                if lang::current() == Lang::En {
+                    // In points they go from small to large.
+                    all.sort_unstable();
+                }
+                let all = all.into_iter().map(|size| {
                     let points = format!("{}", size as f32 / 2.);
                     let name = size_name(size);
                     let row = self.choice(
@@ -212,17 +223,41 @@ impl Desk {
                     )
                 });
                 let dots = dots(all.collect());
-                let none = self.choice("no marker", "不突出显示", false, cx, |d, _, cx| {
-                    d.word(cx, |e| e.highlight(None))
-                });
+                let none = self.choice(
+                    "no marker",
+                    tr!("不突出显示", "No Highlight"),
+                    false,
+                    cx,
+                    |d, _, cx| d.word(cx, |e| e.highlight(None)),
+                );
                 (6. * 30. + 12., vec![dots, none.into_any_element()])
             }
             Menu::Align => {
                 let all = [
-                    (icons::LEFT, "左对齐", "Ctrl+L", Align::Left),
-                    (icons::CENTER, "居中", "Ctrl+E", Align::Center),
-                    (icons::RIGHT, "右对齐", "Ctrl+R", Align::Right),
-                    (icons::JUSTIFY, "两端对齐", "Ctrl+J", Align::Justify),
+                    (
+                        icons::LEFT,
+                        tr!("左对齐", "Align Left"),
+                        "Ctrl+L",
+                        Align::Left,
+                    ),
+                    (
+                        icons::CENTER,
+                        tr!("居中", "Center"),
+                        "Ctrl+E",
+                        Align::Center,
+                    ),
+                    (
+                        icons::RIGHT,
+                        tr!("右对齐", "Align Right"),
+                        "Ctrl+R",
+                        Align::Right,
+                    ),
+                    (
+                        icons::JUSTIFY,
+                        tr!("两端对齐", "Justify"),
+                        "Ctrl+J",
+                        Align::Justify,
+                    ),
                 ];
                 let all = all.map(|(data, name, keys, align)| {
                     let on = here.set.align == align;
@@ -237,13 +272,13 @@ impl Desk {
             }
             Menu::Spacing => {
                 let all = [
-                    ("单倍", 240),
-                    ("1.15 倍", 276),
-                    ("1.25 倍", 300),
-                    ("1.5 倍", 360),
-                    ("2 倍", 480),
-                    ("2.5 倍", 600),
-                    ("3 倍", 720),
+                    (tr!("单倍", "Single"), 240),
+                    (tr!("1.15 倍", "1.15"), 276),
+                    (tr!("1.25 倍", "1.25"), 300),
+                    (tr!("1.5 倍", "1.5"), 360),
+                    (tr!("2 倍", "Double"), 480),
+                    (tr!("2.5 倍", "2.5"), 600),
+                    (tr!("3 倍", "Triple"), 720),
                 ];
                 let set = &here.set;
                 let all = all.map(|(name, line)| {
@@ -261,7 +296,7 @@ impl Desk {
             Menu::More(from) => {
                 let all = self.rest(from, cx).into_iter();
                 let all = all.map(|tool| self.rare(tool, cx));
-                (230., all.collect())
+                (room(230., 340.), all.collect())
             }
         }
     }
@@ -331,15 +366,15 @@ impl Desk {
             use gpdoc_plugin_code_block::Language;
             use gpdoc_plugin_heading::Level;
             let mut all = vec![self
-                .choice("p", "正文", false, cx, |d, w, cx| {
+                .choice("p", tr!("正文", "Normal"), false, cx, |d, w, cx| {
                     d.run(gpdoc_plugin_paragraph::Set, w, cx)
                 })
                 .child(keys(0))
                 .into_any_element()];
             let levels = [
-                ("标题 1", Level::H1),
-                ("标题 2", Level::H2),
-                ("标题 3", Level::H3),
+                (tr!("标题 1", "Heading 1"), Level::H1),
+                (tr!("标题 2", "Heading 2"), Level::H2),
+                (tr!("标题 3", "Heading 3"), Level::H3),
             ];
             for (i, (name, level)) in levels.into_iter().enumerate() {
                 let row = self.choice(name, name, false, cx, move |d, w, cx| {
@@ -348,21 +383,25 @@ impl Desk {
                 all.push(row.child(keys(i as u8 + 1)).into_any_element());
             }
             all.push(line());
-            let quote = self.choice("quote", "引用", false, cx, |d, w, cx| {
+            let quote = self.choice("quote", tr!("引用", "Quote"), false, cx, |d, w, cx| {
                 d.run(gpdoc_plugin_blockquote::Toggle, w, cx)
             });
-            let code = self.choice("code", "代码块", false, cx, |d, w, cx| {
-                d.run(gpdoc_plugin_code_block::Toggle(Language::Keep), w, cx)
-            });
+            let code = self.choice(
+                "code",
+                tr!("代码块", "Code Block"),
+                false,
+                cx,
+                |d, w, cx| d.run(gpdoc_plugin_code_block::Toggle(Language::Keep), w, cx),
+            );
             all.extend([quote.into_any_element(), code.into_any_element()]);
             return all;
         };
         let common = [
-            ("正文", Heading::Text, Some(0)),
-            ("大标题", Heading::Title, None),
-            ("标题 1", Heading::Level(1), Some(1)),
-            ("标题 2", Heading::Level(2), Some(2)),
-            ("标题 3", Heading::Level(3), Some(3)),
+            (tr!("正文", "Normal"), Heading::Text, Some(0)),
+            (tr!("大标题", "Title"), Heading::Title, None),
+            (tr!("标题 1", "Heading 1"), Heading::Level(1), Some(1)),
+            (tr!("标题 2", "Heading 2"), Heading::Level(2), Some(2)),
+            (tr!("标题 3", "Heading 3"), Heading::Level(3), Some(3)),
         ];
         let mut all: Vec<_> = common
             .into_iter()
@@ -405,7 +444,7 @@ impl Desk {
         let mut first: Vec<String> = word::edit::fonts(&view.read(cx).editor);
         for (name, file) in FONTS {
             if has(file) && !first.iter().any(|f| f == name || f == file) {
-                first.push((*name).into());
+                first.push(font_name(name).into());
             }
         }
         let count = first.len();
@@ -435,24 +474,35 @@ impl Desk {
                 let mut add = |name, act: fn(&mut Desk, &mut Window, &mut Context<Desk>)| {
                     all.push(self.choice(name, name, false, cx, act).into_any_element());
                 };
-                add("下面加一行", |d, w, cx| {
+                add(tr!("下面加一行", "Add Row Below"), |d, w, cx| {
                     d.run(table::AddRowAfter, w, cx)
                 });
-                add("右边加一列", |d, w, cx| {
+                add(tr!("右边加一列", "Add Column Right"), |d, w, cx| {
                     d.run(table::AddColumnAfter, w, cx)
                 });
-                add("删除这一行", |d, w, cx| d.run(table::DeleteRow, w, cx));
-                add("删除这一列", |d, w, cx| {
+                add(tr!("删除这一行", "Delete Row"), |d, w, cx| {
+                    d.run(table::DeleteRow, w, cx)
+                });
+                add(tr!("删除这一列", "Delete Column"), |d, w, cx| {
                     d.run(table::DeleteColumn, w, cx)
                 });
-                add("删除表格", |d, w, cx| d.run(table::Delete, w, cx));
-                return (150., all);
+                add(tr!("删除表格", "Delete Table"), |d, w, cx| {
+                    d.run(table::Delete, w, cx)
+                });
+                return (room(150., 180.), all);
             }
         }
         let (rows, columns) = TABLE;
         let words = match self.pick {
-            (0, _) => "选择行数和列数".into(),
-            (r, c) => format!("{r} 行 × {c} 列"),
+            (0, _) => tr!("选择行数和列数", "Choose rows and columns").into(),
+            (r, c) => trf!(
+                zh: ("{r} 行 × {c} 列"),
+                en: (
+                    "{} × {}",
+                    lang::count(r, "row", "rows"),
+                    lang::count(c, "column", "columns")
+                )
+            ),
         };
         let lines = (1..=rows).map(|r| {
             let cells = (1..=columns).map(|c| {
@@ -498,21 +548,41 @@ impl Desk {
         let (x, y) = view.read(cx).table_corner()?;
         type Change = fn(&mut Editor);
         let all: [(&'static str, &'static str, Change); 7] = [
-            ("上加行", "在上面加一行", |e| {
-                e.add_line(Line::Above)
-            }),
-            ("下加行", "在下面加一行", |e| {
-                e.add_line(Line::Below)
-            }),
-            ("左加列", "在左边加一列", |e| {
-                e.add_line(Line::Left)
-            }),
-            ("右加列", "在右边加一列", |e| {
-                e.add_line(Line::Right)
-            }),
-            ("删行", "删除这一行", |e| e.remove_line(true)),
-            ("删列", "删除这一列", |e| e.remove_line(false)),
-            ("删表格", "删除整个表格", Editor::remove_table),
+            (
+                tr!("上加行", "Row Above"),
+                tr!("在上面加一行", "Add a row above"),
+                |e| e.add_line(Line::Above),
+            ),
+            (
+                tr!("下加行", "Row Below"),
+                tr!("在下面加一行", "Add a row below"),
+                |e| e.add_line(Line::Below),
+            ),
+            (
+                tr!("左加列", "Column Left"),
+                tr!("在左边加一列", "Add a column to the left"),
+                |e| e.add_line(Line::Left),
+            ),
+            (
+                tr!("右加列", "Column Right"),
+                tr!("在右边加一列", "Add a column to the right"),
+                |e| e.add_line(Line::Right),
+            ),
+            (
+                tr!("删行", "Delete Row"),
+                tr!("删除这一行", "Delete Row"),
+                |e| e.remove_line(true),
+            ),
+            (
+                tr!("删列", "Delete Column"),
+                tr!("删除这一列", "Delete Column"),
+                |e| e.remove_line(false),
+            ),
+            (
+                tr!("删表格", "Delete Table"),
+                tr!("删除整个表格", "Delete the whole table"),
+                Editor::remove_table,
+            ),
         ];
         let mut out = Vec::new();
         for (i, (name, tip, change)) in all.into_iter().enumerate() {
@@ -529,14 +599,14 @@ impl Desk {
             out.push(button.child(name).into_any_element());
         }
         // All of it is seen, however far to the right the table is.
-        let x = x.min(view.read(cx).wide() - STRIP).max(4.);
-        let strip = floating().left(px(x)).top(px(y.max(4.))).children(out);
+        let wide = view.read(cx).wide();
+        let x = x.min(wide - room(350., 640.)).max(4.);
+        // In a narrow window it takes two lines.
+        let strip = floating().flex_wrap().max_w(px(wide - 8.));
+        let strip = strip.left(px(x)).top(px(y.max(4.))).children(out);
         Some(strip.into_any_element())
     }
 }
-
-/// How wide the buttons of a table are.
-const STRIP: f32 = 350.;
 
 /// Buttons over the document.
 pub(super) fn floating() -> Div {

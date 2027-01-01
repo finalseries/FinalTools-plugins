@@ -1,6 +1,7 @@
 //! What is meant by what was typed on the card, and what comes of it, in words.
 
-use convert_core::{even, within, To, FILM_SIDE};
+use convert_core::{even, within, Spoken, To, FILM_SIDE};
+use lang::{tr, trf, Text};
 
 /// On a side: more a JPEG cannot have.
 const SIDE: u32 = 65_500;
@@ -31,7 +32,7 @@ pub struct About {
     /// Nothing here can read it yet.
     pub is_unknown: bool,
     /// Why it could not be.
-    pub unread: Option<String>,
+    pub unread: Option<Spoken>,
     /// How many bytes the largest has.
     pub largest: u64,
 }
@@ -45,12 +46,12 @@ impl About {
 }
 
 impl About {
-    /// Before what is said of every one, if there are several.
-    pub fn each(&self) -> &'static str {
+    /// The same said of the one, or of every one if there are several.
+    fn of_each(&self, one: Text, film: Text, picture: Text) -> String {
         match (self.count > 1, self.is_film) {
-            (false, _) => "",
-            (_, true) => "每个都",
-            _ => "每张都",
+            (false, _) => one.into(),
+            (_, true) => film.into(),
+            _ => picture.into(),
         }
     }
 
@@ -73,11 +74,13 @@ pub struct Will {
 
 /// A number, as a hand on any keyboard has it.
 fn number(text: &str) -> Option<f64> {
+    // One language: what an input method writes.
     let plain = |c: char| match c {
         '０'..='９' => char::from(b'0' + (u32::from(c) - u32::from('０')) as u8),
         '．' | '。' | ',' | '，' => '.',
         _ => c,
     };
+
     let text: String = text.trim().chars().map(plain).collect();
     // `parse` takes "inf" and "1e9" too.
     let is_number = text.chars().all(|c| c.is_ascii_digit() || c == '.');
@@ -108,23 +111,29 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
         let side = if about.is_film { FILM_SIDE } else { SIDE };
         match size.0.max(size.1) <= side && dots <= DOTS {
             true => Ok(()),
-            false => Err("太大了，做不出来".to_owned()),
+            false => Err(tr!("太大了，做不出来", "That’s too large to make").to_owned()),
         }
     };
     match *typed {
         Typed::Percent(text) => {
             let Some(percent) = whole(text).filter(|n| *n <= PERCENT) else {
-                return Err(format!("填 1 到 {PERCENT} 之间的数字"));
+                return Err(trf!(
+                    "填 1 到 {PERCENT} 之间的数字",
+                    "Enter a number from 1 to {PERCENT}"
+                ));
             };
             if percent == 100 {
-                return Err("100% 和原来一样大".into());
+                return Err(tr!("100% 和原来一样大", "100% is the original size").into());
             }
             let to = To::Scaled(percent as u16);
             let Some(size) = about.size else {
-                let each = about.each();
                 return Ok(Will {
                     to,
-                    says: format!("{each}变成原来的"),
+                    says: about.of_each(
+                        Text::new("变成原来的", "Resized to"),
+                        Text::new("每个都变成原来的", "Each resized to"),
+                        Text::new("每张都变成原来的", "Each resized to"),
+                    ),
                     size: format!("{percent}%"),
                 });
             };
@@ -134,41 +143,49 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             fits(size)?;
             Ok(Will {
                 to,
-                says: "变成".into(),
+                says: tr!("变成", "New size").into(),
                 size: sides(size),
             })
         }
         Typed::Sides(wide, high) => {
             let (Some(wide), Some(high)) = (whole(wide), whole(high)) else {
-                return Err("填宽和高，单位是像素".into());
+                return Err(
+                    tr!("填宽和高，单位是像素", "Enter a width and height in pixels").into(),
+                );
             };
             if about.is_film && wide.min(high) < 2 {
-                return Err("视频每边至少 2 像素".into());
+                return Err(tr!("视频每边至少 2 像素", "Each side needs at least 2 pixels").into());
             }
             if let Some(why) = &about.unread {
-                return Err(why.clone());
+                return Err(why.to_string());
             }
             // One that is not read yet may have to be made larger.
             if about.is_read_first() {
-                let what = if about.is_film { "视频" } else { "图片" };
-                return Err(format!("正在读取{what}…"));
+                return Err(match about.is_film {
+                    true => tr!("正在读取视频…", "Reading the video…").into(),
+                    false => tr!("正在读取图片…", "Reading the image…").into(),
+                });
             }
             let Some(size) = about.size else {
                 fits((wide, high))?;
                 return Ok(Will {
                     to: To::Sized(wide, high, false),
-                    says: format!("{}不超过", about.each()),
+                    says: about.of_each(
+                        Text::new("不超过", "Fits within"),
+                        Text::new("每个都不超过", "Each fits within"),
+                        Text::new("每张都不超过", "Each fits within"),
+                    ),
                     size: sides((wide, high)),
                 });
             };
             let made = within(size, (wide, high));
             fits(made)?;
             if about.made(made) == size {
-                return Err("和原来一样大".into());
+                return Err(tr!("和原来一样大", "Same as the original size").into());
             }
             Ok(Will {
                 to: To::Sized(made.0, made.1, true),
-                says: "变成".into(),
+                says: tr!("变成", "New size").into(),
                 size: sides(about.made(made)),
             })
         }
@@ -177,15 +194,24 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             let most = number(text).filter(|n| *n <= MOST);
             let most = most.map(|n| (n * 1024.).floor() as u32);
             let Some(most) = most.filter(|n| *n > 0) else {
-                return Err(format!("填 0.01 到 {MOST:.0} 之间的数字"));
+                return Err(trf!(
+                    "填 0.01 到 {MOST:.0} 之间的数字",
+                    "Enter a number from 0.01 to {MOST:.0}"
+                ));
             };
             if about.largest > 0 && about.largest <= u64::from(most) << 10 {
-                let all = if about.count > 1 { "都" } else { "" };
-                return Err(format!("{all}已经不超过这么大了"));
+                return Err(match about.count > 1 {
+                    true => tr!("都已经不超过这么大了", "All are already this small").into(),
+                    false => tr!("已经不超过这么大了", "Already this small").into(),
+                });
             }
             Ok(Will {
                 to: To::Smaller(Some(most)),
-                says: "先降低质量，不够再缩小尺寸".into(),
+                says: tr!(
+                    "先降低质量，不够再缩小尺寸",
+                    "Lowers quality first, then size if needed"
+                )
+                .into(),
                 size: String::new(),
             })
         }
@@ -283,6 +309,44 @@ mod tests {
         assert_eq!(made.says + &made.size, "每张都变成原来的60%");
         let made = will(&Typed::Sides("1920", "1080"), &all).unwrap();
         assert_eq!(made.to, To::Sized(1920, 1080, false));
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let all = About {
+                count: 3,
+                ..About::default()
+            };
+            let unread = About {
+                count: 1,
+                is_film: true,
+                ..About::default()
+            };
+            for about in [&one(), &all, &unread] {
+                for typed in ["60", "100", "", "1", "65000"] {
+                    for typed in [
+                        Typed::Percent(typed),
+                        Typed::Sides(typed, typed),
+                        Typed::Most(typed),
+                    ] {
+                        let said = format!("{:?}", will(&typed, about));
+                        assert!(!lang::has_chinese(&said), "{said}");
+                    }
+                }
+            }
+            let made = will(&Typed::Percent("60"), &all).unwrap();
+            assert_eq!((&*made.says, &*made.size), ("Each resized to", "60%"));
+        });
+        // Regression: why it could not be read stayed in the language it was said in.
+        let about = About {
+            count: 1,
+            unread: Some(Text::new("文件损坏", "Damaged file").into()),
+            ..About::default()
+        };
+        let why = || will(&Typed::Sides("10", "10"), &about).unwrap_err();
+        assert_eq!(why(), "文件损坏");
+        assert_eq!(lang::with(lang::Lang::En, why), "Damaged file");
     }
 
     #[test]

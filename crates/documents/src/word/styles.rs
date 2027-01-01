@@ -737,6 +737,7 @@ impl Counter {
 }
 
 /// A number the way a list writes it.
+// One language: numbers as the document itself asks for them.
 pub fn number(n: i32, format: &str) -> String {
     let letters = |first: u8| {
         if n < 1 {
@@ -809,6 +810,7 @@ fn chinese(n: i32, digits: &str, tens: &str) -> String {
     if !(1..10000).contains(&n) {
         return n.to_string();
     }
+    // One language: the digits again.
     let digit = |d: i32| digits.chars().nth(d as usize).unwrap_or('〇');
     let (mut out, mut gap) = (String::new(), false);
     for (power, unit) in [(1000, 2), (100, 1), (10, 0), (1, usize::MAX)] {
@@ -869,6 +871,7 @@ pub fn markers(
 }
 
 /// The name Windows knows a font by, and a stand-in for those it does not come with.
+// One language: the names documents have for fonts.
 pub fn installed(name: &str) -> &str {
     match name.trim_start_matches('@') {
         "宋体" | "新宋体" | "方正小标宋简体" | "方正小标宋_GBK" => "SimSun",

@@ -1,6 +1,7 @@
 //! The row of buttons above a document. It never wraps: what there is no room for goes under `···`.
 
 use gpui::{svg, AnyElement, AnyView, Div, ElementId, Stateful};
+use lang::{tr, trf, Lang};
 
 use super::menus::{font_name, Menu};
 use super::*;
@@ -74,6 +75,14 @@ pub(super) enum Does {
     Gap,
 }
 
+/// English needs more room than Chinese.
+pub(super) fn room(zh: f32, en: f32) -> f32 {
+    match lang::current() {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+}
+
 impl Tool {
     pub(super) fn new(
         face: &'static str,
@@ -119,8 +128,8 @@ impl Tool {
         match (&self.does, &self.face) {
             (Does::Gap, _) => 9.,
             (_, Face::Words(_, width)) => *width,
-            (Does::Menu(_), Face::Both(..)) => 78.,
-            (_, Face::Both(..)) => 60.,
+            (Does::Menu(_), Face::Both(_, words)) => room(78., 52. + 7. * words.len() as f32),
+            (_, Face::Both(_, words)) => room(60., 34. + 7. * words.len() as f32),
             (Does::Menu(_), _) => 40.,
             _ => 28.,
         }
@@ -187,7 +196,7 @@ impl Desk {
             // It would be over the menu.
             _ if self.menu.is_some() => String::new(),
             "" => tool.name.to_owned(),
-            keys => format!("{}　{keys}", tool.name),
+            keys => trf!("{}　{keys}", "{}  {keys}", tool.name),
         };
         let open = match &tool.does {
             Does::Gap => {
@@ -224,7 +233,12 @@ impl Desk {
                 let line = line.left(px(6.)).bg(*color);
                 button.relative().child(icon(data).mb(px(3.))).child(line)
             }
-            Face::Both(data, words) => button.gap(px(4.)).child(icon(data)).child(*words),
+            Face::Both(data, words) => {
+                // Beside an arrow all of it is closer, which is too close for a longer word.
+                let beside = if menu { room(0., 3.) } else { 0. };
+                let picture = icon(data).mr(px(beside));
+                button.gap(px(4.)).child(picture).child(*words)
+            }
             Face::Words(words, _) => button
                 .justify_between()
                 .px(px(6.))
@@ -255,8 +269,8 @@ impl Desk {
         x = 8. + wide - at_right;
         let mut others = row(&right, &mut x, cx);
         let open = matches!(self.menu, Some((Menu::More(_), _)));
-        let tip = if open { "" } else { "更多" };
-        let more = self.button("更多", tip, open, cx, move |desk, _, _| {
+        let tip = if open { "" } else { tr!("更多", "More") };
+        let more = self.button(tr!("更多", "More"), tip, open, cx, move |desk, _, _| {
             desk.toggle(Menu::More(n), x);
         });
         others.push(more.child(icon(icons::MORE)).into_any_element());
@@ -296,19 +310,21 @@ impl Desk {
 
     fn left(&self, cx: &App) -> Vec<Tool> {
         let mut all = vec![
-            Tool::new(icons::OPEN, "打开", "Ctrl+O", |d, w, cx| {
+            Tool::new(icons::OPEN, tr!("打开", "Open"), "Ctrl+O", |d, w, cx| {
                 d.ask_file(w, cx)
             }),
-            Tool::new(icons::SAVE, "保存", "Ctrl+S", |d, w, cx| d.save(w, cx)),
+            Tool::new(icons::SAVE, tr!("保存", "Save"), "Ctrl+S", |d, w, cx| {
+                d.save(w, cx)
+            }),
             Desk::export_tool(),
         ];
         if self.free(cx) {
             all.extend([
                 Tool::gap(),
-                Tool::new(icons::UNDO, "撤销", "Ctrl+Z", |d, w, cx| {
+                Tool::new(icons::UNDO, tr!("撤销", "Undo"), "Ctrl+Z", |d, w, cx| {
                     d.undo(false, w, cx)
                 }),
-                Tool::new(icons::REDO, "重做", "Ctrl+Y", |d, w, cx| {
+                Tool::new(icons::REDO, tr!("重做", "Redo"), "Ctrl+Y", |d, w, cx| {
                     d.undo(true, w, cx)
                 }),
             ]);
@@ -322,15 +338,15 @@ impl Desk {
         all
     }
 
-    fn right(&self, cx: &App) -> Vec<Tool> {
+    pub(super) fn right(&self, cx: &App) -> Vec<Tool> {
         let finding = self.entry.as_ref().is_some_and(|e| e.what == For::Find);
         let find = Tool::new(
             icons::FIND,
-            "查找",
+            tr!("查找", "Find"),
             if self.kind == Kind::Pdf {
                 "Ctrl+F"
             } else {
-                "Ctrl+F，替换 Ctrl+H"
+                tr!("Ctrl+F，替换 Ctrl+H", "Ctrl+F, or Ctrl+H to replace")
             },
             |d, w, cx| {
                 if d.entry.as_ref().is_some_and(|e| e.what == For::Find) {
@@ -342,14 +358,22 @@ impl Desk {
         );
         let mut all = vec![find.on(finding)];
         if let Page::Pdf(view) = &self.page {
-            let panel = Tool::new(icons::PANEL, "页面", "Ctrl+\\", |d, _, cx| {
-                d.toggle_pages(cx)
-            });
+            let panel = Tool::new(
+                icons::PANEL,
+                tr!("页面", "Pages"),
+                "Ctrl+\\",
+                |d, _, cx| d.toggle_pages(cx),
+            );
             all.push(panel.on(view.read(cx).panel));
         }
         if self.kind == Kind::Markdown && self.file.locked.is_none() {
             let source = matches!(self.page, Page::Plain(_));
-            let turn = Tool::new(icons::SOURCE, "源码", "Ctrl+/", |d, w, cx| d.turn(w, cx));
+            let turn = Tool::new(
+                icons::SOURCE,
+                tr!("源码", "Source"),
+                "Ctrl+/",
+                |d, w, cx| d.turn(w, cx),
+            );
             all.push(turn.on(source));
         }
         all
@@ -363,35 +387,77 @@ impl Desk {
                 Tool::new(icon, name, keys, move |d, _, cx| d.word(cx, f))
             };
             all.extend([
-                word(icons::STRIKE, "删除线", "", Editor::strike).on(look.strike),
-                word("", "上标", "", |e| e.shift(true)).on(look.shift > 0),
-                word("", "下标", "", |e| e.shift(false)).on(look.shift < 0),
-                word("", "清除文字格式", "Ctrl+空格", Editor::plain),
+                word(
+                    icons::STRIKE,
+                    tr!("删除线", "Strikethrough"),
+                    "",
+                    Editor::strike,
+                )
+                .on(look.strike),
+                word("", tr!("上标", "Superscript"), "", |e| e.shift(true)).on(look.shift > 0),
+                word("", tr!("下标", "Subscript"), "", |e| e.shift(false)).on(look.shift < 0),
+                word(
+                    "",
+                    tr!("清除文字格式", "Clear Formatting"),
+                    tr!("Ctrl+空格", "Ctrl+Space"),
+                    Editor::plain,
+                ),
                 Tool::gap(),
-                word("", "首行缩进两字", "", Editor::first_line),
-                word(icons::INDENT, "增加缩进", "", |e| e.indent(true)),
-                word(icons::OUTDENT, "减少缩进", "", |e| e.indent(false)),
-                word("", "分页符", "Ctrl+Enter", Editor::page_break),
-                Tool::new(icons::LINK, "链接", "Ctrl+K", |d, w, cx| {
+                word(
+                    "",
+                    tr!("首行缩进两字", "Indent First Line"),
+                    "",
+                    Editor::first_line,
+                ),
+                word(
+                    icons::INDENT,
+                    tr!("增加缩进", "Increase Indent"),
+                    "",
+                    |e| e.indent(true),
+                ),
+                word(
+                    icons::OUTDENT,
+                    tr!("减少缩进", "Decrease Indent"),
+                    "",
+                    |e| e.indent(false),
+                ),
+                word(
+                    "",
+                    tr!("分页符", "Page Break"),
+                    "Ctrl+Enter",
+                    Editor::page_break,
+                ),
+                Tool::new(icons::LINK, tr!("链接", "Link"), "Ctrl+K", |d, w, cx| {
                     d.enter(For::Link, w, cx)
                 }),
                 Tool::gap(),
             ]);
         }
-        all.push(Tool::new("", "另存为…", "Ctrl+Shift+S", |d, w, cx| {
-            d.ask_place(false, w, cx)
-        }));
+        all.push(Tool::new(
+            "",
+            tr!("另存为…", "Save As…"),
+            "Ctrl+Shift+S",
+            |d, w, cx| d.ask_place(false, w, cx),
+        ));
         if self.replaces(cx) {
-            all.push(Tool::new(icons::REPLACE, "替换", "Ctrl+H", |d, w, cx| {
-                d.enter_replace(w, cx)
-            }));
+            all.push(Tool::new(
+                icons::REPLACE,
+                tr!("替换", "Replace"),
+                "Ctrl+H",
+                |d, w, cx| d.enter_replace(w, cx),
+            ));
         }
         if self.path().is_some() {
-            all.push(Tool::new("", "在文件夹中显示", "", |d, _, cx| {
-                if let Some(path) = d.path() {
-                    cx.reveal_path(path);
-                }
-            }));
+            all.push(Tool::new(
+                "",
+                tr!("在文件夹中显示", "Show in Folder"),
+                "",
+                |d, _, cx| {
+                    if let Some(path) = d.path() {
+                        cx.reveal_path(path);
+                    }
+                },
+            ));
         }
         all
     }
@@ -403,12 +469,12 @@ fn markdown(editor: &gpdoc_plugin::prelude::Editor) -> Vec<Tool> {
     let mark = |kind| editor.mark_active(kind).unwrap_or(false);
     let last = here.kinds.last().map_or("", String::as_str);
     let name = match (last, here.level) {
-        ("heading", 1) => "标题 1",
-        ("heading", 2) => "标题 2",
-        ("heading", _) => "标题 3",
-        ("codeBlock", _) => "代码块",
-        _ if here.has("blockquote") => "引用",
-        _ => "正文",
+        ("heading", 1) => tr!("标题 1", "Heading 1"),
+        ("heading", 2) => tr!("标题 2", "Heading 2"),
+        ("heading", _) => tr!("标题 3", "Heading 3"),
+        ("codeBlock", _) => tr!("代码块", "Code Block"),
+        _ if here.has("blockquote") => tr!("引用", "Quote"),
+        _ => tr!("正文", "Normal"),
     };
     fn run<C: Command + Clone + 'static>(
         icon: &'static str,
@@ -422,23 +488,54 @@ fn markdown(editor: &gpdoc_plugin::prelude::Editor) -> Vec<Tool> {
     }
     let mut all = vec![
         Tool::gap(),
-        Tool::menu(Face::Words(name.into(), 78.), "段落样式", Menu::Style),
+        Tool::menu(
+            Face::Words(name.into(), room(78., 98.)),
+            tr!("段落样式", "Paragraph Style"),
+            Menu::Style,
+        ),
         Tool::gap(),
-        run(icons::BOLD, "粗体", "Ctrl+B", gpdoc_plugin_bold::Toggle).on(mark("bold")),
-        run(icons::ITALIC, "斜体", "Ctrl+I", gpdoc_plugin_italic::Toggle).on(mark("italic")),
-        run(icons::STRIKE, "删除线", "", gpdoc_plugin_strike::Toggle).on(mark("strike")),
-        run(icons::CODE, "行内代码", "Ctrl+E", rich::ToggleCode).on(mark("code")),
-        Tool::new(icons::LINK, "链接", "Ctrl+K", |d, w, cx| {
+        run(
+            icons::BOLD,
+            tr!("粗体", "Bold"),
+            "Ctrl+B",
+            gpdoc_plugin_bold::Toggle,
+        )
+        .on(mark("bold")),
+        run(
+            icons::ITALIC,
+            tr!("斜体", "Italic"),
+            "Ctrl+I",
+            gpdoc_plugin_italic::Toggle,
+        )
+        .on(mark("italic")),
+        run(
+            icons::STRIKE,
+            tr!("删除线", "Strikethrough"),
+            "",
+            gpdoc_plugin_strike::Toggle,
+        )
+        .on(mark("strike")),
+        run(
+            icons::CODE,
+            tr!("行内代码", "Inline Code"),
+            "Ctrl+E",
+            rich::ToggleCode,
+        )
+        .on(mark("code")),
+        Tool::new(icons::LINK, tr!("链接", "Link"), "Ctrl+K", |d, w, cx| {
             d.enter(For::Link, w, cx)
         })
         .on(mark("link")),
         Tool::gap(),
     ];
     if last == "codeBlock" {
-        all.push(Tool::new("", "代码语言", "", |d, w, cx| {
-            d.enter(For::Language, w, cx)
-        }));
-        let words = Face::Words("代码语言".into(), 68.);
+        all.push(Tool::new(
+            "",
+            tr!("代码语言", "Code Language"),
+            "",
+            |d, w, cx| d.enter(For::Language, w, cx),
+        ));
+        let words = Face::Words(tr!("代码语言", "Language").into(), room(68., 76.));
         all.last_mut().unwrap().face = words;
         return all;
     }
@@ -448,32 +545,51 @@ fn markdown(editor: &gpdoc_plugin::prelude::Editor) -> Vec<Tool> {
         all.extend([
             run(
                 icons::BULLETS,
-                "列表",
-                "行首输入“- ”",
+                tr!("列表", "Bulleted List"),
+                tr!("行首输入“- ”", "Start a line with “- ”"),
                 gpdoc_plugin_bullet_list::Toggle,
             )
             .on(here.has("bulletList")),
-            run(icons::NUMBERS, "编号", "行首输入“1. ”", numbers).on(here.has("orderedList")),
+            run(
+                icons::NUMBERS,
+                tr!("编号", "Numbered List"),
+                tr!("行首输入“1. ”", "Start a line with “1. ”"),
+                numbers,
+            )
+            .on(here.has("orderedList")),
             run(
                 icons::TODO,
-                "待办",
-                "行首输入“[ ] ”",
+                tr!("待办", "Checklist"),
+                tr!("行首输入“[ ] ”", "Start a line with “[ ] ”"),
                 gpdoc_plugin_task_list::Toggle,
             )
             .on(here.has("taskList")),
             Tool::gap(),
         ]);
     }
-    let table = Tool::menu(Face::Icon(icons::TABLE), "表格", Menu::Table);
+    let table = Tool::menu(Face::Icon(icons::TABLE), tr!("表格", "Table"), Menu::Table);
     all.push(table.on(here.has("table")));
-    all.push(Tool::new(icons::PICTURE, "图片", "", |d, w, cx| {
-        d.ask_picture(w, cx)
-    }));
+    all.push(Tool::new(
+        icons::PICTURE,
+        tr!("图片", "Image"),
+        "",
+        |d, w, cx| d.ask_picture(w, cx),
+    ));
     if !here.has("table") {
         let rule = gpdoc_plugin_horizontal_rule::Set;
-        all.push(run(icons::MINUS, "分隔线", "空行输入“---”", rule));
+        all.push(run(
+            icons::MINUS,
+            tr!("分隔线", "Divider"),
+            tr!("空行输入“---”", "Type “---” on a blank line"),
+            rule,
+        ));
         let code = gpdoc_plugin_code_block::Toggle(Language::Keep);
-        all.push(run(icons::CODE_BLOCK, "代码块", "行首输入“``` ”", code));
+        all.push(run(
+            icons::CODE_BLOCK,
+            tr!("代码块", "Code Block"),
+            tr!("行首输入“``` ”", "Start a line with “``` ”"),
+            code,
+        ));
     }
     all
 }
@@ -493,20 +609,45 @@ fn pdf(view: &PdfView) -> Vec<Tool> {
         one.face = Face::Both(icon, words);
         one.on(view.at_work() == tool)
     };
-    let mut look = tool(icons::LOOK, "选择", "", "V", Use::Look);
+    let mut look = tool(icons::LOOK, tr!("选择", "Select"), "", "V", Use::Look);
     look.face = Face::Icon(icons::LOOK);
-    let mut picture = Tool::new(icons::PICTURE, "放一张图片", "", |d, w, cx| {
-        d.ask_picture(w, cx)
-    });
-    picture.face = Face::Both(icons::PICTURE, "图片");
+    let mut picture = Tool::new(
+        icons::PICTURE,
+        tr!("放一张图片", "Add an Image"),
+        "",
+        |d, w, cx| d.ask_picture(w, cx),
+    );
+    picture.face = Face::Both(icons::PICTURE, tr!("图片", "Image"));
     vec![
         Tool::gap(),
         look,
-        tool(icons::MARKER, "高亮文字", "高亮", "H", Use::Mark),
-        tool(icons::ADD_TEXT, "在页面上加字", "加字", "T", Use::Write),
-        tool(icons::EDIT_TEXT, "改页面原有的字", "改字", "E", Use::Retype),
+        tool(
+            icons::MARKER,
+            tr!("高亮文字", "Highlight Text"),
+            tr!("高亮", "Highlight"),
+            "H",
+            Use::Mark,
+        ),
+        tool(
+            icons::ADD_TEXT,
+            tr!("在页面上加字", "Add Text to the Page"),
+            tr!("加字", "Add Text"),
+            "T",
+            Use::Write,
+        ),
+        tool(
+            icons::EDIT_TEXT,
+            tr!("改页面原有的字", "Edit Text Already on the Page"),
+            tr!("改字", "Edit Text"),
+            "E",
+            Use::Retype,
+        ),
         Tool::gap(),
-        Tool::menu(Face::Both(icons::SIGN, "签名"), "签名", Menu::Sign),
+        Tool::menu(
+            Face::Both(icons::SIGN, tr!("签名", "Signature")),
+            tr!("签名", "Signature"),
+            Menu::Sign,
+        ),
         picture,
     ]
 }
@@ -514,6 +655,7 @@ fn pdf(view: &PdfView) -> Vec<Tool> {
 /// A size as Chinese documents name it, or in points.
 pub(super) fn size_name(half: u32) -> String {
     let known = word::SIZES.iter().find(|s| s.1 == half);
+    let known = known.filter(|_| lang::current() == Lang::Zh);
     let named = known.filter(|s| !s.0.starts_with(|c: char| c.is_ascii_digit()));
     named.map_or_else(|| format!("{}", half as f32 / 2.), |s| s.0.into())
 }
@@ -533,55 +675,79 @@ fn word(view: &WordView) -> Vec<Tool> {
     vec![
         Tool::gap(),
         Tool::menu(
-            Face::Words(here.style.clone().into(), 80.),
-            "样式",
+            Face::Words(here.style.clone().into(), room(80., 98.)),
+            tr!("样式", "Style"),
             Menu::Style,
         ),
         Tool::menu(
-            Face::Words(font_name(&here.look.east).to_owned().into(), 100.),
-            "字体",
+            Face::Words(
+                font_name(&here.look.east).to_owned().into(),
+                room(100., 134.),
+            ),
+            tr!("字体", "Font"),
             Menu::Font,
         ),
         Tool::menu(
             Face::Words(size_name(here.look.size).into(), 54.),
-            "字号",
+            tr!("字号", "Font Size"),
             Menu::Size,
         ),
         Tool::gap(),
-        word(icons::BOLD, "粗体", "Ctrl+B", Editor::bold).on(here.look.bold),
-        word(icons::ITALIC, "斜体", "Ctrl+I", Editor::italic).on(here.look.italic),
-        word(icons::UNDERLINE, "下划线", "Ctrl+U", Editor::underline).on(here.look.underline),
+        word(icons::BOLD, tr!("粗体", "Bold"), "Ctrl+B", Editor::bold).on(here.look.bold),
+        word(
+            icons::ITALIC,
+            tr!("斜体", "Italic"),
+            "Ctrl+I",
+            Editor::italic,
+        )
+        .on(here.look.italic),
+        word(
+            icons::UNDERLINE,
+            tr!("下划线", "Underline"),
+            "Ctrl+U",
+            Editor::underline,
+        )
+        .on(here.look.underline),
         Tool::menu(
             Face::Color(icons::COLOR, of(here.look.color, theme::text())),
-            "文字颜色",
+            tr!("文字颜色", "Text Color"),
             Menu::Color,
         ),
         Tool::menu(
             Face::Color(icons::MARKER, of(here.look.back, gpui::transparent_black())),
-            "突出显示",
+            tr!("突出显示", "Highlight Color"),
             Menu::Marker,
         ),
         Tool::gap(),
-        Tool::menu(Face::Icon(align), "对齐", Menu::Align),
+        Tool::menu(Face::Icon(align), tr!("对齐", "Alignment"), Menu::Align),
         word(
             icons::BULLETS,
-            "项目符号",
-            "行首输入“- ”",
+            tr!("项目符号", "Bulleted List"),
+            tr!("行首输入“- ”", "Start a line with “- ”"),
             |e| {
                 let on = e.here().list == Some(true);
                 e.set_list((!on).then_some(true));
             },
         )
         .on(here.list == Some(true)),
-        word(icons::NUMBERS, "编号", "行首输入“1. ”", |e| {
-            let on = e.here().list == Some(false);
-            e.set_list((!on).then_some(false));
-        })
+        word(
+            icons::NUMBERS,
+            tr!("编号", "Numbered List"),
+            tr!("行首输入“1. ”", "Start a line with “1. ”"),
+            |e| {
+                let on = e.here().list == Some(false);
+                e.set_list((!on).then_some(false));
+            },
+        )
         .on(here.list == Some(false)),
-        Tool::menu(Face::Icon(icons::SPACING), "行距", Menu::Spacing),
+        Tool::menu(
+            Face::Icon(icons::SPACING),
+            tr!("行距", "Line Spacing"),
+            Menu::Spacing,
+        ),
         Tool::gap(),
-        Tool::menu(Face::Icon(icons::TABLE), "表格", Menu::Table),
-        Tool::new(icons::PICTURE, "图片", "", |d, w, cx| {
+        Tool::menu(Face::Icon(icons::TABLE), tr!("表格", "Table"), Menu::Table),
+        Tool::new(icons::PICTURE, tr!("图片", "Image"), "", |d, w, cx| {
             d.ask_picture(w, cx)
         }),
     ]

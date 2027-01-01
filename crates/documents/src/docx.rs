@@ -1,4 +1,5 @@
 //! Blocks as a Word file, in the styles a new one has.
+use lang::{tr, Spoken, Text};
 
 use crate::blocks::flat;
 use crate::md::{Align, Block, Inline, Kind, List, Marks, What};
@@ -55,8 +56,8 @@ struct Writer<'a> {
     drawings: u32,
 }
 
-pub fn make(blocks: &[Block], images: Images) -> Result<Vec<u8>, String> {
-    const WRONG: &str = "写不成 Word 文件";
+pub fn make(blocks: &[Block], images: Images) -> Result<Vec<u8>, Spoken> {
+    let wrong = Text::new("写不成 Word 文件", "Couldn’t make a Word document");
     let pack = Pack::open(pack::new().into())?;
     let mut parts = Parts::new();
     let mut writer = Writer {
@@ -83,23 +84,23 @@ pub fn make(blocks: &[Block], images: Images) -> Result<Vec<u8>, String> {
         count,
         ..
     } = writer;
-    let styles = pack::kind(&pack, now.parts, "styles").ok_or(WRONG)?;
-    relations.write(&mut now).ok_or(WRONG)?;
+    let styles = pack::kind(&pack, now.parts, "styles").ok_or(wrong)?;
+    relations.write(&mut now).ok_or(wrong)?;
     if count > 0 {
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
         let all = format!("{head}<w:numbering xmlns:w=\"{W}\">{kinds}{lists}</w:numbering>");
-        now.need("numbering", NUMBERING, &all).ok_or(WRONG)?;
+        now.need("numbering", NUMBERING, &all).ok_or(wrong)?;
     }
-    let whole = now.text(&styles).ok_or(WRONG)?;
+    let whole = now.text(&styles).ok_or(wrong)?;
     let whole = whole.replace("</w:styles>", &(headings() + "</w:styles>"));
     now.parts.insert(styles, whole.into_bytes().into());
-    let whole = now.text(&pack.main).ok_or(WRONG)?;
+    let whole = now.text(&pack.main).ok_or(wrong)?;
     if !out.is_empty() {
         let whole = whole.replacen("<w:p/>", &out, 1);
         now.parts
             .insert(pack.main.clone(), whole.into_bytes().into());
     }
-    pack.write(&parts).ok_or_else(|| WRONG.into())
+    pack.write(&parts).ok_or_else(|| wrong.into())
 }
 
 /// A new file has three.
@@ -321,7 +322,7 @@ impl Writer<'_> {
                 What::Raw(text) => put(text, &mut inside),
                 What::Image { src, alt, .. } => match self.image(src, at) {
                     Some(drawing) => inside += &drawing,
-                    None if alt.is_empty() => put("[图片]", &mut inside),
+                    None if alt.is_empty() => put(tr!("[图片]", "[Image]"), &mut inside),
                     None => put(&format!("[{alt}]"), &mut inside),
                 },
             }

@@ -31,6 +31,7 @@ fn take(typed: &mut Typed, word: &str) -> bool {
         .unwrap_or(word.len());
     let (number, unit) = word.split_at(at);
     // What is no limit leaves the one typed before it as it is.
+    // One language: what may be typed is the same in both.
     match unit {
         "" => {
             let quality = number.parse().ok().filter(|q| (1..=100).contains(q));

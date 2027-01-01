@@ -30,6 +30,7 @@ use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin};
 
 use desktop::Desktop;
+use lang::{tr, trf};
 use settings::Level;
 use state::{Found, Order, State};
 use work::Shared;
@@ -116,8 +117,14 @@ impl TinyImg {
                             Some(paths) if !paths.is_empty() => {
                                 return take_in(shared, paths, order)
                             }
-                            Some(_) => "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C",
-                            None => "没有添加：剪贴板正被占用，或内容刚变了，请再试一次",
+                            Some(_) => tr!(
+                                "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C",
+                                "There are no copied images. Select images in File Explorer and press Ctrl+C first"
+                            ),
+                            None => tr!(
+                                "没有添加：剪贴板正被占用，或内容刚变了，请再试一次",
+                                "Nothing was added. Another app is using the clipboard, or its contents just changed. Try again"
+                            ),
                         };
                         let state = shared.lock();
                         if state.open && state.opening == order.opening {
@@ -139,11 +146,17 @@ impl TinyImg {
                         };
                         let state = shared.lock();
                         if copied {
-                            let said = format!("已复制 {} 个文件，可以直接粘贴", there.len());
+                            let said = trf!(
+                                zh: ("已复制 {} 个文件，可以直接粘贴", there.len()),
+                                en: ("{} copied and ready to paste", lang::count(there.len(), "file", "files"))
+                            );
                             state.remote.notify(&said, Loud::Info);
                         } else {
                             state
-                                .warn("没有复制：剪贴板正被占用或刚有了别的内容，或文件已不在原处");
+                                .warn(tr!(
+                                    "没有复制：剪贴板正被占用或刚有了别的内容，或文件已不在原处",
+                                    "Nothing was copied. Another app is using or just changed the clipboard, or the files were moved"
+                                ));
                         }
                     });
                 }
@@ -262,10 +275,16 @@ fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
             return;
         }
         if others > 0 {
-            s.warn(&format!("{others} 个不是 PNG、JPG、WebP 图片，没有加入"));
+            s.warn(&trf!(
+                zh: ("{others} 个不是 PNG、JPG、WebP 图片，没有加入"),
+                en: ("Couldn’t add {}. Only PNG, JPG, and WebP images are supported", lang::count(others, "item", "items"))
+            ));
         }
         if gone > 0 {
-            s.warn(&format!("{gone} 张图片不见了或无法访问，没有加入"));
+            s.warn(&trf!(
+                zh: ("{gone} 张图片不见了或无法访问，没有加入"),
+                en: ("Couldn’t add {}. The file is missing or can’t be opened", lang::count(gone, "image", "images"))
+            ));
         }
         s.add(found, order);
     });
@@ -280,9 +299,31 @@ impl TinyImg {
         drop(state);
         self.shared.wake();
     }
+
+    /// The same, and the page of the settings if it is open: how often Tinify was used this month is there too.
+    fn show(&self) {
+        self.go_on(self.shared.lock());
+        let mut state = self.shared.lock();
+        if state.page.is_some() {
+            let page = page::page(&state);
+            if state.page.as_ref() != Some(&page) {
+                state.remote.settings(page.clone());
+                state.page = Some(page);
+            }
+        }
+    }
 }
 
 impl Plugin for TinyImg {
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        self.show();
+    }
+
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         if self.threads && !self.started {
             self.started = true;
@@ -307,16 +348,7 @@ impl Plugin for TinyImg {
                 }
             }
         }
-        self.go_on(self.shared.lock());
-        // How often Tinify was used this month is there too.
-        let mut state = self.shared.lock();
-        if state.page.is_some() {
-            let page = page::page(&state);
-            if state.page.as_ref() != Some(&page) {
-                state.remote.settings(page.clone());
-                state.page = Some(page);
-            }
-        }
+        self.show();
     }
 
     fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {

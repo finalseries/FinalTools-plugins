@@ -47,6 +47,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use lang::tr;
+pub use lang::Spoken;
 use serde::{Deserialize, Serialize};
 
 /// More of a file than this is not taken into memory.
@@ -328,7 +330,7 @@ pub enum Failed {
     /// What FFmpeg said when it did not do it: mostly that something is wrong with the file.
     Said(String),
     /// What is wrong with a document, in words for a person.
-    Told(String),
+    Told(Spoken),
     /// It cannot be read, or the result not be written.
     File(io::Error),
     Cancelled,
@@ -487,9 +489,13 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
         }
         (Kind::Picture, To::Bare) => {
             let made = bare::bare(&bytes(path)?)?;
-            place::named(&[path], "-无信息", own(path), go, |to| {
-                Ok(std::fs::write(to, &made)?)
-            })
+            place::named(
+                &[path],
+                tr!("-无信息", "-no-metadata"),
+                own(path),
+                go,
+                |to| Ok(std::fs::write(to, &made)?),
+            )
         }
 
         (Kind::Picture, To::Cut(inside)) => cut(path, inside, go),
@@ -566,7 +572,7 @@ fn smaller(path: &Path, most: Option<u32>, go: &Go) -> Result<PathBuf> {
     if max_bytes.is_some_and(|most| made.len() as u64 > most) {
         return Err(Failed::NotSoSmall);
     }
-    place::named(&[path], "-压缩", own(path), go, |to| {
+    place::named(&[path], tr!("-压缩", "-compressed"), own(path), go, |to| {
         Ok(std::fs::write(to, &made)?)
     })
 }
@@ -692,9 +698,13 @@ fn cut(path: &Path, inside: bool, go: &Go) -> Result<PathBuf> {
     cut::background(&mut dots, size.0 as usize, one.is_lossy, inside)?;
     go.on()?;
     let made = one.on_screen(&dots, size, true)?;
-    place::named(&[path], "-去背景", To::Png.extension(), go, |out| {
-        made.save(To::Png, out, go)
-    })
+    place::named(
+        &[path],
+        tr!("-去背景", "-no-background"),
+        To::Png.extension(),
+        go,
+        |out| made.save(To::Png, out, go),
+    )
 }
 
 /// Of all pages into one, with a line between them.

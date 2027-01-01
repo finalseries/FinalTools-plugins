@@ -82,7 +82,7 @@ fn par(props: &str, text: &str) -> String {
     format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
 }
 
-fn made(next: Result<Next, String>) -> Made {
+fn made(next: Result<Next, Spoken>) -> Made {
     match next.unwrap() {
         Next::Made(made) => made,
         Next::Lay(_) => panic!("it has to be laid out"),
@@ -759,5 +759,29 @@ fn files_named() {
             cx.update(|cx| cx.quit());
         })
         .detach();
+    });
+}
+
+#[test]
+fn what_is_said_of_it_is_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        for kind in [Kind::Word, Kind::Markdown, Kind::Text, Kind::Pdf] {
+            for format in Format::from(kind) {
+                assert!(!lang::has_chinese(format.name()));
+            }
+        }
+        let missing = |letters: &str, pictures| Missing {
+            letters: letters.chars().collect(),
+            pictures,
+        };
+        assert_eq!(lacks(&missing("", 0)), None);
+        assert_eq!(
+            lacks(&missing("ab", 1)).unwrap(),
+            "The PDF is blank in place of 1 image that couldn’t be read. No font has “ab”, so boxes are shown instead"
+        );
+        assert_eq!(
+            lacks(&missing("abcdefg", 0)).unwrap(),
+            "No font has “abcde” and others, so boxes are shown instead"
+        );
     });
 }

@@ -1660,6 +1660,137 @@ fn a_panel_alone_has_no_settings_either_when_they_have_a_page() {
     }
 }
 
+/// Everything a panel and its settings can say, on a panel whose text is in both.
+#[test]
+fn all_of_it_is_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        let dir = Folder::new();
+        let bin = Folder::new();
+        let good = dir.file("a.png", &picture());
+        let bad = dir.file("b.png", b"no picture");
+        let small = dir.file("c.webp", &testdata("photo.webp"));
+        let mut panel = Panel::open();
+        *panel.desk.bin.lock().unwrap() = Some(bin.0.clone());
+        let is_english = |panel: &Panel| {
+            let shown = format!("{:?}", panel.tree);
+            assert!(!lang::has_chinese(&shown), "{shown}");
+        };
+        is_english(&panel);
+        for text in ["200k 1920px 70", "200k what", ""] {
+            panel.input(text);
+            is_english(&panel);
+        }
+        panel.input("200k");
+        assert_eq!(panel.text("limits"), "Up to 200 KB each");
+        panel.input("200k what");
+        assert!(panel
+            .text("limits")
+            .starts_with("Up to 200 KB each. “what” isn’t a limit."));
+        panel.input("");
+        panel.click("lossless");
+        panel.drop(&[&good, &bad, &small]);
+        is_english(&panel);
+        panel.work();
+        is_english(&panel);
+        let summary = panel.text("summary").to_string();
+        assert!(summary.starts_with("1 image saved: "), "{summary}");
+        assert!(summary.ends_with(" smaller · 1 already small enough · 1 failed"));
+        assert_eq!(
+            panel.said(1),
+            "Failed: This isn’t a PNG, JPG, or WebP image."
+        );
+        assert_eq!(panel.text("copy"), "Copy 1 Result");
+        panel.press(0, "look");
+        is_english(&panel);
+        panel.work();
+        is_english(&panel);
+        panel.click("replace");
+        assert_eq!(panel.text("redo"), "Redo 1 Image with New Settings");
+        panel.click("redo");
+        panel.work();
+        is_english(&panel);
+        assert!(panel.said(0).ends_with(" · Replaced the original"));
+        panel.click("cloud");
+        is_english(&panel);
+        panel.click("copy");
+        *panel.desk.files.lock().unwrap() = vec![dir.file("d.txt", b""), dir.0.join("gone.png")];
+        panel.click("paste");
+        panel.work();
+        let notices = panel.notices().into_iter().map(|n| n.0);
+        let expected = [
+            "1 file copied and ready to paste",
+            "Couldn’t add 1 item. Only PNG, JPG, and WebP images are supported",
+            "Couldn’t add 1 image. The file is missing or can’t be opened",
+        ];
+        assert_eq!(notices.collect::<Vec<_>>(), expected);
+
+        let mut sheet = Sheet::open(Some(RecordOutcome::Empty), &[]);
+        for set in [
+            ("place", Value::Chosen("replace".into())),
+            ("cloud", Value::On(true)),
+            ("key", Value::Text("密钥".into())),
+            ("key", Value::Text("k3y".into())),
+        ] {
+            sheet.set(set.0, set.1);
+            let shown = format!("{:?}", sheet.page);
+            assert!(!lang::has_chinese(&shown), "{shown}");
+        }
+        sheet.open_panel(&[]);
+        is_english(&sheet.panel);
+    });
+}
+
+/// Regression: why a picture failed, and what there was to know of a result, stayed in the language it was said in.
+#[test]
+fn what_became_of_a_picture_is_in_another_language_too() {
+    let dir = Folder::new();
+    let paths = [1, 2, 3].map(|i| dir.file(&format!("{i}.png"), &picture()));
+    let bad = dir.file("bad.png", b"no picture");
+    let mut panel = Panel::cloud("k");
+    panel.drop(&[&paths[0], &paths[1], &bad]);
+    panel.work();
+    let up: Vec<RequestId> = panel.requests().iter().map(|r| r.0).collect();
+    panel.answer(up[0], 400, &[], br#"{"message":"Too odd"}"#);
+    let (request, outcome) = (up[1], HttpOutcome::Unreachable);
+    panel.tell(ToPlugin::Http { request, outcome }, &[]);
+    // The original cannot go to the recycle bin.
+    panel.click("local");
+    panel.click("replace");
+    panel.drop(&[&paths[2]]);
+    panel.work();
+    assert_eq!(panel.said(0), "失败：Tinify 不接受这个文件（Too odd）");
+    assert!(panel.said(3).ends_with("原图不能移到回收站，没有替换"));
+    lang::with(lang::Lang::En, || {
+        // The tree is the one that is sent when FinalTools tells of another language.
+        panel.tree = panel.plugin.shared.lock().tree();
+        for (i, said) in [
+            "Failed: Tinify didn’t accept this file: Too odd",
+            "Failed: Couldn’t connect to Tinify.",
+            "Failed: This isn’t a PNG, JPG, or WebP image.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(panel.said(i), *said);
+        }
+        let kept = panel.said(3);
+        let why = "The original can’t be moved to the Recycle Bin, so it wasn’t replaced";
+        assert!(kept.ends_with(why), "{kept}");
+    });
+}
+
+/// It is asked for and told as it is: to whom the key goes.
+#[test]
+fn the_page_says_that_tinify_gets_the_key() {
+    let sheet = Sheet::open(Some(RecordOutcome::Empty), &[]);
+    lang::with(lang::Lang::En, || {
+        let page = crate::page::page(&sheet.panel.plugin.shared.lock());
+        let said = format!("{page:?}");
+        assert!(said.contains("is sent to Tinify to sign in"), "{said}");
+        assert!(!said.contains("stays on this PC"));
+    });
+}
+
 #[test]
 fn settings_that_cannot_be_kept_are_not_changed() {
     let mut sheet = Sheet::open(Some(RecordOutcome::Failed), &[]);
@@ -1677,10 +1808,16 @@ fn store_shots() {
     };
     let dir = Folder::new();
     let files = [
-        dir.file("旋钮.jpg", &sample("made-1.jpg")),
-        dir.file("唱片.jpg", &sample("made-2.jpg")),
-        dir.file("网页截图.png", &testdata("screenshot.png")),
-        dir.file("风景.jpg", &testdata("photo.jpg")),
+        dir.file(lang::tr!("旋钮.jpg", "Knob.jpg"), &sample("made-1.jpg")),
+        dir.file(lang::tr!("唱片.jpg", "Record.jpg"), &sample("made-2.jpg")),
+        dir.file(
+            lang::tr!("网页截图.png", "Web Screenshot.png"),
+            &testdata("screenshot.png"),
+        ),
+        dir.file(
+            lang::tr!("风景.jpg", "Landscape.jpg"),
+            &testdata("photo.jpg"),
+        ),
     ];
     let mut panel = Panel::open();
     panel.drop(&files.each_ref().map(|f| f.as_path()));

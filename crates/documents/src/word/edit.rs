@@ -1,5 +1,6 @@
 //! The open document: the caret, what may be done to the text, and undo.
 
+use lang::{tr, trf, Spoken, Text};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -101,20 +102,20 @@ pub struct Here {
 pub fn style_name(name: &str) -> String {
     let low = name.to_ascii_lowercase();
     match &*low {
-        "normal" => "正文".into(),
-        "title" => "大标题".into(),
-        "subtitle" => "副标题".into(),
-        "list paragraph" => "列表段落".into(),
-        "no spacing" => "无间隔".into(),
-        "quote" => "引用".into(),
-        "caption" => "题注".into(),
-        "body text" => "正文文本".into(),
-        "header" => "页眉".into(),
-        "footer" => "页脚".into(),
+        "normal" => tr!("正文", "Normal").into(),
+        "title" => tr!("大标题", "Title").into(),
+        "subtitle" => tr!("副标题", "Subtitle").into(),
+        "list paragraph" => tr!("列表段落", "List Paragraph").into(),
+        "no spacing" => tr!("无间隔", "No Spacing").into(),
+        "quote" => tr!("引用", "Quote").into(),
+        "caption" => tr!("题注", "Caption").into(),
+        "body text" => tr!("正文文本", "Body Text").into(),
+        "header" => tr!("页眉", "Header").into(),
+        "footer" => tr!("页脚", "Footer").into(),
         _ => match low.strip_prefix("heading ") {
-            Some(n) => format!("标题 {n}"),
+            Some(n) => trf!("标题 {n}", "Heading {n}"),
             None => match low.strip_prefix("toc ") {
-                Some(n) if n != "heading" => format!("目录 {n}"),
+                Some(n) if n != "heading" => trf!("目录 {n}", "TOC {n}"),
                 _ => name.into(),
             },
         },
@@ -125,6 +126,7 @@ pub fn style_name(name: &str) -> String {
 pub fn count(text: &str) -> usize {
     let (mut n, mut word) = (0, false);
     for c in text.chars() {
+        // One language: the marks that count as characters.
         let wide = matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
             || "，。、；：？！“”‘’（）《》【】…—·".contains(c);
         if wide {
@@ -144,11 +146,17 @@ fn low(c: char) -> char {
 }
 
 impl Editor {
-    pub fn open(bytes: Rc<[u8]>) -> Result<Editor, String> {
+    pub fn open(bytes: Rc<[u8]>) -> Result<Editor, Spoken> {
         let pack = Pack::open(bytes)?;
         let parts = Parts::new();
-        let main = pack::text(&pack, &parts, &pack.main).ok_or("不是完整的 Word 文件")?;
-        let tree = Tree::read(&main).ok_or("这份文件的写法认不出来，请用 Word 打开")?;
+        let main = pack::text(&pack, &parts, &pack.main).ok_or(Text::new(
+            "不是完整的 Word 文件",
+            "This isn’t a complete Word document",
+        ))?;
+        let tree = Tree::read(&main).ok_or(Text::new(
+            "这份文件的写法认不出来，请用 Word 打开",
+            "This document is written in a way that can’t be read here. Open it in Word",
+        ))?;
         let mut own = Editor {
             counts: Default::default(),
             now: State {
@@ -223,7 +231,7 @@ impl Editor {
     }
 
     /// The whole file as it is now.
-    pub fn write(&self) -> Result<Vec<u8>, String> {
+    pub fn write(&self) -> Result<Vec<u8>, Spoken> {
         let mut parts = (*self.now.parts).clone();
         let tree = Tree {
             blocks: self.now.blocks.clone(),
@@ -231,17 +239,27 @@ impl Editor {
         };
         let text = tree.write();
         // What is written has to be read as what is on the screen.
-        let again = Tree::read(&text).ok_or("写出来的内容读不回来，没有保存")?;
+        let again = Tree::read(&text).ok_or(Text::new(
+            "写出来的内容读不回来，没有保存",
+            "Not saved, because the document couldn’t be read back",
+        ))?;
         let words = |blocks: &Blocks| {
             let paths = cut::paths(blocks);
             let all = paths.iter().filter_map(|p| cut::par(blocks, p));
             all.map(Par::text).collect::<Vec<_>>()
         };
         if words(&again.blocks) != words(&self.now.blocks) {
-            return Err("写出来的内容和屏幕上的不一样，没有保存".into());
+            return Err(Text::new(
+                "写出来的内容和屏幕上的不一样，没有保存",
+                "Not saved, because what was written doesn’t match what you see",
+            )
+            .into());
         }
         parts.insert(self.pack.main.clone(), text.into_bytes().into());
-        let out = self.pack.write(&parts).ok_or("写不成 Word 文件")?;
+        let out = self.pack.write(&parts).ok_or(Text::new(
+            "写不成 Word 文件",
+            "Couldn’t make a Word document",
+        ))?;
         Pack::open(out.as_slice().into())?;
         Ok(out)
     }
@@ -1202,7 +1220,7 @@ impl Editor {
         look.strike = looks.iter().all(|l| l.strike);
         let style = set.style.as_deref().and_then(|id| self.styles.get(id));
         Here {
-            style: style.map_or("正文".into(), |s| style_name(&s.name)),
+            style: style.map_or(tr!("正文", "Normal").into(), |s| style_name(&s.name)),
             list: set.list.map(|l| self.lists.bullet(l.0)),
             table: cut::table(&self.now.blocks, &self.caret.path).is_some(),
             link: self.link().map(|l| l.1),
@@ -1480,6 +1498,7 @@ impl Editor {
             .par(&self.caret.path)
             .map(Par::text)
             .unwrap_or_default();
+        // One language: what may be typed in front of a list.
         let bullets = match &text.chars().take(self.caret.at).collect::<String>()[..] {
             "-" | "*" | "•" => true,
             "1." | "1、" => false,
@@ -1652,7 +1671,7 @@ impl Editor {
         let what = What::Object(Rc::new(Object {
             xml: drawing(&rel, id, size),
             run: true,
-            label: "图片".into(),
+            label: Text::new("图片", "Image").into(),
             picture: Some(Picture { rel, size }),
         }));
         self.object(what);
@@ -2679,8 +2698,9 @@ fn next_word(text: &str, at: usize, on: bool) -> usize {
 /// A picture in a run, by the relation that leads to it.
 pub fn drawing(rel: &str, id: u32, (cx, cy): (i64, i64)) -> String {
     const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006";
+    let name = trf!("图片 {id}", "Picture {id}");
     format!(
-        "<w:drawing><wp:inline xmlns:wp=\"{MAIN}/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{id}\" name=\"图片 {id}\"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a=\"{MAIN}/main\" noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic xmlns:a=\"{MAIN}/main\"><a:graphicData uri=\"{MAIN}/picture\"><pic:pic xmlns:pic=\"{MAIN}/picture\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"图片 {id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"
+        "<w:drawing><wp:inline xmlns:wp=\"{MAIN}/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{id}\" name=\"{name}\"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a=\"{MAIN}/main\" noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic xmlns:a=\"{MAIN}/main\"><a:graphicData uri=\"{MAIN}/picture\"><pic:pic xmlns:pic=\"{MAIN}/picture\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"{name}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"
     )
 }
 

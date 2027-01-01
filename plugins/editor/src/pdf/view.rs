@@ -8,10 +8,11 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, px, App, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
     Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent, SharedString, Task, Window,
+    MouseMoveEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent, Task, Window,
 };
 use hayro::kurbo::{Point, Rect, Size};
 
+use lang::{trf, Spoken};
 use lopdf::ObjectId;
 use serde_json::{json, Value};
 
@@ -45,12 +46,12 @@ pub enum Tool {
 
 /// Something to say in the line below.
 pub struct Told {
-    pub what: SharedString,
+    pub what: Spoken,
     pub alarm: bool,
 }
 
 /// A text could not be changed. [`PdfView::cover`] does what can be done instead.
-pub struct Refused(pub String);
+pub struct Refused(pub Spoken);
 
 /// What is typed on a page is another text now, which is not in the document yet.
 pub struct Typed;
@@ -240,7 +241,7 @@ impl PdfView {
 
     pub(super) fn tell(
         &self,
-        what: impl std::convert::Into<SharedString>,
+        what: impl std::convert::Into<Spoken>,
         alarm: bool,
         cx: &mut Context<Self>,
     ) {
@@ -249,7 +250,7 @@ impl PdfView {
     }
 
     /// Something was changed, or was to be.
-    fn done<T>(&mut self, result: Result<T, String>, cx: &mut Context<Self>) -> Option<T> {
+    fn done<T>(&mut self, result: Result<T, Spoken>, cx: &mut Context<Self>) -> Option<T> {
         let known: Vec<u64> = self.paper.leaves().iter().map(|l| l.rev).collect();
         self.notes.retain(|rev, _| known.contains(rev));
         self.here = self.here.min(known.len() - 1);
@@ -533,7 +534,7 @@ impl PdfView {
         let text = self.selected();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.replace('\n', "\r\n")));
-            self.tell("已复制", false, cx);
+            self.tell(lang::Text::new("已复制", "Copied"), false, cx);
         }
     }
 
@@ -613,11 +614,19 @@ impl PdfView {
     /// Tells what the tool does.
     fn hint(&mut self, cx: &mut Context<Self>) {
         let hint = match self.tool {
-            Tool::Look => "",
-            Tool::Mark => "拖过文字就涂上颜色，按 Esc 结束",
-            Tool::Write => "点一下要写字的地方",
-            Tool::Retype => "点一下要改的那行字",
-            Tool::Stick => "点一下要放的地方，按 Esc 取消",
+            Tool::Look => return self.tell(Spoken::default(), false, cx),
+            Tool::Mark => lang::Text::new(
+                "拖过文字就涂上颜色，按 Esc 结束",
+                "Drag over text to highlight it. Press Esc when you’re done",
+            ),
+            Tool::Write => lang::Text::new("点一下要写字的地方", "Click where you want to write"),
+            Tool::Retype => {
+                lang::Text::new("点一下要改的那行字", "Click the line you want to change")
+            }
+            Tool::Stick => lang::Text::new(
+                "点一下要放的地方，按 Esc 取消",
+                "Click where you want to put it. Press Esc to cancel",
+            ),
         };
         self.tell(hint, false, cx);
     }
@@ -721,7 +730,14 @@ impl PdfView {
         });
         self.sel = None;
         if !single {
-            self.tell("点别处或按 Esc 完成", false, cx);
+            self.tell(
+                lang::Text::new(
+                    "点别处或按 Esc 完成",
+                    "Click elsewhere or press Esc when you’re done",
+                ),
+                false,
+                cx,
+            );
         }
         cx.emit(Moved);
         cx.notify();
@@ -1118,7 +1134,13 @@ impl PdfView {
         let done = self.paper.remove(here);
         if self.done(done, cx).is_some() {
             self.tell(
-                format!("已删除第 {} 页，Ctrl+Z 可以撤销", here + 1),
+                Spoken::of(|| {
+                    trf!(
+                        "已删除第 {} 页，Ctrl+Z 可以撤销",
+                        "Deleted page {}. Undo with Ctrl+Z",
+                        here + 1
+                    )
+                }),
                 false,
                 cx,
             );
@@ -1143,11 +1165,24 @@ impl PdfView {
         self.forget();
         let at = self.paper.leaves().iter().position(|l| l.id == after);
         let Some(at) = at.map(|at| at + 1) else {
-            return self.tell("要插在后面的那一页已经不在了，没有插入", true, cx);
+            return self.tell(
+                lang::Text::new(
+                    "要插在后面的那一页已经不在了，没有插入",
+                    "Nothing was inserted, because the page it was to follow is gone",
+                ),
+                true,
+                cx,
+            );
         };
         let done = self.paper.insert(at, bytes);
         if let Some(count) = self.done(done, cx) {
-            self.tell(format!("已插入 {count} 页"), false, cx);
+            let pages = Spoken::of(|| {
+                trf!(
+                    zh: ("已插入 {count} 页"),
+                    en: ("Inserted {}", lang::count(count, "page", "pages"))
+                )
+            });
+            self.tell(pages, false, cx);
             self.show(at, None);
         }
     }
@@ -1230,7 +1265,7 @@ impl PdfView {
         if matches!(&self.waiting, Some((query, _)) if query != &self.finding) {
             self.waiting = None;
             // Clear the waiting message without reporting a failed search.
-            self.tell("", false, cx);
+            self.tell(Spoken::default(), false, cx);
         }
     }
 
@@ -1239,7 +1274,14 @@ impl PdfView {
         cx.notify();
         if !self.press.can_search(self.paper.leaves()) {
             self.waiting = None;
-            self.tell("无法读取所有页面的文字，不能完成查找", true, cx);
+            self.tell(
+                lang::Text::new(
+                    "无法读取所有页面的文字，不能完成查找",
+                    "Not all pages have text that can be read, so the search isn’t complete",
+                ),
+                true,
+                cx,
+            );
             return Some(None);
         }
         if !self.all_read() {
@@ -1465,7 +1507,8 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         let made = self.paper.plan(page).and_then(|plan| {
-            let near = near(&plan.text).ok_or("这里没有字")?;
+            let near =
+                near(&plan.text).ok_or(lang::Text::new("这里没有字", "There’s no text here"))?;
             let piece = self.paper.piece(page, &plan, near)?;
             Ok((plan, piece))
         });
@@ -1481,7 +1524,11 @@ impl PdfView {
                     window,
                     cx,
                 );
-                self.tell("Enter 确定，Esc 取消", false, cx);
+                self.tell(
+                    lang::Text::new("Enter 确定，Esc 取消", "Enter to confirm, Esc to cancel"),
+                    false,
+                    cx,
+                );
             }
             Err(why) => self.tell(why, true, cx),
         }
@@ -1664,7 +1711,9 @@ impl PdfView {
     }
 
     pub(super) fn panel_up(&mut self, cx: &mut Context<Self>) {
-        if let Drag::Page(from, to) = std::mem::replace(&mut self.drag, Drag::No) {
+        // What is pulled on a page also ends outside of the panel, and is not the panel's to end.
+        if let Drag::Page(from, to) = self.drag {
+            self.drag = Drag::No;
             if let Some(to) = to {
                 self.shift_page(from, to, cx);
             }
@@ -1710,7 +1759,11 @@ impl PdfView {
                 let all = self.text(page).letters.len();
                 self.sel = Some(((page, 0), (page, all)));
                 self.chosen = None;
-                self.tell("选中了这一页的文字", false, cx);
+                self.tell(
+                    lang::Text::new("选中了这一页的文字", "Selected the text on this page"),
+                    false,
+                    cx,
+                );
                 cx.emit(Moved);
                 cx.notify();
                 return cx.stop_propagation();
@@ -2157,6 +2210,9 @@ mod search_tests {
         });
         // Both closing the search and typing a different query dismiss the waiting message.
         let cleared = messages.try_iter().collect::<Vec<_>>();
-        assert_eq!(cleared, [("".into(), false), ("".into(), false)]);
+        assert_eq!(
+            cleared,
+            [(Spoken::default(), false), (Spoken::default(), false)]
+        );
     }
 }
