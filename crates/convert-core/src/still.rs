@@ -36,23 +36,24 @@ fn bmp(from: &Picture) -> Result<Vec<u8>> {
     let row = (width as usize * 3).next_multiple_of(4);
     let bytes = row * height as usize;
     let whole = u32::try_from(HEAD + bytes).map_err(|_| Failed::TooLarge)?;
-    let mut all = b"BM".to_vec();
+    let mut all = Vec::with_capacity(whole as usize);
+    all.extend(b"BM");
     all.extend(whole.to_le_bytes());
     all.extend([0; 4]);
     all.extend((HEAD as u32).to_le_bytes());
     all.extend(rows_head(width, height, 24, bytes as u32));
-    let rgba = from.rgba()?;
-    for from in rgba.chunks_exact(width as usize * 4).rev() {
-        let start = all.len();
-        for [r, g, b, a] in from.as_chunks::<4>().0 {
+    all.resize(whole as usize, 0);
+    let mut rows = all[HEAD..].chunks_exact_mut(row).rev();
+    from.rgba_rows(|line| {
+        let dest = rows.next().unwrap();
+        for (pixel, [r, g, b, a]) in dest.as_chunks_mut::<3>().0.iter_mut().zip(line) {
             let on = |c: &u8| {
                 let (c, a) = (u32::from(*c), u32::from(*a));
                 ((c * a + 255 * (255 - a) + 127) / 255) as u8
             };
-            all.extend([on(b), on(g), on(r)]);
+            *pixel = [on(b), on(g), on(r)];
         }
-        all.resize(start + row, 0);
-    }
+    })?;
     Ok(all)
 }
 
@@ -159,4 +160,31 @@ fn svg(from: Picture) -> Result<Vec<u8>> {
     all.push_str(&documents::html::base64(&picture));
     all.push_str("\"/></svg>\n");
     Ok(all.into_bytes())
+}
+
+#[test]
+fn bitmap_rows_run_backwards_across_pieces() {
+    // 1023 RGBA rows fit in 4 MiB. The last row goes first, with one byte of padding.
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 1025, 1024);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut dots = Vec::new();
+    for y in 0..1024_u16 {
+        let [lo, hi] = y.to_le_bytes();
+        dots.extend([lo, hi, 20, 255].repeat(1024));
+        dots.extend([0, 100, 200, 128]);
+    }
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&dots)
+        .unwrap();
+    let picture = crate::picture::of_bytes(png).unwrap().open(0).unwrap();
+    let made = bmp(&picture).unwrap();
+    assert_eq!(made.len(), 54 + 1024 * 3076);
+    for (y, row) in made[54..].as_chunks::<3076>().0.iter().rev().enumerate() {
+        let [lo, hi] = (y as u16).to_le_bytes();
+        assert_eq!(row[..3072], [20, hi, lo].repeat(1024));
+        assert_eq!(row[3072..], [227, 177, 127, 0]);
+    }
 }
