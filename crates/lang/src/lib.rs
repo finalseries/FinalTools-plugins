@@ -183,7 +183,11 @@ impl Text {
     }
 
     pub fn s(self) -> &'static str {
-        match current() {
+        self.of(current())
+    }
+
+    fn of(self, lang: Lang) -> &'static str {
+        match lang {
             Lang::Zh => self.zh,
             Lang::En => self.en,
         }
@@ -234,9 +238,10 @@ impl From<Text> for Cow<'static, str> {
 }
 
 impl PartialEq for Text {
-    /// By both, so that it holds whichever language is in use, and when that changes.
+    /// Both in the one language that is in use now, also when that changes meanwhile.
     fn eq(&self, other: &Text) -> bool {
-        (self.zh, self.en) == (other.zh, other.en)
+        let lang = current();
+        self.of(lang) == other.of(lang)
     }
 }
 
@@ -361,7 +366,8 @@ mod tests {
             assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
             assert!(HELLO == "你好" && with(Lang::En, || HELLO == "Hello"));
         });
-        assert!(HELLO == Text::new("你好", "Hello") && HELLO != Text::new("你好", "Hi"));
+        let hi = Text::new("你好", "Hi");
+        assert!(with(Lang::Zh, || HELLO == hi) && with(Lang::En, || HELLO != hi));
     }
 
     #[test]

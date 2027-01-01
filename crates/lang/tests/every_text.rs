@@ -455,11 +455,10 @@ fn no_text_is_in_chinese_alone() {
 
 #[test]
 fn a_plug_in_without_any_english_is_found() {
-    let folder = std::env::temp_dir().join(format!("every-text-{}", std::process::id()));
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("every-text");
     std::fs::create_dir_all(folder.join("src")).unwrap();
     std::fs::write(folder.join("src/lib.rs"), "fn a() { f(\"甲\") }").unwrap();
     let (must, may) = (look(&folder, true), look(&folder, false));
-    std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!((must.len(), may.len()), (1, 0), "{must:?}");
 }
 
