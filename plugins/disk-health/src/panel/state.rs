@@ -178,9 +178,8 @@ impl State {
                     }
                 }
             };
-            if let Some(places) = places {
-                disk.place(places);
-            }
+            // A letter may be another disk's by now: what is not said again is not known.
+            disk.place(places.unwrap_or(&Places::default()));
             if disk.now == Now::Idle {
                 disk.now = Now::Waits {
                     wake: false,

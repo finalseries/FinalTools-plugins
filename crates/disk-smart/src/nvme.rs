@@ -57,11 +57,11 @@ pub fn health(log: &[u8]) -> Option<Health> {
 /// a `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`.
 pub fn limits(of: &[u8]) -> (Option<i32>, Option<i32>) {
     let word = |at: usize| Some(u32::from_le_bytes(*of.get(at..)?.first_chunk()?) as usize);
-    // Its own length and all of it, with at least one sensor of 16 bytes.
+    // Its version, which is its length with one sensor, and the length it has with all of them, of 16 bytes each.
     let whole = || {
         let sensors = usize::from(u16::from_le_bytes([*of.get(12)?, *of.get(13)?]));
         let (own, all) = (word(0)?, word(4)?);
-        Some(own >= 24 && all <= of.len() && sensors > 0 && 24 + 16 * sensors <= all)
+        Some(own == 40 && sensors > 0 && all == 24 + 16 * sensors && all <= of.len())
     };
     if whole() != Some(true) {
         return (None, None);
@@ -141,6 +141,9 @@ mod tests {
             assert_eq!(limits(&odd), (None, None));
         }
         assert_eq!(limits(&of[..39]), (None, None));
+        let mut bare = [0; 12];
+        bare[10] = 30;
+        assert_eq!(limits(&bare), (None, None));
     }
 
     #[test]

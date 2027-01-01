@@ -502,10 +502,10 @@ fn nobody_is_asked_while_one_of_them_does_not_say_where_it_is() {
     shown.act("again");
     assert_eq!(judged(shown.dial("One")), "未见告警");
     assert_eq!(shown.dial("One").subtitle, "C: · 1 TB");
-    // What is known of where they are stays when it is not said again.
+    // A letter may be another disk's by now.
     shown.fake.lost.store(true, Ordering::Relaxed);
     shown.act("again");
-    assert_eq!(shown.dial("One").subtitle, "C: · 1 TB");
+    assert_eq!(shown.dial("One").subtitle, "1 TB");
 }
 
 /// It was asked by hand and expects to fail. Looked at again by itself, it is not asked that.

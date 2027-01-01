@@ -182,9 +182,8 @@ impl Crew {
                     _ => (None, false),
                 };
                 self.tell(panel, |s| s.found(disks, places.as_ref()));
-                self.ask_next();
                 if late {
-                    self.wait_for(&Found::default());
+                    return self.wait_for(&Found::default());
                 }
             }
             Work::Copy(text) => {
