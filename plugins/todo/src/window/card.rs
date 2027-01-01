@@ -73,7 +73,7 @@ impl Cards {
     }
 
     fn card(&self, card: &Card) -> AnyElement {
-        let id = || card.id.clone();
+        let of = || card.of.clone();
         let head = div()
             .flex()
             .items_start()
@@ -112,20 +112,20 @@ impl Cards {
                     .hover(|d| d.bg(theme::fill()))
                     .active(|d| d.opacity(0.7))
                     .child(svg().data(CLOSE).size(px(14.)).text_color(theme::ink2()))
-                    .on_click(self.act(Act::Close(id()))),
+                    .on_click(self.act(Act::Close(of()))),
             );
         let row = div()
             .mt(px(16.))
             .flex()
             .gap(px(8.))
-            .child(button("later", "10 分钟后", false).on_click(self.act(Act::Later(id()))))
+            .child(button("later", "10 分钟后", false).on_click(self.act(Act::Later(of()))))
             .child(
                 button("tomorrow", card.tomorrow.clone(), false)
-                    .on_click(self.act(Act::Tomorrow(id()))),
+                    .on_click(self.act(Act::Tomorrow(of()))),
             )
-            .child(button("done", "完成", true).on_click(self.act(Act::Done(id()))));
+            .child(button("done", "完成", true).on_click(self.act(Act::Done(of()))));
         let slow = Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint());
-        let named: SharedString = card.id.clone().into();
+        let named: SharedString = card.of.id.clone().into();
         let selector = named.clone();
         div()
             .id(ElementId::Name(named.clone()))
@@ -169,7 +169,9 @@ impl Cards {
                     .hover(|d| d.bg(theme::fill()))
                     .active(|d| d.opacity(0.7))
                     .child("全部知道了")
-                    .on_click(self.act(Act::CloseAll)),
+                    .when_some(self.scene.last, |d, last| {
+                        d.on_click(self.act(Act::CloseAll(last)))
+                    }),
             )
     }
 }

@@ -1,6 +1,8 @@
 //! What the plug-in knows and does: one for the whole process, for the panel, the settings, the answers in FinalTools' list and the
 //! cards are all about the same tasks. Nothing here touches Windows: [`Desktop`] does.
 
+use std::collections::BTreeMap;
+
 use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{Answer, Level, ToPlugin};
 use ft_plugin_guest::core::settings::{Page as Settings, Value};
@@ -9,7 +11,7 @@ use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
 
 use crate::day::{Day, Moment};
-use crate::scene::{self, Act, Card, Scene};
+use crate::scene::{self, Act, Card, Of, Scene};
 use crate::tasks::{line, Book, Draft, Due, Now, Store, Task, Trouble};
 use crate::{view, when};
 
@@ -138,8 +140,8 @@ pub struct Desk {
     /// The text that was put down, as long as it is still in the box.
     pub(crate) added: Option<String>,
     pub(crate) undo: Option<Undo>,
-    /// How much of a long list is shown: [`view::BATCH`] that many times.
-    pub(crate) batches: usize,
+    /// How often more was asked for of each long list.
+    pub(crate) more: BTreeMap<String, usize>,
     /// The day the panel was drawn for.
     drawn: Option<Day>,
     /// What the clock looks at again changed.
@@ -169,7 +171,7 @@ impl Desk {
             draft: None,
             added: None,
             undo: None,
-            batches: 1,
+            more: BTreeMap::new(),
             drawn: None,
             changes: 0,
         }
@@ -217,7 +219,7 @@ impl Desk {
                 }
                 self.changes += 1;
                 (self.page, self.text) = (Page::List, String::new());
-                (self.draft, self.batches) = (None, 1);
+                (self.draft, self.more) = (None, BTreeMap::new());
                 (self.added, self.undo) = (None, None);
                 // The text is on its way, and the list would be seen for a moment before it.
                 if self.takes.is_none() {
@@ -326,9 +328,10 @@ impl Desk {
                 view::UNDO => self.take_back(),
                 view::ALL_DONE => self.page = Page::Done,
                 view::BACK => self.page = Page::List,
-                more if more.starts_with(view::MORE) => self.batches += 1,
                 _ => {
-                    if let Page::Edit(edit) = &mut self.page {
+                    if let Some(list) = id.strip_prefix(view::MORE) {
+                        *self.more.entry(list.into()).or_default() += 1;
+                    } else if let Page::Edit(edit) = &mut self.page {
                         if let Some(day) = view::quick_day(&id, now.wall.day) {
                             edit.set_day(day, now.wall);
                         }
@@ -477,7 +480,10 @@ impl Desk {
         let now = self.now().wall;
         let (due, next) = self.book.due(now);
         let card = |task: &&Task| Card {
-            id: task.id.clone(),
+            of: Of {
+                id: task.id.clone(),
+                at: task.rings().unwrap_or(now),
+            },
             title: task.title.clone(),
             due: task.due.said(now.day),
             tomorrow: tomorrow(&task.due, now.day).said(now.day),
@@ -487,6 +493,7 @@ impl Desk {
             sound: self.book.settings.sound,
             cards: due.iter().take(scene::MOST).map(card).collect(),
             more: due.len().saturating_sub(scene::MOST),
+            last: due.iter().filter_map(|t| t.rings()).max(),
         };
         (scene, next.map(|next| now.until(next)))
     }
@@ -495,11 +502,14 @@ impl Desk {
     /// about what it no longer is.
     pub fn act(&mut self, act: Act) {
         let now = self.now();
-        let due: Vec<_> = self.book.due(now.wall).0;
-        let mut ids: Vec<_> = due.iter().map(|t| t.id.clone()).collect();
-        if let Act::Done(id) | Act::Later(id) | Act::Tomorrow(id) | Act::Close(id) = &act {
-            ids.retain(|due| due == id);
-        }
+        let meant = |task: &&&Task| match &act {
+            Act::Done(of) | Act::Later(of) | Act::Tomorrow(of) | Act::Close(of) => {
+                task.id == of.id && task.rings() == Some(of.at)
+            }
+            Act::CloseAll(last) => task.rings().is_some_and(|at| at <= *last),
+        };
+        let due = self.book.due(now.wall).0;
+        let ids: Vec<_> = due.iter().filter(meant).map(|t| t.id.clone()).collect();
         if ids.is_empty() {
             return;
         }
@@ -513,7 +523,7 @@ impl Desk {
                     let due = self.book.find(id).map(|t| tomorrow(&t.due, now.wall.day));
                     due.and_then(|due| self.book.set_due(id, due, now))
                 }
-                Act::Close(_) | Act::CloseAll => self.book.change(id, now, |t| t.told = true),
+                Act::Close(_) | Act::CloseAll(_) => self.book.change(id, now, |t| t.told = true),
             };
         }
         // What the panel would take back is how it was before this.
@@ -542,13 +552,17 @@ impl Desk {
         if !ids.contains(&edit.id) {
             return;
         }
-        match self.book.find(&edit.id).filter(|t| t.is_open()) {
-            None => self.page = Page::List,
-            Some(task) if !edit.moved => {
+        let Some(task) = self.book.find(&edit.id) else {
+            return;
+        };
+        match edit.moved {
+            // Nothing was written yet that would be lost.
+            false if !task.is_open() && edit.title == task.title => self.page = Page::List,
+            false => {
                 edit.when = task.due.said(today);
                 edit.was = (edit.when.clone(), task.due);
             }
-            Some(_) => {}
+            true => {}
         }
     }
 

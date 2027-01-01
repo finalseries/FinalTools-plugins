@@ -157,6 +157,11 @@ fn weekday(today: Date, wd: i32, next: bool) -> Date {
     following.plus((wd - 1).rem_euclid(7))
 }
 
+/// Whether `date`, still to come, is of today's week: 本周一 on a Tuesday is over, and not the next one.
+fn of_this_week(today: Date, date: Date) -> bool {
+    date <= today.plus((7 - today.weekday()).rem_euclid(7))
+}
+
 /// The first of these days there is, and is not over by today.
 fn soonest(today: Date, days: impl IntoIterator<Item = Option<Date>>) -> Option<Date> {
     days.into_iter().flatten().find(|d| *d >= today)
@@ -557,9 +562,7 @@ fn one_day_at(text: &str, i: usize, today: Date) -> Option<Found> {
         }
         let (which, wd) = (week.get(1), zh_week(week.text(2)));
         let date = weekday(today, wd, which == Some("下"));
-        // 本周一 on a Tuesday is over, and not the next one.
-        let left = (7 - today.weekday()).rem_euclid(7);
-        if matches!(which, Some("这" | "本")) && date > today.plus(left) {
+        if matches!(which, Some("这" | "本")) && !of_this_week(today, date) {
             return Some(no_day(text, week.to, today));
         }
         return Some(weekday_or(text, week.to, today, date));
@@ -628,6 +631,9 @@ fn one_day_at(text: &str, i: usize, today: Date) -> Option<Found> {
             None => {
                 let next = en.get(2).is_some_and(|w| w.eq_ignore_ascii_case("next"));
                 let date = weekday(today, en_week(en.text(3)), next);
+                if en.get(2).is_some() && !next && !of_this_week(today, date) {
+                    return Some(no_day(text, en.to, today));
+                }
                 weekday_or(text, en.to, today, date)
             }
         });

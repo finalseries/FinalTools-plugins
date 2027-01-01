@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::day::Moment;
+
 /// Cards that are up at a time; of the others only how many there are.
 pub const MOST: usize = 4;
 
@@ -13,6 +15,8 @@ pub struct Scene {
     pub cards: Vec<Card>,
     /// How many more there are.
     pub more: usize,
+    /// When the newest of all came to be due; none without any.
+    pub last: Option<Moment>,
 }
 
 impl Scene {
@@ -26,7 +30,7 @@ impl Scene {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
-    pub id: String,
+    pub of: Of,
     pub title: String,
     /// When it is due: 今天 15:00.
     pub due: String,
@@ -34,16 +38,23 @@ pub struct Card {
     pub tomorrow: String,
 }
 
+/// Which task, and when it came to be due: what is pressed on a card is about that, and not about another day it was given meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Of {
+    pub id: String,
+    pub at: Moment,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Act {
-    Done(String),
+    Done(Of),
     /// Told again in ten minutes.
-    Later(String),
-    Tomorrow(String),
+    Later(Of),
+    Tomorrow(Of),
     /// Seen, and nothing else.
-    Close(String),
-    /// All there are, those that are not up too.
-    CloseAll,
+    Close(Of),
+    /// All that were due by then, those that are not up too.
+    CloseAll(Moment),
 }
 
 #[cfg(test)]
@@ -56,7 +67,13 @@ mod tests {
             cards: ids
                 .iter()
                 .map(|id| Card {
-                    id: (*id).into(),
+                    of: Of {
+                        id: (*id).into(),
+                        at: Moment {
+                            day: crate::day::Day(20_000),
+                            minute: 900,
+                        },
+                    },
                     title: "做饭".into(),
                     due: "今天 15:00".into(),
                     tomorrow: "明天 15:00".into(),

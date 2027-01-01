@@ -389,7 +389,7 @@ fn a_card_comes_up_when_it_is_due_and_the_buttons_do_what_they_say() {
     assert_eq!((scene.cards.len(), next), (2, None));
     let card = scene.cards[0].clone();
     assert_eq!((&*card.due, &*card.tomorrow), ("今天 10:30", "明天 10:30"));
-    p.desk.act(Act::Later(card.id.clone()));
+    p.desk.act(Act::Later(card.of.clone()));
     assert_eq!(
         (titles(&p), p.desk.cards().1),
         (vec!["倒水".into()], Some(10))
@@ -399,18 +399,25 @@ fn a_card_comes_up_when_it_is_due_and_the_buttons_do_what_they_say() {
     p.clock(10, 40);
     // It is the newer one now.
     assert_eq!(titles(&p), ["倒水", "开会"]);
-    p.desk.act(Act::Tomorrow(card.id.clone()));
+    // The card that was there before is not about this.
+    p.desk.act(Act::Tomorrow(card.of.clone()));
+    assert_eq!(titles(&p), ["倒水", "开会"]);
+    let again = p.desk.cards().0.cards[1].of.clone();
+    p.desk.act(Act::Tomorrow(again));
     assert_eq!(titles(&p), ["倒水"]);
     p.write("");
     assert_eq!(p.list("later"), [pair("开会", "明天 10:30")]);
-    p.desk.act(Act::Close(p.desk.cards().0.cards[0].id.clone()));
+    p.desk.act(Act::Close(p.desk.cards().0.cards[0].of.clone()));
     assert_eq!(titles(&p), Vec::<String>::new());
     // Seen is not done.
     p.write("");
     assert_eq!(p.list("today").len(), 1);
     // One that is not there any more.
     let before = p.desk.changes;
-    p.desk.act(Act::Done("other".into()));
+    p.desk.act(Act::Done(Of {
+        id: "other".into(),
+        at: at(10, 30).wall,
+    }));
     assert_eq!(p.desk.changes, before);
 }
 
@@ -430,7 +437,13 @@ fn those_missed_are_told_of_at_the_next_start_and_all_can_be_closed() {
     p.desk = desk;
     let (scene, _) = p.desk.cards();
     assert_eq!((scene.cards.len(), scene.more), (4, 3));
-    p.desk.act(Act::CloseAll);
+    // One more came to be due after those the button was pressed for.
+    p.open(None);
+    p.add("今天20:01 洗碗");
+    p.clock(20, 1);
+    p.desk.act(Act::CloseAll(scene.last.unwrap()));
+    assert_eq!(p.desk.cards().0.cards[0].title, "洗碗");
+    p.desk.act(Act::CloseAll(at(20, 1).wall));
     assert_eq!(p.desk.cards().0.cards.len(), 0);
     assert!(p.kept().tasks.iter().all(|t| t.told && t.is_open()));
 }
@@ -520,7 +533,7 @@ fn a_card_and_the_panel_do_not_undo_each_other() {
             id: "title".into(),
             value: "开大会".into(),
         });
-        p.desk.cards().0.cards[0].id.clone()
+        p.desk.cards().0.cards[0].of.clone()
     };
     // Put off by its card while the title is changed: both are kept.
     let mut p = Person::new();
@@ -534,6 +547,15 @@ fn a_card_and_the_panel_do_not_undo_each_other() {
     p.desk.act(Act::Done(id));
     let task = p.kept().tasks[0].clone();
     assert!(!task.told && task.is_open());
+    // Nor once that one has come.
+    let id = task.id.clone();
+    p.pc.0.lock().unwrap().0.wall = at(10, 30).wall.plus(24 * 60);
+    let old = Of {
+        id,
+        at: at(10, 30).wall,
+    };
+    p.desk.act(Act::Close(old));
+    assert_eq!(p.desk.cards().0.cards.len(), 1);
     // A day that was chosen here is the last word.
     let mut p = Person::new();
     let id = edited(&mut p);
@@ -541,9 +563,26 @@ fn a_card_and_the_panel_do_not_undo_each_other() {
     p.desk.act(Act::Tomorrow(id));
     p.act(view::SAVE);
     assert_eq!(p.list("later"), [pair("开大会", "周一 10:30")]);
-    // Done by its card: there is nothing to change any more.
+    // Done by its card: what was written is not lost, and can be saved without that being undone.
     let mut p = Person::new();
     let id = edited(&mut p);
+    p.desk.act(Act::Done(id));
+    p.event(Event::Changed {
+        id: "title".into(),
+        value: "开完大会".into(),
+    });
+    assert!(p.node("is-done").is_some());
+    assert_eq!(p.reads("means"), "今天 10:30");
+    p.act(view::SAVE);
+    let task = p.kept().tasks[0].clone();
+    assert_eq!((&*task.title, task.is_open()), ("开完大会", false));
+    // With nothing written there is nothing to change any more.
+    let mut p = Person::new();
+    let id = edited(&mut p);
+    p.event(Event::Changed {
+        id: "title".into(),
+        value: "开会".into(),
+    });
     p.desk.act(Act::Done(id));
     assert_eq!(p.desk.page, Page::List);
     // Nor is what the card did taken back with what was done before.
@@ -566,7 +605,7 @@ fn a_card_whose_work_is_not_kept_says_so() {
     p.clock(10, 30);
     // Nothing can be written where a folder stands in the way.
     std::fs::create_dir(p.folder.0.join("todo.json.new")).unwrap();
-    let id = p.desk.cards().0.cards[0].id.clone();
+    let id = p.desk.cards().0.cards[0].of.clone();
     sent();
     p.desk.act(Act::Done(id));
     let says = |m: &FromPlugin| match m {
@@ -595,6 +634,20 @@ fn a_long_list_is_shown_part_by_part() {
     assert!(p.node("more.some").is_none());
     p.row("some.2", None);
     assert_eq!(p.desk.book.done().len(), 1);
+    // Each by itself.
+    for task in p
+        .desk
+        .book
+        .tasks
+        .iter_mut()
+        .filter(|t| t.is_open())
+        .take(210)
+    {
+        task.due = Due::on(now.wall.day);
+    }
+    p.open(None);
+    p.press("more.today");
+    assert_eq!((p.rows("today.1").len(), p.rows("some.1").len()), (10, 0));
     // And so are those that are found.
     p.open(None);
     p.write("买菜");

@@ -278,11 +278,14 @@ fn a_day_is_looked_for_as_far_as_the_next_there_is() {
 fn a_day_of_this_week_that_is_over_is_not_the_next() {
     assert_eq!(find_at("本周一下午3点开会", "10:00"), None);
     assert_eq!(find_at("这周一开会", "10:00"), None);
+    assert_eq!(find_at("Meeting this Monday 3pm", "10:00"), None);
     for (text, date) in [
         ("本周二下午3点开会", "2026-12-08"),
         ("这周五开会", "2026-12-11"),
         ("本周日大扫除", "2026-12-13"),
         ("周一开会", "2026-12-14"),
+        ("Meeting Monday", "2026-12-14"),
+        ("Meeting this Sunday", "2026-12-13"),
         ("下周一开会", "2026-12-14"),
     ] {
         assert_eq!(find_at(text, "10:00").unwrap().day, day(date), "{text}");

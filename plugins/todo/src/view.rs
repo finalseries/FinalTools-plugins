@@ -163,7 +163,8 @@ pub fn part_of(list: &str) -> &str {
 /// As many as are to be shown, and a button for the others.
 fn list(desk: &Desk, id: &str, tasks: &[&Task], part: Part, to: &mut Vec<Node>) {
     let now = desk.now().wall;
-    for (n, tasks) in tasks.chunks(BATCH).take(desk.batches).enumerate() {
+    let batches = 1 + desk.more.get(id).copied().unwrap_or(0);
+    for (n, tasks) in tasks.chunks(BATCH).take(batches).enumerate() {
         let rows = tasks.iter().map(|t| row(t, part, now)).collect();
         let id = match n {
             0 => id.into(),
@@ -171,7 +172,7 @@ fn list(desk: &Desk, id: &str, tasks: &[&Task], part: Part, to: &mut Vec<Node>) 
         };
         to.push(node(&id, Kind::List { rows }));
     }
-    let rest = tasks.len().saturating_sub(BATCH * desk.batches);
+    let rest = tasks.len().saturating_sub(BATCH * batches);
     if rest > 0 {
         to.push(press(
             &format!("{MORE}{id}"),
@@ -186,6 +187,7 @@ fn says(desk: &Desk, task: &Task, due: &Due) -> String {
     let over = due.moment().is_some_and(|m| m <= now);
     match task.rings() {
         Some(_) if over && remind && *due == task.due => due.said(now.day) + &again(task),
+        _ if task.done.is_some() && !due.is_none() => due.said(now.day),
         _ => about(due, now, remind, false),
     }
 }
@@ -333,6 +335,10 @@ fn edit_page(desk: &Desk, edit: &Edit, now: Moment, to: &mut Vec<Node>) {
             },
         )
     };
+    if desk.book.find(&edit.id).is_some_and(|t| t.done.is_some()) {
+        let says = "这件事刚在提醒卡片上完成了。保存只改内容，仍然算完成";
+        to.push(text("is-done", says, TextStyle::Body));
+    }
     to.push(hint("title.label", "要做的事"));
     to.push(field(TITLE, &edit.title, "写点什么"));
     to.push(hint("when.label", "时间"));
