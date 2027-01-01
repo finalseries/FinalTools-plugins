@@ -502,6 +502,7 @@ fn the_pages_are_shown() {
         ("links", 5),
         ("history", 5),
         ("performance", 64),
+        ("overview", 12),
     ];
     std::thread::scope(|threads| {
         for (page, wait) in pages {

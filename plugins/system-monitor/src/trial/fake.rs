@@ -84,6 +84,11 @@ struct Made {
     cards: Vec<Device>,
 }
 
+/// Whether there is a computer that is made up. What is not in it is not to come from the real one.
+pub fn is_there() -> bool {
+    made().is_some()
+}
+
 fn made() -> Option<Arc<Made>> {
     static LAST: Mutex<Option<(SystemTime, Arc<Made>)>> = Mutex::new(None);
     let path = place()?.join("made-up.json");

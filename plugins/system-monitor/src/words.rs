@@ -1729,6 +1729,10 @@ pub mod trial {
     use super::Word;
 
     words! {
+        MADE_CARD = "示例独立显卡", "Example Discrete GPU";
+        MADE_BUILT_IN = "示例内置显卡", "Example Integrated GPU";
+        MADE_DISPLAY = "示例显示器 27", "Example Display 27";
+        MADE_NETWORK = "示例有线网卡", "Example Ethernet Adapter";
         TRIAL = "测试", "Test";
         TRIAL_SOURCE = "测试来源", "Test source";
         TRIAL_COUNT = "第 {} 次读取", "Reading {}";

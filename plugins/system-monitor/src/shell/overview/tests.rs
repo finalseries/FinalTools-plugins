@@ -259,7 +259,7 @@ fn everything_is_shared_unless_it_is_taken_out() {
             "Card One",
             "Alpha",
             "Beta",
-            "C:",
+            "磁盘区 C：",
             "Example Mouse",
             "EditorXYZ",
             "DecoderXYZ",
@@ -474,6 +474,12 @@ fn the_pages_and_what_is_shared_are_reached_by_the_keyboard(cx: &mut gpui::TestA
         }
     }
     press(&shell, cx, "overview-storage");
+    // On a busy computer what was read first is too old by now.
+    shell.update(cx, |s, _| {
+        let mut computer = Computer::usual();
+        computer.read(0, Now::Is(0.4));
+        s.reader.hub = Some(computer.hub);
+    });
     press(&shell, cx, "overview-copy");
     until(&shell, cx, |_| !taken.lock().unwrap().is_empty());
     let text = take();

@@ -2,6 +2,8 @@
 mod events;
 mod firmware;
 mod hardware;
+#[cfg(feature = "trial")]
+mod made;
 mod markdown;
 mod model;
 mod monitors;
@@ -307,6 +309,10 @@ impl Shell {
             let names = names::read();
             #[cfg(feature = "trial")]
             let names = names.map(crate::trial::names);
+            #[cfg(feature = "trial")]
+            if crate::trial::fake::is_there() {
+                return (made::hardware(), names);
+            }
             (windows::read(), names)
         });
         cx.spawn(async move |this, cx| {
@@ -319,8 +325,15 @@ impl Shell {
             });
             let info = match pending {
                 Some(names) if shown.is_ok() => {
-                    let read =
-                        async move { lang::with(language, || windows::inventory(&names, &awake)) };
+                    let read = async move {
+                        lang::with(language, || {
+                            #[cfg(feature = "trial")]
+                            if crate::trial::fake::is_there() {
+                                return made::inventory();
+                            }
+                            windows::inventory(&names, &awake)
+                        })
+                    };
                     Some(cx.background_spawn(read).await)
                 }
                 _ => None,

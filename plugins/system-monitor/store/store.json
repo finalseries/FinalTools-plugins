@@ -11,8 +11,7 @@
     "效能：处理器、内存、每个磁盘、网络和显卡的曲线，加上处理器、硬盘和显卡的温度，还有哪个程序用得最多",
     "启动项：登录时会自动执行什么，可以停用，也可以再启用",
     "服务和网络连接：看得到各属于哪个进程、每条连接正在用多少网速；服务可以启动和停止",
-    "历史记录：每分钟记一笔，回头看某个时间的状况和最忙的进程；默认关闭",
-    "可以留在后台，用任务栏图标或快捷键打开；默认关闭",
+    "历史记录：每分钟记一笔，回头看某个时间的状况和最忙的进程。也可以留在后台，用任务栏图标或快捷键打开。两者默认关闭",
     "读不到就写明原因，不写成 0；不会为了读数唤醒休眠的硬盘或显卡"
   ],
   "changes": [
@@ -20,19 +19,77 @@
     "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
-    "kind": "new",
-    "since": "0.1.0",
+    "kind": "feature",
+    "since": "0.4.0",
     "date": "2027-01-01",
-    "title": "电脑在忙什么，一看就懂",
-    "lead": "处理器、内存、网络和显卡都有曲线，还写着哪个程序用得最多。",
+    "title": "电脑配置，一页看完",
+    "lead": "还能整理成一份文字，直接贴给 AI 或帮你修电脑的人。",
     "cover": {
       "file": "news-cover.png",
-      "background": "#0F4C63",
+      "background": "#26307A",
       "ink": "light"
     },
+    "points": [
+      "硬件、系统和驱动都查得到",
+      "一键复制，AI 也读得懂",
+      "重点可以存成一张图片"
+    ],
+    "sections": [
+      {
+        "title": "一页看完重点",
+        "text": "打开「系统概览」，处理器、显卡、内存、存储和显示器都在一页。点左边的分类，看更细的资料。",
+        "shot": "overview.png"
+      },
+      {
+        "title": "整理好，直接贴给 AI",
+        "text": "按「共享配置」，再按「复制 Markdown」，全部资料一次复制。不想给的分类，先关掉。",
+        "shot": "news-share.png"
+      },
+      {
+        "title": "存成一张图片",
+        "text": "按「存储为 PNG…」，把「整机」页的重点存成图，方便发给朋友。"
+      },
+      {
+        "title": "不含你的个人信息",
+        "text": "不会放进账号、计算机名、IP、MAC、Wi-Fi 名称和序列号。设备名称照原样，共享前先看一眼。"
+      }
+    ],
+    "steps": [
+      "打开系统监控，选「系统概览」",
+      "按右上角的「共享配置」",
+      "按「复制 Markdown」，贴给 AI 或朋友"
+    ],
     "en": {
-      "title": "See what’s keeping your PC busy",
-      "lead": "Graphs for the processor, memory, network, and graphics card, and which apps use the most."
+      "title": "Your PC’s specs on one page",
+      "lead": "Copy them all as text to paste into AI, or send to whoever is fixing your PC.",
+      "points": [
+        "Hardware, Windows, and drivers",
+        "One click to copy, easy for AI to read",
+        "Save the highlights as an image"
+      ],
+      "sections": [
+        {
+          "title": "The highlights on one page",
+          "text": "Open Overview to see your CPU, GPU, memory, storage, and display together. Choose a category on the left for more."
+        },
+        {
+          "title": "Ready to paste into AI",
+          "text": "Click Share Specs, then Copy Markdown, to copy everything at once. Turn off any category you’d rather leave out."
+        },
+        {
+          "title": "Save it as an image",
+          "text": "Click Save as PNG… to turn the highlights from This PC into an image you can send to friends."
+        },
+        {
+          "title": "Your details stay out",
+          "text": "It leaves out accounts, the PC name, IP and MAC addresses, Wi-Fi names, and serial numbers. Device names stay, so take a look first."
+        }
+      ],
+      "steps": [
+        "Open System Monitor and choose Overview",
+        "Click Share Specs in the upper right",
+        "Click Copy Markdown, then paste it anywhere"
+      ]
     }
   },
   "needs": "64 位 Windows 11 24H2 或更新。默认用管理员身份读取，第一次打开时 Windows 会问一次，不允许也能用；留在后台要 FinalTools 0.18.0 或更新",
@@ -41,6 +98,7 @@
   "cost": "免费",
   "note": "结束进程会丢掉没保存的内容。读取服务的数据，这台电脑上登录的账号都读得到；不想这样可以关掉。处理器温度要装 PawnIO 驱动，可以不装",
   "shots": [
+    { "file": "overview.png", "title": "电脑配置，一页看完" },
     { "file": "processes.png", "title": "哪个程序最忙，一眼看到" },
     { "file": "performance.png", "title": "处理器、内存、磁盘、网络和显卡" },
     { "file": "history.png", "title": "回头看昨天什么时候在忙" },
@@ -55,11 +113,11 @@
       "Performance: graphs for CPU, memory, every disk, network, and GPU, with the temperatures of the CPU, disks, and GPU, and which apps use the most",
       "Startup apps: see what runs when you sign in. Turn apps off, and back on",
       "Services and network connections: see the process each one belongs to and the speed of each connection. Services can be started and stopped",
-      "History: one record a minute, so you can look back at any time and see the busiest processes. Off by default",
-      "Can stay in the background and open from a taskbar icon or a shortcut. Off by default",
+      "History: one record a minute, so you can look back at any time. It can also stay in the background and open from a taskbar icon or a shortcut. Both are off by default",
       "When something can’t be read, it says why instead of showing 0. It never wakes a sleeping disk or GPU to read it"
     ],
     "changes": [
+      "New Overview: see your PC’s specs on one page, copy them all as Markdown for others or AI, or save the highlights as an image. Leaves out accounts, the PC name, and IP addresses",
       "Now in English, whenever FinalTools is"
     ],
     "needs": "64-bit Windows 11 24H2 or later. Reads as administrator by default. Windows asks once at first, and it works without too. Staying in the background needs FinalTools 0.18.0 or later",
@@ -68,6 +126,7 @@
     "cost": "Free",
     "note": "Ending a process loses anything not saved. Every account signed in to this PC can read the reading service’s data, unless you turn it off. CPU temperature needs the PawnIO driver, which is optional",
     "shots": [
+      { "file": "overview-en.png", "title": "Your PC’s specs on one page" },
       { "file": "processes-en.png", "title": "See at a glance which app is busiest" },
       { "file": "performance-en.png", "title": "CPU, memory, disks, network, and GPU" },
       { "file": "history-en.png", "title": "Look back at when it was busy yesterday" },
