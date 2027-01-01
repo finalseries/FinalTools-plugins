@@ -305,7 +305,16 @@ fn faults(read: &Read, tokens: &[(usize, Token)]) -> Vec<(usize, String)> {
         |at: usize| BEGINS.iter().any(|b| follows(tokens, at, b)) || is_said_in_two(tokens, at);
     for (at, (line, token)) in tokens.iter().enumerate() {
         let Token::Text(text) = token else { continue };
-        if !lang::has_chinese(text) || read.excused.contains(line) || begins(at) {
+        // A blank is compared with, not read: the wide space, and a filler that shows nothing.
+        let shown = text.chars().any(|c| !c.is_whitespace() && c != '\u{ffa0}');
+        if !shown || !lang::has_chinese(text) || read.excused.contains(line) || begins(at) {
+            continue;
+        }
+        // An end of `'一'..='鿿'` is compared with too.
+        let plain_at = |by: isize| at.checked_add_signed(by).map_or("", |i| plain(tokens, i));
+        if plain_at(1) == "." && plain_at(2) == "."
+            || plain_at(-1) == "=" && plain_at(-2) == "." && plain_at(-3) == "."
+        {
             continue;
         }
         // NAME = "中文", "English";
@@ -464,5 +473,7 @@ fn what_is_found_and_what_is_not() {
     // By its number too, but not where that is the text itself.
     assert_eq!(of(r#"tr!("甲", "a\u{7532}\n")"#), ["1 a甲\\n"]);
     assert_eq!(of(r"f('\u{75_32}')"), ["1 甲"]);
+    assert!(of(r"f('\u{3000}'); f('\u{ffa0}')").is_empty());
+    assert!(of("matches!(c, '一'..='鿿' | '㐀'..='䶿')").is_empty());
     assert!(of(r##"f("\\u{7532}"); f(r"\u{7532}"); f("\u{2014}")"##).is_empty());
 }
