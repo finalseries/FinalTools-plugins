@@ -97,6 +97,11 @@ impl<R: Listable> Table<R> {
         &self.rows
     }
 
+    /// All there are, whatever is looked for.
+    pub fn all(&self) -> &[R] {
+        &self.all
+    }
+
     pub fn order(&self) -> (R::Field, bool) {
         (self.by, self.falling)
     }

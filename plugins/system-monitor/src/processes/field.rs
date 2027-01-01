@@ -12,6 +12,7 @@ use crate::metrics::identity::Identity;
 use crate::metrics::outside::Outside;
 use crate::metrics::program::Claims;
 use crate::metrics::rate::{sum, Sum};
+use crate::metrics::sys::card::Engine as For;
 use crate::metrics::sys::file::Unread;
 use crate::source::{Lack, Shown};
 use crate::words::{self, Word};
@@ -24,7 +25,13 @@ pub enum Field {
     Processor,
     Private,
     Moved,
+    Traffic,
     Cards,
+    Video,
+    Engine,
+    /// What it has of one card, by its place among them.
+    OfCard(u8),
+    Borrowed,
     Created,
     Parent,
     Path,
@@ -42,34 +49,54 @@ pub enum Field {
 
 use Field::*;
 
+/// Of so many cards each can have a column of its own. The settings are the same on every computer, so there is an end to it;
+/// what is used of any more is in the column of all cards.
+pub const CARDS: usize = 4;
+
 /// Those that may be columns, in their order. The command line is none of them (SM-REQ-406).
-pub const COLUMNS: [Field; 15] = [
+pub const COLUMNS: [Field; 23] = [
     Name,
     Pid,
     Processor,
     Private,
     Moved,
+    Traffic,
     Cards,
-    Created,
-    Parent,
+    Video,
+    Engine,
+    OfCard(0),
+    OfCard(1),
+    OfCard(2),
+    OfCard(3),
+    Borrowed,
+    Title,
     Path,
     Account,
-    Integrity,
-    Title,
+    Parent,
+    Created,
     Threads,
     Description,
     Company,
+    Integrity,
 ];
 
 /// All, in the order in which they are read of one process (SM-REQ-309).
-pub const ALL: [Field; 18] = [
+pub const ALL: [Field; 26] = [
     Name,
     Pid,
     Created,
     Processor,
     Private,
     Moved,
+    Traffic,
     Cards,
+    OfCard(0),
+    OfCard(1),
+    OfCard(2),
+    OfCard(3),
+    Engine,
+    Video,
+    Borrowed,
     Threads,
     Path,
     Command,
@@ -91,7 +118,15 @@ impl Field {
             Processor => words::OF_PROCESSOR,
             Private => words::OF_PRIVATE,
             Moved => words::MOVED,
+            Traffic => words::OF_TRAFFIC,
             Cards => words::OF_CARDS,
+            Video => words::OF_VIDEO,
+            Engine => words::OF_ENGINE,
+            OfCard(0) => words::OF_CARD_0,
+            OfCard(1) => words::OF_CARD_1,
+            OfCard(2) => words::OF_CARD_2,
+            OfCard(_) => words::OF_CARD_3,
+            Borrowed => words::OF_BORROWED,
             Created => words::OF_CREATED,
             Parent => words::OF_PARENT,
             Path => words::OF_PATH,
@@ -107,13 +142,27 @@ impl Field {
         }
     }
 
+    /// Above its column, where there is little room.
+    pub fn title(self) -> Word {
+        match self {
+            Pid => words::OF_PID_SHORT,
+            Private => words::MEMORY,
+            other => other.name(),
+        }
+    }
+
     /// What there is to know about its values, for whoever does not.
     pub fn what(self) -> Option<Word> {
         Some(match self {
             Processor => words::PROCESSOR_WHAT,
             Private => words::PRIVATE_WHAT,
             Moved => words::MOVED_WHAT,
+            Traffic => words::OF_TRAFFIC_WHAT,
             Cards => words::OF_CARDS_WHAT,
+            Video => words::OF_VIDEO_WHAT,
+            Engine => words::OF_ENGINE_WHAT,
+            OfCard(_) => words::CARD_WHAT,
+            Borrowed => words::OF_BORROWED_WHAT,
             Description | Company | Version => words::CLAIMS_WHAT,
             Command => words::COMMAND_WHAT,
             _ => return None,
@@ -128,7 +177,15 @@ impl Field {
             Processor => "processor",
             Private => "memory",
             Moved => "moved",
+            Traffic => "network",
             Cards => "cards",
+            Video => "video",
+            Engine => "engine",
+            OfCard(0) => "card0",
+            OfCard(1) => "card1",
+            OfCard(2) => "card2",
+            OfCard(_) => "card3",
+            Borrowed => "shared",
             Created => "created",
             Parent => "parent",
             Path => "path",
@@ -148,7 +205,17 @@ impl Field {
     pub fn is_number(self) -> bool {
         matches!(
             self,
-            Pid | Processor | Private | Moved | Cards | Created | Threads | Integrity
+            Pid | Processor
+                | Private
+                | Moved
+                | Traffic
+                | Cards
+                | Video
+                | OfCard(_)
+                | Borrowed
+                | Created
+                | Threads
+                | Integrity
         )
     }
 
@@ -159,7 +226,20 @@ impl Field {
 
     /// What it is changes as long as the process runs, and there is none of it afterwards (SM-REQ-422).
     pub fn is_of_now(self) -> bool {
-        matches!(self, Processor | Private | Moved | Cards | Threads | Title)
+        matches!(self, Threads | Title | Engine) || self.is_measured()
+    }
+
+    /// How much it is of something, from nothing on.
+    pub fn is_measured(self) -> bool {
+        matches!(
+            self,
+            Processor | Private | Moved | Traffic | Cards | Video | OfCard(_) | Borrowed
+        )
+    }
+
+    /// Only of use where there are several cards.
+    pub fn is_of_one_card(self) -> bool {
+        matches!(self, OfCard(_))
     }
 
     /// What another program says, and not this one.
@@ -168,11 +248,6 @@ impl Field {
             self,
             Name | Parent | Path | Account | Title | Description | Company | Version | Command
         )
-    }
-
-    /// Of a group there is only what its members have together.
-    fn is_of_groups(self) -> bool {
-        matches!(self, Name | Processor | Private | Moved | Cards | Path)
     }
 }
 
@@ -262,12 +337,22 @@ pub enum Part {
     State(State),
     /// So many members of a group are not in what is before it.
     Missing(usize),
+    /// This program's own, of less weight than what is beside it.
+    Small(SharedString),
+    /// The same where there is no room for it: it is there for the pointer, a screen reader and the clipboard.
+    Unseen(SharedString),
+    /// So many are in it, behind its name.
+    Members(usize),
 }
 
 /// The same wherever there is room for it.
 pub fn missing(count: usize) -> SharedString {
     let missing = words::MISSING.with(&[&count.to_string()]);
     words::BESIDE.with(&[&missing])
+}
+
+pub fn members(count: usize) -> SharedString {
+    words::BESIDE.with(&[&words::MEMBERS.with(&[&count.to_string()])])
 }
 
 pub type Cell = Vec<Part>;
@@ -321,14 +406,22 @@ pub fn bytes(count: f64) -> String {
     }
     for unit in ["KB", "MB", "GB"] {
         count /= 1024.;
-        if count < 1023.95 {
-            return format!("{count:.1} {unit}");
+        if count < 1023.5 {
+            return short(count, unit);
         }
     }
-    format!("{:.1} TB", count / 1024.)
+    short(count / 1024., "TB")
 }
 
-fn a_second(count: f64) -> SharedString {
+/// Of a number that is long already nobody needs the tenths.
+fn short(count: f64, unit: &str) -> String {
+    match count < 99.95 {
+        true => format!("{count:.1} {unit}"),
+        false => format!("{count:.0} {unit}"),
+    }
+}
+
+pub fn a_second(count: f64) -> SharedString {
     format!("{}/s", bytes(count)).into()
 }
 
@@ -359,16 +452,58 @@ fn integrity(of: Level) -> Word {
     }
 }
 
-/// How much of the busiest card, and which one that is, where there are several.
-fn of_cards(used: Shown<(f64, usize)>, cards: &[Outside]) -> Cell {
+/// How much of the busiest card, and which one that is, where there are several (SM-REQ-319).
+fn of_cards(used: Shown<(f64, usize)>, cards: usize) -> Cell {
     let mut cell = own(used, |(share, _)| percent(share));
-    if let (Shown::Value((share, card)), true) = (used, cards.len() > 1) {
+    if let (Shown::Value((share, card)), true) = (used, cards > 1) {
         if share > 0. {
-            let number = (card + 1).to_string();
-            cell.push(Part::Own(words::CARD_NUMBER.with(&[&number])));
+            let which = words::SPACED.with(&[&card_name(card)]);
+            cell.push(Part::Unseen(which));
         }
     }
     cell
+}
+
+/// They are counted as Windows' own task manager does it.
+pub fn card_name(card: usize) -> SharedString {
+    words::CARD_NUMBER.with(&[&card.to_string()])
+}
+
+pub fn engine_name(of: For) -> Word {
+    match of {
+        For::Draw => words::ENGINE_DRAW,
+        For::Copy => words::ENGINE_COPY,
+        For::Encode => words::ENGINE_ENCODE,
+        For::Decode => words::ENGINE_DECODE,
+        For::Other => words::ENGINE_OTHER,
+    }
+}
+
+/// What it has the busiest card do.
+fn of_engine(of: Shown<Option<(usize, For)>>, cards: usize) -> Cell {
+    own(of, |of| match of {
+        None => words::ENGINE_NONE.text(),
+        Some((card, engine)) => {
+            let engine = engine_name(engine).text();
+            match cards > 1 {
+                true => words::ON_CARD.with(&[&card_name(card), &engine]),
+                false => engine,
+            }
+        }
+    })
+}
+
+/// With how many of its parts are not in it (SM-REQ-326).
+fn with_missing(mut cell: Cell, missing: usize) -> Cell {
+    let is_known = !cell.iter().any(|p| matches!(p, Part::State(_)));
+    if missing > 0 && is_known {
+        cell.push(Part::Missing(missing));
+    }
+    cell
+}
+
+fn size(of: Sum) -> Cell {
+    with_missing(own(of.sum, |n| bytes(n).into()), of.missing)
 }
 
 fn claim(of: &Shown<Arc<About>>, part: fn(&Claims) -> &Shown<Outside>) -> Cell {
@@ -384,7 +519,7 @@ fn claim(of: &Shown<Arc<About>>, part: fn(&Claims) -> &Shown<Outside>) -> Cell {
 }
 
 /// What is in the cell of a process.
-pub fn cell(of: &Entry, field: Field, cards: &[Outside], has_ended: bool) -> Cell {
+pub fn cell(of: &Entry, field: Field, cards: usize, has_ended: bool) -> Cell {
     if has_ended && field.is_of_now() {
         return vec![Part::State(State::Ended)];
     }
@@ -395,7 +530,12 @@ pub fn cell(of: &Entry, field: Field, cards: &[Outside], has_ended: bool) -> Cel
         Processor => own(of.of.processor, percent),
         Private => own(of.private, |n| bytes(n as f64).into()),
         Moved => own(of.of.moved, a_second),
+        Traffic => own(of.traffic, a_second),
         Cards => of_cards(of.cards.and_then(|used| used.most), cards),
+        Video => size(of.held),
+        Engine => of_engine(of.engine(), cards),
+        OfCard(n) => own(of.of_card(n), percent),
+        Borrowed => size(of.borrowed),
         Created => own(created(of), |text| text),
         Parent => match &of.parent {
             Some((id, name)) => vec![
@@ -441,7 +581,38 @@ pub struct Group {
     processor: Sum,
     private: Sum,
     moved: Sum,
+    traffic: Sum,
     cards: Used,
+    /// The highest of each card.
+    each: Vec<Used>,
+    held: Sum,
+    borrowed: Sum,
+    /// Of the one that has the most of a card.
+    engine: Shown<Option<(usize, For)>>,
+}
+
+/// The highest of them, which of them has it, and how many say nothing.
+fn highest<T: Copy>(of: impl Iterator<Item = Shown<(f64, T)>> + Clone) -> (Shown<(f64, T)>, usize) {
+    let shares = sum(of.clone().map(|one| one.map(|(share, _)| share)));
+    let most = of.filter_map(Shown::value);
+    let most = most.reduce(|a, b| if b.0 > a.0 { b } else { a });
+    let most = match (most, shares.sum) {
+        (Some(most), _) => Shown::Value(most),
+        (None, Shown::Reading) => Shown::Reading,
+        (None, Shown::Unavailable(lack)) => Shown::Unavailable(lack),
+        (None, Shown::Value(_)) => Shown::Unavailable(Lack::Unknown),
+    };
+    (most, shares.missing)
+}
+
+/// What the members have together of something that may be missing in some of them already.
+fn together(of: impl Iterator<Item = Sum> + Clone) -> Sum {
+    let all = sum(of.clone().map(|one| one.sum));
+    let missing = of.filter(|one| one.missing > 0 || one.sum.value().is_none());
+    Sum {
+        sum: all.sum,
+        missing: missing.count(),
+    }
 }
 
 impl Group {
@@ -449,22 +620,29 @@ impl Group {
         members.sort_by_key(|m| m.id().pid);
         let add = |of: fn(&Entry) -> Shown<f64>| sum(members.iter().map(|m| of(m)));
         let most = |m: &Arc<Entry>| m.cards.and_then(|used| used.most);
-        let shares = sum(members.iter().map(|m| most(m).map(|(share, _)| share)));
-        let highest = members.iter().filter_map(|m| most(m).value());
-        let highest = highest.reduce(|a, b| if b.0 > a.0 { b } else { a });
+        let busiest = members
+            .iter()
+            .map(|m| most(m).map(|(share, card)| (share, (card, m.engine().value().flatten()))));
+        let (of_all, missing) = highest(busiest);
+        let count = members.iter().map(|m| m.had.len()).max().unwrap_or(0);
+        let each = (0..count).map(|n| {
+            let (most, missing) =
+                highest(members.iter().map(|m| m.of_card(n as u8).map(|s| (s, n))));
+            Used { most, missing }
+        });
         Group {
             processor: add(|m| m.of.processor),
             private: add(|m| m.private.map(|n| n as f64)),
             moved: add(|m| m.of.moved),
+            traffic: add(|m| m.traffic),
             cards: Used {
-                most: match (highest, shares.sum) {
-                    (Some(highest), _) => Shown::Value(highest),
-                    (None, Shown::Reading) => Shown::Reading,
-                    (None, Shown::Unavailable(lack)) => Shown::Unavailable(lack),
-                    (None, Shown::Value(_)) => Shown::Unavailable(Lack::Unknown),
-                },
-                missing: shares.missing,
+                most: of_all.map(|(share, (card, _))| (share, card)),
+                missing,
             },
+            each: each.collect(),
+            held: together(members.iter().map(|m| m.held)),
+            borrowed: together(members.iter().map(|m| m.borrowed)),
+            engine: of_all.map(|(_, (_, engine))| engine),
             program,
             members,
         }
@@ -474,11 +652,22 @@ impl Group {
         &self.members[0].of.name
     }
 
+    fn of_card(&self, n: u8) -> Used {
+        self.each.get(usize::from(n)).copied().unwrap_or(Used {
+            most: Shown::Unavailable(Lack::NotProvided),
+            missing: 0,
+        })
+    }
+
     fn sum_of(&self, field: Field) -> Shown<f64> {
         match field {
             Processor => self.processor.sum,
             Private => self.private.sum,
             Moved => self.moved.sum,
+            Traffic => self.traffic.sum,
+            Video => self.held.sum,
+            Borrowed => self.borrowed.sum,
+            OfCard(n) => self.of_card(n).most.map(|(share, _)| share),
             _ => self.cards.most.map(|(share, _)| share),
         }
     }
@@ -496,38 +685,58 @@ pub fn before(cell: &Cell, n: usize) -> SharedString {
 }
 
 /// What is in the cell of a group: what its members have together, and how many of them are not in it (SM-REQ-403).
-pub fn cell_of_group(of: &Group, field: Field, cards: &[Outside], has_ended: bool) -> Cell {
+pub fn cell_of_group(of: &Group, field: Field, cards: usize, has_ended: bool) -> Cell {
     if has_ended && field.is_of_now() {
         return vec![Part::State(State::Ended)];
     }
-    let with_missing = |mut cell: Cell, missing: usize| {
-        let is_known = matches!(cell[0], Part::Own(_));
-        if missing > 0 && is_known {
-            cell.push(Part::Missing(missing));
-        }
-        cell
-    };
     match field {
-        Name => {
-            let count = of.members.len().to_string();
-            vec![
-                Part::Outside(of.name().clone()),
-                Part::Own(words::BESIDE.with(&[&words::MEMBERS.with(&[&count])])),
-            ]
-        }
+        Name => vec![
+            Part::Outside(of.name().clone()),
+            Part::Members(of.members.len()),
+        ],
         Path => outside(of.members[0].text(|d| &d.path)),
         Processor => with_missing(own(of.processor.sum, percent), of.processor.missing),
         Private => with_missing(own(of.private.sum, |n| bytes(n).into()), of.private.missing),
         Moved => with_missing(own(of.moved.sum, a_second), of.moved.missing),
-        Cards => {
-            let mut cell = of_cards(of.cards.most, cards);
-            if let Part::Own(share) = &cell[0] {
-                cell[0] = Part::Own(words::HIGHEST.with(&[share]));
-            }
-            with_missing(cell, of.cards.missing)
+        Traffic => with_missing(own(of.traffic.sum, a_second), of.traffic.missing),
+        Cards => highest_of(of_cards(of.cards.most, cards), of.cards.missing),
+        Video => size(of.held),
+        Engine => of_engine(of.engine, cards),
+        OfCard(n) => {
+            let used = of.of_card(n);
+            highest_of(own(used.most, |(share, _)| percent(share)), used.missing)
         }
+        Borrowed => size(of.borrowed),
         _ => vec![Part::State(State::None)],
     }
+}
+
+/// It is said that this is no sum (SM-REQ-403).
+fn highest_of(mut cell: Cell, missing: usize) -> Cell {
+    if matches!(&cell[0], Part::Own(text) if *text != percent(0.)) {
+        cell.insert(0, Part::Small(words::HIGHEST.text()));
+    }
+    with_missing(cell, missing)
+}
+
+/// How much that is, for what is drawn beside it. None where there is no such number.
+pub fn amount(of: &Entry, field: Field) -> Option<f64> {
+    let number = match field {
+        Processor => of.of.processor,
+        Private => of.private.map(|n| n as f64),
+        Moved => of.of.moved,
+        Traffic => of.traffic,
+        Cards => of.cards.and_then(|used| used.most).map(|(share, _)| share),
+        Video => of.held.sum,
+        OfCard(n) => of.of_card(n),
+        Borrowed => of.borrowed.sum,
+        _ => return None,
+    };
+    number.value()
+}
+
+pub fn amount_of_group(of: &Group, field: Field) -> Option<f64> {
+    field.is_measured().then(|| of.sum_of(field).value())?
 }
 
 /// By what a row is before another one.
@@ -567,15 +776,27 @@ impl Place {
     pub fn of(of: &Entry, field: Field) -> Place {
         let known = |by| Shown::Value(by);
         let by = match field {
-            Name => text(Shown::Value(&of.of.name)),
+            Name => text(Shown::Value(of.title().0)),
             Pid => known(By::Whole(of.id().pid.into())),
             Processor => of.of.processor.map(|n| By::Share(rounded(n))),
             Private => of.private.map(|n| By::Number(n as f64)),
             Moved => of.of.moved.map(By::Number),
+            Traffic => of.traffic.map(By::Number),
             Cards => {
                 let used = of.cards.and_then(|used| used.most);
                 used.map(|(share, _)| By::Share(rounded(share)))
             }
+            Video => of.held.sum.map(By::Number),
+            OfCard(n) => of.of_card(n).map(|share| By::Share(rounded(share))),
+            Borrowed => of.borrowed.sum.map(By::Number),
+            // By what is there to be read, and those without any are the last.
+            Engine => of.engine().and_then(|used| match used {
+                Some((card, engine)) => {
+                    let name = engine_name(engine).text();
+                    known(By::Text(format!("{card} {name}")))
+                }
+                None => Shown::Unavailable(Lack::Unused),
+            }),
             Created => Shown::from(of.id().created.ok_or(Lack::Unknown)).map(By::Whole),
             Parent => match &of.parent {
                 Some((_, name)) => text(Shown::Value(name)),
@@ -587,7 +808,7 @@ impl Place {
             Title => text(of.of.title.as_ref()),
             Threads => of.threads.map(|n| By::Whole(n.into())),
             Description | Company | Version | Critical | Command => {
-                match cell(of, field, &[], false).first() {
+                match cell(of, field, 0, false).first() {
                     Some(Part::Outside(of)) => text(Shown::Value(of)),
                     _ => Shown::Unavailable(Lack::Unknown),
                 }
@@ -603,9 +824,9 @@ impl Place {
     /// Where a group has nothing of its own there, the member stands for it that is first in that order (SM-REQ-412).
     pub fn of_group(of: &Group, field: Field, falling: bool) -> Place {
         let first = of.members[0].id();
-        let by = if field.is_of_groups() && !matches!(field, Name | Path) {
+        let by = if field.is_measured() {
             of.sum_of(field).map(|n| match field {
-                Processor | Cards => By::Share(rounded(n)),
+                Processor | Cards | OfCard(_) => By::Share(rounded(n)),
                 _ => By::Number(n),
             })
         } else {
@@ -638,6 +859,8 @@ mod tests {
             Part::Missing(count) => missing(count).to_string(),
             Part::Outside(text) => text.shown(),
             Part::State(state) => format!("<{}>", state.text()),
+            Part::Small(text) | Part::Unseen(text) => text.to_string(),
+            Part::Members(count) => members(count).to_string(),
         };
         cell.into_iter().map(part).collect()
     }
@@ -651,7 +874,7 @@ mod tests {
         let all: Vec<_> = all.map(bytes).into();
         assert_eq!(
             all,
-            ["0 B", "1023 B", "1.0 KB", "1023.0 KB", "1.2 MB", "4.5 TB"]
+            ["0 B", "1023 B", "1.0 KB", "1023 KB", "1.2 MB", "4.5 TB"]
         );
     }
 
@@ -667,16 +890,15 @@ mod tests {
                 missing: 0,
             });
         }
-        let cards = [text_of("A"), text_of("B"), text_of("C")];
         let group = Group::new([1, 2].into(), members.map(Arc::new).into());
-        let of = |field| said(cell_of_group(&group, field, &cards, false));
+        let of = |field| said(cell_of_group(&group, field, 3, false));
         assert_eq!(of(Name), "a.exe（3 个进程）");
         assert_eq!(of(Processor), "30.0%");
         assert_eq!(of(Private), "5.0 MB（有 1 项没有计入）");
         assert_eq!(of(Moved), "<读取中>");
-        assert_eq!(of(Cards), "最高 20.0% 显卡 3");
+        assert_eq!(of(Cards), "最高 20.0% GPU 2");
         assert_eq!(of(Pid), "<不适用>");
-        assert_eq!(said(cell_of_group(&group, Cards, &cards, true)), "<已结束>");
+        assert_eq!(said(cell_of_group(&group, Cards, 3, true)), "<已结束>");
     }
 
     #[test]
@@ -726,7 +948,7 @@ mod tests {
         assert!(!COLUMNS.contains(&Command));
         for (n, field) in ALL.iter().enumerate() {
             assert!(!ALL[..n].contains(field));
-            let has_ended = cell(&entry(1, "a", 0), *field, &[], true);
+            let has_ended = cell(&entry(1, "a", 0), *field, 0, true);
             let is_gone = has_ended == [Part::State(State::Ended)];
             assert_eq!(is_gone, field.is_of_now(), "{field:?}");
         }

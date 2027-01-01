@@ -91,7 +91,7 @@ impl CommandLine {
 impl Shell {
     pub(super) fn cell_of(&self, of: &Of, field: Field, has_ended: bool) -> Cell {
         let snapshot = self.processes.table.snapshot();
-        let cards = snapshot.map_or(&[][..], |s| &s.cards);
+        let cards = snapshot.map_or(0, |s| s.cards.len());
         match of {
             Of::Process(of) => cell(of, field, cards, has_ended),
             Of::Group(of) => cell_of_group(of, field, cards, has_ended),
@@ -127,7 +127,7 @@ impl Shell {
         let Some(of) = self.processes.table.chosen_one() else {
             return self.say(words::NOTHING_CHOSEN.text(), cx);
         };
-        let columns = self.settings.columns();
+        let columns = self.columns();
         let cells: Vec<_> = columns
             .into_iter()
             .map(|field| (field, self.cell_of(&of, field, false)))

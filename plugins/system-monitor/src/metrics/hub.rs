@@ -19,6 +19,9 @@ use super::traffic::{Traffic, TrafficReader};
 use crate::diagnostics::{note, Event};
 use crate::source::{Lack, Read, Shown, Source};
 
+/// What is read of the same again sooner than this says little of how much there is in a second.
+const APART: Duration = Duration::from_millis(500);
+
 /// What is plugged in. One list that cannot be read takes nothing from the others.
 #[derive(Clone, Debug)]
 struct Devices {
@@ -398,6 +401,14 @@ impl Hub {
             is_due[n] = true;
         }
         let [computer, processes] = is_due;
+        if computer != processes && pace.computer == pace.processes {
+            // As often, but at other times: everything would be drawn twice as often. The one that was asked waits for the other.
+            let (asked, other) = if computer { (0, 1) } else { (1, 0) };
+            if let (Some(interval), Some(next)) = (pace.computer, self.next[other]) {
+                let is_soon = next < now + APART;
+                self.next[asked] = Some(if is_soon { next + interval } else { next });
+            }
+        }
         if computer || processes {
             self.updates += 1;
             // Time goes on there, whatever comes.
@@ -873,6 +884,34 @@ mod tests {
         assert_eq!(why(hub.disks(now).map(|d| d.len())), lack);
         assert_eq!(why(hub.volumes(now).map(|v| v.len())), lack);
         assert_eq!(hub.cards(now).map(|c| c.len()), Shown::Value(0));
+    }
+
+    #[test]
+    fn what_is_read_as_often_is_read_together() {
+        const EACH: Duration = Duration::from_secs(5);
+        let start = Instant::now();
+        // When somebody begins to look at the processes too, and how much later both are read.
+        for (looked, together) in [(2000, 5000), (4400, 5000), (4600, 10_000)] {
+            let mut hub = Hub::new(EACH, || {});
+            hub.set_pace(
+                Pace {
+                    processes: None,
+                    ..Pace::all(EACH)
+                },
+                start,
+            );
+            hub.tick(start);
+            let looked = start + Duration::from_millis(looked);
+            hub.set_pace(Pace::all(EACH), looked);
+            hub.tick(looked);
+            assert_eq!(hub.updates(), 2, "they are read at once");
+            let together = Some(start + Duration::from_millis(together));
+            assert_eq!(hub.next[1], together);
+            hub.tick(start + EACH);
+            hub.tick(start + EACH * 2);
+            assert_eq!(hub.next, [Some(start + EACH * 3); 2]);
+            assert_eq!(hub.updates(), 4);
+        }
     }
 
     #[test]

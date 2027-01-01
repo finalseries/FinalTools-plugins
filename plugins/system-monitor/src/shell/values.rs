@@ -4,29 +4,38 @@
 
 use gpui::accesskit::Node;
 use gpui::prelude::*;
-use gpui::{div, rems, AnyElement, Context, Div, Role, SharedString, Stateful, Window};
+use gpui::{div, relative, rems, AnyElement, Context, Div, Role, SharedString, Stateful, Window};
 
 #[cfg(feature = "trial")]
 use super::view::words_of;
 use super::Shell;
 use crate::metrics::outside::{mark, Outside, Piece};
-use crate::processes::field::{before, missing, Cell, Part, State};
+use crate::processes::field::{before, members, missing, Cell, Part, State};
 #[cfg(feature = "trial")]
 use crate::source::Shown;
-use crate::theme::{color, Palette};
+use crate::theme::{color, font, Palette};
 use crate::words;
 
 /// What this program says beside a text of others.
 fn boxed(words: SharedString, colors: Palette) -> gpui::Div {
     div()
         .flex_none()
-        .px_1()
-        .rounded_sm()
-        .border_1()
-        .border_dashed()
-        .border_color(color(colors.edge))
+        .px(rems(0.4))
+        .rounded(rems(0.4))
         .text_color(color(colors.faint))
+        .map(|d| match colors.contrast {
+            true => d
+                .border_1()
+                .border_dashed()
+                .border_color(color(colors.edge)),
+            false => d.bg(color(colors.fill)),
+        })
         .child(words)
+}
+
+/// A few letters of this program on a ground of their own, such as how many something is.
+pub fn pill(words: SharedString, colors: Palette) -> gpui::Div {
+    boxed(words, colors).text_xs().rounded_full()
 }
 
 /// Each piece is an element of its own, so that letters written from the right move nothing beside them. In a line what
@@ -71,16 +80,21 @@ impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().pl_2().pt_3().child(
             div()
-                .max_w(rems(36.))
-                .px_2()
-                .py_1()
-                .rounded_md()
+                .max_w(rems(26.))
+                .px(rems(0.75))
+                .py(rems(0.45))
+                .rounded(rems(0.625))
                 .border_1()
-                .border_color(color(self.colors.edge))
+                .border_color(color(match self.colors.contrast {
+                    true => self.colors.edge,
+                    false => self.colors.line,
+                }))
                 .bg(color(self.colors.card))
+                .shadow_lg()
                 .text_color(color(self.colors.text))
-                .font_family("Microsoft YaHei UI")
-                .text_sm()
+                .font(font())
+                .text_size(rems(0.8125))
+                .line_height(relative(1.45))
                 .child((self.view)()),
         )
     }
@@ -89,7 +103,10 @@ impl Render for Tip {
 /// All of a cell, in as many lines as it needs, and the reasons of its states.
 pub fn full(cell: &Cell, colors: Palette) -> gpui::Div {
     let part = |part: &Part| match part {
-        Part::Own(text) => vec![div().min_w_0().child(text.clone()).into_any_element()],
+        Part::Own(text) | Part::Small(text) | Part::Unseen(text) => {
+            vec![div().min_w_0().child(text.clone()).into_any_element()]
+        }
+        Part::Members(count) => vec![div().child(members(*count)).into_any_element()],
         Part::Outside(of) => pieces(of, false, colors),
         Part::Missing(count) => {
             vec![div().child(missing(*count)).into_any_element()]
@@ -160,6 +177,12 @@ impl Shell {
     ) -> Vec<AnyElement> {
         let part = |part: &Part| match part {
             Part::Outside(of) => pieces(of, true, colors),
+            Part::Unseen(_) => Vec::new(),
+            Part::Small(text) => {
+                let small = div().flex_none().text_xs().text_color(color(colors.faint));
+                vec![small.child(text.clone()).into_any_element()]
+            }
+            Part::Members(count) => vec![pill(count.to_string().into(), colors).into_any_element()],
             Part::Own(text) if is_of_others => {
                 vec![boxed(text.clone(), colors).text_xs().into_any_element()]
             }
@@ -241,7 +264,8 @@ pub fn named_quietly(of: Stateful<Div>, name: String) -> Stateful<Div> {
 /// A part of a cell where there is one text for all of it.
 pub fn within(part: &Part) -> String {
     match part {
-        Part::Own(text) => text.to_string(),
+        Part::Own(text) | Part::Small(text) | Part::Unseen(text) => text.to_string(),
+        Part::Members(count) => members(*count).to_string(),
         Part::Missing(count) => missing(*count).to_string(),
         Part::Outside(of) => of.within(),
         Part::State(state) => state.text().to_string(),
@@ -251,7 +275,8 @@ pub fn within(part: &Part) -> String {
 /// A cell as a screen reader says it.
 pub fn spoken(cell: &Cell) -> String {
     let part = |part: &Part| match part {
-        Part::Own(text) => text.to_string(),
+        Part::Own(text) | Part::Small(text) | Part::Unseen(text) => text.to_string(),
+        Part::Members(count) => members(*count).to_string(),
         Part::Missing(count) => missing(*count).to_string(),
         Part::Outside(of) => of.spoken(),
         Part::State(state) => state.whole().to_string(),
