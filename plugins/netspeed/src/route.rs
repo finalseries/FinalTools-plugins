@@ -72,7 +72,11 @@ impl Goal {
     pub fn typed(text: &str) -> Option<Goal> {
         let text = text.trim();
         // Only one that it begins with: a page's address may have another in it.
-        let scheme = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric());
+        let scheme = |s: &str| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        };
         let rest = text.split_once("://").filter(|(before, _)| scheme(before));
         let rest = rest.map_or(text, |(_, rest)| rest);
         let host = rest.split(['/', '?', '#']).next()?;
@@ -345,7 +349,7 @@ fn devices(rounds: &[Vec<Answer>]) -> (Vec<Hop>, bool) {
                 last.who = Some(who);
                 last.took.push(ms);
             }
-            _ if round.len() < MOST.into() && passed(round, round.len() - 1) => continue,
+            _ if passed(round, round.len() - 1) => continue,
             _ => {}
         }
         last.asked += 1;
@@ -590,6 +594,8 @@ mod tests {
             ("2001:db8::1", "2001:db8::1"),
             ("http://[2001:db8::1]:80/", "2001:db8::1"),
             ("example.com.", "example.com"),
+            ("com.example.app://target.example/path", "target.example"),
+            ("git+ssh-2://target.example", "target.example"),
             ("example.com/?next=https://other.example", "example.com"),
             (
                 "https://example.com/?next=http://other.example/",
@@ -717,6 +723,16 @@ mod tests {
         };
         let route = go(&told(shorter), &own()).0.unwrap();
         assert_eq!((route.hops.len(), route.hops[1].lost()), (2, 0));
+        // At first it was longer than anybody asks.
+        let endless = |steps, round| match steps {
+            1 => Answer::Passed(ROUTER, 0.5),
+            _ if round < 4 => Answer::Passed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 2.0),
+            2 => Answer::Passed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 2.0),
+            _ => Answer::Arrived(END, 5.0),
+        };
+        let route = go(&told(endless), &own()).0.unwrap();
+        let end = &route.hops[2];
+        assert_eq!((end.asked, end.lost()), (ROUNDS - 4, 0));
     }
 
     #[test]

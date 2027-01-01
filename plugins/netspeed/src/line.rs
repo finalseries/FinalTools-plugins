@@ -171,17 +171,17 @@ impl Line {
         };
     }
 
-    /// Whether there is one to show device by device.
-    fn done(&self) -> Option<&Route> {
+    /// The way to show device by device, if there is one, and when it was found.
+    fn done(&self) -> Option<(&Route, &str)> {
         match &self.state {
-            State::Done(route, _) if !route.hops.is_empty() => Some(route),
+            State::Done(route, at) if !route.hops.is_empty() => Some((route, at)),
             _ => None,
         }
     }
 
     /// Shows the devices: the one where it goes wrong first, or the last.
     pub fn unfold(&mut self) {
-        let chosen = self.done().map(|route| match route.blame() {
+        let chosen = self.done().map(|(route, _)| match route.blame() {
             Blame::Here { hop, .. } => hop,
             _ => route.hops.len() - 1,
         });
@@ -199,7 +199,7 @@ impl Line {
     }
 
     pub fn choose(&mut self, hop: usize) {
-        if self.chosen.is_some() && self.done().is_some_and(|route| hop < route.hops.len()) {
+        if self.chosen.is_some() && self.done().is_some_and(|(route, _)| hop < route.hops.len()) {
             self.chosen = Some(hop);
         }
     }
@@ -600,10 +600,7 @@ impl Line {
 
     /// For somebody else to read: when it was, what was found, and each device.
     pub fn copy(&self) -> Option<String> {
-        let route = self.done()?;
-        let State::Done(_, at) = &self.state else {
-            return None;
-        };
+        let (route, at) = self.done()?;
         let said = self.say(route);
         let host = self.goal.host();
         let to = match route.at.to_string() {
