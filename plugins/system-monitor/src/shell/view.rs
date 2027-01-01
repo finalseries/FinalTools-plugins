@@ -8,6 +8,9 @@ use gpui::prelude::*;
 use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
 
 use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
+use super::links::OfLinks;
+use super::services::OfServices;
+use super::startup::OfStartup;
 use super::*;
 use crate::startup::change::Ask;
 use crate::theme::color;
@@ -33,6 +36,7 @@ impl Render for Shell {
         let popup = self.popup_view(window, cx);
         let question = self.question_view(window, cx);
 
+        self.hears_keys(window);
         let focused = self.controls.get_mut().focused(window);
         let controls = self.controls.borrow();
         let instead = controls.instead(focused.as_ref(), |region| self.is_reached(region));
@@ -42,6 +46,7 @@ impl Render for Shell {
             cx.defer_in(window, move |_, window, cx| window.focus(&handle, cx));
         }
         cx.on_next_frame(window, |this, window, cx| this.reveal(window, cx));
+        self.said_is_drawn(cx);
 
         let content = div()
             .flex_1()
@@ -94,7 +99,10 @@ impl Shell {
     /// The pages, and the mark of an administrator, which is always to be seen (SM-REQ-107).
     fn list(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
-        let tabs = PAGES.iter().enumerate().map(|(n, page)| {
+        let tabs = PAGES.iter().enumerate();
+        #[cfg(feature = "trial")]
+        let tabs = tabs.filter(|(n, _)| *n > 1 || !crate::trial::wants("as-released"));
+        let tabs = tabs.map(|(n, page)| {
             let page = *page;
             let kind = Kind::Tab(self.page == page);
             let go = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
@@ -129,6 +137,10 @@ impl Shell {
                     "administrator-why",
                     words::ADMINISTRATOR_WHY.text(),
                 ))
+                .children(self.ends_although().then(|| {
+                    let ends = words::ADMINISTRATOR_ENDS.text();
+                    div().child(words_of("administrator-ends", ends))
+                }))
         });
         div()
             .flex_none()
@@ -167,6 +179,7 @@ impl Shell {
                     Does::Choose(Pick::Previous) => ("previous", self.previous_label()),
                     Does::Each => ("each", words::END_EACH.text()),
                     Does::About => ("about", words::TO_ABOUT.text()),
+                    Does::History => ("history", words::HISTORY_GO.text()),
                 };
                 self.button(
                     format!("{key}-{name}"),
@@ -260,12 +273,20 @@ impl Shell {
             .map(|d| match page {
                 Page::Performance if is_split => d.child(made),
                 // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
-                Page::Processes | Page::Startup => d
+                Page::Processes | Page::Startup | Page::Services | Page::Links => d
                     .p_2()
                     .child(div().min_h_full().flex().flex_col().child(made)),
                 _ => d
                     .p_4()
-                    .child(div().max_w(rems(48.)).flex().flex_col().gap_4().child(made)),
+                    // The history has its items beside what is shown of one.
+                    .child(
+                        div()
+                            .max_w(rems(if page == Page::History { 76. } else { 48. }))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(made),
+                    ),
             })
     }
 
@@ -277,7 +298,10 @@ impl Shell {
             Page::All => self.all_page(cx),
             Page::Processes => self.processes_page(window, cx),
             Page::Performance => self.performance_page(window, cx),
-            Page::Startup => self.startup_page(window, cx),
+            Page::Startup => self.listed_page::<OfStartup>(window, cx),
+            Page::Services => self.listed_page::<OfServices>(window, cx),
+            Page::Links => self.listed_page::<OfLinks>(window, cx),
+            Page::History => self.history_page(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),
@@ -304,6 +328,10 @@ impl Shell {
         let colors = self.colors();
         let asking = self.asking.as_ref()?;
         let mut other = None;
+        let of_history = match &asking.question {
+            Question::History(asked) => Some(asked.words()),
+            _ => None,
+        };
         let ending = self.asked_to_end();
         let (title, what, confirm, cancel) = match &asking.question {
             Question::Reset => (
@@ -363,6 +391,15 @@ impl Shell {
                 other = marked;
                 (words::COPY_COMMAND_ASK, what, confirm, words::CANCEL)
             }
+            // Its words are not the same each time.
+            Question::History(_) => (
+                words::HISTORY,
+                of_history
+                    .as_ref()
+                    .map_or_else(SharedString::default, |w| w[1].clone()),
+                Some(words::HISTORY_CLEAR),
+                words::CANCEL,
+            ),
             Question::End => (
                 words::END_PROCESS,
                 words::END_WHAT.text(),
@@ -428,9 +465,7 @@ impl Shell {
             cancel.text(),
             Region::Question,
             cx,
-            |this, window, cx| {
-                this.settle(window, cx);
-            },
+            |this, window, cx| this.cancel(window, cx),
         );
         // A key that was down before the question came up is no answer to it, not even this one (SM-REQ-515).
         let cancel = cancel.capture_key_down(|event, window, _| {
@@ -440,9 +475,10 @@ impl Shell {
         });
         let answer = |name, word: Word, cx: &mut Context<Self>| {
             let is_other = name == OTHER;
-            let (label, why) = match &ending {
-                Some(ending) => (ending.confirm.clone(), ending.why_not.clone()),
-                None => (word.text(), None),
+            let (label, why) = match (&ending, &of_history) {
+                (Some(ending), _) => (ending.confirm.clone(), ending.why_not.clone()),
+                (None, Some(words)) => (words[2].clone(), None),
+                (None, None) => (word.text(), None),
             };
             let button = self.button_or_why(
                 name,
@@ -472,6 +508,9 @@ impl Shell {
         let title = match &asking.question {
             Question::CopyCommand(of) => title.with(&[&of.name]),
             Question::Enable(of) => title.with(&[&of.name]),
+            Question::History(_) => of_history
+                .as_ref()
+                .map_or_else(|| title.text(), |w| w[0].clone()),
             _ => title.text(),
         };
         let title = ending.as_ref().map_or(title, |e| e.title.clone());
@@ -548,12 +587,12 @@ impl Shell {
 
     /// Nothing to be seen: what a screen reader reads out when it changes, wherever the keyboard is (SM-REQ-114).
     fn said_view(&self) -> impl IntoElement {
-        self.drawn.replace(self.said.clone());
+        let said = self.aloud.said();
         div()
             .id("said")
             .role(Role::Status)
             // Without a name nothing is read out, not even an empty text.
-            .when(!self.said.is_empty(), |d| d.aria_label(self.said.clone()))
+            .when(!said.is_empty(), |d| d.aria_label(said.clone()))
             .a11y_synthetic_children(|b| b.parent_node().set_live(Live::Polite))
             .absolute()
             .bottom_0()

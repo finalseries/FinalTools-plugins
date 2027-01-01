@@ -1,6 +1,7 @@
 //! 格式转换, in two roles that are two processes of the one program:
 //!
-//! - the plug-in ([`Convert`]), which stays with FinalTools for the ring (`drag_ring`), and opens no file;
+//! - the plug-in ([`Convert`]), which stays with FinalTools for the ring (`drag_ring`) and the menu (`file_menu`), and opens no
+//!   file. Where 快捷圆环 is there too, that has the ring, and hands over what is dropped on it (`ring_link`);
 //! - one for each piece of work ([`work`]), which reads files from anywhere, may crash on them, and takes all its memory with it
 //!   when it is done.
 
@@ -8,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod hub;
+mod menu;
 mod panel;
 mod settings;
 mod work;
@@ -30,7 +32,7 @@ pub struct Convert {
 }
 
 impl Default for Convert {
-    /// The ring is there from here on. FinalTools starts the program in the folder for its data.
+    /// The ring and the menu are there from here on. FinalTools starts the program in the folder for its data.
     fn default() -> Convert {
         Convert {
             words: hub::start(std::env::current_dir().unwrap_or_default()),

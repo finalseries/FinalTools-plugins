@@ -3,7 +3,9 @@
 use std::mem::size_of;
 
 use windows::core::{BOOL, PWSTR};
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessCommandLineInformation, PROCESSINFOCLASS,
+};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authentication::Identity::*;
 use windows::Win32::Security::*;
@@ -31,6 +33,11 @@ impl Rights {
         }
     }
 }
+
+/// `ProcessEnergyValues`: what the process has cost of the battery, as numbers of eight bytes. No header of Windows' has it;
+/// that the twelfth is what it sent and received was found out by sending and receiving (docs/system-monitor-redesign.md).
+const ENERGY: PROCESSINFOCLASS = PROCESSINFOCLASS(76);
+const ENERGY_TRAFFIC: usize = 11;
 
 /// While it is held Windows gives the number to no other process.
 pub struct Process(Owned);
@@ -112,6 +119,26 @@ impl Process {
             0 => Err(Lack::Unknown),
             created => Ok(created),
         }
+    }
+
+    /// In bytes, both ways together, since it began.
+    pub fn traffic(&self) -> Result<u64, Lack> {
+        // What Windows 11 has, and what it had before.
+        let mut words = [0_u64; 54];
+        for long in [size_of_val(&words), 272] {
+            let mut needed = 0;
+            // SAFETY: the buffer is at least as long as said and outlives the call.
+            let status = unsafe {
+                let out = words.as_mut_ptr().cast();
+                NtQueryInformationProcess(self.handle(), ENERGY, out, long as u32, &mut needed)
+            };
+            match status {
+                STATUS_SUCCESS => return Ok(words[ENERGY_TRAFFIC]),
+                STATUS_INFO_LENGTH_MISMATCH => {}
+                status => return Err(lack_of(status)),
+            }
+        }
+        Err(Lack::NotProvided)
     }
 
     /// Where its program is, by the name of the device: finding out the letter of the drive would ask that.

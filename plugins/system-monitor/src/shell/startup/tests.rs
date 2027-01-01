@@ -1,12 +1,18 @@
 //! A person at the page of what is started when they sign in. What is switched is in a hive and in folders of the test's
 //! own: nothing of the computer is read or changed.
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{px, Entity, TestAppContext, VisualTestContext};
 
 use super::super::processes::tests::{few, open as open_processes, Taken};
 use super::super::tests::{asks, at, key, next_frame, press, tab_to, until, wait, Stage};
 use super::super::{controls, Question};
 use super::*;
+use crate::shell::listed::{Pane, TYPED};
+use crate::startup::table::ALL;
+
+const LIST: &str = OfStartup::LIST;
+const SEARCH: &str = OfStartup::SEARCH;
+const FIELDS: &str = OfStartup::FIELDS;
 use crate::disk::tests::Temp;
 use crate::disk::Folder;
 use crate::startup::records::{Records, FILE};
@@ -56,19 +62,21 @@ fn three() -> Vec<Row> {
 
 fn chosen(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
     shell.update(cx, |s, _| {
-        let row = s.startup.table.chosen_row()?;
+        let row = s.startup.page.table.chosen_row()?;
         Some(row.item.name.shown())
     })
 }
 
 fn word(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
-    shell.update(cx, |s, _| s.startup.word.to_string())
+    shell.update(cx, |s, _| s.startup.page.word.to_string())
 }
 
 fn next_taken(shell: &Entity<Shell>, cx: &mut VisualTestContext, taken: &Taken) -> String {
     until(shell, cx, |_| !taken.lock().unwrap().is_empty());
     let copied = words::COPIED.text();
-    until(shell, cx, |s| s.startup.word.starts_with(copied.as_str()));
+    until(shell, cx, |s| {
+        s.startup.page.word.starts_with(copied.as_str())
+    });
     taken.lock().unwrap().remove(0).0
 }
 
@@ -101,7 +109,7 @@ fn text(of: &str) -> Vec<u8> {
 
 fn until_state(shell: &Entity<Shell>, cx: &mut VisualTestContext, state: State, by_us: bool) {
     until(shell, cx, |s| {
-        let row = s.startup.table.find(&a());
+        let row = s.startup.page.table.find(&a());
         !s.startup.is_busy()
             && row.is_some_and(|r| r.item.state == state && r.by_us.is_some() == by_us)
     });
@@ -121,14 +129,14 @@ fn how_many_were_found_is_not_said_of_another_page(cx: &mut TestAppContext) {
     let (shell, cx, _) = open(&stage, cx, None);
     give(&shell, cx, three(), KNOWN);
     shell.update(cx, |s, cx| {
-        s.startup.search.update(cx, |f, cx| f.set("alp", cx));
-        s.search_startup(cx);
+        s.startup.page.search.update(cx, |f, cx| f.set("alp", cx));
+        s.search_in::<OfStartup>(cx);
     });
     press(&shell, cx, "page-about");
-    let before = shell.update(cx, |s, _| s.said.clone());
+    let before = shell.update(cx, |s, _| s.aloud.said().clone());
     cx.executor().advance_clock(TYPED * 2);
     cx.run_until_parked();
-    assert_eq!(shell.update(cx, |s, _| s.said.clone()), before);
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), before);
 }
 
 #[gpui::test]
@@ -141,10 +149,16 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(at(&shell, cx), SEARCH);
     cx.simulate_input("GAMMA");
     settle(cx);
-    assert_eq!(shell.update(cx, |s, _| s.startup.table.count()), (1, 3));
+    assert_eq!(
+        shell.update(cx, |s, _| s.startup.page.table.count()),
+        (1, 3)
+    );
     key(cx, "escape");
     settle(cx);
-    assert_eq!(shell.update(cx, |s, _| s.startup.table.count()), (3, 3));
+    assert_eq!(
+        shell.update(cx, |s, _| s.startup.page.table.count()),
+        (3, 3)
+    );
     key(cx, "down");
     assert_eq!(at(&shell, cx), LIST);
     key(cx, "home");
@@ -160,18 +174,21 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
 
     key(cx, "enter");
     assert_eq!(at(&shell, cx), FIELDS);
-    assert_eq!(shell.update(cx, |s, _| s.startup.closer), Some(0));
+    assert_eq!(shell.update(cx, |s, _| s.startup.page.field()), Some(0));
     let command = ALL.iter().position(|f| *f == Field::Command).unwrap();
     for _ in 0..command {
         key(cx, "down");
     }
-    assert_eq!(shell.update(cx, |s, _| s.startup.closer), Some(command));
+    assert_eq!(
+        shell.update(cx, |s, _| s.startup.page.field()),
+        Some(command)
+    );
     key(cx, "ctrl-c");
     assert_eq!(word(&shell, cx), words::NOT_COPIED_STARTUP.text().as_str());
     assert!(taken.lock().unwrap().is_empty());
     key(cx, "escape");
     assert_eq!(at(&shell, cx), LIST);
-    assert_eq!(shell.update(cx, |s, _| s.startup.closer), None);
+    assert_eq!(shell.update(cx, |s, _| s.startup.page.field()), None);
 
     key(cx, "shift-f10");
     assert_eq!(at(&shell, cx), "menu-0");
@@ -180,7 +197,7 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
 
     press(&shell, cx, "startup-title-name");
     let first = shell.update(cx, |s, _| {
-        let rows = s.startup.table.rows();
+        let rows = s.startup.page.table.rows();
         rows[0].row.item.name.shown()
     });
     assert_eq!(first, "gamma.lnk");
@@ -193,12 +210,12 @@ fn what_is_not_read_yet_is_not_said_to_be_none(cx: &mut TestAppContext) {
     let (shell, cx, _) = open(&stage, cx, None);
     let looks = |cx: &mut VisualTestContext| {
         shell.update(cx, |s, cx| {
-            s.startup.search.update(cx, |f, cx| f.set("alp", cx));
-            s.search_startup(cx);
+            s.startup.page.search.update(cx, |f, cx| f.set("alp", cx));
+            s.search_in::<OfStartup>(cx);
         });
         cx.executor().advance_clock(TYPED * 2);
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.said.to_string())
+        shell.update(cx, |s, _| s.aloud.said().to_string())
     };
     let is = |said: String, word: words::Word| assert!(said.contains(&*word.text()), "{said}");
     is(looks(cx), words::LOADING);
@@ -257,7 +274,7 @@ fn one_is_switched_off_and_on_again(cx: &mut TestAppContext) {
     press(&shell, cx, "startup-switch");
     assert!(shell.update(cx, |s, _| !s.startup.is_busy()));
     shell.update(cx, |s, _| {
-        let own = s.startup.table.chosen_row().unwrap().clone();
+        let own = s.startup.page.table.chosen_row().unwrap().clone();
         s.offers(&row(Origin::UserRun, "another", State::On));
         s.offers(&own);
         assert!(s.is_offered_too_new(&own));
@@ -306,7 +323,7 @@ fn one_that_is_another_by_now_is_asked_about(cx: &mut TestAppContext) {
     assert_eq!(with.roots.saved(&a()), off);
 
     let is_new = |s: &Shell| {
-        let row = s.startup.table.find(&a());
+        let row = s.startup.page.table.find(&a());
         row.is_some_and(|r| r.ask == Some(Ask::Changed))
     };
     until(&shell, cx, is_new);
@@ -403,10 +420,10 @@ fn it_is_said_when_the_chosen_one_is_gone(cx: &mut TestAppContext) {
     tab_to(&shell, cx, LIST);
     key(cx, "home");
     key(cx, "enter");
-    shell.update(cx, |s, _| s.startup.still = None);
+    shell.update(cx, |s, _| s.startup.page.still = None);
     give(&shell, cx, three()[1..].to_vec(), KNOWN);
     assert_eq!(chosen(&shell, cx), None);
-    assert_eq!(shell.update(cx, |s, _| s.startup.closer), None);
+    assert_eq!(shell.update(cx, |s, _| s.startup.page.field()), None);
     assert!(word(&shell, cx).contains("alpha"));
     assert_ne!(at(&shell, cx), "", "the keyboard is somewhere");
 }
@@ -424,7 +441,7 @@ fn the_smallest_window_with_the_largest_text_has_room_for_all(cx: &mut TestAppCo
     cx.simulate_resize(gpui::size(px(640.), px(480.)));
     let first = three()[0].item.key.clone();
     shell.update_in(cx, |s, window, cx| {
-        s.open_startup(&first, false, window, cx)
+        s.open_listed::<OfStartup>(&first, false, window, cx)
     });
     for name in [
         SEARCH,
@@ -438,7 +455,7 @@ fn the_smallest_window_with_the_largest_text_has_room_for_all(cx: &mut TestAppCo
         next_frame(&shell, cx);
     }
     let (list, page) = shell.update(cx, |s, _| {
-        let list = s.startup.list.0.borrow().base_handle.bounds();
+        let list = s.startup.page.list.0.borrow().base_handle.bounds();
         (list, s.page_scroll.clone())
     });
     assert!(page.max_offset().y > px(0.), "it is longer than the window");

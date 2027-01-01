@@ -32,10 +32,29 @@ pub fn build(package: &str) -> PathBuf {
         return exe.into();
     }
 
+    let said = cargo(package, "--bins");
+    said.lines()
+        .filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"'))
+        .map(|(exe, _)| exe.replace(r"\\", r"\").into())
+        .next_back()
+        .expect("cargo names the program")
+}
+
+/// The release DLL of `package`, built where [`build`] puts the programs: beside them, as in a package.
+pub fn build_dll(package: &str) -> PathBuf {
+    let said = cargo(package, "--lib");
+    let mut names = said.split('"').filter(|n| n.ends_with(".dll"));
+    let dll = names.next_back().expect("cargo names the DLL");
+    dll.replace(r"\\", r"\").into()
+}
+
+/// What cargo says of a release build of the `kind` of targets, among it where they are, which a target chosen in its settings
+/// changes.
+fn cargo(package: &str, kind: &str) -> String {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
-        .args(["build", "--locked", "--release", "--bins", "-p", package])
+        .args(["build", "--locked", "--release", kind, "-p", package])
         .args(["--target-dir", "target/plugins"])
         .args(["--message-format", "json-render-diagnostics"])
         .current_dir(workspace())
@@ -52,13 +71,7 @@ pub fn build(package: &str) -> PathBuf {
     }
     let built = command.output().expect("cargo runs");
     assert!(built.status.success(), "{package} builds");
-    // Where cargo says it is, which a target chosen in its settings changes.
-    let said = String::from_utf8(built.stdout).unwrap();
-    said.lines()
-        .filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"'))
-        .map(|(exe, _)| exe.replace(r"\\", r"\").into())
-        .next_back()
-        .expect("cargo names the program")
+    String::from_utf8(built.stdout).unwrap()
 }
 
 /// Whether `CARGO_...` is a setting of cargo's own that the one running the test was given (CARGO_HOME,
@@ -125,23 +138,35 @@ impl Run {
     /// Starts `exe` as FinalTools starts one that runs in the background, without a panel. `before` finds the plug-in's
     /// folder as an earlier process would have left it.
     pub fn start(exe: &Path, before: impl FnOnce(&Path)) -> Run {
-        Run::start_under(exe, true, before)
+        Run::start_under(exe, true, None, before)
+    }
+
+    /// As [`Run::start`], under a FinalTools in which the person may let a plug-in that asks for it stay after its panel
+    /// is closed, and has it that way or not.
+    pub fn start_with_stays(exe: &Path, stays: bool, before: impl FnOnce(&Path)) -> Run {
+        Run::start_under(exe, true, Some(stays), before)
     }
 
     /// As [`Run::start`], under a FinalTools from before a plug-in's settings had a page in it.
     pub fn start_before_settings(exe: &Path, before: impl FnOnce(&Path)) -> Run {
-        Run::start_under(exe, false, before)
+        Run::start_under(exe, false, None, before)
     }
 
-    fn start_under(exe: &Path, settings: bool, before: impl FnOnce(&Path)) -> Run {
+    fn start_under(
+        exe: &Path,
+        settings: bool,
+        stays: Option<bool>,
+        before: impl FnOnce(&Path),
+    ) -> Run {
         let folder = Folder::new();
         before(&folder.0);
         let launch = Launch {
             exe: exe.into(),
             data_dir: folder.0.clone(),
             dark: false,
+            language: "zh-CN",
             settings,
-            stays: None,
+            stays,
         };
         let (tx, woken) = channel();
         let wake = move || tx.send(()).unwrap_or(());
@@ -162,6 +187,19 @@ impl Run {
                 Step::Action(action) => actions.push(action),
                 Step::Done => return actions,
                 Step::NotGone(end) | Step::Ended(end) => panic!("the plug-in ended: {end:?}"),
+            }
+        }
+    }
+
+    /// The same with one that may end because of it, and may not. Whether it is still there.
+    pub fn offer(&mut self, message: impl FnOnce(&mut Host), limit: Duration) -> bool {
+        message(&mut self.host);
+        let until = Instant::now() + limit;
+        loop {
+            match self.next_by(until) {
+                Some(Step::Action(_)) if Instant::now() < until => {}
+                Some(Step::NotGone(_) | Step::Ended(_)) => return false,
+                Some(Step::Action(_) | Step::Done) | None => return true,
             }
         }
     }

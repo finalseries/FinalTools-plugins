@@ -1,10 +1,12 @@
 //! What the page says of a computer that is made up, over minutes that do not pass.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::*;
 use crate::metrics::computer::{Network, Processors};
-use crate::metrics::sys::plug::{Card, Disk as There};
+use crate::metrics::sys::card::{About, Engine, Kind as Of};
+use crate::metrics::sys::plug::{By, Card, Disk as There};
 use crate::processes::copy::{self, Names};
 use crate::source::LIMIT;
 
@@ -53,6 +55,7 @@ pub fn disk(n: usize) -> There {
     There {
         plugged: plugged(n),
         mark: None,
+        by: By::Now,
     }
 }
 
@@ -65,6 +68,7 @@ fn card(n: usize, name: &str) -> Card {
         node: String::new(),
         number: n as u64,
         name: outside(name),
+        by: By::Now,
     }
 }
 
@@ -114,7 +118,13 @@ impl Computer {
                     false => shown(now),
                 };
                 let each = self.groups.iter().map(of).collect();
-                hub.processors.give(Ok(Processors { all, each }), at, gap);
+                let processors = Processors {
+                    all,
+                    each,
+                    clock: Shown::Unavailable(Lack::NotProvided),
+                    chip: Arc::default(),
+                };
+                hub.processors.give(Ok(processors), at, gap);
             }
         }
         match now(Class::Memory) {
@@ -202,11 +212,13 @@ impl Computer {
                     Some(name) => Shown::Value(outside(name)),
                     None => Shown::Unavailable(Lack::Denied),
                 },
+                own: Shown::Value(Outside::default()),
                 kind: Shown::Value(Kind::SolidState),
                 size: Shown::Value(1 << 40),
                 read: mega(now),
                 written: mega(now).map(|n| n / 2.),
                 active: shown(now),
+                temperature: Shown::Unavailable(Lack::Unused),
             };
             source.give(Ok(disk), at, gap);
         }
@@ -219,7 +231,15 @@ impl Computer {
                 Now::Is(n) => {
                     let load = Load {
                         is_software: false,
+                        about: Arc::new(About {
+                            kind: Of::Unsaid,
+                            engines: vec![Engine::Draw],
+                            dedicated: None,
+                            shared: None,
+                        }),
                         usage: Shown::Value(n),
+                        engines: vec![(Engine::Draw, Shown::Value(n))],
+                        sensors: Shown::Unavailable(Lack::Unused),
                         dedicated: (n * 1e9) as u64,
                         shared: (n * 1e8) as u64,
                         processes: Default::default(),

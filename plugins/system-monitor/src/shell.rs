@@ -2,13 +2,21 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod aloud;
+mod background;
 mod controls;
 pub mod farewell;
+mod going;
+mod history;
+mod links;
+mod listed;
 mod pages;
 mod performance;
 mod processes;
 mod reading;
+mod services;
 mod startup;
+mod steady;
 #[cfg(feature = "trial")]
 mod trial;
 mod values;
@@ -24,24 +32,36 @@ use gpui::{
     MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
 };
 
+use crate::between::{Hello, ToWindow, Way};
 use crate::diagnostics::{self, note, End as Ended, Event, Summary};
 use crate::ending::Ending;
 use crate::frame::{Area as Place, Frame};
+use crate::keys::With;
 use crate::mail::Mail;
+use crate::metrics::identity::Identity;
 use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
-use crate::settings::{Settings, Tell, APPEARANCE, COLUMN, ITEMS};
+use crate::settings::{
+    Settings, Tell, APPEARANCE, HISTORY, ITEMS, KEEP, LINKS_ORDER, LINKS_SORT, SERVICES_ORDER,
+    SERVICES_SORT, SHORTCUT,
+};
 use crate::source::{Lack, Shown};
 use crate::stop::guard::Ours;
 use crate::stop::{self, Stopper};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
+use aloud::{Aloud, NEWS_STAY};
+use background::Background;
 use controls::{Controls, Region};
+use going::Going;
+use history::{Asked, History};
+use links::{order_of_links, Links};
 use performance::Performance;
 use processes::{CommandLine, Copied, NotCopied, Processes};
 use reading::Reader;
+use services::{order_of_services, Services};
 
 actions!(
     system_monitor,
@@ -50,13 +70,14 @@ actions!(
 
 /// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
 const READY: Duration = Duration::from_millis(500);
-/// What waits to be read out does not grow without end while nothing is drawn.
-const SAID_AT_ONCE: usize = 600;
 
 pub enum Letter {
     Keeper(Answer),
-    /// Chosen again in FinalTools.
-    Show,
+    /// From the process that has the icon.
+    Resident(ToWindow),
+    /// Pressed in the field for a combination: which choosing that was for, the key, what was held with it, and whether that
+    /// was the key of Windows, too.
+    Pressed(u64, u16, With, bool),
     News(News),
     /// How much there is in the log.
     Log(Option<Summary>),
@@ -67,6 +88,15 @@ pub enum Letter {
     Read,
     /// The same of what is started when the person signs in.
     Startup,
+    /// The same of the services, and of the connections.
+    Services,
+    Links,
+    /// Of the files of the history.
+    /// With the number of the one that has read it.
+    History(u64, crate::history::view::Got),
+    /// Whether the process somebody wants to go to is still the one that was shown.
+    Checked(u64, Result<Identity, Word>),
+    RemoteCopied(bool),
     /// Which originals of its records there are, and whether they were removed.
     RecordsKept(u64, Option<Vec<String>>),
     RecordsCleared(Result<(), NotCleared>),
@@ -99,6 +129,9 @@ pub struct Start {
     /// What is never ended because it is this program's own.
     pub ours: Arc<Ours>,
     pub frame: Option<Frame>,
+    /// To the process that has the icon, and what that said first.
+    pub way: Way,
+    pub hello: Hello,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,6 +144,9 @@ pub enum Page {
     Processes,
     Performance,
     Startup,
+    Services,
+    Links,
+    History,
     Settings,
     Privacy,
     About,
@@ -125,6 +161,9 @@ pub const PAGES: &[Page] = &[
     Page::Processes,
     Page::Performance,
     Page::Startup,
+    Page::Services,
+    Page::Links,
+    Page::History,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -140,6 +179,9 @@ impl Page {
             Page::Processes => words::PROCESSES,
             Page::Performance => words::PERFORMANCE,
             Page::Startup => words::STARTUP,
+            Page::Services => words::SERVICES,
+            Page::Links => words::LINKS,
+            Page::History => words::HISTORY_PAGE,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -156,6 +198,9 @@ impl Page {
             Page::Processes => "page-processes",
             Page::Performance => "page-performance",
             Page::Startup => "page-startup",
+            Page::Services => "page-services",
+            Page::Links => "page-links",
+            Page::History => "page-history",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -177,6 +222,8 @@ enum Question {
     CopyInfo(SharedString),
     /// With what was shown when it was asked (SM-EDGE-411).
     CopyCommand(CommandLine),
+    /// What is deleted of the history, or of what was put aside of it.
+    History(Asked),
     /// To end processes: which, [`processes`] has.
     End,
     /// To close with changes that cannot be kept (SM-REQ-210).
@@ -278,6 +325,8 @@ enum Does {
     Each,
     /// Goes to where the rights are explained.
     About,
+    /// Goes to the history.
+    History,
 }
 
 pub struct Shell {
@@ -298,6 +347,11 @@ pub struct Shell {
     processes: Processes,
     performance: Performance,
     startup: startup::Startup,
+    services: Services,
+    links: Links,
+    history: History,
+    going: Going,
+    background: Background,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -311,9 +365,7 @@ pub struct Shell {
     /// The notices that were read out.
     told: HashSet<SharedString>,
     /// What a screen reader reads out by itself.
-    said: SharedString,
-    /// What of that was drawn last, so that a screen reader has it.
-    drawn: RefCell<SharedString>,
+    aloud: Aloud,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
     /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
@@ -357,7 +409,16 @@ fn scroll_by(handle: &ScrollHandle, by: impl Fn(Pixels) -> Pixels) {
 impl Shell {
     pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         let mail = start.mail;
+        let background = Background::new(start.way, start.hello.now);
         if let Some(own) = system::handle(window) {
+            let to = mail.clone();
+            system::listen_to_keys(
+                own,
+                background.listens.clone(),
+                move |number, key, with, windows| {
+                    to.send(Letter::Pressed(number, key, with, windows));
+                },
+            );
             let to = mail.clone();
             let ending = start.ending.clone();
             let was_minimized = std::cell::Cell::new(false);
@@ -407,6 +468,10 @@ impl Shell {
         let processes = Processes::new(&start.settings, widths, colors, stopper, window, cx);
 
         let startup = startup::Startup::new(&processes.colors, window, cx);
+        let order = order_of_services(&start.settings);
+        let services = Services::new(order, &processes.colors, window, cx);
+        let order = order_of_links(&start.settings);
+        let links = Links::new(order, &processes.colors, window, cx);
 
         let before = start.frame.as_ref().map(|f| f.page.as_str());
         let page = PAGES.iter().find(|p| Some(p.key()) == before);
@@ -426,6 +491,11 @@ impl Shell {
             processes,
             performance: Performance::default(),
             startup,
+            services,
+            links,
+            history: History::default(),
+            going: Going::default(),
+            background,
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -433,8 +503,7 @@ impl Shell {
             done: None,
             dismissed: HashSet::new(),
             told: HashSet::new(),
-            said: SharedString::default(),
-            drawn: RefCell::default(),
+            aloud: Aloud::default(),
             heard: false,
             closing: false,
             controls: RefCell::default(),
@@ -454,6 +523,11 @@ impl Shell {
         let first = shell.controls.get_mut().handle(shell.page.key(), cx);
         window.focus(&first, cx);
         shell.processes_opened(window, cx);
+        shell.sync_keys();
+        shell.tells_plan();
+        if start.hello.to_background {
+            shell.go_to_background(window, cx);
+        }
         #[cfg(feature = "trial")]
         trial::opened(&mut shell, window, cx);
         shell
@@ -495,6 +569,7 @@ impl Shell {
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            self.went_elsewhere();
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
             self.performance.word = SharedString::default();
@@ -521,22 +596,32 @@ impl Shell {
         match letter {
             Letter::Keeper(answer) => {
                 let tell = self.settings.answer(answer);
-                self.tell(tell);
+                match tell {
+                    Tell::Firm(result) => self.range_kept(result, cx),
+                    tell => self.tell(tell),
+                }
+                self.tells_plan();
                 self.dress(window);
                 self.list_as_set(cx);
+                self.sync_keys();
                 if self.leaves_after_all(window) {
                     return;
                 }
             }
-            Letter::Show => {
-                self.wait_again();
-                if let Some(own) = system::handle(window) {
-                    system::bring_forward(own);
+            Letter::Resident(what) => self.heard_resident(what, window, cx),
+            Letter::Pressed(number, key, with, windows) => {
+                if self.background.chooses(number) {
+                    self.try_keys(with, key, windows, cx);
                 }
             }
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
             Letter::Startup => return self.read_startup(window, cx),
+            Letter::Services => return self.read_services(window, cx),
+            Letter::Links => return self.read_links(window, cx),
+            Letter::History(of, got) => return self.history_got(of, got, cx),
+            Letter::Checked(number, result) => self.checked(number, result, window, cx),
+            Letter::RemoteCopied(done) => self.remote_copied(done, cx),
             Letter::RecordsKept(number, kept) => self.startup_kept_read(number, kept),
             Letter::RecordsCleared(result) => self.startup_kept_cleared(result),
             Letter::Copied(page, result) => self.copied(page, result, cx),
@@ -588,10 +673,15 @@ impl Shell {
         cx.notify();
     }
 
+    fn is_done(&mut self, word: SharedString) {
+        self.done = Some(word);
+        self.dismissed.remove("done");
+    }
+
     /// The word on what the person had done to the settings.
     fn tell(&mut self, tell: Tell) {
         self.done = Some(match tell {
-            Tell::Nothing | Tell::NotSaved => return,
+            Tell::Nothing | Tell::NotSaved | Tell::Firm(_) => return,
             Tell::Saved => words::SAVED.text(),
             Tell::Back => words::SETTINGS_BACK.text(),
             Tell::Chosen(Ok(None)) => words::CHOICE_DONE.text(),
@@ -604,6 +694,7 @@ impl Shell {
             Tell::Chosen(Err(ChoiceFailure::NotSaved(e))) => {
                 words::CHOICE_NOT_SAVED.with(&[&e.why()])
             }
+            Tell::Reset(Ok(())) if !self.reset_background() => return,
             Tell::Reset(Ok(())) => words::RESET_DONE.text(),
             Tell::Reset(Err(e)) => words::RESET_FAILED.with(&[&e.why()]),
             Tell::KeptCleared(Ok(())) => words::KEPT_CLEARED.text(),
@@ -666,6 +757,12 @@ impl Shell {
             let text = words::NOT_SAVED.with(&[&failure.why(), &names]);
             add("unsaved", text, &[Does::Retry]);
         }
+        if let Some(notice) = self.notice_of_history() {
+            add(notice.key, notice.text, &notice.does);
+        }
+        if let Some(text) = self.notice_of_background() {
+            add("tray", text, &[Does::Dismiss]);
+        }
         match self.before {
             Before::Well => {}
             Before::Badly => add("ended", words::ENDED_BADLY.text(), &[Does::Dismiss]),
@@ -694,26 +791,36 @@ impl Shell {
             .map(|t| t.as_str())
             .collect();
         if !new.is_empty() {
-            self.read_aloud(&new.join(" "));
+            self.read_news(&new.join(" "));
             cx.notify();
         }
         self.told = now.into_iter().collect();
     }
 
-    /// Has a screen reader read it out. What came just before and was not drawn yet is not lost for it.
+    /// Has a screen reader read out what happened.
+    fn read_news(&mut self, words: &str) {
+        self.aloud.news(words);
+    }
+
+    /// Has a screen reader read out where the person is now.
     fn read_aloud(&mut self, words: &str) {
-        let drawn = self.drawn.borrow();
-        let waits = self.said != *drawn && !self.said.is_empty() && self.said.len() < SAID_AT_ONCE;
-        let mut said = match waits {
-            false => words.to_owned(),
-            true if self.said.trim_end().ends_with(words) => return,
-            true => format!("{} {words}", self.said.trim_end()),
-        };
-        // The same once more is something new to say, which another program only sees by another text.
-        if *drawn == said {
-            said.push(' ');
+        self.aloud.now(words);
+    }
+
+    /// What is to be read out is drawn now.
+    fn said_is_drawn(&mut self, cx: &mut Context<Self>) {
+        if !self.aloud.is_drawn() {
+            return;
         }
-        self.said = said.into();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NEWS_STAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.aloud.goes_on() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -729,6 +836,7 @@ impl Shell {
             }
             Does::Each => self.show_each(window, cx),
             Does::About => self.go(Page::About, window, cx),
+            Does::History => self.go(Page::History, window, cx),
             Does::Retry | Does::Choose(_) if self.closing => {}
             Does::Retry => {
                 let ask = self.settings.save();
@@ -750,6 +858,14 @@ impl Shell {
     fn change(&mut self, item: usize, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
+        }
+        match item {
+            HISTORY => {
+                self.switch_history(choice);
+                return cx.notify();
+            }
+            KEEP => return self.choose_range(choice, cx),
+            _ => {}
         }
         let ask = self.settings.change(item, choice);
         self.keep(ask);
@@ -799,6 +915,15 @@ impl Shell {
 
     /// The question goes, and the keyboard is where it was before it (SM-REQ-138).
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
+        let question = self.answered(window, cx);
+        if let Some(Question::History(asked)) = &question {
+            self.history_not_confirmed(asked);
+        }
+        question
+    }
+
+    /// The same, when what was asked is to be done.
+    fn answered(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
         let asking = self.asking.take()?;
         if asking.question == Question::End {
             self.processes.ends.cancel();
@@ -827,7 +952,7 @@ impl Shell {
         if self.asks_to_end() {
             return self.end_confirmed(window, cx);
         }
-        match self.settle(window, cx) {
+        match self.answered(window, cx) {
             Some(Question::Reset) if self.closing => {}
             Some(Question::Reset) => self.keep(Some(Keep::Reset)),
             Some(Question::ClearLog) => {
@@ -837,6 +962,7 @@ impl Shell {
             Some(Question::ClearKept) => self.keep(Some(Keep::ClearKept)),
             Some(Question::ClearRecords) => self.clear_startup_kept(),
             Some(Question::Enable(of)) => self.enable_startup(*of, cx),
+            Some(Question::History(asked)) => self.history_confirmed(asked, cx),
             Some(Question::CopyInfo(text)) => {
                 self.done = Some(
                     match crate::clipboard::copy(&text.encode_utf16().collect::<Vec<_>>()) {
@@ -849,6 +975,7 @@ impl Shell {
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
             Some(Question::Leave(_)) => {
+                self.answered_before_the_end(true);
                 let ask = self.settings.drop_changes();
                 self.keep(Some(ask));
                 self.close(window);
@@ -866,10 +993,19 @@ impl Shell {
         let build = self.build.to_string();
         let version = env!("CARGO_PKG_VERSION");
         let mut lines = vec![words::INFO_PROGRAM.with(&[version, &build, &rights.text()])];
-        for (n, item) in ITEMS.iter().enumerate().take(COLUMN) {
+        for (n, item) in ITEMS.iter().enumerate().take(SHORTCUT) {
             let choice = item.choices[self.settings.value(n)].name.text();
             lines.push(words::INFO_SETTING.with(&[&item.name.text(), &choice]));
         }
+        for (name, is) in self.info_of_background() {
+            lines.push(words::INFO_SETTING.with(&[&name.text(), &is.text()]));
+        }
+        for item in [HISTORY, KEEP] {
+            let of = &ITEMS[item];
+            let choice = of.choices[self.settings.value(item)].name.text();
+            lines.push(words::INFO_SETTING.with(&[&of.name.text(), &choice]));
+        }
+        lines.extend(self.info_of_history());
         let columns = self.settings.columns();
         let columns: Vec<_> = columns
             .iter()
@@ -922,7 +1058,7 @@ impl Shell {
             self.ending.finish(Ended::Window);
             return true;
         }
-        if matches!(&self.asking, Some(a) if matches!(a.question, Question::Leave(_))) {
+        if self.asks_to_leave() {
             return false;
         }
         if !std::mem::replace(&mut self.closing, true) {
@@ -948,6 +1084,7 @@ impl Shell {
                 self.settings.failure = Some(failure);
                 self.settle(window, cx);
                 self.ask(Question::Leave(failure), window, cx);
+                self.asks_before_the_end(window);
             }
         }
     }
@@ -984,13 +1121,12 @@ impl Shell {
         self.broken.insert(page);
         let text = words::PAGE_FAILED.with(&[&page.name().text()]);
         let why = words::PAGE_FAILED_WHY.text();
-        self.read_aloud(&words::SAID_WITH_MARK.with(&[&text, &why]));
+        self.read_news(&words::SAID_WITH_MARK.with(&[&text, &why]));
     }
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.broken.remove(&page);
-        // Should it break down again, that is to be heard again.
-        self.said = SharedString::default();
+        self.aloud.clears();
         cx.notify();
     }
 
@@ -1011,10 +1147,17 @@ impl Shell {
         cx.notify();
     }
 
+    /// The answer that changes nothing.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Question::Leave(_)) = self.settle(window, cx) {
+            self.answered_before_the_end(false);
+        }
+    }
+
     /// What is over all else goes first.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.asking.is_some() {
-            self.settle(window, cx);
+            self.cancel(window, cx);
         } else if !self.close_popup(window, cx) {
             self.dismiss_in_page(window, cx);
         }

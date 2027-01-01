@@ -111,6 +111,7 @@ impl Shell {
         if is_time {
             let news = std::mem::take(&mut self.reader.news);
             self.show(news, now, cx);
+            self.arrive(window, cx);
         }
     }
 

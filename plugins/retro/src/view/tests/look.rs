@@ -1,5 +1,6 @@
 //! Pictures of the window, for looking at it: drawn by the graphics card as they would be in the panel, and never on the screen.
-//! `FT_GAMES` is a folder with games, for none are in this repository.
+//! `FT_GAMES` is a folder with games, for none are in this repository. Without it, those of an EmuDeck in
+//! `FT_DECK`; without both, the page about EmuDeck. With `FT_STORE` too, those of the store: `tools/shots/retro.py`.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,8 +11,10 @@ use gpui::prelude::*;
 use gpui::{AnyWindowHandle, Application, AsyncApp, Context, QuitMode, WindowHandle};
 use own_window::hosted;
 
-use super::super::{theme, Begin, Board};
+use super::super::{theme, Begin, Board, From};
+use crate::hands::Held;
 use crate::kept::tests::Temporary;
+use crate::kept::Case;
 use crate::view::parts::Icons;
 
 fn key(name: &str) -> Event {
@@ -38,7 +41,9 @@ impl Look {
         let begin = Begin {
             folder: kept.0.clone(),
             remote: ft_plugin_guest::Host::default().remote(),
-            emudeck: None,
+            emudeck: std::env::var_os("FT_DECK").and_then(|deck| {
+                crate::find::EmuDeck::find(|name| (name == "APPDATA").then(|| (&deck).into()))
+            }),
             test: true,
         };
         let window = cx.update(|cx| {
@@ -59,6 +64,17 @@ impl Look {
         });
         fits.unwrap();
         Look { window, folder }
+    }
+
+    /// Holds these on the handheld of the game that is played.
+    fn hold(&self, buttons: u16, cx: &mut AsyncApp) {
+        let held = Held {
+            buttons,
+            ..Held::default()
+        };
+        self.window
+            .update(cx, |b, _, _| crate::view::lock(&b.reach).test = Some(held))
+            .unwrap();
     }
 
     async fn wait(&self, millis: u64, cx: &mut AsyncApp) {
@@ -217,18 +233,245 @@ async fn all(folder: PathBuf, games: PathBuf, cx: &mut AsyncApp) {
     println!("a picture of the wall: {:?}", sum / 60);
 }
 
+/// The page about the other consoles, from nothing to all of it.
+async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
+    let (kept, own) = (Temporary::new(), Temporary::new());
+    let deck = crate::esde::tests::deck(&own);
+    let look = Look::new(&kept, folder, cx).await;
+    let shows = |deck: Option<crate::find::EmuDeck>| {
+        move |b: &mut Board, cx: &mut Context<Board>| {
+            b.emudeck = deck;
+            b.open_consoles(cx);
+        }
+    };
+    look.shoot("ways-first", cx).await;
+    look.shows("ways-none", shows(None), cx).await;
+    let mut other = deck.clone();
+    other.own = own.0.join("without");
+    look.shows("ways-no-esde", shows(Some(other)), cx).await;
+    let games = own.0.join("roms");
+    std::fs::rename(&games, own.0.join("aside")).unwrap();
+    look.shows("ways-no-games", shows(Some(deck.clone())), cx)
+        .await;
+    std::fs::rename(own.0.join("aside"), &games).unwrap();
+    look.shows("ways-all", shows(Some(deck)), cx).await;
+}
+
+/// With the games of other consoles: `FT_DECK` is a folder like that of `APPDATA`, with an EmuDeck in it.
+async fn others(folder: PathBuf, cx: &mut AsyncApp) {
+    let kept = Temporary::new();
+    let look = Look::new(&kept, folder, cx).await;
+    look.covers(&kept.0.join("games"), cx).await;
+    look.shoot("others", cx).await;
+    look.shows("others-shelves", |b, cx| b.open_consoles(cx), cx)
+        .await;
+    look.shows(
+        "others-shelf",
+        |b, cx| b.open_shelf("Sony PlayStation 2".into(), cx),
+        cx,
+    )
+    .await;
+    look.shows(
+        "others-back",
+        |b, cx| {
+            b.only = None;
+            b.close_consoles(cx);
+        },
+        cx,
+    )
+    .await;
+    look.shows("others-far", |b, cx| b.zoom(0.4, cx), cx).await;
+    look.shows("others-found", |b, cx| b.typed("playstation", cx), cx)
+        .await;
+    look.shows(
+        "others-one",
+        |b, cx| {
+            b.typed("robot", cx);
+            b.typed("", cx);
+            b.zoom(1., cx);
+        },
+        cx,
+    )
+    .await;
+    // Where it says that it begins.
+    let begins = |b: &mut Board, cx: &mut Context<Board>| {
+        let game = b.game().unwrap();
+        let name = b.games[game].found.name.clone();
+        b.say_for(Duration::from_secs(60), crate::view::starting(&name), cx);
+    };
+    look.shows("others-begins", begins, cx).await;
+    // Of only a few consoles. The wall does not know of it, so this is the last one.
+    let few = |b: &mut Board, cx: &mut Context<Board>| {
+        b.games
+            .retain(|g| ["Sony PlayStation 2", "Sony PlayStation Portable"].contains(&g.console()));
+        b.only = None;
+        b.page = crate::view::Page::Consoles;
+        cx.notify();
+    };
+    look.shows("others-few", few, cx).await;
+}
+
+/// Plays a game until it is where its picture is to be taken, and leaves it there as a person would.
+/// Of `script` each word is for how many pictures nothing is pressed, or `a` or `s` (start) before a colon.
+fn play_to(board: &mut Board, name: &str, script: &str, ago: u64, seconds: u64) {
+    use mgba_core::button;
+    let game = board.games.iter().find(|g| g.found.name == name).unwrap();
+    let id = game.id.to_string();
+    let rom = crate::find::read(&game.found.path).unwrap().unwrap();
+    let mut game = mgba_core::Game::open(rom, &[]).unwrap();
+    for word in script.split_whitespace() {
+        let (down, long) = match word.split_once(':') {
+            Some(("a", long)) => (button::A, long),
+            Some((_, long)) => (button::START, long),
+            None => (0, word),
+        };
+        for _ in 0..long.parse().unwrap() {
+            game.frame(down);
+        }
+    }
+    let picture = crate::picture::Picture::of(&game);
+    let moment = game.moment().unwrap();
+    board.folder.put_left(&id, &moment, &picture).unwrap();
+    let kept = board.kept.game(&id);
+    kept.played = crate::when::now() - ago;
+    kept.seconds = seconds;
+}
+
+/// The pictures of the store. In `FT_DECK` are games that anyone may show, and covers of games that do not exist.
+async fn store(folder: PathBuf, cx: &mut AsyncApp) {
+    let kept = Temporary::new();
+    let look = Look::new(&kept, folder, cx).await;
+    look.covers(&kept.0.join("games"), cx).await;
+    let (sky, tobu) = ("Skyland", "Tobu Tobu Girl Deluxe");
+    let played = look.window.update(cx, |b, _, _| {
+        let begins = format!("1100 {}120", "a:6 74 ".repeat(17));
+        play_to(b, sky, &begins, 1500, 9 * 3600);
+        play_to(b, tobu, "1650 s:6 200 a:6 240", 26 * 3600, 2 * 3600);
+        b.look_for_games();
+    });
+    played.unwrap();
+    look.wait(2000, cx).await;
+    // One of them alone, so that they can be drawn at the same time: `wall` (with the two after it), or one of the others.
+    // Those that are not for the store are only drawn alone.
+    let only = std::env::var("FT_STORE").unwrap_or_default();
+    let own = [
+        "wide", "stands", "bare", "grows", "photo", "photo-gb", "cases", "cases-gb",
+    ];
+    let wants = |shot: &str| only == shot || only == "1" && !own.contains(&shot);
+    if wants("wall") {
+        look.shoot("wall", cx).await;
+        look.shows("far", |b, cx| b.zoom(0.45, cx), cx).await;
+        look.shows("consoles", |b, cx| b.open_consoles(cx), cx)
+            .await;
+    }
+    for (name, shot, seconds) in [
+        (tobu, "play", 4),
+        (sky, "pause", 14),
+        (sky, "wide", 3),
+        (tobu, "stands", 3),
+        (tobu, "bare", 3),
+        (sky, "photo", 3),
+        (tobu, "photo-gb", 3),
+        (sky, "cases", 3),
+        (tobu, "cases-gb", 3),
+        (tobu, "grows", 0),
+    ] {
+        if !wants(shot) {
+            continue;
+        }
+        let begins = |b: &mut Board, cx: &mut Context<Board>| {
+            b.zoom(1., cx);
+            b.page = crate::view::Page::Wall;
+            if shot == "pause" {
+                // By its window, where birds come by.
+                play_to(b, sky, "1000", 0, 9 * 3600);
+            }
+            let game = b.games.iter().position(|g| g.found.name == name);
+            b.kept.case = Some(match shot {
+                "bare" => Case::Bare,
+                "photo" | "photo-gb" => Case::Photo,
+                _ => Case::Drawn,
+            });
+            b.begin(game.unwrap(), From::Left, cx);
+        };
+        look.window
+            .update(cx, |board, _, cx| begins(board, cx))
+            .unwrap();
+        for _ in 0..seconds * 60 {
+            look.draw(None, cx);
+            look.wait(8, cx).await;
+        }
+        match shot {
+            "pause" | "stands" => {
+                look.window
+                    .update(cx, |b, _, cx| b.event(&key("escape"), cx))
+                    .unwrap();
+                look.settle(cx).await;
+                // Some seconds back.
+                let back = |b: &mut Board, cx: &mut Context<Board>| {
+                    let all = b.session.as_ref().map_or(0, |s| s.past.len());
+                    b.cut(all.saturating_sub(7), cx);
+                };
+                look.shows(shot, back, cx).await;
+            }
+            "cases" | "cases-gb" => {
+                look.window
+                    .update(cx, |b, _, cx| b.event(&key("escape"), cx))
+                    .unwrap();
+                look.settle(cx).await;
+                look.window.update(cx, |b, _, cx| b.open_cases(cx)).unwrap();
+                while !look
+                    .window
+                    .update(cx, |b, _, _| b.photos.are_read())
+                    .unwrap()
+                {
+                    look.wait(50, cx).await;
+                }
+                look.shoot(shot, cx).await;
+            }
+            "grows" => {
+                while look.window.update(cx, |b, _, _| b.grown < 0.2).unwrap() {
+                    look.draw(None, cx);
+                    look.wait(8, cx).await;
+                }
+                look.draw(Some(look.folder.join("grows-light.png")), cx);
+            }
+            _ => {
+                // Keys light up.
+                use mgba_core::button::{A, L, UP};
+                look.hold(
+                    if ["wide", "photo"].contains(&shot) {
+                        A | L | UP
+                    } else {
+                        A
+                    },
+                    cx,
+                );
+                look.shoot(shot, cx).await;
+                look.hold(0, cx);
+            }
+        }
+        look.window.update(cx, |b, _, cx| b.leave(cx)).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "writes pictures to the folder in FT_LOOK"]
 fn pictures() {
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
-    let games = PathBuf::from(std::env::var_os("FT_GAMES").expect("FT_GAMES is a folder"));
+    let games = std::env::var_os("FT_GAMES").map(PathBuf::from);
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
     Application::with_platform(Rc::new(platform))
         .with_assets(Icons)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             cx.spawn(async move |cx| {
-                all(folder, games, cx).await;
+                match games {
+                    Some(games) => all(folder, games, cx).await,
+                    None if std::env::var_os("FT_STORE").is_some() => store(folder, cx).await,
+                    None if std::env::var_os("FT_DECK").is_some() => others(folder, cx).await,
+                    None => ways(folder, cx).await,
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();

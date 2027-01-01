@@ -6,10 +6,12 @@ use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use convert_core::{offers, To};
-use drag_ring::{Hears, Part, Ring, Say};
+use drag_ring::{Hears, Next, Part, Ring, Say};
+use file_menu::Menu;
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
+use ring_link::{Offer, Provides, Served, CONVERT};
 
 use crate::panel::{self, Look};
 use crate::settings::{Settings, Store};
@@ -25,6 +27,10 @@ pub enum Word {
     Set(String, Value, Sender<Result<(), String>>),
     /// Dropped on the ring.
     Chosen(Vec<PathBuf>, u8),
+    /// Dropped on the ring of 快捷圆环, with its middle there.
+    Taken(Vec<PathBuf>, u8, (i32, i32)),
+    /// Chosen in File Explorer's menu.
+    Menu(Vec<PathBuf>, u8),
     /// The person wants to see what the ring said is done.
     Clicked,
     /// Of the piece of work of this number; None when it ended.
@@ -38,7 +44,9 @@ pub fn start(data: PathBuf) -> Sender<Word> {
     let (words, heard) = channel();
     let to = words.clone();
     std::thread::spawn(move || {
-        let mut hub = Hub::new(&data, to);
+        let mut hub = Hub::new(&data, to.clone());
+        // Without it this has its own ring, as if there was no other.
+        hub.served = ring_link::serve(CONVERT, Asked(to)).ok();
         hub.apply();
         hub.run(&heard);
     });
@@ -58,6 +66,8 @@ pub struct Job {
     pub fetched: Option<f32>,
     /// It cannot be done without FFmpeg, which is not here.
     lacks: bool,
+    /// How many bytes those had that were made smaller, and have now.
+    sizes: (u64, u64),
     ended: bool,
     pub cancelled: bool,
 }
@@ -81,6 +91,19 @@ impl Job {
         done / self.files.len().max(1) as f32
     }
 
+    /// By so many hundredths they are smaller now, if that was wanted.
+    pub fn saved(&self) -> Option<u64> {
+        let (had, has) = self.sizes;
+        (had > has).then(|| 100 - (has * 100).div_ceil(had))
+    }
+
+    /// Whether there was nothing to do for any of them.
+    pub fn is_as_small(&self) -> bool {
+        let is_same =
+            |(file, r): (&PathBuf, &Option<_>)| matches!(r, Some(Ok(made)) if made == file);
+        self.files.iter().zip(&self.results).all(is_same)
+    }
+
     pub fn says(&self) -> String {
         if self.ended {
             return panel::finished(self);
@@ -96,7 +119,8 @@ impl Job {
         match self.files.len() {
             1 => format!("正在{}{percent}", work::into(self.to)),
             all if self.to == To::OnePdf => format!("正在把 {all} 个文件合成一个 PDF"),
-            all => format!("正在转换 {done} / {all}"),
+            all if work::is_other(self.to) => format!("正在转换 {done} / {all}"),
+            all => format!("正在{} {done} / {all}", work::into(self.to)),
         }
     }
 
@@ -130,6 +154,18 @@ impl Job {
             return Say::Going { count, part, what };
         }
         let failed = self.failed();
+        if failed == 0 && self.is_as_small() {
+            return Say::Done {
+                what: "已经够小了".into(),
+                then: "没有另存".into(),
+            };
+        }
+        if let (0, Some(percent)) = (failed, self.saved()) {
+            return Say::Done {
+                what: format!("小了 {percent}%"),
+                then: "打开文件夹".into(),
+            };
+        }
         if failed == 0 {
             return Say::Done {
                 what: self.says(),
@@ -141,17 +177,27 @@ impl Job {
             .iter()
             .flatten()
             .filter_map(|r| r.as_ref().err());
+        let not = match work::is_other(self.to) {
+            true => "没转成",
+            false => "没做成",
+        };
         let (what, then) = match (why.next(), self.made()) {
             (Some(why), None) if failed == 1 || self.cancelled => work::briefly(why),
-            _ => (format!("{failed} 个没转成"), "打开面板查看".into()),
+            _ => (format!("{failed} 个{not}"), "打开面板查看".into()),
         };
         Say::Failed { what, then }
     }
 
-    /// What was made first.
+    /// What was made first, rather than what there was already.
     fn made(&self) -> Option<&Path> {
-        let mut results = self.results.iter().flatten();
-        results.find_map(|r| r.as_deref().ok())
+        let results = || {
+            self.results
+                .iter()
+                .flatten()
+                .filter_map(|r| r.as_ref().ok())
+        };
+        let new = results().find(|made| !self.files.contains(made));
+        new.or_else(|| results().next()).map(PathBuf::as_path)
     }
 }
 
@@ -164,6 +210,11 @@ struct Hub {
     asks: Vec<Job>,
     store: Store,
     ring: Option<Ring>,
+    /// Whether that opens for what is dragged, or only says something.
+    rings: bool,
+    menu: Option<Menu>,
+    /// 快捷圆环 can ask and hand over files.
+    served: Option<Served>,
     dark: bool,
     panel: Option<Remote>,
     drawn: Option<Tree>,
@@ -181,28 +232,63 @@ struct Hub {
 }
 
 /// The ring's thread only asks for what names say, and leaves the rest to the hub.
-struct Ear(Sender<Word>);
+struct Ear {
+    words: Sender<Word>,
+    /// 快捷圆环 can ask here.
+    is_served: bool,
+}
+
+fn parts(files: &[PathBuf]) -> Vec<Part> {
+    let part = |to: To| {
+        let (name, note, way) = work::on_ring(to, files)?;
+        Some(Part {
+            id: work::number(to),
+            name: name.into(),
+            note: note.into(),
+            way,
+            icon: None,
+        })
+    };
+    offers(files).into_iter().filter_map(part).collect()
+}
 
 impl Hears for Ear {
-    fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
-        let part = |to: To| {
-            let (name, note, way) = work::on_ring(to, files)?;
-            Some(Part {
-                id: work::number(to),
-                name: name.into(),
-                note: note.into(),
-                way,
-            })
-        };
-        offers(files).into_iter().filter_map(part).collect()
+    /// There is one ring at a time.
+    fn listens(&self) -> bool {
+        !(self.is_served && ring_link::is_here())
     }
 
-    fn chosen(&self, files: Vec<PathBuf>, id: u8) {
-        let _ = self.0.send(Word::Chosen(files, id));
+    fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
+        parts(files)
+    }
+
+    fn chosen(&self, files: Vec<PathBuf>, id: u8, _: (i32, i32)) -> Next {
+        let _ = self.words.send(Word::Chosen(files, id));
+        Next::Here
     }
 
     fn clicked(&self) {
-        let _ = self.0.send(Word::Clicked);
+        let _ = self.words.send(Word::Clicked);
+    }
+}
+
+/// The same for the ring of 快捷圆环.
+struct Asked(Sender<Word>);
+
+impl Provides for Asked {
+    fn offers(&self, files: &[PathBuf]) -> Vec<Offer> {
+        let offer = |p: Part| Offer {
+            id: p.id,
+            name: p.name,
+            note: p.note,
+            way: p.way,
+        };
+        parts(files).into_iter().map(offer).collect()
+    }
+
+    fn takes(&self, files: Vec<PathBuf>, id: u8, at: (i32, i32)) -> bool {
+        // Only what was offered.
+        parts(&files).iter().any(|p| p.id == id) && self.0.send(Word::Taken(files, id, at)).is_ok()
     }
 }
 
@@ -215,6 +301,9 @@ impl Hub {
             asks: Vec::new(),
             store: Store::open(data),
             ring: None,
+            rings: false,
+            menu: None,
+            served: None,
             dark: false,
             panel: None,
             drawn: None,
@@ -243,7 +332,8 @@ impl Hub {
 
     /// The work hears that it is over, and is waited for: it takes away what is not finished.
     fn end(&mut self, heard: &Receiver<Word>) {
-        self.ring = None;
+        self.served = None;
+        (self.ring, self.menu) = (None, None);
         self.waiting.clear();
         let Some(number) = self.running.take().and(self.job.as_ref()).map(|j| j.number) else {
             return;
@@ -279,18 +369,42 @@ impl Hub {
                 }
             }
             Word::Page(answer) => {
-                let _ = answer.send(panel::page(self.store.now));
+                let _ = answer.send(panel::page(self.store.now, self.is_elsewhere()));
             }
             Word::Set(id, value, answer) => {
-                let set = match (id.as_str(), value.on()) {
-                    (panel::RING, Some(on)) => self.set(on),
-                    _ => Ok(()),
-                };
+                let set = value.on().map_or(Ok(()), |on| self.set(&id, on));
                 let _ = answer.send(set);
             }
             Word::Chosen(files, number) => {
                 if let Some(to) = work::numbered(number) {
                     self.add(files, to, true);
+                }
+            }
+            Word::Taken(files, number, at) => {
+                if let Some(to) = work::numbered(number) {
+                    if let Some(ring) = &self.ring {
+                        ring.takes(parts(&files), files.len(), number, at);
+                    }
+                    self.add(files, to, true);
+                }
+            }
+            Word::Menu(files, number) => {
+                (self.on_ring, self.ring_made) = (None, None);
+                if let Some(ring) = &self.ring {
+                    ring.here();
+                }
+                match work::numbered(number) {
+                    // Explorer cannot be told to leave it out for one.
+                    Some(To::OnePdf) if files.len() == 1 => {
+                        if let Some(ring) = &self.ring {
+                            ring.say(Say::Failed {
+                                what: "只选了 1 个".into(),
+                                then: "合成要选几个文件".into(),
+                            });
+                        }
+                    }
+                    Some(to) => self.add(files, to, true),
+                    None => {}
                 }
             }
             Word::Clicked => {
@@ -328,8 +442,10 @@ impl Hub {
                     }
                 }
             },
-            Event::Switched { id, on } if id == panel::RING => {
-                self.trouble = self.set(on).err();
+            Event::Switched { id, on } => {
+                if let Err(why) = self.set(&id, on) {
+                    self.trouble = Some(why);
+                }
             }
             Event::RowButton { list, row, .. } if list == panel::DONE => {
                 let number: Option<usize> = row.strip_prefix('r').and_then(|n| n.parse().ok());
@@ -343,29 +459,65 @@ impl Hub {
         }
     }
 
-    fn set(&mut self, ring: bool) -> Result<(), String> {
-        self.store.change(Settings { ring })?;
+    fn set(&mut self, id: &str, on: bool) -> Result<(), String> {
+        let mut now = self.store.now;
+        match id {
+            panel::RING => now.ring = on,
+            panel::MENU => now.menu = on,
+            _ => return Ok(()),
+        }
+        self.store.change(now)?;
         self.apply();
         match &self.trouble {
-            Some(why) if ring => Err(why.clone()),
+            Some(why) if on => Err(why.clone()),
             _ => Ok(()),
         }
     }
 
-    /// There is a ring, or none, as it is set.
+    /// Whether 快捷圆环 has the ring now.
+    fn is_elsewhere(&self) -> bool {
+        self.served.is_some() && ring_link::is_here()
+    }
+
+    /// There is a ring and a menu, or none, as it is set. What is chosen in the menu, or dropped on another ring, is told of by
+    /// the ring too, which then does nothing else.
     fn apply(&mut self) {
+        let Settings { ring, menu } = self.store.now;
         self.trouble = None;
-        if !self.store.now.ring {
+        if self.ring.is_none() || self.rings != ring {
+            // There cannot be two at once.
             self.ring = None;
-        } else if self.ring.is_none() {
-            match Ring::start(Ear(self.words.clone())) {
-                Ok(ring) => {
-                    ring.dark(self.dark);
-                    self.ring = Some(ring);
+            let is_served = self.served.is_some();
+            let ear = Ear {
+                words: self.words.clone(),
+                is_served,
+            };
+            let started = match (ring, menu || is_served) {
+                (true, _) => Some(Ring::start(ear)),
+                (_, true) => Some(Ring::quiet(ear)),
+                _ => None,
+            };
+            match started {
+                Some(Ok(started)) => {
+                    started.dark(self.dark);
+                    (self.ring, self.rings) = (Some(started), ring);
                 }
-                Err(e) => {
-                    self.trouble = Some(format!("现在没有圆环：{}", work::say(&e)));
-                }
+                Some(Err(e)) => self.trouble = Some(format!("现在没有圆环：{}", work::say(&e))),
+                None => {}
+            }
+        } else if !ring && !menu && self.served.is_none() {
+            self.ring = None;
+        }
+        if !menu {
+            self.menu = None;
+        } else if self.menu.is_none() {
+            let words = self.words.clone();
+            let chosen = move |files, number| {
+                let _ = words.send(Word::Menu(files, number));
+            };
+            match crate::menu::start(&self.folder.with_file_name("menu"), chosen) {
+                Ok(menu) => self.menu = Some(menu),
+                Err(e) => self.trouble = Some(format!("右键菜单没有加上：{}", work::say(&e))),
             }
         }
     }
@@ -388,6 +540,7 @@ impl Hub {
             parts: vec![0.0; files.len()],
             fetched: None,
             lacks: false,
+            sizes: (0, 0),
             files,
             ended: false,
             cancelled: false,
@@ -398,7 +551,7 @@ impl Hub {
                 ring.say(Say::Going {
                     count: None,
                     part: 0.0,
-                    what: "等前一批转完".into(),
+                    what: "等前一批做完".into(),
                 });
             }
         }
@@ -461,6 +614,15 @@ impl Hub {
             }
             Some(News::Done(Done { file, result })) => {
                 job.fetched = None;
+                if let (Ok(made), Some(from), To::Smaller(_)) =
+                    (&result, job.files.get(file), job.to)
+                {
+                    let bytes = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+                    if made != from {
+                        job.sizes.0 += bytes(from);
+                        job.sizes.1 += bytes(made);
+                    }
+                }
                 if let Some(place) = job.results.get_mut(file) {
                     *place = Some(result);
                 }
@@ -502,7 +664,7 @@ impl Hub {
         let why = if job.cancelled {
             "已取消"
         } else {
-            "转换时意外中断"
+            "意外中断了"
         };
         job.fails(why);
         (job.ended, job.fetched) = (true, None);
@@ -552,6 +714,7 @@ impl Hub {
             asks: self.asks.iter().map(|j| j.files.len()).sum(),
             settings: self.store.now,
             has_page: remote.takes_settings(),
+            is_elsewhere: self.is_elsewhere(),
             trouble: self.trouble.as_deref(),
         });
         if self.drawn.as_ref() != Some(&tree) {

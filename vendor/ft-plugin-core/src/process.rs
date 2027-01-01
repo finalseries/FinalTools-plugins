@@ -38,11 +38,14 @@ pub enum ToProcess {
     /// ([`ToProcess::Preview`]), and takes [`crate::protocol::FromPlugin::Preview`]. `rings`: it draws [`crate::ui::Kind::Rings`]. `stays`: whether the plug-in, whose manifest has
     /// `may_stay`, is kept running now. Without it, this host keeps no such plug-in, and would end one for asking. `answers`: it asks
     /// the plug-in ([`ToProcess::Ask`]) and shows what it says. `pastes`: it takes [`crate::protocol::FromPlugin::Paste`] and draws
-    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either.
+    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either. `language`: what the interface is in,
+    /// as a tag: `zh-CN` or `en` now, and others may come. Empty from a host from before it.
     Hello {
         api: u32,
         data_dir: String,
         dark: bool,
+        #[serde(default)]
+        language: String,
         #[serde(default)]
         gauges: bool,
         #[serde(default)]
@@ -74,6 +77,9 @@ pub enum ToProcess {
     },
     /// The person changed the theme.
     Theme { dark: bool },
+    /// The person changed the language of the interface to this one, a tag as in [`ToProcess::Hello`]. A panel or settings that are
+    /// open are sent again in it. An SDK from before it passes it over.
+    Language { language: String },
     /// The input window came up, with the plug-in's gauges in it or its strip over it: the time to see whether they are still right. The SDK
     /// from before it passes it over.
     Shown,
@@ -231,12 +237,12 @@ mod tests {
     #[test]
     fn an_older_hello_offers_only_the_original_fields() {
         let hello: ToProcess = serde_json::from_str(r#"{"type":"hello","api":2,"data_dir":"test","dark":false,"strip":true}"#).unwrap();
-        assert!(matches!(hello,ToProcess::Hello{strip:true,blocks:false,previews:false,answers:false,pastes:false,stays:None,..}));
+        assert!(matches!(&hello,ToProcess::Hello{strip:true,blocks:false,previews:false,answers:false,pastes:false,stays:None,language,..} if language.is_empty()));
     }
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Language { language: "zh-CN".into() }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

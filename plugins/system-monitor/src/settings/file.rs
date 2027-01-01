@@ -171,6 +171,12 @@ impl Document {
         (values, invalid)
     }
 
+    /// Those of `items` that nothing was ever said of.
+    pub fn absent(&self, items: &[Item]) -> Vec<usize> {
+        let is_absent = |n: &usize| self.items.get(items[*n].key).is_none();
+        (0..items.len()).filter(is_absent).collect()
+    }
+
     /// This one with `changes`, saved `now`. All else stays as it is.
     pub fn with(&self, items: &[Item], changes: &Changes, now: i64) -> Document {
         let mut new = self.clone();

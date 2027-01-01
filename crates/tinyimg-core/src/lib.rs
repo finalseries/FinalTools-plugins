@@ -32,7 +32,7 @@ mod webp;
 use std::fmt;
 
 pub use complete::{check_complete, decode_complete};
-pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
+pub use decode::{decode, decode_up_to, probe, sniff, Decoded, Metadata, Probe};
 #[doc(hidden)]
 pub use png_codec::candidates as png_candidates;
 pub use quant::{quantize, Quantized};
@@ -274,7 +274,7 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::TooLarge { width, height } => write!(
                 f,
-                "{width}x{height} is more than {MAX_PIXELS} pixels or over {MAX_SIDE} on a side"
+                "{width}x{height} is more pixels than are taken, or over {MAX_SIDE} on a side"
             ),
             Error::Decode(why) => write!(f, "cannot decode: {why}"),
             Error::Encode(why) => write!(f, "cannot encode: {why}"),
@@ -287,12 +287,17 @@ impl std::error::Error for Error {}
 /// The whole job: sniff, decode, make smaller where `options` say so, encode with the metadata carried over, keep the
 /// smaller of input and output.
 pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
+    compress_up_to(input, options, MAX_PIXELS)
+}
+
+/// The same for a picture of so many pixels at most, for who has the memory: see [`MAX_PIXELS`].
+pub fn compress_up_to(input: &[u8], options: &Options, pixels: u64) -> Result<Outcome, Error> {
     let Decoded {
         format,
         mut image,
         exact,
         meta,
-    } = decode(input)?;
+    } = decode_up_to(input, pixels)?;
     if format == Format::Png {
         if options.mode == Mode::Lossless && !exact {
             return Err(Error::Unsupported(Unsupported::SixteenBitLossless));

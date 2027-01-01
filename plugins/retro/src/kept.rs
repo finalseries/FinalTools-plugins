@@ -28,6 +28,43 @@ pub struct Kept {
     pub pad: Chosen,
     /// From 0 to 100. None is as loud as it comes.
     pub volume: Option<u8>,
+    /// What is around a game, when the person chose it. [`Kept::case`] says what it is.
+    pub case: Option<Case>,
+    /// How it was said before there was more than one handheld. Never set, but kept until another is chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bare: bool,
+}
+
+impl Kept {
+    pub fn case(&self) -> Case {
+        let before = if self.bare { Case::Bare } else { Case::Drawn };
+        self.case.unwrap_or(before)
+    }
+}
+
+/// What is around a game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Case {
+    /// The handheld that is drawn here.
+    #[default]
+    Drawn,
+    /// One as it was sold.
+    Photo,
+    /// Nothing: the game is as large as the panel.
+    Bare,
+}
+
+impl Case {
+    pub const ALL: [Case; 3] = [Case::Drawn, Case::Photo, Case::Bare];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Case::Drawn => "画的掌机",
+            Case::Photo => "真机样子",
+            Case::Bare => "不要外壳",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +118,16 @@ impl Face {
     }
 }
 
+/// What says of which picture a cover was made.
+const COVER_OF: &str = "cover-of.txt";
+
+/// What tells a picture from every other one, and from itself before it was changed.
+pub fn mark(art: &Path) -> Option<String> {
+    let about = fs::metadata(art).ok()?;
+    let times = (about.modified().ok()?, about.created().ok()?);
+    Some(format!("{}\n{} {times:?}", art.display(), about.len()))
+}
+
 /// The plug-in's folder.
 #[derive(Clone, Debug)]
 pub struct Folder(PathBuf);
@@ -117,6 +164,25 @@ impl Folder {
 
     pub fn has_cover(&self, id: &str) -> bool {
         self.game(id).join(Face::Cover.file()).is_file()
+    }
+
+    /// Whether the cover was made of this picture, by its [`mark`].
+    pub fn has_cover_of(&self, id: &str, mark: &str) -> bool {
+        let of = fs::read(self.game(id).join(COVER_OF));
+        self.has_cover(id) && of.is_ok_and(|of| of == mark.as_bytes())
+    }
+
+    pub fn put_cover_of(&self, id: &str, mark: &str, picture: &Picture) -> io::Result<()> {
+        let of = self.game(id).join(COVER_OF);
+        // When it ends in between, it is made again.
+        gone(&of)?;
+        self.put_face(id, Face::Cover, picture)?;
+        put(&of, mark.as_bytes())
+    }
+
+    pub fn forget_cover(&self, id: &str) -> io::Result<()> {
+        gone(&self.game(id).join(COVER_OF))?;
+        gone(&self.game(id).join(Face::Cover.file()))
     }
 
     pub fn put_face(&self, id: &str, face: Face, picture: &Picture) -> io::Result<()> {
@@ -199,6 +265,14 @@ impl Folder {
         let game = self.game(id);
         let _ = fs::remove_file(game.join(format!("spot-{number}.moment")));
         let _ = fs::remove_file(game.join(Face::Spot(number).file()));
+    }
+}
+
+/// Takes a file away. It is no error when there is none.
+fn gone(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -298,6 +372,23 @@ pub mod tests {
         assert_eq!(folder.read().games["abc"].seconds, 12);
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
+    }
+
+    #[test]
+    fn what_was_said_before_there_were_more_handhelds_counts() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        let says = |text: &str| {
+            fs::write(own.0.join("kept.json"), text).unwrap();
+            // Written again for something else, it is still there.
+            folder.write(&folder.read()).unwrap();
+            folder.read().case()
+        };
+        assert_eq!(says("{}"), Case::Drawn);
+        assert_eq!(says(r#"{ "bare": false }"#), Case::Drawn);
+        assert_eq!(says(r#"{ "bare": true }"#), Case::Bare);
+        assert_eq!(says(r#"{ "bare": true, "case": "photo" }"#), Case::Photo);
+        assert_eq!(says(r#"{ "case": "bare" }"#), Case::Bare);
     }
 
     #[test]

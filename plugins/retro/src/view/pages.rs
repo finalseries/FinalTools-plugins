@@ -11,11 +11,13 @@ use gpui::{
 
 use own_window::hosted::LARGE;
 
+use super::consoles::back;
 use super::parts::{self, float, icon, line, main, named, other, On};
+use super::shell::Spot;
 use super::stage::{layer, round};
 use super::{lock, theme, Board, Page, LOUD};
 use crate::hands::{key_name, pad_name, Button};
-use crate::kept::Face;
+use crate::kept::{Case, Face};
 use crate::play::{From, BACK};
 use crate::wall::NEAR;
 use crate::when;
@@ -31,7 +33,7 @@ pub struct Laid {
     volume: Bounds<Pixels>,
 }
 
-const DISPLAY: &str = "Segoe UI Variable Display";
+pub const DISPLAY: &str = "Segoe UI Variable Display";
 
 fn font(family: &'static str) -> Font {
     Font {
@@ -46,7 +48,7 @@ fn font(family: &'static str) -> Font {
     }
 }
 
-fn title(size: f32) -> Div {
+pub fn title(size: f32) -> Div {
     div()
         .font_family(DISPLAY)
         .font_weight(FontWeight::BOLD)
@@ -78,6 +80,7 @@ impl Render for Board {
             Page::Play => self.over_play(),
             Page::Pause => self.pause(window, cx),
             Page::Keys => self.keys_page(cx),
+            Page::Consoles => self.consoles(window, cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -149,10 +152,10 @@ impl Board {
             linear_color_stop(dusk.1.opacity(0.98), 0.3),
             linear_color_stop(dusk.1.opacity(0.), 1.),
         );
-        let hint: SharedString = match &self.emudeck {
-            Some(deck) => format!(
-                "也可以把游戏放进 EmuDeck 的文件夹：{}",
-                deck.games.display()
+        let hint: SharedString = match &self.roms {
+            Some(roms) => format!(
+                "也可以把游戏放进 EmuDeck 的文件夹，哪台主机的都行：{}",
+                roms.display()
             )
             .into(),
             None => "支持 .gba、.gb、.gbc，压缩包也可以".into(),
@@ -174,7 +177,7 @@ impl Board {
                     .flex_col()
                     .items_center()
                     .justify_end()
-                    .pb(px(28.))
+                    .pb(px(22.))
                     .text_color(gpui::white())
                     .child(title(44.).child("把游戏拖进来"))
                     .child(
@@ -200,7 +203,25 @@ impl Board {
                     )
                     .child(
                         div()
-                            .mt(px(26.))
+                            .id("consoles")
+                            .mt(px(16.))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .cursor_pointer()
+                            .text_size(px(14.5))
+                            .hover(|d| d.bg(On::Game.well().0))
+                            .active(|d| d.opacity(0.75))
+                            .on_click(cx.listener(|b, _, _, cx| b.open_consoles(cx)))
+                            .child("添加 PSP、PS2 等其他主机的游戏")
+                            .child(icon(parts::onward, 15., gpui::white())),
+                    )
+                    .child(
+                        div()
+                            .mt(px(16.))
                             .text_size(px(12.5))
                             .text_color(gpui::white().opacity(0.68))
                             .child("请用你自己的游戏文件。存档只留在这台电脑上。"),
@@ -209,18 +230,19 @@ impl Board {
             .into_any_element()
     }
 
-    /// The town at dusk over the whole panel. It is made ready once.
+    /// The town at dusk, and how wide it is for its height. It is made ready once.
+    pub(super) fn dusk_image(&mut self) -> (Arc<gpui::RenderImage>, f32) {
+        let ratio = self.dusk.ratio();
+        let image = self
+            .dusk_ready
+            .get_or_insert_with(|| super::faces::ready(&self.dusk, 6));
+        (image.clone(), ratio)
+    }
+
+    /// The town at dusk over the whole panel.
     fn first_picture(&mut self, dusk: Arc<crate::picture::Picture>) -> AnyElement {
-        self.screen.show(dusk.clone());
         let low = round(self.size);
-        let image = match &self.screen.ready {
-            Some((_, image)) => image.clone(),
-            None => {
-                let image = super::faces::ready(&dusk, 6);
-                self.screen.ready = Some((6, image.clone()));
-                image
-            }
-        };
+        let (image, _) = self.dusk_image();
         canvas(
             |_, _, _| {},
             move |whole, (), window, _| {
@@ -241,9 +263,16 @@ impl Board {
     }
 
     /// When it was played last, and for how long.
-    fn about(&self, game: usize) -> SharedString {
+    pub(super) fn about(&self, game: usize) -> SharedString {
         let kept = self.kept.games.get(&*self.games[game].id);
-        match kept.filter(|k| k.played > 0) {
+        let kept = kept.filter(|k| k.played > 0);
+        if let Some(away) = &self.games[game].found.away {
+            // How long it was played only its emulator knows.
+            let last = kept.map(|k| when::say(when::clock(k.played), when::clock(when::now())));
+            let last = last.map_or("还没打开过".into(), |last| format!("上次打开 {last}"));
+            return format!("{} · {last}", self.called(&away.console)).into();
+        }
+        match kept {
             Some(kept) => {
                 let (then, now) = (when::clock(kept.played), when::clock(when::now()));
                 let (last, long) = (when::say(then, now), when::long(kept.seconds));
@@ -257,7 +286,9 @@ impl Board {
         let Some(game) = self.game() else {
             return layer().into_any_element();
         };
-        let begins = if self.was_left(game) {
+        let begins = if self.games[game].is_away() {
+            "打开"
+        } else if self.was_left(game) {
             "继续"
         } else {
             "开始"
@@ -290,6 +321,10 @@ impl Board {
                         board.changed(cx);
                     },
                 )),
+            )
+            .child(
+                other("consoles", parts::pad, Some("主机".into()), On::Library)
+                    .on_click(cx.listener(|board, _, _, cx| board.open_consoles(cx))),
             )
             .when(spots > 0, |d| {
                 let words = format!("存档 {spots}").into();
@@ -331,23 +366,44 @@ impl Board {
 
     fn menu(&self, cx: &mut Context<Self>) -> AnyElement {
         type Does = fn(&mut Board, &mut Context<Board>);
+        type Line = (&'static str, &'static str, &'static str, Does);
         let played = self.game().is_some_and(|g| self.was_left(g));
-        let mut lines: Vec<(&'static str, &'static str, Does)> = Vec::new();
-        if played {
-            lines.push(("over", "从头开始", Board::start_over));
+        let over: Option<Line> = Some(("over", parts::again, "从头开始", Board::start_over));
+        let groups: [Vec<Line>; 4] = [
+            over.filter(|_| played).into_iter().collect(),
+            vec![
+                ("files", parts::file, "添加游戏…", |b, cx| {
+                    b.choose(false, cx)
+                }),
+                ("folder", parts::folder, "添加文件夹…", |b, cx| {
+                    b.choose(true, cx)
+                }),
+            ],
+            vec![("keys", parts::keys, "按键…", Board::open_keys)],
+            vec![("away", parts::remove, "从游戏库移除", Board::remove)],
+        ];
+        let mut lines = Vec::new();
+        for group in groups.into_iter().filter(|g| !g.is_empty()) {
+            if !lines.is_empty() {
+                let between = div().mx(px(12.)).my(px(5.)).h(px(1.)).bg(theme::line());
+                lines.push(between.into_any_element());
+            }
+            for (id, name, words, does) in group {
+                let color = if id == "away" {
+                    theme::red()
+                } else {
+                    theme::ink()
+                };
+                let line = line(id, name, words, color)
+                    .on_click(cx.listener(move |board, _, _, cx| does(board, cx)));
+                lines.push(line.into_any_element());
+            }
         }
-        lines.push(("keys", "按键…", Board::open_keys));
-        lines.push(("files", "添加游戏…", |b, cx| b.choose(false, cx)));
-        lines.push(("folder", "添加文件夹…", |b, cx| b.choose(true, cx)));
-        lines.push(("away", "从游戏库移除", Board::remove));
-        let lines = lines.into_iter().map(|(id, words, does)| {
-            line(id, words).on_click(cx.listener(move |board, _, _, cx| does(board, cx)))
-        });
         div()
             .absolute()
             .right(px(36.))
             .bottom(px(80.))
-            .w(px(196.))
+            .w(px(208.))
             .p(px(6.))
             .rounded(px(14.))
             .bg(theme::menu())
@@ -362,11 +418,25 @@ impl Board {
         if count == 0 {
             return layer()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_size(px(17.))
-                .text_color(theme::dim())
-                .child(format!("没有叫「{}」的游戏", self.text))
+                .pb(px(24.))
+                .child(icon(parts::look, 46., theme::dim()))
+                .child(
+                    title(24.)
+                        .mt(px(16.))
+                        .max_w(px(760.))
+                        .truncate()
+                        .child(format!("没有找到「{}」", self.text)),
+                )
+                .child(
+                    div()
+                        .mt(px(5.))
+                        .text_size(px(15.))
+                        .text_color(theme::dim())
+                        .child("试试游戏名里的几个字，或主机名，比如 PSP"),
+                )
                 .into_any_element();
         }
         const HIGH: f32 = 112.;
@@ -432,14 +502,44 @@ impl Board {
                     ),
             );
         }
-        layer()
-            .child(
-                title(28.)
+        let head = match &self.only {
+            Some(console) => layer()
+                .child(
+                    back("shelves")
+                        .on_click(cx.listener(|b, _: &ClickEvent, _, cx| b.open_consoles(cx))),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(76.))
+                        .top(px(25.))
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .child(title(26.).child(self.called(console).to_owned()))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .text_color(theme::dim())
+                                .child(format!("{count} 个游戏")),
+                        ),
+                ),
+            None => layer().child(
+                title(26.)
                     .absolute()
                     .left(px(44.))
-                    .top(px(26.))
+                    .top(px(25.))
                     .child(format!("{count} 个结果")),
-            )
+            ),
+        };
+        // A row that is cut off fades out: there is more below.
+        let ground = theme::ground();
+        let fade = linear_gradient(
+            0.,
+            linear_color_stop(ground, 0.),
+            linear_color_stop(ground.opacity(0.), 1.),
+        );
+        layer()
             .child(
                 div()
                     .absolute()
@@ -457,6 +557,16 @@ impl Board {
                     .gap_y(px(22.))
                     .children(tiles),
             )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .w_full()
+                    .h(px(64.))
+                    .rounded_b(px(round(self.size)))
+                    .bg(fade),
+            )
+            .child(head)
             .into_any_element()
     }
 
@@ -494,7 +604,8 @@ impl Board {
             .map_or(gpui::black(), |p| super::stage::night(p));
         let shade = linear_gradient(
             0.,
-            linear_color_stop(night.opacity(0.95), 0.56),
+            // What is under the ruler and the buttons is not to be read through them.
+            linear_color_stop(night, 0.5),
             linear_color_stop(night.opacity(0.), 1.),
         );
         let strong = self.grown;
@@ -505,7 +616,9 @@ impl Board {
             n => format!("{n} 秒前"),
         };
         let goes = if ago > 0 { "从这里继续" } else { "继续" };
-        let middle = if self.spots {
+        let middle = if self.cases {
+            self.case_row(window, cx)
+        } else if self.spots {
             self.spot_row(window, cx)
         } else {
             layer()
@@ -543,7 +656,7 @@ impl Board {
                     },
                 )
                 .on_click(cx.listener(|b, _, _, cx| {
-                    b.spots = !b.spots;
+                    (b.spots, b.cases) = (!b.spots, false);
                     b.changed(cx);
                 })),
             )
@@ -552,7 +665,11 @@ impl Board {
                     named("cover", parts::cover, "设为封面")
                         .on_click(cx.listener(|b, _, _, cx| b.set_cover(cx))),
                 )
-            });
+            })
+            .child(
+                named("cases", parts::shell, "外壳")
+                    .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
+            );
         let right = div()
             .absolute()
             .right(px(36.))
@@ -586,7 +703,7 @@ impl Board {
                     .absolute()
                     .bottom_0()
                     .w_full()
-                    .h(px(370.))
+                    .h(px(400.))
                     .rounded_b(px(round(self.size)))
                     .when(scrubs, |d| d.opacity(0.4))
                     .bg(shade),
@@ -753,6 +870,94 @@ impl Board {
                             )
                             .blur_radius(px(6.))]),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// What may be around the game, each as it would be.
+    fn case_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(game) = self.game() else {
+            return layer().into_any_element();
+        };
+        const HIGH: f32 = 92.;
+        let small = (HIGH * self.size.0 / self.size.1, HIGH);
+        let ratio = self.games[game].ratio();
+        let of = self.face(game, Face::Cover);
+        let picture = self.faces.get(&of, HIGH * window.scale_factor(), window);
+        let all = Case::ALL.map(|case| {
+            let around = self.around(case, small, ratio);
+            let spot = around.as_ref().map_or(Spot::full(small), |a| a.spot(small));
+            let corners = gpui::Corners::all(px(10.));
+            let bounds = spot.bounds(ratio);
+            let around = around.map(|a| a.paint(bounds, 0, true, corners));
+            let image = picture.clone();
+            let game = canvas(
+                |_, _, _| {},
+                move |whole, (), window, _| {
+                    let mut bounds = bounds;
+                    bounds.origin += whole.origin;
+                    if let Some(image) = image {
+                        let none = gpui::Corners::default();
+                        let _ = window.paint_image(bounds, bounds, none, image, 0, false);
+                    }
+                },
+            );
+            let is = case == self.kept.case();
+            let ring = |strong| {
+                let color = gpui::white().opacity(strong);
+                vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.5))]
+            };
+            div()
+                .id(case.name())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .occlude()
+                .on_click(cx.listener(move |b, _, _, cx| b.set_case(case, cx)))
+                .child(
+                    div()
+                        .relative()
+                        .w(px(small.0))
+                        .h(px(small.1))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(rgba(0x000000ff))
+                        .shadow(ring(if is { 1. } else { 0.16 }))
+                        .when(!is, |d| d.hover(|d| d.shadow(ring(0.5))))
+                        .children(around)
+                        .child(layer().child(game.size_full())),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(gpui::white().opacity(if is { 1. } else { 0.7 }))
+                        .child(case.name()),
+                )
+        });
+        layer()
+            .child(
+                div()
+                    .absolute()
+                    .w_full()
+                    .bottom(px(140.))
+                    .flex()
+                    .justify_center()
+                    .gap(px(22.))
+                    .children(all),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .w_full()
+                    .bottom(px(111.))
+                    .text_center()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(gpui::white().opacity(0.45))
+                    .child("「真机样子」的图由 mezzb 绘制，来自 libretro，CC BY 4.0"),
             )
             .into_any_element()
     }
@@ -1018,6 +1223,8 @@ impl Board {
             .child(
                 link("done", "完成")
                     .right(px(44.))
+                    .text_color(theme::accent())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .on_click(cx.listener(|b, _, _, cx| b.close_keys(cx))),
             )
             .into_any_element()

@@ -16,10 +16,13 @@ use gpui::{
 use line_field::Field as Line;
 
 use super::super::controls::{Kind, Region};
+use super::super::listed::{on_pane, Pane};
+use super::super::services::names_of;
+use super::super::steady;
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Page, PageDown, PageUp, Shell, Up};
-use super::{name_of, Pause, RowSaid, LIST, SEARCH};
+use super::{name_of, Pause, LIST, SEARCH};
 use crate::processes::field::{missing, Cell, Field, Part, State};
 use crate::processes::search::Hit;
 use crate::processes::table::{Go, Key, Of, Row, Seen, View};
@@ -241,14 +244,10 @@ impl Shell {
 
     /// What the rows of this page are scrolled by, and how high all of them are together.
     fn rows_of_page(&self, window: &Window) -> (ScrollHandle, Pixels) {
-        let (list, high, count) = match self.page {
-            Page::Startup => (
-                &self.startup.list,
-                self.startup_row(window),
-                self.startup.table.rows().len(),
-            ),
-            _ => (&self.processes.list, ROW, self.processes.table.rows().len()),
-        };
+        let (list, high, count) = on_pane!(self.page, P => {
+            let own = P::of(self);
+            (&own.list, self.listed_row::<P>(window), own.table.rows().len())
+        }, _ => (&self.processes.list, ROW, self.processes.table.rows().len()));
         let list = list.0.borrow().base_handle.clone();
         (list, window.rem_size() * high * count as f32)
     }
@@ -619,18 +618,12 @@ impl Shell {
         cx.stop_propagation();
     }
 
-    /// Which row the keyboard is at, and of how many. As long as it stays there these are what they were when it came:
-    /// Narrator reads the whole row out again when they change (SM-REQ-440). What they are now is among the words then.
+    /// Which row the keyboard is at, and of how many, as a screen reader has it.
     fn seat(&self) -> (usize, usize) {
         let table = &self.processes.table;
-        let now = (table.at(), table.rows().len());
-        let said = self.processes.said.borrow();
         let id = table.row_at().map(|row| said_id(&row.key));
-        // Also as the keyboard leaves, when a screen reader is still at it, but not when it comes back.
-        let last = said
-            .as_ref()
-            .filter(|last| Some(&last.id) == id.as_ref() && last.was_focused);
-        last.map_or(now, |last| last.seat)
+        let now = (table.at(), table.rows().len());
+        self.processes.said.seat(id.as_ref(), now)
     }
 
     /// Nothing to be seen: the row as a screen reader has it. It is the same one from one update to the next, and only
@@ -645,40 +638,21 @@ impl Shell {
         let row = table.row_at()?;
         let view = self.processes.list.0.borrow().base_handle.bounds();
         let place = self.row_place(table.at(), window);
-        let id = said_id(&row.key);
-        let seat = self.seat();
-        let mut name = self.name_of(row);
-        if seat != (table.at(), table.rows().len()) {
-            let now = [table.at() + 1, table.rows().len()].map(|n| n.to_string());
-            name.push_str(&words::AND.text());
-            name.push_str(&words::NOW_AT.with(&[&now[0], &now[1]]));
-        }
-        let mut place = (place.top() - view.top(), place.size.height);
-        let mut said = self.processes.said.borrow_mut();
-        // Of something that changes in any other way at the same time, another name is told, and the whole row read out
-        // again (SM-REQ-440). So it goes to its new place one frame after its words have changed.
-        if let Some(last) = said.as_ref().filter(|last| last.id == id) {
-            if last.name != name && last.place != place {
-                place = last.place;
-                let shell = cx.entity_id();
-                window.on_next_frame(move |_, cx| cx.notify(shell));
-            }
-        }
-        *said = Some(RowSaid {
-            id: id.clone(),
-            name: name.clone(),
-            place,
-            seat,
-            was_focused: is_focused,
-        });
+        let told = steady::Row {
+            id: said_id(&row.key),
+            name: self.name_of(row),
+            place: (place.top() - view.top(), place.size.height),
+            seat: (table.at(), table.rows().len()),
+        };
+        let told = self.processes.said.told(told, is_focused, window, cx);
         Some(
-            self.said_of(id, seat.0, name, row, cx)
+            self.said_of(told.id, told.seat.0, told.name, row, cx)
                 .aria_active_descendant()
                 .absolute()
                 .left_0()
-                .top(place.0)
+                .top(told.place.0)
                 .w_full()
-                .h(place.1),
+                .h(told.place.1),
         )
     }
 
@@ -693,7 +667,10 @@ impl Shell {
                 _ => format!("{} {cell}", field.name().text()),
             });
         }
-        said.splice(1..1, beside_name(row).iter().map(|w| w.to_string()));
+        let services = self.processes.services_of_row(row);
+        let services = services.map(|all| names_of(all));
+        let beside = beside_name(row).into_iter().map(|w| w.to_string());
+        said.splice(1..1, beside.chain(services));
         if table.how().view != View::List {
             let level = (row.level + 1).to_string();
             said.push(words::LEVEL_IS.with(&[&level]).to_string());
@@ -880,6 +857,12 @@ impl Shell {
                 cx.stop_propagation();
             })
         };
+        let is_right = field_is_right(field);
+        let mut inside = self.in_line(&cell, field.is_of_others(), colors);
+        // The number is the last, so that all of them end below each other.
+        if is_right {
+            inside.reverse();
+        }
         let shown = div()
             .flex_1()
             .min_w_0()
@@ -887,11 +870,21 @@ impl Shell {
             .items_center()
             .gap_1()
             .overflow_hidden()
-            .when(field_is_right(field), |d| d.justify_end())
-            .children(self.in_line(&cell, field.is_of_others(), colors));
+            .when(is_right, |d| d.justify_end())
+            .children(inside);
         let is_name = field == Field::Name;
         let is_group = matches!(row.of, Of::Group(_));
         let tip = self.tip_of(cell, (is_name && is_group).then_some(words::GROUPS_WHAT));
+        let services = is_name.then(|| self.processes.services_of_row(row));
+        let services = services.flatten();
+        let has_services = services.is_some();
+        let services = services.map(|all| self.services_tag(format!("services-{n}"), all, colors));
+        let shown = shown.id(format!("value-{n}-{}", field.key()));
+        // The services have a tip of their own beside it.
+        let (shown, tip) = match has_services {
+            true => (shown.tooltip(tip), None),
+            false => (shown, Some(tip)),
+        };
         div()
             .id(format!("cell-{n}-{}", field.key()))
             .h_full()
@@ -900,12 +893,13 @@ impl Shell {
             .items_center()
             .gap_1()
             .on_mouse_down(MouseButton::Right, menu)
-            .tooltip(tip)
+            .when_some(tip, |d, tip| d.tooltip(tip))
             .map(|d| match is_name {
                 true => {
                     let beside = beside_name(row).into_iter().map(|word| tag(word, colors));
                     d.children(self.before_name(row, colors, cx))
                         .child(shown.flex_initial())
+                        .children(services)
                         .children(beside.collect::<Vec<_>>())
                 }
                 false => d.child(shown),
@@ -1153,6 +1147,13 @@ impl Shell {
         let missing = table.row_at().filter(|_| is_focused);
         if let Some(missing) = missing.and_then(|row| self.missing(row)) {
             note("processes-missing", words::MISSING_WHY.with(&[&missing]));
+        }
+        let at = table.row_at().filter(|_| is_focused);
+        if let Some(all) = at.and_then(|row| processes.services_of_row(row)) {
+            note("processes-services", names_of(all).into());
+        }
+        if let Some(word) = self.why_no_services(&processes.hosted) {
+            note("processes-services-lack", word);
         }
         let refused = table.snapshot().map_or(0, |s| s.refused);
         // One for all of them, and not one for each (SM-REQ-408).

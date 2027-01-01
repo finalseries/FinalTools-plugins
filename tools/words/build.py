@@ -659,8 +659,16 @@ def write(keep, rank):
         else:
             records[form] = ("", of, "", "", [])
 
+    lines = {}
+    for key, (head, of, uk, us, found) in records.items():
+        lines[key] = "\x1f".join([head, of, uk, us] + ["%s\t%s" % s for s in found]).rstrip("\x1f")
+    return len(lines), pack(lines)
+
+
+def pack(lines):
+    """The file: of each key what is said of it, in one line that the reader takes apart."""
     blocks, names, texts, size, before = [], bytearray(), [], 0, b""
-    order = sorted(records, key=lambda k: k.encode())
+    order = sorted(lines, key=lambda k: k.encode())
 
     def close():
         body = struct.pack("<H", len(texts)) + bytes(names) + "\x1e".join(texts).encode()
@@ -670,8 +678,7 @@ def write(keep, rank):
     first = None
     for key in order:
         raw = key.encode()
-        head, of, uk, us, found = records[key]
-        text = "\x1f".join([head, of, uk, us] + ["%s\t%s" % s for s in found]).rstrip("\x1f")
+        text = lines[key]
         if first is not None and size > BLOCK:
             close()
             names, texts, size, before, first = bytearray(), [], 0, b"", None
@@ -690,7 +697,7 @@ def write(keep, rank):
         index += struct.pack("<IIB", at, long, len(first)) + first
         at += len(packed)
     head = b"FTW1" + struct.pack("<II", len(blocks), len(index))
-    return len(records), head + bytes(index) + b"".join(p for _, _, p in blocks)
+    return head + bytes(index) + b"".join(p for _, _, p in blocks)
 
 
 if __name__ == "__main__":

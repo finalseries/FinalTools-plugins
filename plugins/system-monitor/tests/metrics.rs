@@ -39,6 +39,8 @@ fn sample() {
 struct Watch {
     hub: Hub,
     woken: Receiver<()>,
+    /// When updates were last waited for.
+    since: Instant,
 }
 
 impl Watch {
@@ -48,7 +50,8 @@ impl Watch {
         let hub = Hub::new(interval, move || {
             let _ = wake.lock().unwrap().send(());
         });
-        Watch { hub, woken }
+        let since = Instant::now();
+        Watch { hub, woken, since }
     }
 
     /// For that long, with `each` after every change.
@@ -81,16 +84,20 @@ impl Watch {
         }
     }
 
-    /// So many whole updates more.
+    /// It was asked for everything so many times more.
     fn updates(&mut self, many: u64) {
+        self.since = Instant::now();
         let to = self.hub.updates() + many;
         self.until(SECOND * 60, "updates", |hub, _| hub.updates() >= to);
     }
 
+    /// One that was read since then: while an answer is late the one before it is still shown, for as long as it holds.
     fn list(&mut self) -> List {
         let mut list = None;
+        let since = self.since;
         self.until(SECOND * 10, "a list", |hub, now| {
-            list = hub.processes.shown(now).value().cloned();
+            let is_new = hub.processes.read_at() >= since;
+            list = hub.processes.shown(now).value().filter(|_| is_new).cloned();
             list.is_some()
         });
         list.unwrap()
@@ -309,6 +316,10 @@ fn values(hub: &Hub, now: Instant) -> BTreeMap<String, Shown<f64>> {
     add("process moved".into(), id.and_then(|p| p.moved));
     add("process private".into(), id.map(|p| p.private as f64));
     add(
+        "process traffic".into(),
+        id.and_then(|p| hub.traffic_of(&p.id, now)),
+    );
+    add(
         "title".into(),
         id.and_then(|p| p.title.as_ref()).map(|_| 0.),
     );
@@ -391,6 +402,7 @@ fn hangs_on(source: &str) -> &'static [&'static str] {
         "network" => &["network"],
         "processes" => &["process ", "title", "card of process"],
         "titles" => &["title"],
+        "traffic" => &["process traffic"],
         "devices" => &["disk", "volume", "card"],
         "disks" => &["disk"],
         "volumes" => &["volume"],
@@ -399,13 +411,14 @@ fn hangs_on(source: &str) -> &'static [&'static str] {
     }
 }
 
-const SOURCES: [&str; 10] = [
+const SOURCES: [&str; 11] = [
     "processors",
     "memory",
     "battery",
     "network",
     "processes",
     "titles",
+    "traffic",
     "devices",
     "disks",
     "volumes",
@@ -435,6 +448,8 @@ fn fails(source: &str, wishes: &Wishes) {
         .ok()
         .and_then(|l| l.parse().ok())
         .unwrap_or(9);
+    // Where there is no window at all, as on a desktop made for this test, Windows says that it could not list them.
+    let _window = Sample::new("windows=one");
     let mut watch = Watch::new(SECOND);
     let depends = |name: &str| hangs_on(source).iter().any(|s| name.starts_with(s));
     // A card that sleeps, or a processor that was not there, is missing without this.
@@ -748,6 +763,8 @@ const ONCE: [&str; 5] = [
     "00560000",
 ];
 const OFTEN: [&str; 2] = ["00070020", "00000000"];
+/// While others use the disk (C14).
+const TEMPERATURE: &str = "002d1400 52";
 
 /// Since its last question the thread has asked for the power of the disk, or of those the volume may be on.
 fn power_comes_first(asked: &[(String, String, String)]) {
@@ -787,8 +804,9 @@ fn disks_are_asked_what_is_allowed_when_it_is() {
         let first = asks(wishes);
         let mut count: HashMap<(String, String), u32> = HashMap::new();
         for (_, what, path) in &first {
-            let is_known =
-                ONCE.contains(&what.as_str()) || OFTEN.contains(&what.as_str()) || what == "power";
+            let is_known = ONCE.contains(&what.as_str())
+                || OFTEN.contains(&what.as_str())
+                || [TEMPERATURE, "power"].contains(&what.as_str());
             assert!(is_known, "{what} {path}");
             *count.entry((what.clone(), path.clone())).or_default() += 1;
         }
@@ -803,6 +821,8 @@ fn disks_are_asked_what_is_allowed_when_it_is() {
                     u64::from(*count) <= updates,
                     "{what} {path}: {count} in {updates} updates"
                 );
+            } else if what == TEMPERATURE {
+                assert_eq!(*count, 1, "{path}: more than once in ten seconds");
             }
         }
         for what in ONCE.iter().chain(&OFTEN) {
@@ -1291,6 +1311,72 @@ fn how_much_of_the_network_windows_counts() {
             );
         }
     });
+}
+
+/// What the drivers say, beside what Windows' own counters do: for whoever compares them by eye.
+#[test]
+#[ignore = "tells, and proves nothing"]
+fn what_the_devices_say_of_themselves() {
+    let mut watch = Watch::new(SECOND);
+    watch.updates(4);
+    let (hub, now) = (&watch.hub, Instant::now());
+    let processors = hub.processors.shown(now).value().unwrap();
+    println!("{:?} {:?}", processors.chip, processors.clock);
+    for disk in hub.disks(now).value().unwrap() {
+        println!("disk {:?}", disk.shown.map(|d| d.temperature));
+    }
+    let cards = hub.cards(now).value().unwrap();
+    for card in &cards {
+        let Shown::Value(load) = card.shown else {
+            println!("card {:?}", card.shown.map(|_| ()));
+            continue;
+        };
+        println!("card {:?} {:?} {:?}", load.about, load.usage, load.engines);
+        println!("  {:?} {} {}", load.sensors, load.dedicated, load.shared);
+        let mut all: Vec<_> = load.processes.iter().collect();
+        all.sort_by_key(|(_, had)| std::cmp::Reverse(had.dedicated.value()));
+        let sum: u64 = all
+            .iter()
+            .filter_map(|(_, had)| had.dedicated.value())
+            .sum();
+        println!("  of the processes together {sum}");
+        for (id, had) in all.iter().take(8) {
+            println!("  {} {had:?}", id.pid);
+        }
+    }
+    let list = hub.processes.shown(now).value().unwrap();
+    let traffic = list
+        .all
+        .iter()
+        .map(|p| (hub.traffic_of(&p.id, now), p.id.pid));
+    let (known, other): (Vec<_>, Vec<_>) = traffic.partition(|(t, _)| t.value().is_some());
+    let busy: Vec<_> = known
+        .iter()
+        .filter(|(t, _)| *t != Shown::Value(0.))
+        .collect();
+    println!(
+        "traffic of {}, not of {}: {busy:?}",
+        known.len(),
+        other.len()
+    );
+}
+
+/// SM-REQ-108, of the readings alone and without the window: all of them every second, for 20 seconds.
+#[test]
+#[ignore = "tells, and proves nothing"]
+fn what_all_the_readings_take() {
+    let mut watch = Watch::new(SECOND);
+    watch.updates(4);
+    let (began, was) = (Instant::now(), time(std::process::id()));
+    watch.updates(20);
+    let took = (time(std::process::id()) - was) / began.elapsed().as_secs_f64();
+    let threads = std::thread::available_parallelism().unwrap().get() as f64;
+    let of = watch.list().all.len();
+    println!(
+        "{:.2}% of one processor, {:.3}% of all, with {of} processes",
+        took * 100.,
+        took / threads * 100.
+    );
 }
 
 /// SM-REQ-310 and 312: half of the processors at work, some of the readings a second late.

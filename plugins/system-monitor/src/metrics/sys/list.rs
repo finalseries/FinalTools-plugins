@@ -86,6 +86,10 @@ pub struct Raw {
 
 /// All that Windows says are running. The one that stands for idle time is none.
 pub fn processes() -> Result<(Vec<Raw>, Taken), Lack> {
+    #[cfg(feature = "trial")]
+    if let (Some(made), at) = taken(crate::trial::processes::list) {
+        return Ok((made, at));
+    }
     let (words, taken) = taken(|| query(PROCESSES));
     let words = words.map_err(lack_of)?;
     let read = |at: usize| words[at / 8];
@@ -112,6 +116,15 @@ pub fn processes() -> Result<(Vec<Raw>, Taken), Lack> {
     Ok((all, taken))
 }
 
+/// Which start of Windows this is: another number at the next, whatever the clock says then. It is when the first process
+/// began, which stays as it was written down.
+pub fn boot() -> u64 {
+    const FIRST: u64 = 4;
+    let words = query(PROCESSES).unwrap_or_default();
+    let first = entries(&words, 256).find(|at| words[(at + 80) / 8] == FIRST);
+    first.map_or(0, |at| words[(at + 32) / 8])
+}
+
 /// The number that no two processes of one start of Windows share, by the process's number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sequences {
@@ -125,6 +138,10 @@ pub fn sequences() -> Result<Sequences, Lack> {
     #[cfg(feature = "trial")]
     if crate::trial::wants("sequences-unsupported") {
         return Ok(Sequences::Unsupported);
+    }
+    #[cfg(feature = "trial")]
+    if let Some(made) = crate::trial::processes::sequences() {
+        return Ok(Sequences::Of(made));
     }
     match query(BASIC) {
         Ok(words) => {

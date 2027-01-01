@@ -189,6 +189,7 @@ impl Case {
     /// The page, with that one chosen.
     fn page(&self) -> Person {
         let person = self.place.open(exe());
+        person.is_the_active_one();
         person.stays_back();
         person.presses(&t(words::STARTUP));
         if self.in_windows.is_some() {
@@ -265,17 +266,27 @@ fn pressed_twice_in_haste_it_is_switched_once() {
     let case = Case::new("twice");
     let person = case.page();
     for between in [0, 60, 90, 120, 160, 200, 250, 300, 350, 400] {
-        let goes_off = !case.is_off();
-        let word = t([words::SWITCH_ON, words::SWITCH_OFF][usize::from(goes_off)]);
-        person.waits_for(&word, LONG);
-        pause(HASTE);
-        person.presses_twice(&word, Duration::from_millis(between));
-        pause(1500);
-        assert_eq!(case.is_off(), goes_off, "after {between} ms");
-        assert_eq!(case.record(), goes_off.then_some(true));
-        // Nor is anything said of the second time that takes back what was said of the first.
-        let other = words::SWITCH_WHY_SWITCHED.text();
-        assert!(!person.finds(&other), "after {between} ms");
+        // Windows may take seconds for one press, and whoever presses again after that has seen what became of the first. That
+        // proves nothing, and is done once more.
+        let is_told = (0..5).any(|_| {
+            let goes_off = !case.is_off();
+            let word = t([words::SWITCH_ON, words::SWITCH_OFF][usize::from(goes_off)]);
+            person.waits_for(&word, LONG);
+            pause(HASTE);
+            let took = person.presses_twice(&word, Duration::from_millis(between));
+            pause(1500);
+            if took >= Duration::from_millis(500) {
+                println!("{between} ms took {took:?}");
+                return false;
+            }
+            assert_eq!(case.is_off(), goes_off, "after {between} ms, in {took:?}");
+            assert_eq!(case.record(), goes_off.then_some(true));
+            // Nor is anything said of the second time that takes back what was said of the first.
+            let other = words::SWITCH_WHY_SWITCHED.text();
+            assert!(!person.finds(&other), "after {between} ms");
+            true
+        });
+        assert!(is_told, "never in haste: {between} ms");
     }
     person.closes();
 }

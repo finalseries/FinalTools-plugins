@@ -151,7 +151,7 @@ fn until_end(written: &[u16]) -> &[u16] {
 }
 
 /// The program at that path.
-fn known(path: Vec<u16>) -> Program {
+pub fn known(path: Vec<u16>) -> Program {
     Program::Known {
         native: plug::native(&path),
         path: Outside::new(&path, LONG),
@@ -461,7 +461,7 @@ pub fn of_task(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::switch::{off, ON};
     use super::*;
     use crate::disk::tests::Temp;

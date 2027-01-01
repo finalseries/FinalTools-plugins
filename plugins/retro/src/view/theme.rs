@@ -19,5 +19,7 @@ colors! {
     line 0x0000001f 0xffffff24
     shade 0x00000014 0x00000047
     accent 0x0071e3ff 0x0a84ffff
+    /// What takes something away.
+    red 0xd70015ff 0xff6961ff
     menu 0xfffffffa 0x2a2a2ffa
 }

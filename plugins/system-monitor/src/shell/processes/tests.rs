@@ -312,7 +312,7 @@ fn which_row_it_is_stays_as_long_as_the_keyboard_does(cx: &mut TestAppContext) {
     let goes_to = |cx: &mut VisualTestContext, name| {
         shell.update_in(cx, |s, window, cx| s.focus_on(name, window, cx));
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.processes.said.borrow().as_ref().unwrap().seat)
+        shell.update(cx, |s, _| s.processes.said.last_seat())
     };
     shell.update(cx, |s, cx| s.press_row(&Key::Process(id(2)), cx));
     assert_eq!(goes_to(cx, LIST), (1, 4));
@@ -731,7 +731,7 @@ fn a_search_that_finds_nothing_says_so_and_one_too_long_changes_nothing(cx: &mut
     cx.executor().advance_clock(TYPED);
     cx.run_until_parked();
     assert_eq!(
-        shell.update(cx, |s, _| s.said.clone()),
+        shell.update(cx, |s, _| s.aloud.said().clone()),
         words::NONE_FOUND.text()
     );
     shell.update_in(cx, |s, window, cx| {
@@ -756,10 +756,10 @@ fn how_many_were_found_is_not_said_of_another_page(cx: &mut TestAppContext) {
     key(cx, "ctrl-f");
     type_in(cx, "nothing like it");
     press(&shell, cx, "page-about");
-    let before = shell.update(cx, |s, _| s.said.clone());
+    let before = shell.update(cx, |s, _| s.aloud.said().clone());
     cx.executor().advance_clock(TYPED * 2);
     cx.run_until_parked();
-    assert_eq!(shell.update(cx, |s, _| s.said.clone()), before);
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), before);
 }
 
 #[gpui::test]

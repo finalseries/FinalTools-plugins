@@ -12,11 +12,16 @@ const NAME: &str = "settings.json";
 pub struct Settings {
     /// Whether there is a ring for files that are dragged.
     pub ring: bool,
+    /// Whether File Explorer's right-click menu has something for files.
+    pub menu: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { ring: true }
+        Settings {
+            ring: true,
+            menu: true,
+        }
     }
 }
 
@@ -59,12 +64,19 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let mut store = Store::open(&folder);
         assert!(store.now.ring);
-        store.change(Settings { ring: false }).unwrap();
-        assert!(!Store::open(&folder).now.ring);
+        let without = Settings {
+            ring: false,
+            ..Settings::default()
+        };
+        store.change(without).unwrap();
+        assert_eq!(Store::open(&folder).now, without);
+        // Of one from before there was a menu.
+        std::fs::write(folder.join(NAME), "{\"ring\": false}").unwrap();
+        assert_eq!(Store::open(&folder).now, without);
         std::fs::write(folder.join(NAME), "broken").unwrap();
         assert!(Store::open(&folder).now.ring);
         std::fs::remove_dir_all(&folder).unwrap();
-        assert!(store.change(Settings { ring: true }).is_err());
+        assert!(store.change(Settings::default()).is_err());
         assert!(!store.now.ring);
     }
 }

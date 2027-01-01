@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::kinds::{Accent, Entry, Example, Found, Sense, Word};
+use crate::japanese::{self, kana};
+use crate::kinds::{Accent, Entry, Example, Found, Lang, Sense, Term, Tongue, Voice, Word};
 use crate::terms;
 
 /// The answer is not one of Youdao's, or its form has changed.
@@ -18,10 +19,14 @@ pub struct Odd;
 /// the answer for `go` is 717 KB; with it, 8 KB.
 const DICTS: &str = "%7B%22count%22%3A5%2C%22dicts%22%3A%5B%5B%22ec%22%2C%22ce%22%2C%22ce_new%22%2C%22web_trans%22%2C\
                      %22blng_sents_part%22%5D%5D%7D";
+/// `{"count":7,"dicts":[["newjc","jc","newcj","cj","web_trans","blng_sents_part"]]}`: the same for Japanese.
+const JAPANESE: &str =
+    "%7B%22count%22%3A7%2C%22dicts%22%3A%5B%5B%22newjc%22%2C%22jc%22%2C%22newcj%22%2C%22cj%22%2C\
+                        %22web_trans%22%2C%22blng_sents_part%22%5D%5D%7D";
 /// The largest answer read. All of Youdao's dictionaries on a common word are under half of it.
 const BODY: usize = 2 << 20;
 const EXAMPLES: usize = 3;
-const ENGLISH: usize = 8;
+const WORDS: usize = 8;
 const SENSES: usize = 12;
 /// The most entries of one list that are looked at.
 const LIST: usize = 50;
@@ -31,37 +36,48 @@ const TEXT: usize = 1000;
 const SENTENCE: usize = 300;
 
 /// Where the answer for a word or an expression is.
-pub fn url(q: &str) -> String {
-    format!(
-        "https://dict.youdao.com/jsonapi?jsonversion=2&q={}&dicts={DICTS}",
-        encoded(q.trim())
-    )
+pub fn url(term: &Term) -> String {
+    let q = encoded(term.text.trim());
+    match term.tongue {
+        Tongue::English | Tongue::Chinese => {
+            format!("https://dict.youdao.com/jsonapi?jsonversion=2&q={q}&dicts={DICTS}")
+        }
+        Tongue::Japanese => {
+            format!("https://dict.youdao.com/jsonapi?jsonversion=2&le=ja&q={q}&dicts={JAPANESE}")
+        }
+    }
 }
 
-/// Where the sound of a word is. Some are MP3 and some WAV, and the server calls both `audio/mpeg`.
-pub fn voice(word: &str, accent: Accent) -> String {
-    let kind = match accent {
-        Accent::Uk => 1,
-        Accent::Us => 2,
+/// Where the sound of a word is, or of the kana of a Japanese one. Some are MP3 and some WAV, and the server calls both
+/// `audio/mpeg`.
+pub fn voice(word: &str, voice: Voice) -> String {
+    let kind = match voice {
+        Voice::English(Accent::Uk) => "type=1",
+        Voice::English(Accent::Us) => "type=2",
+        Voice::Japanese => "le=jap",
+        Voice::Chinese => "le=zh",
     };
     format!(
-        "https://dict.youdao.com/dictvoice?audio={}&type={kind}",
+        "https://dict.youdao.com/dictvoice?audio={}&{kind}",
         encoded(word.trim())
     )
 }
 
-/// What an answer says. A word Youdao does not have is an empty [`Found`].
-pub fn read(body: &[u8]) -> Result<Found, Odd> {
+/// What an answer to [`url`] says. A word Youdao does not have is an empty [`Found`].
+pub fn read(body: &[u8], tongue: Tongue) -> Result<Found, Odd> {
     if body.len() > BODY {
         return Err(Odd);
     }
     let answer: Value = serde_json::from_slice(body).map_err(|_| Odd)?;
     let input = clean(answer["input"].as_str().ok_or(Odd)?, TERM);
+    if tongue == Tongue::Japanese {
+        return japanese(&answer, &input);
+    }
     let examples = examples(&answer["blng_sents_part"]["sentence-pair"]);
-    let (entry, english, understood) = if has_chinese(&input) {
-        let (english, read) = english(&answer, &input);
-        let understood = read || !english.is_empty();
-        (None, english, understood)
+    let (entry, words, understood) = if has_chinese(&input) {
+        let (words, read) = english(&answer, &input);
+        let understood = read || !words.is_empty();
+        (None, words, understood)
     } else {
         let entry = entry(&answer["ec"], &input).or_else(|| from_web(&answer["web_trans"], &input));
         let understood = entry.is_some() || answer["ec"].is_null();
@@ -73,9 +89,272 @@ pub fn read(body: &[u8]) -> Result<Found, Odd> {
     }
     Ok(Found {
         entry,
-        english,
+        words,
         examples,
     })
+}
+
+/// 角 is a word in both languages, and there is one answer for both: it has the word itself and the words for it.
+fn japanese(answer: &Value, input: &str) -> Result<Found, Odd> {
+    let web = &answer["web_trans"];
+    let entry = japanese_entry(answer, input);
+    let entry = entry.or_else(|| {
+        // What Youdao has on 学习 in Chinese is no meaning of a Japanese word.
+        let entry = from_web(web, input).filter(|_| input.contains(kana))?;
+        let tongue = Tongue::Japanese;
+        Some(Entry { tongue, ..entry })
+    });
+    let words = if input.contains(kana) {
+        Vec::new()
+    } else {
+        japanese_words(answer, input)
+    };
+    let word = entry.as_ref().map_or(input, |e| &e.word);
+    let examples = japanese_examples(answer, input, word);
+    let none = ["newjc", "jc", "newcj", "cj"]
+        .iter()
+        .all(|name| answer[name].is_null());
+    if !none && entry.is_none() && words.is_empty() && examples.is_empty() {
+        return Err(Odd);
+    }
+    Ok(Found {
+        entry,
+        words,
+        examples,
+    })
+}
+
+fn japanese_entry(answer: &Value, input: &str) -> Option<Entry> {
+    let mut entry = Entry::default();
+    let mut add = |part: String, text: String| {
+        let text = text.trim_end_matches(['。', '．']).trim();
+        // What it says of the form, and where it sends one: `『食べました』是『食べる』的ます过去形。`
+        let quotes = ['「', '『', '“', '（', '(', '《', '〈'];
+        let remark =
+            text.starts_with(['『', '⇒', '→']) || text.contains(kana) && !text.contains(quotes);
+        let sense = Sense {
+            part,
+            text: text.into(),
+        };
+        if !text.is_empty() && !remark && !entry.senses.contains(&sense) {
+            entry.senses.push(sense);
+        }
+    };
+    let mut head = "";
+    for word in list(&answer["newjc"]["word"]).take(1) {
+        entry.kana = clean(&text(&word["head"]["pjm"]), TERM);
+        entry.tone = tone(&text(&word["head"]["tone"]));
+        head = word["head"]["hw"].as_str().unwrap_or_default();
+        for sense in list(&word["sense"]) {
+            let part = japanese_part(sense["cx"].as_str().unwrap_or_default());
+            for phrase in list(&sense["phrList"]) {
+                add(part.clone(), clean(&text(&phrase["jmsy"]), TEXT));
+            }
+        }
+    }
+    if head.is_empty() {
+        for word in list(&answer["jc"]["word"]).take(1) {
+            for trs in list(&word["trs"]) {
+                let part = clean(trs["pos"].as_str().unwrap_or_default(), TERM);
+                for tr in list(&trs["tr"]) {
+                    add(part.clone(), clean(&text(&tr["l"]["i"]), TEXT));
+                }
+            }
+        }
+    }
+    if entry.senses.is_empty() {
+        return None;
+    }
+    entry.senses.truncate(SENSES);
+    let head = Some(clean(head, TERM)).filter(|head| !head.is_empty());
+    entry.word = head.unwrap_or_else(|| input.to_owned());
+    let same = entry.word == input || entry.kana == input;
+    entry.form = (!same).then(|| input.to_owned());
+    // It writes すまほ over スマホ.
+    if !entry.word.contains(terms::han) {
+        entry.kana.clone_from(&entry.word);
+    }
+    entry.tongue = Tongue::Japanese;
+    Some(entry)
+}
+
+/// `⓪` is 0 and `②` is 2. Of more than one the first.
+fn tone(mark: &str) -> String {
+    let number = mark.chars().find_map(|c| match c {
+        '⓪' => Some(0),
+        '①'..='⑳' => Some(c as u32 - '①' as u32 + 1),
+        _ => c.to_digit(10),
+    });
+    number.map(|n| n.to_string()).unwrap_or_default()
+}
+
+/// `他动词・一段/二类` is `他一`, as the words here have it.
+fn japanese_part(name: &str) -> String {
+    let name = name.split(['/', ' ', '／']).next().unwrap_or_default();
+    if let Some((verb, row)) = name.split_once("动词・") {
+        let row = row.chars().next().map(String::from).unwrap_or_default();
+        return clean(&format!("{verb}{row}"), 4);
+    }
+    let short = match name {
+        "名词" => "名",
+        "形容词" => "形",
+        "形容动词" => "形动",
+        "副词" => "副",
+        "代词" => "代",
+        "感叹词" | "叹词" => "感",
+        "接续词" => "接续",
+        "连体词" => "连体",
+        "数词" => "数",
+        "量词" => "量",
+        "助词" => "助",
+        "助动词" => "助动",
+        "接头词" => "接头",
+        "接尾词" => "接尾",
+        "惯用语" | "惯用句" => "惯用",
+        _ => name,
+    };
+    clean(short, 6)
+}
+
+/// The Japanese for a Chinese expression.
+///
+/// `cj` is a book and has the best. `newcj` and the web have every word that somebody once put against the expression, so from
+/// them comes only what the words here say means the same, unless there is nothing else.
+fn japanese_words(answer: &Value, input: &str) -> Vec<Word> {
+    let mut all: Vec<(String, i32)> = Vec::new();
+    let mut rest = Vec::new();
+    let mut add = |text: &str, score: i32, sure: bool| {
+        let Some((word, known)) = japanese_term(text) else {
+            return;
+        };
+        let means = |entry: &Entry| entry.senses.iter().any(|s| s.text.contains(input));
+        let there = all.iter_mut().find(|(other, _)| *other == word);
+        let score = score.max(1);
+        if let Some((_, total)) = there {
+            *total += score;
+        } else if sure || known.as_ref().is_some_and(means) {
+            all.push((word, score + if known.is_some() { 5 } else { 0 }));
+        } else if !rest.contains(&word) {
+            rest.push(word);
+        }
+    };
+    let mut place = 0;
+    let book = list(&answer["cj"]["word"]).flat_map(translations);
+    for l in book {
+        for word in without_brackets(&clean(&text(&l["i"]), TEXT)).split(ENDS) {
+            add(word, 10 - place, true);
+            place += 1;
+        }
+    }
+    let senses = list(&answer["newcj"]["word"]["sense"]);
+    for (at, phrase) in senses.flat_map(|s| list(&s["phrList"])).enumerate() {
+        let word = without_brackets(&clean(&text(&phrase["jmsy"]), TEXT));
+        // Without a word on it in Chinese it is from a book too.
+        let sure = phrase["jmsyT"].is_null();
+        add(&word, 8 - 2 * at.min(4) as i32, sure);
+    }
+    for item in list(&answer["web_trans"]["web-translation"]) {
+        if clean(&text(&item["key"]), TERM) == input {
+            for (at, value) in list(&item["trans"]).enumerate() {
+                let word = without_brackets(&clean(&text(&value["value"]), TEXT));
+                add(&word, 5 - at.min(4) as i32, false);
+            }
+        }
+    }
+    all.sort_by_key(|(_, score)| -score);
+    let mut words: Vec<String> = all.into_iter().map(|(word, _)| word).collect();
+    if words.is_empty() {
+        words = rest;
+    }
+    let word = |word| Word {
+        word,
+        meaning: String::new(),
+    };
+    words.into_iter().take(WORDS).map(word).collect()
+}
+
+const ENDS: [char; 8] = ['。', '；', ';', '，', ',', '、', '．', '/'];
+
+/// A Japanese word as a dictionary has it, with what is here on it: `〈略〉携帯電話．` is 携帯電話, 好きだ is 好き, and がくしゅう 学習.
+fn japanese_term(text: &str) -> Option<(String, Option<Entry>)> {
+    let bare: String = text
+        .chars()
+        .filter(|c| !matches!(c, '·' | '・' | '．' | ' '))
+        .collect();
+    let bare = bare.rsplit('〉').next().unwrap_or_default();
+    // Read so by a machine from a book.
+    let bare = bare.replace("加滅", "加減").replace("ラツパ", "ラッパ");
+    let bare = bare.trim_matches(|c: char| !c.is_alphanumeric());
+    // Not off からだ, which is a word, and not off 死んだ, which is no word without it.
+    let is_word = |text: &str| {
+        japanese::look(text, Lang::Chinese)
+            .iter()
+            .any(|e| e.form.is_none())
+    };
+    let bare = (bare.strip_suffix('だ'))
+        .filter(|less| !is_word(bare) && is_word(less))
+        .unwrap_or(bare);
+    let fits = |c: char| kana(c) || terms::han(c) || c.is_ascii_alphanumeric();
+    let long = bare.chars().count();
+    let japanese = |c: char| kana(c) || terms::han(c);
+    if !(1..=15).contains(&long) || !bare.chars().all(fits) || !bare.contains(japanese) {
+        return None;
+    }
+    let mut found = japanese::look(bare, Lang::Chinese);
+    // More than one that sounds so: which is not known.
+    let known = if found.len() == 1 { found.pop() } else { None };
+    let Some(entry) = known else {
+        // Longer than words are.
+        return (long <= 8).then(|| (bare.into(), None));
+    };
+    let word = match bare.strip_suffix("する") {
+        _ if entry.form.is_none() => entry.word.clone(),
+        // ざんぎょうする is 残業する.
+        Some(_) => format!("{}する", entry.word),
+        None => bare.into(),
+    };
+    Some((word, Some(entry)))
+}
+
+/// The shortest that are whole, those of the exams and of the books among them.
+///
+/// Those with the word in them come before those that only have the same meaning.
+fn japanese_examples(answer: &Value, input: &str, word: &str) -> Vec<Example> {
+    let mut found: Vec<Example> = Vec::new();
+    let mut add = |one: &Value, other: &Value| {
+        let (one, other) = (clean(&text(one), TEXT), clean(&text(other), TEXT));
+        let (text, chinese) = if one.contains(kana) {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        let fits = |text: &str| !text.is_empty() && text.chars().count() <= SENTENCE;
+        let sides = text.contains(kana) && has_chinese(&chinese) && !chinese.contains(kana);
+        if fits(&text) && fits(&chinese) && sides && found.iter().all(|other| other.text != text) {
+            found.push(Example { text, chinese });
+        }
+    };
+    for name in ["newjc", "newcj"] {
+        for said in list(&answer[name]["ja_exam_sents"]["sents"]) {
+            add(&said["sent"], &said["sentTrans"]);
+        }
+    }
+    for pair in list(&answer["blng_sents_part"]["sentence-pair"]) {
+        add(&pair["sentence"], &pair["sentence-translation"]);
+    }
+    let whole = |text: &str| {
+        text.trim_end_matches(['」', '』', '）'])
+            .ends_with(['。', '！', '？', '!', '?'])
+    };
+    // 食べ is in every form of 食べる.
+    let stem = match word.char_indices().next_back() {
+        Some((end, last)) if end > 0 && kana(last) => &word[..end],
+        _ => word,
+    };
+    let has = |e: &Example| e.text.contains(stem) || e.chinese.contains(input);
+    found.sort_by_key(|e| (!has(e), !whole(&e.text), e.text.chars().count()));
+    found.truncate(EXAMPLES);
+    found
 }
 
 fn entry(ec: &Value, input: &str) -> Option<Entry> {
@@ -120,6 +399,7 @@ fn entry(ec: &Value, input: &str) -> Option<Entry> {
         uk: phone(&word["ukphone"]),
         us: phone(&word["usphone"]),
         senses,
+        ..Entry::default()
     })
 }
 
@@ -243,7 +523,7 @@ impl Ranked {
         self.words.sort_by_key(|(_, score)| -score);
         self.words
             .into_iter()
-            .take(ENGLISH)
+            .take(WORDS)
             .map(|(word, _)| Word {
                 word,
                 meaning: String::new(),
@@ -287,24 +567,24 @@ fn examples(pairs: &Value) -> Vec<Example> {
             .unwrap_or_default();
         let translated = clean(&text(&pair["sentence-translation"]), TEXT);
         // `sentence` is in the language that was asked in.
-        let (english, chinese) = if has_chinese(&said) {
+        let (text, chinese) = if has_chinese(&said) {
             (translated, said)
         } else {
             (said, translated)
         };
         let fits = |text: &str| !text.is_empty() && text.chars().count() <= SENTENCE;
-        if fits(&english)
+        if fits(&text)
             && fits(&chinese)
             && has_chinese(&chinese)
-            && !has_chinese(&english)
+            && !has_chinese(&text)
             && !found
                 .iter()
-                .any(|other| other.english.eq_ignore_ascii_case(&english))
+                .any(|other| other.text.eq_ignore_ascii_case(&text))
         {
-            found.push(Example { english, chinese });
+            found.push(Example { text, chinese });
         }
     }
-    found.sort_by_key(|example| (!is_whole(&example.english), example.english.chars().count()));
+    found.sort_by_key(|example| (!is_whole(&example.text), example.text.chars().count()));
     found.truncate(EXAMPLES);
     found
 }
@@ -548,10 +828,22 @@ mod tests {
     const EVERYWHERE: &[u8] = include_bytes!("../testdata/youdao/zh-everywhere.json");
     const IDEMPOTENT: &[u8] = include_bytes!("../testdata/youdao/zh-idempotent.json");
     const LOVE: &[u8] = include_bytes!("../testdata/youdao/zh-love.json");
+    const JA_LETTER: &[u8] = include_bytes!("../testdata/youdao/ja-letter.json");
+    const JA_ATE: &[u8] = include_bytes!("../testdata/youdao/ja-ate.json");
+    const JA_CORNER: &[u8] = include_bytes!("../testdata/youdao/ja-corner.json");
+    const JA_NOTHING: &[u8] = include_bytes!("../testdata/youdao/ja-nothing.json");
+    const ZH_LIKE: &[u8] = include_bytes!("../testdata/youdao/zh-ja-like.json");
+    const ZH_STUDY: &[u8] = include_bytes!("../testdata/youdao/zh-ja-study.json");
+    const ZH_OVERTIME: &[u8] = include_bytes!("../testdata/youdao/zh-ja-overtime.json");
+    const ZH_PHONE: &[u8] = include_bytes!("../testdata/youdao/zh-ja-phone.json");
     const NOTHING: &[u8] = include_bytes!("../testdata/youdao/nothing.json");
 
+    fn said(body: &[u8]) -> Result<Found, Odd> {
+        read(body, Tongue::English)
+    }
+
     fn of(value: Value) -> Result<Found, Odd> {
-        read(value.to_string().as_bytes())
+        said(value.to_string().as_bytes())
     }
 
     fn sense(part: &str, text: &str) -> Sense {
@@ -562,10 +854,10 @@ mod tests {
     }
 
     fn english_of(body: &[u8]) -> Vec<String> {
-        let found = read(body).unwrap();
+        let found = said(body).unwrap();
         assert_eq!(found.entry, None);
-        assert!(found.english.iter().all(|word| word.meaning.is_empty()));
-        found.english.into_iter().map(|word| word.word).collect()
+        assert!(found.words.iter().all(|word| word.meaning.is_empty()));
+        found.words.into_iter().map(|word| word.word).collect()
     }
 
     /// The senses `ec` gives for these lines.
@@ -583,7 +875,7 @@ mod tests {
 
     #[test]
     fn a_word_has_its_sound_its_meanings_and_examples() {
-        let found = read(UBIQUITOUS).unwrap();
+        let found = said(UBIQUITOUS).unwrap();
         let entry = found.entry.unwrap();
         assert_eq!((entry.word.as_str(), entry.form), ("ubiquitous", None));
         assert_eq!(
@@ -591,12 +883,12 @@ mod tests {
             ("juːˈbɪkwɪtəs", "juːˈbɪkwɪtəs")
         );
         assert_eq!(entry.senses, [sense("adj.", "普遍存在的，无所不在的")]);
-        assert!(found.english.is_empty());
+        assert!(found.words.is_empty());
         assert_eq!(found.examples.len(), 3);
         assert_eq!(
             found.examples[0],
             Example {
-                english: "The ubiquitous nature of E-mail makes it a simple and useful means of feedback.".into(),
+                text: "The ubiquitous nature of E-mail makes it a simple and useful means of feedback.".into(),
                 chinese: "电子邮件非常普遍，这让它成为了一种简单实用的反馈手段。".into(),
             }
         );
@@ -604,7 +896,7 @@ mod tests {
 
     #[test]
     fn people_of_that_name_are_left_out() {
-        let entry = read(WENT).unwrap().entry.unwrap();
+        let entry = said(WENT).unwrap().entry.unwrap();
         assert_eq!(entry.senses.len(), 1);
         assert!(entry.senses[0].text.starts_with("去，过去（go 的过去式）"));
 
@@ -630,19 +922,19 @@ mod tests {
 
     #[test]
     fn a_phrase_may_have_only_one_sound() {
-        let found = read(GIVE_UP).unwrap();
+        let found = said(GIVE_UP).unwrap();
         let entry = found.entry.unwrap();
         assert_eq!(
             (entry.word.as_str(), entry.uk.as_str(), entry.us.as_str()),
             ("give up", "", "ɡɪv ʌp")
         );
         assert_eq!(entry.senses[0].part, "v.");
-        assert_eq!(found.examples[0].english, "This time I won't give up!");
+        assert_eq!(found.examples[0].text, "This time I won't give up!");
     }
 
     #[test]
     fn a_new_word_is_read_from_the_web() {
-        let entry = read(DEEPFAKE).unwrap().entry.unwrap();
+        let entry = said(DEEPFAKE).unwrap().entry.unwrap();
         assert_eq!(
             entry.senses,
             [sense("v.", "深度伪造"), sense("n.", "深度伪造")]
@@ -679,14 +971,14 @@ mod tests {
         );
         assert_eq!(english_of(IDEMPOTENT), ["idempotent", "idempotence"]);
         let love = english_of(LOVE);
-        assert_eq!(love.len(), ENGLISH);
+        assert_eq!(love.len(), WORDS);
         assert_eq!(love[..4], ["love", "affection", "like", "be fond of"]);
         assert!(!love.contains(&"a surname".into()));
-        assert!(read(EVERYWHERE)
+        assert!(said(EVERYWHERE)
             .unwrap()
             .examples
             .iter()
-            .all(|e| !has_chinese(&e.english) && has_chinese(&e.chinese)));
+            .all(|e| !has_chinese(&e.text) && has_chinese(&e.chinese)));
     }
 
     #[test]
@@ -738,7 +1030,7 @@ mod tests {
 
     #[test]
     fn a_word_it_does_not_have_is_no_error() {
-        assert_eq!(read(NOTHING), Ok(Found::default()));
+        assert_eq!(said(NOTHING), Ok(Found::default()));
         assert_eq!(
             of(json!({"input": "没有这个", "meta": {}})),
             Ok(Found::default())
@@ -757,9 +1049,9 @@ mod tests {
             r#"{"input":5}"#,
             r#"{"input":"go""#,
         ] {
-            assert_eq!(read(body.as_bytes()), Err(Odd), "{body}");
+            assert_eq!(said(body.as_bytes()), Err(Odd), "{body}");
         }
-        assert_eq!(read(b"{\"input\":\"\xff\"}"), Err(Odd));
+        assert_eq!(said(b"{\"input\":\"\xff\"}"), Err(Odd));
         // The word is there in a form that has changed.
         assert_eq!(
             of(json!({"input": "go", "ec": {"entries": ["去"]}})),
@@ -781,9 +1073,9 @@ mod tests {
             )
         };
         for depth in [100, 100_000] {
-            assert_eq!(read(deep(depth).as_bytes()), Err(Odd));
+            assert_eq!(said(deep(depth).as_bytes()), Err(Odd));
         }
-        assert_eq!(read(&vec![b' '; BODY + 1]), Err(Odd));
+        assert_eq!(said(&vec![b' '; BODY + 1]), Err(Odd));
 
         // Every value of real answers in turn, as every other type.
         let others = [
@@ -879,7 +1171,7 @@ mod tests {
             let web =
                 json!({"web-translation": [{"key": input, "trans": [{"value": "vibe coding"}]}]});
             let found = of(json!({"input": input, "ce": {"word": []}, "web_trans": web})).unwrap();
-            assert_eq!(found.english[0].word, "vibe coding", "{input}");
+            assert_eq!(found.words[0].word, "vibe coding", "{input}");
         }
     }
 
@@ -917,7 +1209,7 @@ mod tests {
         ]);
         let found =
             of(json!({"input": "go", "blng_sents_part": {"sentence-pair": pairs}})).unwrap();
-        let english: Vec<&str> = found.examples.iter().map(|e| e.english.as_str()).collect();
+        let english: Vec<&str> = found.examples.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(
             english,
             ["Let's go!", "\"Go!\" he said.", "They will go to the sea."]
@@ -926,19 +1218,155 @@ mod tests {
 
     #[test]
     fn addresses_are_encoded() {
-        let asked = url(" 爱 & go?q=1#/+ ");
+        let asked = url(&Term::new(" 爱 & go?q=1#/+ ", Tongue::English));
         assert!(asked.starts_with(
             "https://dict.youdao.com/jsonapi?jsonversion=2&q=%E7%88%B1%20%26%20go%3Fq%3D1%23%2F%2B&dicts=%7B%22"
         ));
         assert!(asked.ends_with("%22%5D%5D%7D"));
         assert!(!asked.contains(' '));
         assert_eq!(
-            voice("give up", Accent::Uk),
+            voice("give up", Voice::English(Accent::Uk)),
             "https://dict.youdao.com/dictvoice?audio=give%20up&type=1"
         );
         assert_eq!(
-            voice("don't", Accent::Us),
+            url(&Term::new("猫", Tongue::Japanese))
+                .split("&dicts")
+                .next(),
+            Some("https://dict.youdao.com/jsonapi?jsonversion=2&le=ja&q=%E7%8C%AB")
+        );
+        assert_eq!(
+            voice("ねこ", Voice::Japanese),
+            "https://dict.youdao.com/dictvoice?audio=%E3%81%AD%E3%81%93&le=jap"
+        );
+        assert_eq!(
+            voice("don't", Voice::English(Accent::Us)),
             "https://dict.youdao.com/dictvoice?audio=don%27t&type=2"
         );
+    }
+
+    fn given(body: &[u8]) -> Vec<String> {
+        let found = read(body, Tongue::Japanese).unwrap();
+        found.words.into_iter().map(|word| word.word).collect()
+    }
+
+    #[test]
+    fn a_japanese_word_has_its_kana_and_its_tone() {
+        let entry = read(JA_LETTER, Tongue::Japanese).unwrap().entry.unwrap();
+        assert_eq!(
+            (
+                entry.word.as_str(),
+                entry.kana.as_str(),
+                entry.tone.as_str()
+            ),
+            ("手紙", "てがみ", "0")
+        );
+        assert_eq!((entry.tongue, entry.form), (Tongue::Japanese, None));
+        assert_eq!(entry.senses, [sense("名", "信，书信")]);
+
+        // A form, and what it says of that is no meaning.
+        let found = read(JA_ATE, Tongue::Japanese).unwrap();
+        let entry = found.entry.unwrap();
+        assert_eq!(
+            (entry.word.as_str(), entry.form.as_deref()),
+            ("食べる", Some("食べました"))
+        );
+        assert_eq!(entry.senses, [sense("他一", "吃"), sense("他一", "生活")]);
+        assert_eq!(
+            found.examples[0],
+            Example {
+                text: "日本での昼食は何を食べましたか。".into(),
+                chinese: "在日本午餐吃了什么？".into(),
+            }
+        );
+        assert_eq!(read(JA_NOTHING, Tongue::Japanese), Ok(Found::default()));
+    }
+
+    #[test]
+    fn japanese_for_chinese_is_what_the_book_has_and_what_means_the_same() {
+        assert_eq!(
+            given(ZH_LIKE),
+            ["好き", "好む", "喜ぶ", "愉快", "嬉しい", "楽しい"]
+        );
+        assert_eq!(given(ZH_STUDY)[..2], ["学習する", "勉強する"]);
+        assert_eq!(given(ZH_OVERTIME), ["残業する", "残業", "超過勤務"]);
+        assert_eq!(given(ZH_PHONE), ["携帯電話"]);
+        for body in [ZH_LIKE, ZH_STUDY, ZH_OVERTIME, ZH_PHONE] {
+            let examples = read(body, Tongue::Japanese).unwrap().examples;
+            assert!(!examples.is_empty());
+            assert!(examples
+                .iter()
+                .all(|e| e.text.contains(kana) && !e.chinese.contains(kana)));
+        }
+        // One answer for the word and for the words for it.
+        let found = read(JA_CORNER, Tongue::Japanese).unwrap();
+        assert_eq!(found.entry.unwrap().kana, "かど");
+        assert!(found.words.iter().any(|word| word.word == "役者"));
+    }
+
+    #[test]
+    fn a_term_is_written_as_dictionaries_do() {
+        for (text, word) in [
+            ("〈略〉携帯電話．", Some("携帯電話")),
+            ("好きだ", Some("好き")),
+            ("奇麗だ", Some("綺麗")),
+            ("からだ", Some("体")),
+            ("なみだ", Some("涙")),
+            ("あいだ", Some("間")),
+            ("死んだ", Some("死んだ")),
+            ("がくしゅう", Some("学習")),
+            ("ざんぎょうする", Some("残業する")),
+            ("みなら·う", Some("見習う")),
+            ("いい加滅に", Some("いい加減に")),
+            ("love", None),
+            ("", None),
+            ("清潔ですがすがしいことだよ", None),
+        ] {
+            let term = japanese_term(text).map(|(word, _)| word);
+            assert_eq!(term.as_deref(), word, "{text}");
+        }
+        for (name, part) in [
+            ("他动词・一段/二类", "他一"),
+            ("自动词・サ变/三类", "自サ"),
+            ("形容词/イ形容词", "形"),
+            ("名词 惯用句", "名"),
+            ("", ""),
+        ] {
+            assert_eq!(japanese_part(name), part);
+        }
+        assert_eq!(
+            ["⓪", "②", "⑩", "③⓪", ""].map(tone),
+            ["0", "2", "10", "3", ""]
+        );
+    }
+
+    #[test]
+    fn nothing_in_a_japanese_answer_stops_it() {
+        let japanese = |value: Value| read(value.to_string().as_bytes(), Tongue::Japanese);
+        let odd = json!({"input": "犬", "newjc": {"entries": []}});
+        assert_eq!(japanese(odd), Err(Odd));
+        let others = [
+            json!(null),
+            json!(7),
+            json!("。；<b"),
+            json!([[], {}]),
+            json!({}),
+        ];
+        for body in [JA_ATE, ZH_PHONE] {
+            let answer: Value = serde_json::from_slice(body).unwrap();
+            let mut paths = Vec::new();
+            every_path(&answer, String::new(), &mut paths);
+            for path in paths {
+                for other in &others {
+                    let mut changed = answer.clone();
+                    *changed.pointer_mut(&path).unwrap() = other.clone();
+                    let _ = japanese(changed);
+                }
+            }
+        }
+        for piece in ["。", "食べ", "だ", "〉", "（"] {
+            let long = piece.repeat(200_000);
+            let tr = json!([{"tr": [{"l": {"i": [long]}}]}]);
+            let _ = japanese(json!({"input": "爱", "cj": {"word": [{"trs": tr}]}}));
+        }
     }
 }

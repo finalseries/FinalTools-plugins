@@ -30,6 +30,14 @@ impl Lang {
         // Its low ten bits are the language, the rest say where it is spoken: LANG_CHINESE.
         if language & 0x3ff == 0x04 { Lang::Zh } else { Lang::En }
     }
+
+    /// Its tag, as the settings have it: what a plug-in is told.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh-CN",
+            Lang::En => "en",
+        }
+    }
 }
 
 /// The process's language is English. Simplified Chinese until [`set`].

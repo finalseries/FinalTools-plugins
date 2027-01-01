@@ -3,6 +3,7 @@
 //! process is in [`end`], and nowhere else.
 
 pub mod card;
+pub mod chip;
 pub mod computer;
 pub mod device;
 pub mod end;

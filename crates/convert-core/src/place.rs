@@ -24,9 +24,20 @@ pub fn file(
     go: &Go,
     make: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
+    named(all, "", extension, go, make)
+}
+
+/// The same with `more` at the end of its name: what is of the same kind as its original is to be told from it.
+pub fn named(
+    all: &[&Path],
+    more: &str,
+    extension: &str,
+    go: &Go,
+    make: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let from = *all.first().ok_or(Failed::Unknown)?;
     let folder = from.parent().unwrap_or(Path::new("."));
-    let stem = from.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = from.file_stem().unwrap_or_default().to_string_lossy() + more;
     let mut part = Part::new(folder, &stem)?;
     make(&part.path)?;
     go.on()?;

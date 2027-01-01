@@ -709,13 +709,15 @@ dependencies = [
 
 [[package]]
 name = "convert"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "convert-core",
  "drag-ring",
+ "file-menu",
  "ft-plugin-guest",
  "ft-plugin-run",
  "program-about",
+ "ring-link",
  "serde",
  "serde_json",
 ]
@@ -732,6 +734,7 @@ dependencies = [
  "jpeg-encoder",
  "lopdf",
  "png 0.18.1",
+ "tinyimg-core",
  "windows 0.101.0",
 ]
 
@@ -967,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "dictionary"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -1297,6 +1300,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "file-menu"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "file-menu-shell"
+version = "0.1.0"
+dependencies = [
+ "file-menu",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1477,6 +1501,7 @@ dependencies = [
 name = "ft-win-common"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "windows 0.101.0",
 ]
 
@@ -3969,6 +3994,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
+name = "quick-ring"
+version = "0.1.0"
+dependencies = [
+ "drag-ring",
+ "ft-common",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "png 0.18.1",
+ "program-about",
+ "ring-link",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4343,6 +4384,7 @@ dependencies = [
  "png 0.18.1",
  "program-about",
  "raw-window-handle",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -4371,6 +4413,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ring-link"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -5044,6 +5095,7 @@ dependencies = [
 name = "system-monitor"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",

@@ -1,0 +1,13 @@
+{
+  "api": 2,
+  "id": "quick-ring",
+  "name": "快捷圆环",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "按住 Alt+Q（可以改），鼠标旁出现圆环，往应用的方向甩一下鼠标，松开就打开。最多放 8 个应用、游戏、文件夹或文件，方向固定，不用看也能选。装了「格式转换」的话，按住 Ctrl 拖文件也用这个圆环选格式。全屏玩游戏时自动让出按键。不联网，不记录。",
+  "keywords": ["圆环", "快捷启动", "ring", "yuanhuan", "启动应用"],
+  "entry": "quick-ring.exe",
+  "background": true,
+  "settings": true,
+  "icon": "icon.png"
+}

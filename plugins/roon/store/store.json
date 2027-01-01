@@ -1,6 +1,6 @@
 {
   "version": "0.23.0",
-  "released": "2026-12-31",
+  "released": "2027-01-01",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
     "看正在播放的歌曲和封面，暂停、切歌、随机、循环",

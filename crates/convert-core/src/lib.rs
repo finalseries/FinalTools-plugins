@@ -3,7 +3,11 @@
 //! - [`offers`]: what some files can be made into, by their names alone, for a menu that has no time to open them;
 //! - [`convert`]: does it, several at once.
 //!
+//! - `bare`: takes away what is noted about a picture;
 //! - `picture`: decodes and encodes with Windows' own codecs, a few rows at a time;
+//! - `still`: writes pictures of a few other kinds;
+//! - `cut`: takes a background of one colour away;
+//! - `read`: what is written in a picture, by Windows' own recognizers;
 //! - `render`: the pages of a PDF as pictures, drawn by Windows;
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
 //! - `media`: sound and moving pictures, by FFmpeg;
@@ -16,7 +20,9 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+mod bare;
 mod book;
+mod cut;
 #[allow(unsafe_code)]
 mod job;
 #[allow(unsafe_code)]
@@ -27,7 +33,10 @@ mod picture;
 #[allow(unsafe_code)]
 mod place;
 #[allow(unsafe_code)]
+mod read;
+#[allow(unsafe_code)]
 mod render;
+mod still;
 mod words;
 
 use std::fmt;
@@ -52,8 +61,8 @@ pub enum Kind {
     Text,
 }
 
-/// What a file is, by its name.
-pub fn kind(path: &Path) -> Option<Kind> {
+/// What the names of files of this kind end with, in lower case.
+pub fn extensions(kind: Kind) -> &'static [&'static str] {
     const PICTURES: [&str; 28] = [
         "jpg", "jpeg", "jpe", "jfif", "png", "webp", "bmp", "dib", "gif", "tif", "tiff", "heic",
         "heif", "avif", "arw", "cr2", "cr3", "crw", "dng", "nef", "nrw", "orf", "pef", "raf",
@@ -68,20 +77,24 @@ pub fn kind(path: &Path) -> Option<Kind> {
         "mp3", "m4a", "m4b", "aac", "wav", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff",
         "caf", "ape", "wv", "amr", "ac3", "eac3", "dts", "mka", "tta",
     ];
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if extension == "pdf" {
-        return Some(Kind::Pdf);
+    match kind {
+        Kind::Picture => &PICTURES,
+        Kind::Pdf => &["pdf"],
+        Kind::Video => &VIDEOS,
+        Kind::Sound => &SOUNDS,
+        Kind::Word => &["docx", "docm", "dotx"],
+        Kind::Markdown => &["md", "markdown", "mdown", "mkd"],
+        Kind::Text => &["txt"],
     }
-    let kinds = [
-        (&PICTURES[..], Kind::Picture),
-        (&VIDEOS, Kind::Video),
-        (&SOUNDS, Kind::Sound),
-        (&["docx", "docm", "dotx"], Kind::Word),
-        (&["md", "markdown", "mdown", "mkd"], Kind::Markdown),
-        (&["txt"], Kind::Text),
-    ];
-    let of = |k: &(&[&str], Kind)| k.0.contains(&extension.as_str());
-    kinds.into_iter().find(of).map(|k| k.1)
+}
+
+/// What a file is, by its name.
+pub fn kind(path: &Path) -> Option<Kind> {
+    use Kind::*;
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let all = [Picture, Pdf, Video, Sound, Word, Markdown, Text];
+    let of = |k: &Kind| extensions(*k).contains(&extension.as_str());
+    all.into_iter().find(of)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,13 +121,46 @@ pub enum To {
     /// A web page that is one file.
     Html,
     Text,
+    /// A picture, for which FFmpeg is needed.
+    Webp,
+    Avif,
+    /// A picture, for which Windows needs an extension.
+    Heic,
+    /// A picture in all sizes Windows asks for.
+    Ico,
+    /// One that does not move, of a picture.
+    GifPicture,
+    Bmp,
+    /// The picture in a frame for programs that draw.
+    Svg,
+    /// A picture of the same kind in fewer bytes, and in no more than so many megabytes.
+    Smaller(Option<u8>),
+    /// A picture in so many hundredths of its width and height.
+    Scaled(u8),
+    /// A picture turned to the right, by so many degrees.
+    Turned(u16),
+    /// A picture without what is noted about it. Its dots are not touched.
+    Bare,
+    /// What is written in a picture, as a text.
+    Read,
+    /// A picture of which the background was taken away, which was of one colour. If this is true, of what is inside too.
+    Cut(bool),
 }
+
+/// The kinds of pictures these are for: of others there is no smaller one, or nothing is known of their notes.
+pub const SMALLER: [&str; 6] = ["jpg", "jpeg", "jpe", "jfif", "png", "webp"];
+pub const BARE: [&str; 9] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "heic", "heif", "avif",
+];
 
 impl To {
     /// Whether FFmpeg does it.
     pub fn takes_ffmpeg(self) -> bool {
         use To::*;
-        matches!(self, Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac)
+        matches!(
+            self,
+            Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac | Webp | Avif
+        )
     }
 
     fn extension(self) -> &'static str {
@@ -132,7 +178,17 @@ impl To {
             To::Word => "docx",
             To::Markdown => "md",
             To::Html => "html",
-            To::Text => "txt",
+            To::Text | To::Read => "txt",
+            To::Webp => "webp",
+            To::Avif => "avif",
+            To::Heic => "heic",
+            To::Ico => "ico",
+            To::GifPicture => "gif",
+            To::Bmp => "bmp",
+            To::Svg => "svg",
+            // That of its original.
+            To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => "",
+            To::Cut(_) => "png",
         }
     }
 }
@@ -209,8 +265,24 @@ pub enum Failed {
     Unknown,
     /// Part of it is missing or makes no sense.
     Damaged,
+    /// Windows has nothing here that reads what is written in a picture.
+    NoReader,
+    /// Nothing is written there.
+    NoWords,
+    /// What is around is not of one colour, or nothing else is there.
+    NotPlain,
+    /// Nothing is around it already.
+    NoBackground,
+    /// Windows has nothing here that makes a HEIC.
+    NoHeif,
     /// It has more dots or bytes than are taken.
     TooLarge,
+    /// This is not done with files of its kind.
+    Unfit,
+    /// It moves, and one that does not would be made of it.
+    Moves,
+    /// However much is given up, there are more bytes than were asked for.
+    NotSoSmall,
     /// A PDF that asks for a password.
     Locked,
     /// There are no moving pictures in it.
@@ -236,7 +308,15 @@ impl fmt::Display for Failed {
         match self {
             Failed::Unknown => write!(f, "not a kind of file that can be read here"),
             Failed::Damaged => write!(f, "damaged"),
+            Failed::NoReader => write!(f, "no recognizer for what is written"),
+            Failed::NoWords => write!(f, "nothing is written there"),
+            Failed::NotPlain => write!(f, "no background of one colour"),
+            Failed::NoBackground => write!(f, "has no background"),
+            Failed::NoHeif => write!(f, "no encoder for HEIC"),
             Failed::TooLarge => write!(f, "too large"),
+            Failed::Unfit => write!(f, "not for files of this kind"),
+            Failed::Moves => write!(f, "moves"),
+            Failed::NotSoSmall => write!(f, "cannot be made as small as asked"),
             Failed::Locked => write!(f, "asks for a password"),
             Failed::NoPictures => write!(f, "has no moving pictures"),
             Failed::NoSound => write!(f, "has no sound"),
@@ -261,7 +341,8 @@ impl From<io::Error> for Failed {
 
 type Result<T> = std::result::Result<T, Failed>;
 
-/// What became of a file. The result is the file that was made, or the folder when there are several.
+/// What became of a file. The result is the file that was made, or the folder when there are several. One that is as small as it
+/// gets is its own result for [`To::Smaller`].
 #[derive(Debug)]
 pub struct Done {
     /// Its number among those given. For [`To::OnePdf`] there is one of these, of the first file or of the one it failed at.
@@ -322,6 +403,15 @@ pub fn convert(
             let result = go.on().and_then(|()| match (to.takes_ffmpeg(), ffmpeg) {
                 (false, _) => each(path, to, &go),
                 (_, None) => Err(Failed::NoFfmpeg),
+                (_, Some(program)) if matches!(to, To::Webp | To::Avif) => {
+                    if kind(path) != Some(Kind::Picture) {
+                        return Err(Failed::Unfit);
+                    }
+                    let from = picture::read(path)?;
+                    place::several(path, to.extension(), from.count(), &go, |n, out| {
+                        media::picture(program, &from.open(n)?, to, out, &go)
+                    })
+                }
                 (_, Some(program)) => place::file(&[path], to.extension(), &go, |out| {
                     media::make(program, path, to, out, &go, &part)
                 }),
@@ -333,6 +423,9 @@ pub fn convert(
     // One film takes all of the computer that there is.
     let at_once = match to {
         To::Mp4 | To::Webm | To::Gif => 1,
+        // All of a picture is in memory, more than once.
+        To::Smaller(_) | To::Turned(_) | To::Webp | To::Avif => 2,
+        To::GifPicture | To::Bmp | To::Ico | To::Cut(_) => 2,
         _ => AT_ONCE,
     };
     let threads = cores.clamp(1, at_once).min(files.len());
@@ -346,7 +439,45 @@ pub fn convert(
 
 fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     match (kind(path).ok_or(Failed::Unknown)?, to) {
-        (Kind::Picture, To::Png | To::Jpg) => pictures(path, to, go),
+        (Kind::Picture, To::Smaller(most)) => smaller(path, most, go),
+        (Kind::Picture, To::Scaled(percent)) => {
+            let more = format!("-{percent}%");
+            changed(path, &more, go, |one| one.scaled(percent.into()))
+        }
+        (Kind::Picture, To::Turned(degrees)) => {
+            let more = format!("-{degrees}°");
+            changed(path, &more, go, |one| one.turned(degrees))
+        }
+        (Kind::Picture, To::Bare) => {
+            let made = bare::bare(&bytes(path)?)?;
+            place::named(&[path], "-无信息", own(path), go, |to| {
+                Ok(std::fs::write(to, &made)?)
+            })
+        }
+
+        (Kind::Picture, To::Cut(inside)) => cut(path, inside, go),
+        (Kind::Picture, To::Read) => read(path, go),
+        (Kind::Picture, To::Png | To::Jpg | To::Heic) => pictures(path, to, go),
+        (Kind::Picture, To::Ico | To::GifPicture | To::Bmp | To::Svg) => {
+            let from = picture::read(path)?;
+            place::several(path, to.extension(), from.count(), go, |n, out| {
+                still::save(from.open(n)?, to, out)
+            })
+        }
+        (
+            _,
+            To::Smaller(_)
+            | To::Scaled(_)
+            | To::Turned(_)
+            | To::Bare
+            | To::Read
+            | To::Cut(_)
+            | To::Heic
+            | To::Ico
+            | To::GifPicture
+            | To::Bmp
+            | To::Svg,
+        ) => Err(Failed::Unfit),
         (Kind::Picture, _) => {
             let mut book = book::Book::new();
             picture::read(path)?.each(go, |one| book.picture(one))?;
@@ -366,6 +497,64 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     }
 }
 
+/// What its name ends with.
+fn own(path: &Path) -> &str {
+    let extension = path.extension().and_then(|e| e.to_str());
+    extension.unwrap_or_default()
+}
+
+fn smaller(path: &Path, most: Option<u8>, go: &Go) -> Result<PathBuf> {
+    use tinyimg_core::{compress_up_to, Error, Options, Outcome, Unsupported};
+    /// What a phone takes at its best. Four bytes each are 240 MB, a few times.
+    const DOTS: u64 = 60_000_000;
+    let max_bytes = most.map(|n| u64::from(n) << 20);
+    let options = Options {
+        max_bytes,
+        ..Options::default()
+    };
+    let from = bytes(path)?;
+    if picture::ends_early(&from) {
+        return Err(Failed::Damaged);
+    }
+    let made = match compress_up_to(&from, &options, DOTS) {
+        Ok(Outcome::Shrunk { bytes, .. }) => bytes,
+        Ok(Outcome::AlreadySmall { .. }) => return Ok(path.into()),
+        Err(Error::Unrecognised) => return Err(Failed::Unfit),
+        Err(Error::Unsupported(Unsupported::Animated)) => return Err(Failed::Moves),
+        Err(Error::Unsupported(_)) => return Err(Failed::Unfit),
+        Err(Error::TooLarge { .. }) => return Err(Failed::TooLarge),
+        Err(Error::Decode(_) | Error::Encode(_)) => return Err(Failed::Damaged),
+    };
+    if max_bytes.is_some_and(|most| made.len() as u64 > most) {
+        return Err(Failed::NotSoSmall);
+    }
+    place::named(&[path], "-压缩", own(path), go, |to| {
+        Ok(std::fs::write(to, &made)?)
+    })
+}
+
+/// A JPEG is made of a JPEG. Of others a PNG, unless they lost something already and nothing can be seen through.
+fn changed(
+    path: &Path,
+    more: &str,
+    go: &Go,
+    change: impl Fn(picture::Picture) -> Result<picture::Picture>,
+) -> Result<PathBuf> {
+    let from = picture::read(path)?;
+    if from.count() > 1 {
+        return Err(Failed::Unfit);
+    }
+    let one = from.open(0)?;
+    let to = match one.is_lossy && !one.clear {
+        true => To::Jpg,
+        false => To::Png,
+    };
+    let one = change(one)?;
+    place::named(&[path], more, to.extension(), go, |out| {
+        one.save(to, out, go)
+    })
+}
+
 fn pictures(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     let from = picture::read(path)?;
     place::several(path, to.extension(), from.count(), go, |n, out| {
@@ -378,6 +567,40 @@ fn pages(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     place::several(path, to.extension(), from.count(), go, |n, out| {
         let png = from.draw(n)?;
         picture::of_bytes(png)?.open(0)?.save(to, out, go)
+    })
+}
+
+fn cut(path: &Path, inside: bool, go: &Go) -> Result<PathBuf> {
+    let from = picture::read(path)?;
+    if from.count() > 1 {
+        return Err(Failed::Unfit);
+    }
+    let one = from.open(0)?;
+    let (mut dots, size) = (one.rgba()?, one.size);
+    cut::background(&mut dots, size.0 as usize, one.is_lossy, inside)?;
+    go.on()?;
+    let made = one.on_screen(&dots, size, true)?;
+    place::named(&[path], "-去背景", To::Png.extension(), go, |out| {
+        made.save(To::Png, out, go)
+    })
+}
+
+/// Of all pages into one, with a line between them.
+fn read(path: &Path, go: &Go) -> Result<PathBuf> {
+    let readers = read::Readers::new()?;
+    let from = picture::read(path)?;
+    let mut texts = Vec::new();
+    for n in 0..from.count() {
+        go.on()?;
+        texts.push(readers.read(from.open(n)?, go)?);
+    }
+    texts.retain(|t| !t.is_empty());
+    if texts.is_empty() {
+        return Err(Failed::NoWords);
+    }
+    let text = texts.join("\n\n") + "\n";
+    place::file(&[path], To::Read.extension(), go, |out| {
+        Ok(std::fs::write(out, text.replace('\n', "\r\n"))?)
     })
 }
 

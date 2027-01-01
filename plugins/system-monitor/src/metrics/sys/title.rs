@@ -33,6 +33,10 @@ pub fn titles() -> Result<HashMap<u32, Outside>, Lack> {
         }
         true.into()
     }
+    #[cfg(feature = "trial")]
+    if let Some(made) = crate::trial::processes::titles() {
+        return Ok(made);
+    }
     let mut all = HashMap::new();
     // SAFETY: as above.
     unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) }

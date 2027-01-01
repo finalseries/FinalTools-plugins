@@ -37,8 +37,26 @@ pub enum Event {
     SourceSilent(u32),
     /// Something that is started was to be switched: whether off, the place it is in, what came of it, and Windows' number.
     Switched(bool, u32, u32, i32),
+    /// The process that has no window: whether FinalTools started it with itself.
+    ResidentStarted(bool),
+    ResidentEnded,
+    WindowNotStarted(i32),
+    /// It did not end in time when all of the program was to.
+    WindowEndedByForce,
+    /// No icon could be had for so long that the window comes up instead.
+    NoIcon,
+    /// The combination of keys could not be had: 0 when another has it. Which one it is, is never said (SM-REQ-939).
+    KeysNotGiven(i32),
     /// What the program wrote down of what it had switched off was begun anew.
     RecordsBegun(i32),
+    /// How many minutes there are, or why they cannot be used.
+    HistoryOpened(u64, i32),
+    HistoryNotSaved(i32),
+    /// So many went by themselves.
+    HistoryTrimmed(u64),
+    /// So many the person had deleted; with a code, so many of those are left.
+    HistoryDeleted(u64, i32),
+    HistoryRestarted(i32),
     /// Where in the source. Built in, and shortened so that no folder of the computer it was built on is in it.
     Panic(&'static str, u32),
     #[cfg(feature = "trial")]
@@ -76,7 +94,24 @@ impl Event {
                     "startup-switched to={to} place={place} outcome={outcome} code={code}"
                 )
             }
+            Event::ResidentStarted(is_kept) => {
+                write!(line, "resident-started kept={}", u8::from(is_kept))
+            }
+            Event::ResidentEnded => write!(line, "resident-ended"),
+            Event::WindowNotStarted(code) => write!(line, "window-not-started code={code}"),
+            Event::WindowEndedByForce => write!(line, "window-ended-by-force"),
+            Event::NoIcon => write!(line, "no-icon"),
+            Event::KeysNotGiven(code) => write!(line, "keys-not-given code={code}"),
             Event::RecordsBegun(code) => write!(line, "startup-records-begun code={code}"),
+            Event::HistoryOpened(count, code) => {
+                write!(line, "history-opened count={count} code={code}")
+            }
+            Event::HistoryNotSaved(code) => write!(line, "history-not-saved code={code}"),
+            Event::HistoryTrimmed(count) => write!(line, "history-trimmed count={count}"),
+            Event::HistoryDeleted(count, code) => {
+                write!(line, "history-deleted count={count} code={code}")
+            }
+            Event::HistoryRestarted(code) => write!(line, "history-restarted code={code}"),
             Event::Panic(file, at) => write!(line, "panic at={file}:{at}"),
             #[cfg(feature = "trial")]
             Event::Trial(n) => write!(line, "trial n={n} {}", "x".repeat(200)),
@@ -233,7 +268,8 @@ enum Ask {
 /// The way to the thread that writes.
 static WAY: Mutex<Option<Sender<Ask>>> = Mutex::new(None);
 
-/// Starts the thread. What was noted before is lost.
+/// Starts the thread. What was noted before is lost. No file stays open between two notes: the program has two processes. What
+/// one of them has open the other could not clear, and what one of them has filled the other would go on writing to.
 pub fn start(folder: Folder) {
     let (tx, rx) = channel();
     *WAY.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
@@ -243,7 +279,10 @@ pub fn start(folder: Folder) {
 fn work(mut log: Log, asks: &Receiver<Ask>) {
     for ask in asks {
         match ask {
-            Ask::Note(event, time) => log.write(event, time),
+            Ask::Note(event, time) => {
+                log.write(event, time);
+                log.file = None;
+            }
             Ask::Done(to) => drop(to.send(())),
             Ask::Summary(to) => drop(to.send(log.summary().ok())),
             Ask::Last(to) => drop(to.send(log.last().ok())),
@@ -314,7 +353,7 @@ mod tests {
         let (done, reply) = channel();
         tx.send(Ask::Done(done)).unwrap();
         reply.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(lists.try_iter().count(), 1, "only to open the log");
+        assert_eq!(lists.try_iter().count(), 2, "only for the two notes");
         let text = std::fs::read_to_string(temp.0.join("log-000001.txt")).unwrap();
         assert!(text.ends_with("ended by=1\n"));
 

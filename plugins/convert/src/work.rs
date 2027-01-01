@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 pub const WORK: &str = "--work";
 const NO_WINDOW: u32 = 0x0800_0000;
 
-/// The numbers of what can be made, on the ring and in the panel, and what they are called there and after "已转成".
-const ALL: [(To, &str, &str); 16] = [
+/// The numbers of what can be done, on the ring, in the menu and in the panel, and what it is called there and after "已转成", or
+/// after "已" if it stays of its kind.
+const ALL: [(To, &str, &str); 38] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
@@ -34,6 +35,28 @@ const ALL: [(To, &str, &str); 16] = [
     (To::Markdown, "Markdown", "Markdown"),
     (To::Html, "网页", "网页"),
     (To::Text, "TXT", "TXT"),
+    (To::Smaller(None), "智能压缩", "压缩"),
+    (To::Smaller(Some(10)), "不超过 10 MB", "压缩"),
+    (To::Smaller(Some(5)), "不超过 5 MB", "压缩"),
+    (To::Smaller(Some(3)), "不超过 3 MB", "压缩"),
+    (To::Smaller(Some(1)), "不超过 1 MB", "压缩"),
+    (To::Scaled(50), "50%", "缩小到 50%"),
+    (To::Scaled(25), "25%", "缩小到 25%"),
+    (To::Turned(90), "向右转 90°", "向右转 90°"),
+    (To::Turned(270), "向左转 90°", "向左转 90°"),
+    (To::Turned(180), "180°", "旋转 180°"),
+    (To::Turned(45), "45°", "旋转 45°"),
+    (To::Bare, "清除拍摄信息", "清除拍摄信息"),
+    (To::Webp, "WebP", "WebP"),
+    (To::Avif, "AVIF", "AVIF"),
+    (To::Heic, "HEIC", "HEIC"),
+    (To::Ico, "ICO 图标", "ICO"),
+    (To::GifPicture, "GIF", "GIF"),
+    (To::Bmp, "BMP", "BMP"),
+    (To::Svg, "SVG", "SVG"),
+    (To::Read, "文字识别", "识别文字"),
+    (To::Cut(false), "只去掉外围", "去除背景"),
+    (To::Cut(true), "中间的也去掉", "去除背景"),
 ];
 
 pub fn number(to: To) -> u8 {
@@ -52,9 +75,20 @@ fn result(to: To) -> &'static str {
     ALL[usize::from(number(to))].2
 }
 
-/// "转成" and what it is made into.
+/// Whether it becomes something else.
+pub fn is_other(to: To) -> bool {
+    !matches!(
+        to,
+        To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare | To::Read | To::Cut(_)
+    )
+}
+
+/// "转成" and what it is made into, or what is done to it.
 pub fn into(to: To) -> String {
     let made = result(to);
+    if !is_other(to) {
+        return made.into();
+    }
     // Between Chinese words there is no space.
     let space = if made.is_ascii() { " " } else { "" };
     format!("转成{space}{made}")
@@ -92,6 +126,10 @@ pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str,
         To::Pdf if files.len() > 1 => ("PDF", "各 1 份", 270),
         To::Pdf => ("PDF", "", 270),
         To::Pages => ("PDF", "拆成单页", 270),
+        To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => return None,
+        To::Read | To::Cut(_) => return None,
+        To::Webp | To::Avif | To::Heic | To::Ico => return None,
+        To::GifPicture | To::Bmp | To::Svg => return None,
     })
 }
 
@@ -283,7 +321,20 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
         }
         .into(),
         Failed::Damaged => "文件不完整或已损坏".into(),
-        Failed::TooLarge => "太大了，转不了".into(),
+        Failed::NoHeif => {
+            "这台电脑还不能做 HEIC：在微软商店安装「HEIF 图像扩展」和「HEVC 视频扩展」后再试".into()
+        }
+        Failed::NoReader => {
+            "这台电脑还不能识别文字：在「设置 › 时间和语言 › 语言和区域」里加上要识别的语言后再试"
+                .into()
+        }
+        Failed::NoWords => "没有找到文字".into(),
+        Failed::NotPlain => "没有纯色背景，四周不是一种颜色".into(),
+        Failed::NoBackground => "背景已经是透明的".into(),
+        Failed::TooLarge => "太大了，处理不了".into(),
+        Failed::Unfit => "这种文件不能这样处理".into(),
+        Failed::Moves => "是动图，压缩后会不动".into(),
+        Failed::NotSoSmall => "压不到这么小".into(),
         Failed::Locked => "PDF 有密码，先去掉密码再转".into(),
         Failed::Cancelled => "已取消".into(),
         Failed::NoPictures => "里面没有画面".into(),

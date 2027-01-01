@@ -186,6 +186,16 @@ pub enum State {
     NoParent,
     /// Of groups, which have no such thing.
     None,
+    /// The same of anything else.
+    NotApplicable,
+    /// Of a service: it is stopped.
+    NotRunning,
+    /// Windows gives no process for it.
+    NoProcess,
+    /// It has a number, and which process that is cannot be told.
+    Unsure,
+    /// Of a service that is not there any more.
+    Removed,
     /// A device that was unplugged, or is not connected any more.
     Gone,
     /// Of the sum of the network: there is nothing to add.
@@ -201,7 +211,11 @@ impl State {
             State::NotRead(_) => words::NOT_READ.text(),
             State::Ended => words::ENDED.text(),
             State::NoParent => words::NO_PARENT.text(),
-            State::None => words::NOT_OF_GROUPS.text(),
+            State::None | State::NotApplicable => words::NOT_OF_GROUPS.text(),
+            State::NotRunning => words::NOT_RUNNING.text(),
+            State::NoProcess => words::NO_PROCESS.text(),
+            State::Unsure => words::UNSURE_PROCESS.text(),
+            State::Removed => words::SERVICE_GONE.text(),
             State::Gone => words::DEVICE_GONE.text(),
             State::NoHardware => words::NO_HARDWARE.text(),
         }
@@ -233,6 +247,7 @@ pub fn why(lack: Lack) -> Word {
         Lack::NoAnswer => words::NO_ANSWER,
         Lack::Asleep => words::LACK_ASLEEP,
         Lack::SleepUnknown => words::LACK_SLEEP_UNKNOWN,
+        Lack::Unused => words::LACK_UNUSED,
         Lack::NotProvided => words::LACK_NOT_PROVIDED,
         Lack::Unreasonable => words::LACK_UNREASONABLE,
         Lack::Unknown => words::LACK_UNKNOWN,

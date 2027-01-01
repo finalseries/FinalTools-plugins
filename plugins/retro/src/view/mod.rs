@@ -3,19 +3,23 @@
 //! FinalTools has the keyboard. On the wall what is typed goes into its box and looks for a game; while a game is played every
 //! key is told to this window, and what is held is asked of Windows.
 
+mod consoles;
 mod faces;
 mod pages;
 pub mod parts;
+mod photo;
+mod shell;
 mod stage;
 #[cfg(test)]
 mod tests;
 pub mod theme;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,9 +29,10 @@ use gpui::prelude::*;
 use gpui::{Context, PathPromptOptions, RenderImage, SharedString, Task};
 use own_window::hosted::{Stand, LARGE};
 
-use crate::find::EmuDeck;
+use crate::esde;
+use crate::find::{self, EmuDeck};
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
-use crate::kept::{Face, Folder, Kept};
+use crate::kept::{Case, Face, Folder, Kept};
 use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
@@ -36,6 +41,7 @@ use crate::wall::{Look, Spot, Wall, NEAR};
 use crate::when;
 use crate::win::Place;
 use faces::Faces;
+use photo::Photos;
 
 /// How long what was done is said.
 const SAID: Duration = Duration::from_secs(3);
@@ -46,6 +52,8 @@ const ZOOM: f32 = 13.;
 const GROWS: f32 = 0.42;
 /// How loud it is until the person says something else.
 const LOUD: u8 = 60;
+/// How long it is said that an emulator starts. It may bring the saves from the cloud first.
+const STARTS: Duration = Duration::from_secs(12);
 /// How long the window waits until FinalTools' is in front.
 const FRONT: Duration = Duration::from_millis(1500);
 
@@ -66,6 +74,8 @@ pub enum Page {
     Play,
     Pause,
     Keys,
+    /// The consoles, or how games of others come here.
+    Consoles,
 }
 
 pub struct Game {
@@ -76,11 +86,13 @@ pub struct Game {
 
 impl Game {
     fn ratio(&self) -> f32 {
-        if self.found.gba {
-            240. / 160.
-        } else {
-            160. / 144.
-        }
+        let (wide, high) = self.found.shape;
+        wide as f32 / high as f32
+    }
+
+    /// It is played in another window.
+    pub fn is_away(&self) -> bool {
+        self.found.away.is_some()
     }
 }
 
@@ -90,13 +102,14 @@ struct Reach {
     place: Option<Place>,
     since: Instant,
     hands: Hands,
-    test: bool,
+    /// In a test, what is held.
+    test: Option<Held>,
 }
 
 impl Reach {
     fn held(&mut self) -> Option<Held> {
-        if self.test {
-            return Some(Held::default());
+        if self.test.is_some() {
+            return self.test;
         }
         match self.place {
             Some(place) if place.holds() => Some(self.hands.held()),
@@ -122,13 +135,15 @@ struct Session {
     /// Which of them is shown.
     cut: usize,
     fast: bool,
+    /// The buttons that light up on the handheld.
+    held: u16,
 }
 
 /// The picture on the stage.
 #[derive(Default)]
 struct Screen {
     picture: Option<Arc<Picture>>,
-    ready: Option<(usize, Arc<RenderImage>)>,
+    ready: Option<(i32, Arc<RenderImage>)>,
     old: Vec<Arc<RenderImage>>,
 }
 
@@ -175,6 +190,12 @@ pub struct Board {
     folder: Folder,
     kept: Kept,
     emudeck: Option<EmuDeck>,
+    /// Where the games are for its ES-DE, when it has that.
+    roms: Option<PathBuf>,
+    /// Its program.
+    app: Option<PathBuf>,
+    /// Looks whether the person did what the page about it asks for.
+    checks: Task<()>,
     test: bool,
 
     pub games: Vec<Game>,
@@ -192,6 +213,7 @@ pub struct Board {
     uncrown: Task<()>,
     faces: Faces,
     dusk: Arc<Picture>,
+    dusk_ready: Option<Arc<RenderImage>>,
 
     /// As large as FinalTools made the window: a screen may be small, and a newer FinalTools has a line of its own under it.
     size: (f32, f32),
@@ -201,15 +223,28 @@ pub struct Board {
     text: String,
     pub matches: Vec<usize>,
     pub picked: usize,
+    /// The console whose games are the only ones that are shown.
+    pub only: Option<String>,
+    /// The console that is picked among all, and how far they are scrolled.
+    pub shelf: usize,
+    shelves_at: gpui::ScrollHandle,
     /// How much of the way from the cover to the game it is.
     grown: f32,
     grows: bool,
+    /// What was around it, what is to be, and how much of the way there it is. One that is chosen meanwhile comes after.
+    was: Case,
+    shown: Case,
+    cased: f32,
+    photos: Photos,
+    photos_read: Task<()>,
     frame: Option<Instant>,
     screen: Screen,
     session: Option<Session>,
     reach: Shared,
     pub menu: bool,
     pub spots: bool,
+    /// What may be around a game is there to be chosen.
+    cases: bool,
     asks: Asks,
     pads: (Pads, u32, Option<Instant>),
     slides: Option<bool>,
@@ -217,6 +252,8 @@ pub struct Board {
 
     said: Option<SharedString>,
     unsaid: Task<()>,
+    /// The games that were handed to their emulators, and when.
+    starts: BTreeMap<Arc<str>, Instant>,
     told: Option<(bool, bool)>,
     news: Mail<News>,
     search: Option<Search>,
@@ -224,6 +261,8 @@ pub struct Board {
     pub all: bool,
     /// The same of the search that goes on now.
     done: bool,
+    /// Whether any search came to its end yet. Until then nothing is said about what is missing.
+    looked: bool,
     /// Games that were found while one was played.
     later: Option<Vec<Found>>,
     /// Files that the person has just given.
@@ -241,7 +280,7 @@ impl Board {
             place: None,
             since: Instant::now(),
             hands,
-            test: begin.test,
+            test: begin.test.then(Held::default),
         };
         let news = Mail::default();
         let mail: Mail<News> = news.clone();
@@ -267,7 +306,10 @@ impl Board {
             stand,
             folder,
             kept,
+            roms: begin.emudeck.as_ref().and_then(esde::roms),
             emudeck: begin.emudeck,
+            app: None,
+            checks: Task::ready(()),
             test: begin.test,
             games: Vec::new(),
             wall: Wall::default(),
@@ -282,31 +324,43 @@ impl Board {
             uncrown: Task::ready(()),
             faces: Faces::default(),
             dusk: Arc::new(dusk()),
+            dusk_ready: None,
             size: LARGE,
             page: Page::Wall,
             before: Page::Wall,
             text: String::new(),
             matches: Vec::new(),
             picked: 0,
+            only: None,
+            shelf: 0,
+            shelves_at: gpui::ScrollHandle::new(),
             grown: 0.,
             grows: false,
+            was: Case::Drawn,
+            shown: Case::Drawn,
+            cased: 1.,
+            photos: Photos::default(),
+            photos_read: Task::ready(()),
             frame: None,
             screen: Screen::default(),
             session: None,
             reach: Arc::new(std::sync::Mutex::new(reach)),
             menu: false,
             spots: false,
+            cases: false,
             asks: Asks::default(),
             pads: Default::default(),
             slides: None,
             laid: Rc::default(),
             said: None,
             unsaid: Task::ready(()),
+            starts: BTreeMap::new(),
             told: None,
             news,
             search: None,
             all: false,
             done: false,
+            looked: false,
             later: None,
             fresh: Vec::new(),
             _tasks: [hears, asks],
@@ -321,7 +375,9 @@ impl Board {
             return self.test;
         };
         let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
-        let back = keys || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
+        let within =
+            self.page == Page::Consoles || self.page == Page::Results && self.only.is_some();
+        let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
             let kind = Kind::Window {
                 window: stand.handle(),
@@ -355,9 +411,13 @@ impl Board {
     }
 
     pub fn say(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.say_for(SAID, words, cx);
+    }
+
+    fn say_for(&mut self, long: Duration, words: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.said = Some(words.into());
         self.unsaid = cx.spawn(async move |board, cx| {
-            cx.background_executor().timer(SAID).await;
+            cx.background_executor().timer(long).await;
             let _ = board.update(cx, |board, cx| {
                 board.said = None;
                 cx.notify();
@@ -379,10 +439,14 @@ impl Board {
 
     fn look_for_games(&mut self) {
         let mut places = self.kept.places.clone();
-        places.extend(self.emudeck.iter().flat_map(EmuDeck::places));
+        let games = self.emudeck.as_ref().map(|d| &d.games);
+        // Mostly those of ES-DE are the same.
+        let roms = self.roms.as_ref().filter(|r| Some(*r) != games);
+        places.extend(games.into_iter().chain(roms).flat_map(|g| find::places(g)));
         self.done = false;
         self.search = Some(search(
             places,
+            self.emudeck.clone(),
             self.kept.known.clone(),
             self.folder.clone(),
             self.page == Page::Play,
@@ -394,16 +458,21 @@ impl Board {
         match news {
             News::Cover(id, cover) => {
                 self.faces
-                    .put((id.into(), Face::Cover), Some(Arc::new(cover)));
+                    .put((id.into(), Face::Cover), cover.map(Arc::new));
             }
-            News::Games { games, known, all } => {
+            News::Games { old, .. } if old.load(Ordering::Relaxed) => return,
+            News::Games {
+                games, known, all, ..
+            } => {
+                let mut new = self.kept.known != known;
                 self.kept.known = known;
                 self.all |= all;
                 self.done = all;
+                self.looked |= all;
                 // One that was taken away and is given again is wanted, wherever its file is now.
-                for id in self.fresh_games() {
+                for id in self.fresh_games(games.iter()) {
                     if let Some(game) = self.kept.games.get_mut(&id) {
-                        game.hidden = false;
+                        new |= std::mem::take(&mut game.hidden);
                     }
                 }
                 match self.session {
@@ -412,11 +481,26 @@ impl Board {
                     None => self.take(games),
                 }
                 if all {
-                    self.write(cx);
+                    // It may be looked again and again, and mostly nothing is new.
+                    if new {
+                        self.write(cx);
+                    }
                     if self.session.is_none() {
                         self.greet(cx);
                     }
                 }
+            }
+            News::Started(id, Ok(())) => {
+                let now = when::now();
+                self.kept.game(&id).played = now;
+                if let Some(game) = self.games.iter_mut().find(|g| g.id == id) {
+                    game.played = now;
+                }
+                self.write(cx);
+            }
+            News::Started(id, Err(words)) => {
+                self.starts.remove(&id);
+                self.say(words, cx);
             }
             News::Spot(new, kept) => {
                 let words = match kept && self.add_spot(new) {
@@ -429,11 +513,13 @@ impl Board {
         self.changed(cx);
     }
 
-    /// The games in what the person has just given.
-    fn fresh_games(&self) -> BTreeSet<String> {
-        let known = self.kept.known.iter();
-        let fresh = known.filter(|(path, _)| self.fresh.iter().any(|f| path.starts_with(f)));
-        fresh.filter_map(|(_, k)| k.id.clone()).collect()
+    /// The games in what the person has just given. `all`: those that there are now.
+    fn fresh_games<'a>(&self, all: impl Iterator<Item = &'a Found>) -> BTreeSet<String> {
+        let is_fresh = |path: &PathBuf| self.fresh.iter().any(|f| path.starts_with(f));
+        let known = self.kept.known.iter().filter(|(path, _)| is_fresh(path));
+        let known = known.filter_map(|(_, k)| k.id.clone());
+        let away = all.filter(|f| f.away.is_some() && is_fresh(&f.path));
+        known.chain(away.map(|f| f.id.clone())).collect()
     }
 
     fn take(&mut self, found: Vec<Found>) {
@@ -472,7 +558,7 @@ impl Board {
         if self.fresh.is_empty() {
             return;
         }
-        let fresh = self.fresh_games();
+        let fresh = self.fresh_games(self.games.iter().map(|g| &g.found));
         self.fresh.clear();
         let new: Vec<_> = (0..self.games.len())
             .filter(|n| fresh.contains(&*self.games[*n].id))
@@ -611,8 +697,9 @@ impl Board {
             return;
         }
         self.text = text.trim().into();
-        if matches!(self.page, Page::Wall | Page::Results) {
+        if matches!(self.page, Page::Wall | Page::Results | Page::Consoles) {
             self.menu = false;
+            self.only = None;
             let found = self.matches.get(self.picked).copied();
             self.find();
             if self.text.is_empty() && self.page == Page::Results {
@@ -628,12 +715,26 @@ impl Board {
     }
 
     fn find(&mut self) {
+        if let Some(only) = &self.only {
+            let all = self.games.iter().enumerate();
+            let of = all.filter(|(_, g)| g.console() == only);
+            self.matches = of.map(|(n, _)| n).collect();
+            self.picked = self.picked.min(self.matches.len().saturating_sub(1));
+            return;
+        }
         let words = self.text.to_lowercase();
-        let mut found: Vec<(bool, usize)> = Vec::new();
+        let mut found: Vec<(u8, usize)> = Vec::new();
         for (n, game) in self.games.iter().enumerate() {
             let name = game.found.name.to_lowercase();
+            // All of a console are found by what that is called.
+            let console = || {
+                let away = game.found.away.as_ref();
+                away.is_some_and(|a| a.system == words || a.console.to_lowercase().contains(&words))
+            };
             if name.contains(&words) {
-                found.push((!name.starts_with(&words), n));
+                found.push((u8::from(!name.starts_with(&words)), n));
+            } else if console() {
+                found.push((2, n));
             }
         }
         found.sort_unstable();
@@ -649,12 +750,45 @@ impl Board {
 
     /// Whether the game was left somewhere, to go on from there.
     pub fn was_left(&self, game: usize) -> bool {
-        self.games[game].played > 0
+        self.games[game].played > 0 && !self.games[game].is_away()
     }
 
     pub fn play(&mut self, from: From, cx: &mut Context<Self>) {
         let Some(game) = self.game() else { return };
-        self.begin(game, from, cx);
+        if self.games[game].is_away() {
+            self.hand_over(game, cx);
+        } else {
+            self.begin(game, from, cx);
+        }
+    }
+
+    /// Has the game's emulator play it, in a window of its own.
+    fn hand_over(&mut self, game: usize, cx: &mut Context<Self>) {
+        self.menu = false;
+        let found = self.games[game].found.clone();
+        let (Some(away), Some(deck)) = (found.away, self.emudeck.clone()) else {
+            return;
+        };
+        // Whoever presses again because nothing is to be seen yet wants it once.
+        self.starts.retain(|_, at| at.elapsed() < STARTS);
+        let id = self.games[game].id.clone();
+        if self.starts.contains_key(&id) {
+            return;
+        }
+        self.starts.insert(id.clone(), Instant::now());
+        self.say_for(STARTS, starting(&found.name), cx);
+        let news = self.news.clone();
+        let test = self.test;
+        std::thread::spawn(move || {
+            // A test starts nothing.
+            let done = match test {
+                true if found.path.exists() => Ok(()),
+                true => Err(format!("{} {}", away.system, found.path.display())),
+                false => esde::start(&deck, &away.system, &found.path),
+            };
+            news.send(News::Started(id, done));
+        });
+        self.changed(cx);
     }
 
     fn order(&self, game: usize, from: From) -> Order {
@@ -678,7 +812,7 @@ impl Board {
     pub fn begin(&mut self, game: usize, from: From, cx: &mut Context<Self>) {
         let trouble = self.end_session();
         self.menu = false;
-        self.spots = false;
+        (self.spots, self.cases) = (false, false);
         // It grows out of its cover.
         if self.at.is_none_or(|s| s.game != game) {
             self.go_to(game);
@@ -707,6 +841,7 @@ impl Board {
             past: Vec::new(),
             cut: 0,
             fast: false,
+            held: 0,
         });
         self.plays(cx);
         if let Some(words) = trouble {
@@ -719,12 +854,13 @@ impl Board {
         let mut reach = lock(&self.reach);
         reach.place = Place::of(reach.own);
         reach.since = Instant::now();
-        if reach.place.is_none() && !reach.test {
+        if reach.place.is_none() && reach.test.is_none() {
             self.remote.front();
         }
     }
 
     fn plays(&mut self, cx: &mut Context<Self>) {
+        self.read_photos(cx);
         self.page = Page::Play;
         self.grows = true;
         if let Some(search) = &self.search {
@@ -746,6 +882,7 @@ impl Board {
                 self.screen.show(picture.clone());
             }
             session.fast = now.fast;
+            session.held = now.buttons;
             match now.state {
                 State::Loads | State::Goes => {}
                 State::Fails => {
@@ -795,7 +932,7 @@ impl Board {
             return;
         };
         let game = session.game;
-        self.spots = false;
+        (self.spots, self.cases) = (false, false);
         match &session.play {
             Some(play) => {
                 play.go(session.cut);
@@ -835,6 +972,7 @@ impl Board {
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         let trouble = self.end_session();
         self.page = Page::Wall;
+        self.only = None;
         if let Some(games) = self.later.take() {
             self.take(games);
         }
@@ -845,7 +983,7 @@ impl Board {
             self.say(words, cx);
         }
         self.grows = false;
-        self.spots = false;
+        (self.spots, self.cases) = (false, false);
         self.goal.zoom = self.goal.zoom.min(1.);
         self.look.zoom = self.look.zoom.min(1.);
         self.turned = self.goal.zoom;
@@ -872,6 +1010,7 @@ impl Board {
             past: left.into_iter().collect(),
             cut: 0,
             fast: false,
+            held: 0,
         });
         (self.page, self.spots, self.grows, self.menu) = (Page::Pause, true, true, false);
         self.changed(cx);
@@ -1005,6 +1144,35 @@ impl Board {
             play.loud(volume);
         }
         cx.notify();
+    }
+
+    fn open_cases(&mut self, cx: &mut Context<Self>) {
+        (self.spots, self.cases) = (false, !self.cases);
+        self.read_photos(cx);
+        self.changed(cx);
+    }
+
+    fn set_case(&mut self, case: Case, cx: &mut Context<Self>) {
+        if case == self.kept.case() {
+            return;
+        }
+        self.kept.case = Some(case);
+        self.read_photos(cx);
+        self.write(cx);
+        cx.notify();
+    }
+
+    /// They are only read by those who want them.
+    fn read_photos(&mut self, cx: &mut Context<Self>) {
+        if self.photos.are_read() || !self.cases && self.kept.case() != Case::Photo {
+            return;
+        }
+        let photos = self.photos.clone();
+        let read = cx.background_spawn(async move { photos.read() });
+        self.photos_read = cx.spawn(async move |board, cx| {
+            read.await;
+            let _ = board.update(cx, |_, cx| cx.notify());
+        });
     }
 
     // ---- keys
@@ -1169,6 +1337,7 @@ impl Board {
                 }
                 cx.notify();
             }
+            Page::Consoles => self.key_consoles(key, cx),
         }
     }
 
@@ -1219,6 +1388,7 @@ impl Board {
             "up" => -(pages::ACROSS as isize),
             "down" => pages::ACROSS as isize,
             "enter" => return self.play(From::Left, cx),
+            "escape" | "backspace" if self.only.is_some() => return self.open_consoles(cx),
             _ => return,
         };
         let next = self.picked as isize + step;
@@ -1231,8 +1401,20 @@ impl Board {
     fn key_pause(&mut self, key: &str, cx: &mut Context<Self>) {
         let cut = self.session.as_ref().map_or(0, |s| s.cut);
         match key {
+            "escape" | "left" | "right" if self.cases => {
+                let at = Case::ALL.iter().position(|c| *c == self.kept.case());
+                let at = at.unwrap_or(0) as isize;
+                let to = match key {
+                    "left" => at - 1,
+                    "right" => at + 1,
+                    _ => return self.open_cases(cx),
+                };
+                if let Some(case) = usize::try_from(to).ok().and_then(|to| Case::ALL.get(to)) {
+                    self.set_case(*case, cx);
+                }
+            }
             "escape" if self.spots && self.session.as_ref().is_some_and(|s| s.play.is_some()) => {
-                self.spots = false;
+                (self.spots, self.cases) = (false, false);
                 self.changed(cx);
             }
             "escape" => self.leave(cx),
@@ -1240,7 +1422,7 @@ impl Board {
             "left" if !self.spots => self.cut(cut.saturating_sub(1), cx),
             "right" if !self.spots => self.cut(cut + 1, cx),
             "spots" => {
-                self.spots = !self.spots;
+                (self.spots, self.cases) = (!self.spots, false);
                 self.changed(cx);
             }
             _ => {}
@@ -1271,7 +1453,16 @@ impl Board {
         let to = if self.grows { 1. } else { 0. };
         let step = if still { 1. } else { time / GROWS };
         self.grown += (to - self.grown).clamp(-step, step);
-        let moves = self.look != self.goal && self.hold.is_none() || self.grown != to;
+        self.cased = (self.cased + step).min(1.);
+        if self.grown == 0. {
+            self.shown = self.kept.case();
+            self.cased = 1.;
+        } else if self.cased == 1. && self.shown != self.kept.case() {
+            (self.was, self.shown) = (self.shown, self.kept.case());
+            self.cased = if still { 1. } else { 0. };
+        }
+        let grows = self.grown != to || self.cased < 1.;
+        let moves = self.look != self.goal && self.hold.is_none() || grows;
         if !moves {
             self.frame = None;
         }
@@ -1327,7 +1518,7 @@ impl Board {
     fn others(&self, game: usize) -> Vec<Face> {
         let game = &self.games[game];
         let mut all = Vec::new();
-        if game.played > 0 {
+        if game.played > 0 && !game.is_away() {
             all.push(Face::Left);
         }
         let kept = self.kept.games.get(&*game.id);
@@ -1338,6 +1529,10 @@ impl Board {
         all.extend(spots.last().map(|n| Face::Spot(*n)));
         all
     }
+}
+
+fn starting(name: &str) -> String {
+    format!("正在打开「{name}」。EmuDeck 可能会先同步存档，要等一会儿")
 }
 
 /// News that is there already, for when nobody waits for more.

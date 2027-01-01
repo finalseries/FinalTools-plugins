@@ -95,6 +95,19 @@ impl Motion {
         all
     }
 
+    /// As when it has been there for a while with this chosen.
+    pub fn opened(part: Option<(usize, u16)>) -> Motion {
+        let mut all = Motion::opens();
+        all.chooses(part);
+        for spring in [&mut all.show, &mut all.far, &mut all.any] {
+            spring.now = spring.to;
+        }
+        for spring in &mut all.each {
+            spring.now = spring.to;
+        }
+        all
+    }
+
     pub fn chooses(&mut self, part: Option<(usize, u16)>) {
         let is_new = self.any.to == 0.0;
         for (n, each) in self.each.iter_mut().enumerate() {
@@ -233,6 +246,11 @@ mod tests {
         wait(&mut motion, 1.0);
         let now = motion.now();
         assert!((now.size - SMALL).abs() < 0.5 && now.parts < 0.01 && now.done > 0.99);
+        let mut there = Motion::opened(Some((2, 180)));
+        assert!(there.rests() && there.now().each[2] == 1.0 && there.now().way == 180.0);
+        there.drops();
+        wait(&mut there, 1.0);
+        assert!((there.now().size - SMALL).abs() < 0.5 && there.now().words > 0.99);
         assert!((Motion::opens_small().now().size - SMALL).abs() < 0.01);
     }
 }

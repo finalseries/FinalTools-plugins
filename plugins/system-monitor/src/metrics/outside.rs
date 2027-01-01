@@ -45,6 +45,14 @@ impl Outside {
         Outside::new(&units, most)
     }
 
+    /// The same once more, of what was kept of one.
+    pub fn again(units: &[u16], is_cut: bool) -> Outside {
+        Outside {
+            units: units.into(),
+            is_cut,
+        }
+    }
+
     /// As it came. Only for what is said to use it so, such as the copying of a command line (SM-REQ-339).
     pub fn kept(&self) -> &[u16] {
         &self.units
@@ -187,6 +195,10 @@ fn is_misleading(text: &str) -> bool {
         words::CUT,
         words::MARK,
         words::PLAIN,
+        // These are in the place of a name.
+        words::NOT_RUNNING,
+        words::NO_PROCESS,
+        words::UNSURE_PROCESS,
     ];
     is_number || text.contains("[U+") || own.iter().any(|w| text.contains(w.text().as_str()))
 }
