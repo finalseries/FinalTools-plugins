@@ -30,6 +30,10 @@ crate-type = ["cdylib"]
 
 # The acceptance that needs the ways to make it fail: cargo test -p system-monitor --features trial
 [[test]]
+name = "acts"
+required-features = ["trial"]
+
+[[test]]
 name = "trial"
 required-features = ["trial"]
 
