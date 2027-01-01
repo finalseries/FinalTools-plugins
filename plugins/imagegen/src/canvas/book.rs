@@ -179,25 +179,37 @@ impl Book {
         write_whole(&self.kept_at(), &serde_json::to_vec(kept)?)
     }
 
-    /// The one that was changed last first.
-    pub fn list(&self) -> Vec<Listed> {
-        let mut all: Vec<(SystemTime, Listed)> = self
+    /// Most recently changed first, with the greater path first on a tie.
+    fn recent_paths(&self) -> impl Iterator<Item = PathBuf> {
+        let mut all: Vec<_> = self
             .paths()
             .map(|path| {
                 let time = fs::metadata(&path).and_then(|m| m.modified());
+                (time.unwrap_or(SystemTime::UNIX_EPOCH), path)
+            })
+            .collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.into_iter().map(|(_, path)| path)
+    }
+
+    /// Open the first readable canvas in menu order.
+    pub fn latest(&self) -> Option<(PathBuf, Board)> {
+        self.recent_paths()
+            .find_map(|path| read(&path).ok().map(|board| (path, board)))
+    }
+
+    /// The one that was changed last first.
+    pub fn list(&self) -> Vec<Listed> {
+        self.recent_paths()
+            .map(|path| {
                 let title = match read(&path) {
                     Ok(board) => board.graph.title().unwrap_or_else(|| "空画布".into()),
                     Err(Closed::Newer) => "要更新插件才能打开".into(),
                     Err(Closed::Unreadable) => "打不开的画布".into(),
                 };
-                (
-                    time.unwrap_or(SystemTime::UNIX_EPOCH),
-                    Listed { path, title },
-                )
+                Listed { path, title }
             })
-            .collect();
-        all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.path.cmp(&a.1.path)));
-        all.into_iter().map(|a| a.1).collect()
+            .collect()
     }
 
     fn paths(&self) -> impl Iterator<Item = PathBuf> {
@@ -431,6 +443,83 @@ pub mod tests {
             },
             said: None,
             path: None,
+        }
+    }
+
+    #[test]
+    fn the_latest_canvas_follows_menu_order_and_is_read_anew() {
+        let folder = Folder::new();
+        let book = Book::new(&folder.0);
+        assert_eq!(book.latest(), None);
+        let board = Board::new(Graph::default());
+        let save = |name: &str, seconds| {
+            let path = book.folder.join(name);
+            fs::write(&path, serde_json::to_vec(&board).unwrap()).unwrap();
+            let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            path
+        };
+        let older = save("z.json", 100);
+        let first = save("a.json", 200);
+        let last = save("b.json", 200);
+        save("other.JSON", 300);
+        save("draft.new", 300);
+        let listed: Vec<_> = book.list().into_iter().map(|l| l.path).collect();
+        let expected = [last, first, older];
+        assert_eq!(listed, expected);
+        for path in expected {
+            assert_eq!(book.latest(), Some((path.clone(), board.clone())));
+            fs::remove_file(path).unwrap();
+        }
+        assert_eq!(book.latest(), None);
+    }
+
+    #[test]
+    fn opening_the_latest_skips_unreadable_canvases_and_leaves_them_alone() {
+        let folder = Folder::new();
+        let book = Book::new(&folder.0);
+        let path = book.fresh();
+        let mut board = Board::new(Graph::default());
+        board.graph.add(0., 0., draw("猫"));
+        board.view = Some(View {
+            x: 0.,
+            y: 0.,
+            k: -1.,
+        });
+        book.save(&path, &board).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let newer = book.fresh();
+        let broken = book.fresh();
+        let large = book.fresh();
+        fs::write(&newer, r#"{"v":2}"#).unwrap();
+        fs::write(&broken, "{").unwrap();
+        fs::File::create_new(&large)
+            .unwrap()
+            .set_len(MOST + 1)
+            .unwrap();
+
+        board.view = None;
+        assert_eq!(book.latest(), Some((path.clone(), board)));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_file(path).unwrap();
+        assert_eq!(book.latest(), None);
+        assert_eq!(fs::read(&newer).unwrap(), br#"{"v":2}"#);
+        assert_eq!(fs::read(&broken).unwrap(), b"{");
+        assert_eq!(fs::metadata(&large).unwrap().len(), MOST + 1);
+        let list = book.list();
+        assert_eq!(list.len(), 3);
+        for item in list {
+            let title = if item.path == newer {
+                "要更新插件才能打开"
+            } else {
+                "打不开的画布"
+            };
+            assert_eq!(item.title, title);
         }
     }
 

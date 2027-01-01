@@ -328,12 +328,8 @@ impl Desk {
             asks: false,
             leaves: false,
         };
-        let all = desk.book().list();
-        let last = all
-            .iter()
-            .find_map(|l| Some((l, book::read(&l.path).ok()?)));
-        if let Some((listed, board)) = last {
-            desk.put(listed.path.clone(), board);
+        if let Some((path, board)) = desk.book().latest() {
+            desk.put(path, board);
         }
         desk.read_shelf(cx);
         window.focus(&desk.field.focus_handle(cx), cx);
@@ -479,12 +475,8 @@ impl Desk {
             return self.say("没删掉，稍后再试", cx);
         }
         self.dirty = false;
-        let all = self.book().list();
-        let next = all
-            .iter()
-            .find_map(|l| Some((l, book::read(&l.path).ok()?)));
-        match next {
-            Some((listed, board)) => self.put(listed.path.clone(), board),
+        match self.book().latest() {
+            Some((path, board)) => self.put(path, board),
             None => {
                 let path = self.book().fresh();
                 self.put(path, Board::new(Graph::default()));
