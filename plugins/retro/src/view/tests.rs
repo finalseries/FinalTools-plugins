@@ -10,7 +10,6 @@ use ft_plugin_guest::core::ui::Event;
 use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use own_window::hosted::LARGE;
 
-use super::consoles::Next;
 use super::{Begin, Board, Page};
 use crate::find::EmuDeck;
 use crate::hands::{Button, Held, Keys};
@@ -18,6 +17,7 @@ use crate::kept::tests::Temporary;
 use crate::kept::{Case, Face, Folder, Kept, SPOTS};
 use crate::library::News;
 use crate::picture::dusk;
+use crate::setup::Setup;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
 
@@ -52,7 +52,11 @@ impl Person<'_> {
         let begin = Begin {
             folder: own.0.join("own"),
             remote: Default::default(),
-            emudeck,
+            setup: Setup {
+                deck: emudeck,
+                made: Some(own.0.join("Documents/games")),
+                ..Setup::default()
+            },
             test: true,
         };
         // Other threads wake this one.
@@ -147,7 +151,7 @@ fn games_are_given_found_and_taken_away(cx: &mut TestAppContext) {
     let mut person = Person::new(&own, cx);
     assert!(person.is(|b| b.games.is_empty()));
     person.gives(own.0.join("nothing"));
-    assert!(person.is(|b| b.said.clone().unwrap().contains("没有能玩的游戏")));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没有认得出来的游戏")));
 
     let place = games(&own, 3);
     person.gives(place.clone());
@@ -209,6 +213,13 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     person.does(|b, cx| b.start_over(cx));
     person.plays();
     assert_eq!(folder.read().games[&id].spots.len(), 2);
+    // The same while it stands.
+    assert_eq!(person.is(|b| b.page), Page::Pause);
+    person.does(|b, cx| b.start_over(cx));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("原来的进度")));
+    person.plays();
+    assert_eq!(folder.read().games[&id].spots.len(), 3);
+    person.does(|b, cx| b.forget_spot(3, cx));
     person.press("spots");
     person.press("escape");
     assert_eq!(person.is(|b| (b.page, b.spots)), (Page::Pause, false));
@@ -237,8 +248,8 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     });
     let numbers =
         |kept: Kept| -> Vec<u32> { kept.games[&id].spots.iter().map(|s| s.number).collect() };
-    assert_eq!(numbers(folder.read()), [1, 3]);
-    assert!(folder.spot(&id, 3).is_some());
+    assert_eq!(numbers(folder.read()), [1, 4]);
+    assert!(folder.spot(&id, 4).is_some());
 
     // The next time it is the first.
     let mut person = Person::new(&own, person.cx);
@@ -423,38 +434,31 @@ fn fresh_games_match_whole_paths_in_large_selections(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let mut person = Person::new(&own, cx);
     person.does(|b, _| {
-        let odd = PathBuf::from(OsString::from_wide(&[0xd800]));
-        let paths = [
-            r"C:\games\a.gb",
-            r"C:\games\z.gb",
-            r"C:\games2\a.gb",
-            r"C:\Games\a.gb",
-            r"D:\one.gb",
-            r"relative\a.gb",
-            r"\\server\share\a.gb",
-            r"\\?\C:\games\a.gb",
-        ];
-        let extra = (0..24).map(|i| PathBuf::from(format!(r"E:\{i}.gb")));
-        let paths = paths
-            .map(PathBuf::from)
-            .into_iter()
-            .chain([odd.join("a.gb")])
-            .chain(extra.clone());
-        for (i, path) in paths.enumerate() {
-            b.kept.known.insert(
-                path,
-                crate::kept::Known {
-                    size: 1,
-                    changed: 0,
-                    id: (i < 9).then(|| i.to_string()),
-                    gba: false,
-                },
-            );
+        let known = |id| crate::kept::Known {
+            size: 1,
+            changed: 0,
+            id,
+            gba: false,
+        };
+        for (path, id) in [
+            (r"C:\games\a.gb", "nested"),
+            (r"C:\tmp\..\GAMES\z.gb", "sibling"),
+            (r"C:\games2\a.gb", "outside"),
+            (r"C:\Games\a.gb", "nested"),
+            (r"D:\one.gb", "file"),
+            (r"relative\a.gb", "relative"),
+            (r"\\server\share\a.gb", "unc"),
+            (r"\\?\C:\games\a.gb", "verbatim"),
+            (r"Ü\a.gb", "unicode"),
+            ("\u{fffd}/a.gb", "lossy"),
+        ] {
+            b.kept.known.insert(path.into(), known(Some(id.into())));
         }
+        b.kept.known.insert(r"C:\games\bad.gb".into(), known(None));
         let away = crate::library::Found {
             id: "away".into(),
             name: String::new(),
-            path: r"C:\games\psx\disc".into(),
+            path: r"C:\GAMES\psx\disc".into(),
             shape: (4, 3),
             away: Some(crate::esde::Away {
                 system: "psx".into(),
@@ -464,25 +468,45 @@ fn fresh_games_match_whole_paths_in_large_selections(cx: &mut TestAppContext) {
         };
         // The nested selection must not hide later siblings under the same root.
         b.fresh = [
+            r"D:\ONE.gb",
             r"C:\games\a.gb",
-            "C:/games/.",
-            r"D:\one.gb",
+            "C:/other/../games/.",
+            r"C:\GAMES\a.gb",
             "relative",
-            r"\\server\share",
+            r"\\SERVER\share",
             r"\\?\C:\games",
+            "ü",
         ]
         .map(PathBuf::from)
         .to_vec();
-        b.fresh.push(odd);
-        let expected = std::collections::BTreeSet::from(
-            ["0", "1", "4", "5", "6", "7", "8", "away"].map(String::from),
+        b.fresh.push(OsString::from_wide(&[0xd800]).into());
+        let mut expected = std::collections::BTreeSet::from(
+            [
+                "nested", "sibling", "file", "relative", "unc", "verbatim", "unicode", "lossy",
+                "away",
+            ]
+            .map(String::from),
         );
         assert_eq!(b.fresh_games([&away].into_iter()), expected);
-        b.fresh.extend(extra);
-        b.fresh.push("C:/games".into());
-        assert_eq!(b.fresh_games([&away].into_iter()), expected);
+
+        // The same selection is checked again as each batch arrives.
+        b.fresh
+            .extend((0..240).rev().map(|i| PathBuf::from(format!(r"E:\{i}.gb"))));
+        for i in 0..240 {
+            b.kept
+                .known
+                .insert(format!(r"E:\{i}.GB").into(), known(Some(i.to_string())));
+            expected.insert(i.to_string());
+            if i % 24 == 23 {
+                assert_eq!(b.fresh_games([&away].into_iter()), expected);
+            }
+        }
+        let known = std::mem::take(&mut b.kept.known);
+        assert_eq!(b.fresh_games([&away].into_iter()), ["away".into()].into());
+        b.kept.known = known;
         b.fresh.push(PathBuf::new());
-        assert_eq!(b.fresh_games([&away].into_iter()).len(), 10);
+        expected.insert("outside".into());
+        assert_eq!(b.fresh_games([&away].into_iter()), expected);
     });
 }
 
@@ -649,37 +673,61 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
 }
 
-/// Whoever has no EmuDeck, or not all of it, is told the one thing to do next; and what was done is seen without leaving.
+/// Whoever has no game of another console is told how they come here; and what was done is seen without leaving.
 #[gpui::test]
 fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let deck = crate::esde::tests::deck(&own);
     let mut person = Person::with(&own, None, cx);
     person.does(|b, cx| b.open_consoles(cx));
-    assert!(person.is(|b| b.page == Page::Consoles && b.next() == Some(Next::EmuDeck)));
-    let esde = deck.own.join("EmulationStation-DE");
-    let (aside, games) = (own.0.join("aside"), own.0.join("games aside"));
-    fs::rename(&esde, &aside).unwrap();
+    assert!(person.is(|b| b.page == Page::Consoles && b.is_bare() && b.roms.is_none()));
+    let games = own.0.join("games aside");
+    // It need not have ES-DE.
+    fs::remove_dir_all(deck.own.join("EmulationStation-DE")).unwrap();
     fs::rename(&deck.games, &games).unwrap();
     let found = deck.clone();
-    person.does(|b, cx| {
-        b.emudeck = Some(found);
-        b.check(cx);
+    person.does(|b, _| {
+        b.setup.deck = Some(found);
+        b.look_for_games();
     });
     person.until(|b| b.done);
-    assert_eq!(person.is(Board::next), Some(Next::EsDe));
-    fs::rename(&aside, &esde).unwrap();
-    person.does(|b, cx| b.check(cx));
-    person.until(|b| b.done);
-    assert_eq!(person.is(Board::next), Some(Next::Games));
+    assert!(person.is(|b| b.is_bare() && b.roms.is_some()));
     // What is to be done stays there while it is looked again.
-    person.does(|b, cx| b.check(cx));
+    person.does(|b, _| b.look_for_games());
     assert!(person.is(|b| !b.done && b.looked));
     fs::rename(&games, &deck.games).unwrap();
-    person.does(|b, cx| b.check(cx));
-    person.until(|b| b.done && b.next().is_none());
+    person.does(|b, _| b.look_for_games());
+    person.until(|b| b.done && !b.is_bare());
     person.press("escape");
     assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+#[gpui::test]
+fn folders_are_made_and_changed_beside_the_panel(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let mut person = Person::new(&own, cx);
+    assert!(person.is(|b| b.roms.is_none() && b.games.is_empty()));
+    person.does(|b, cx| b.make_folder(cx));
+    person.until(|b| b.done);
+    let made = person.is(|b| b.roms.clone().unwrap());
+    fs::write(made.join("gba/Mine.gba"), tiny::gba()).unwrap();
+    person.does(|b, cx| b.other_places(Vec::new(), cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(|b| b.games.len()), 1);
+
+    // In the settings: one more, and that one no longer.
+    let folder = Folder::new(&own.0.join("own"));
+    let more = games(&own, 2);
+    folder.add_places(std::slice::from_ref(&more)).unwrap();
+    person.does(|b, cx| b.other_places(vec![more], cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(|b| b.games.len()), 3);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
+    folder.forget_place(&made).unwrap();
+    person.does(|b, cx| b.other_places(Vec::new(), cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(|b| (b.games.len(), b.roms.clone())), (2, None));
+    assert!(made.join("gba/Mine.gba").is_file());
 }
 
 #[gpui::test]
@@ -805,13 +853,12 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     let id = person.is(|b| b.games[sea].id.clone());
     person.until(|b| b.faces.is_ready(&(id.clone(), Face::Cover)));
 
-    // One that could not be handed over was not opened. A test starts nothing, and says what it was asked for.
+    // One that could not be handed over was not opened. A test starts nothing.
     let folder = Folder::new(&own.0.join("own"));
     let (file, aside) = (deck.games.join("psp/Tower & Sea.iso"), own.0.join("aside"));
     fs::rename(&file, &aside).unwrap();
     person.press("enter");
-    person.until(|b| b.said.as_ref().is_some_and(|s| s.starts_with("psp ")));
-    assert!(person.is(|b| b.said.clone().unwrap().ends_with("Tower & Sea.iso")));
+    person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("移走")));
     assert!(person.is(|b| b.starts.is_empty() && b.games[sea].played == 0));
     assert!(folder.read().games.get(&*id).is_none_or(|g| g.played == 0));
     fs::rename(&aside, &file).unwrap();
@@ -860,4 +907,182 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     person.types("mine");
     person.press("enter");
     person.plays();
+}
+
+#[gpui::test]
+fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::bare_deck(&own);
+    let mine = own.0.join("mine");
+    fs::create_dir_all(&mine).unwrap();
+    let put = |name: &str| {
+        fs::write(mine.join(name), name).unwrap();
+        mine.join(name)
+    };
+    let (psp, disc) = (put("Tower.cso"), put("Sea.iso"));
+    let mut person = Person::with(&own, Some(deck.clone()), cx);
+
+    // It is known what the first is for, and the other one is asked about.
+    person.does(|b, cx| b.add(vec![disc.clone(), psp.clone()], cx));
+    person.until(|b| b.page == Page::Sort);
+    assert!(psp.is_file());
+    person.press("enter");
+    person.until(|b| b.page == Page::Sort && !psp.is_file());
+    assert!(deck.games.join("psp/Tower.cso").is_file());
+    // The second of all is the PS2. Whoever sees that it is wrong goes back.
+    person.press("right");
+    person.press("enter");
+    assert_eq!(person.is(|b| b.page), Page::Sort);
+    person.press("escape");
+    assert_eq!(person.is(|b| (b.page, b.sorting.picked)), (Page::Sort, 1));
+    // More of them come meanwhile, and what is picked stays.
+    let more = put("More.nds");
+    person.does(|b, cx| b.add(vec![more.clone()], cx));
+    person.until(|b| b.sorting.waits() == 2);
+    assert_eq!(person.is(|b| (b.page, b.sorting.picked)), (Page::Sort, 1));
+    person.press("enter");
+    person.press("enter");
+    person.until(|b| b.sorting.is_at("NDS"));
+    person.press("escape");
+    person.until(|b| b.page == Page::Wall && b.games.len() == 2);
+    assert!(!disc.is_file() && deck.games.join("ps2/Sea.iso").is_file());
+    person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("2 个游戏")));
+    // Nothing of it is a folder of the person's.
+    assert!(Folder::new(&own.0.join("own")).places().is_empty());
+
+    // One of the same name is not written over, and it is said why.
+    let again = put("Tower.cso");
+    fs::write(&again, "another").unwrap();
+    person.does(|b, cx| b.add(vec![again.clone()], cx));
+    person.until(|b| b.page == Page::Sort);
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("同名")));
+    assert_eq!(fs::read(&again).unwrap(), b"another");
+    let there = fs::read(deck.games.join("psp/Tower.cso")).unwrap();
+    assert_eq!(there, b"Tower.cso");
+
+    // Whoever does not want it has it where it was.
+    let other = put("Not.nds");
+    person.does(|b, cx| b.add(vec![other.clone()], cx));
+    person.until(|b| b.page == Page::Sort);
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    assert!(other.is_file());
+}
+
+#[gpui::test]
+fn a_move_that_was_cut_off_is_told_of(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let files = ["A.cue", "A.bin"].map(|n| (own.0.join(n), own.0.join("psx").join(n)));
+    fs::create_dir(own.0.join("psx")).unwrap();
+    fs::write(&files[0].0, "x").unwrap();
+    fs::write(&files[1].1, "x").unwrap();
+    let folder = Folder::new(&own.0.join("own"));
+    folder.begin_move(&files).unwrap();
+    let mut person = Person::new(&own, cx);
+    person.until(|b| b.said.is_some());
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(said.contains("上次") && said.contains("psx"), "{said}");
+}
+
+#[gpui::test]
+fn everything_that_was_not_moved_is_told_of(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::bare_deck(&own);
+    let games = [("psp", "One.cso"), ("nds", "Two.nds")].map(|(folder, name)| {
+        fs::create_dir_all(deck.games.join(folder)).unwrap();
+        fs::write(deck.games.join(folder).join(name), "there").unwrap();
+        fs::write(own.0.join(name), "new").unwrap();
+        own.0.join(name)
+    });
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, cx| b.add(games.to_vec(), cx));
+    person.until(|b| b.page == Page::Sort);
+    person.press("enter");
+    person.until(|b| b.sorting.is_at("NDS"));
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(said.contains("One") && said.contains("还有 1 个"), "{said}");
+    assert!(games.iter().all(|g| fs::read(g).unwrap() == b"new"));
+
+    // What has to be brought back is said, whatever else went wrong before.
+    person.does(|b, cx| {
+        b.sorting.goes_wrong();
+        b.say_trouble(cx);
+    });
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(
+        said.contains("X:\\one") && said.contains("X:\\two"),
+        "{said}"
+    );
+}
+
+#[gpui::test]
+fn a_folder_that_was_taken_out_meanwhile_stays_out(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 2);
+    let folder = Folder::new(&own.0.join("own"));
+    let mut person = Person::new(&own, cx);
+    // The settings wrote it down, and took it out before it was looked through.
+    person.does(|b, cx| {
+        b.all = false;
+        b.other_places(vec![place.clone()], cx);
+    });
+    person.until(|b| b.all);
+    assert!(folder.places().is_empty() && person.is(|b| b.games.is_empty()));
+    folder.add_places(std::slice::from_ref(&place)).unwrap();
+    person.does(|b, cx| b.other_places(vec![place.clone()], cx));
+    person.until(|b| b.games.len() == 2);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
+}
+
+/// Without EmuDeck: the game goes to a folder that is made for it, and is played with the emulator that the person has.
+#[gpui::test]
+fn whoever_has_no_emudeck_plays_all_the_same(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let game = own.0.join("Tower.cso");
+    fs::write(&game, "x").unwrap();
+    let mut person = Person::new(&own, cx);
+    person.does(|b, cx| b.add(vec![game.clone()], cx));
+    person.until(|b| b.sorting.is_at("PSP"));
+    assert!(!own.0.join("Documents").exists());
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall && b.games.len() == 1);
+    let there = own.0.join("Documents/games/psp/Tower.cso");
+    assert!(there.is_file() && !game.exists());
+    assert_eq!(
+        Folder::new(&own.0.join("own")).places(),
+        [own.0.join("Documents/games")]
+    );
+
+    // There is no emulator. It is said so, and the one that the person shows is taken when it is one for this game.
+    person.press("enter");
+    person.until(|b| b.page == Page::Needs);
+    let [other, program] = ["Other.exe", "PPSSPPWindows64.exe"].map(|n| own.0.join("x").join(n));
+    fs::create_dir_all(own.0.join("x")).unwrap();
+    fs::write(&other, "").unwrap();
+    fs::write(&program, "").unwrap();
+    person.does(|b, cx| b.show_emulator(vec![other], cx));
+    person.until(|b| b.said.is_some());
+    assert!(person.is(|b| b.said.clone().unwrap().contains("PPSSPP")));
+    assert!(person.is(|b| b.setup.shown.is_empty()));
+    person.does(|b, cx| b.show_emulator(vec![program.clone()], cx));
+    person.until(|b| b.needs.as_ref().is_some_and(|n| n.ready));
+    let shown = person.is(|b| b.setup.shown.clone());
+    assert_eq!((shown.len(), &shown[0].program), (1, &program));
+    assert_eq!(shown[0].name, "PPSSPP");
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall && b.games[0].played > 0);
+
+    // Whoever does not want to goes back.
+    fs::remove_file(own.0.join("x/PPSSPPWindows64.exe")).unwrap();
+    person.does(|b, cx| {
+        b.starts.clear();
+        b.hand_over(0, cx);
+    });
+    person.until(|b| b.page == Page::Needs);
+    person.press("escape");
+    assert!(person.is(|b| b.page == Page::Wall && b.needs.is_none()));
 }

@@ -8,10 +8,11 @@ use std::rc::Rc;
 use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, rems, App, Bounds, Context, Div, FocusHandle, Pixels, Role, ScrollHandle,
-    SharedString, Stateful, Window,
+    canvas, div, rems, App, Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Role,
+    ScrollHandle, SharedString, Stateful, Window,
 };
 
+use super::icons::{self, icon};
 use super::{Armed, Shell};
 use crate::theme::{color, Palette};
 
@@ -136,6 +137,14 @@ impl Controls {
         self.now.iter().map(|s| s.name.clone()).collect()
     }
 
+    /// Where it was drawn the last time.
+    pub fn place(&self, name: &str) -> Option<Bounds<Pixels>> {
+        let all = self.now.iter().chain(&self.before);
+        let mut seen = all.filter(|s| s.name == name);
+        let place = seen.find_map(|s| s.place.as_ref().map(|p| p.get()));
+        place.filter(|place| place.size.height > gpui::px(0.))
+    }
+
     #[cfg(test)]
     pub fn place_of(&self, name: &str) -> Bounds<Pixels> {
         let seen = self.now.iter().find(|s| s.name == name);
@@ -191,8 +200,14 @@ impl Controls {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Button,
+    /// The one of several that is meant to be pressed.
+    Main,
     /// One that does nothing now.
     Off,
+    /// One that ends something, or does what cannot be taken back.
+    Ends,
+    /// The same where another is the one that is meant.
+    Warns,
     /// One of the pages, or of the choices of a setting, and whether it is the one.
     Tab(bool),
     Choice(bool),
@@ -262,11 +277,12 @@ impl Shell {
             .relative()
             .max_w_full()
             // Outside the control, so that it stands out from what is behind all of them.
-            .p(rems(0.1))
-            .rounded_lg()
+            .p(rems(0.06))
+            .rounded(rems(0.7))
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus(|d| d.border_color(color(colors.focus)))
+            // Whoever uses the pointer knows where it is.
+            .focus_visible(|d| d.border_color(color(colors.focus)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| does(this, window, cx)))
             // Without these GPUI presses with the pointer where the control is, and one that is scrolled out of sight
@@ -286,7 +302,7 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
         let role = match kind {
-            Kind::Button | Kind::Off => Role::Button,
+            Kind::Button | Kind::Main | Kind::Off | Kind::Ends | Kind::Warns => Role::Button,
             Kind::Tab(_) => Role::Tab,
             Kind::Choice(_) => Role::RadioButton,
             Kind::Check(_) => Role::CheckBox,
@@ -308,6 +324,79 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
         self.control(name, label, Kind::Button, Some(region), cx, does)
+    }
+
+    /// A button that is a picture, with its name for the pointer and a screen reader.
+    pub(super) fn tool(
+        &self,
+        name: impl Into<SharedString>,
+        label: SharedString,
+        picture: &'static str,
+        is_on: bool,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> Stateful<Div> {
+        let colors = self.colors();
+        let (behind, on_it) = match (is_on, colors.contrast) {
+            (true, true) => (color(colors.chosen), colors.on_chosen),
+            (true, false) => (color(colors.fill_hover), colors.text),
+            _ => (gpui::transparent_black(), colors.text),
+        };
+        let face = div()
+            .size(rems(1.9))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(rems(0.55))
+            .bg(behind)
+            .when(colors.contrast, |d| {
+                d.border_1().border_color(color(colors.edge))
+            })
+            .when(!is_on, |d| d.hover(|d| d.bg(color(colors.fill))))
+            .child(icon(picture, 1.05, color(on_it)));
+        let (tip, region) = (label.clone(), Some(Region::Page));
+        self.pressable(name.into(), Role::Button, label, region, cx, does)
+            .flex_none()
+            .tooltip(self.tip(move || div().child(tip.clone()).into_any_element()))
+            .child(face)
+    }
+
+    /// The same for one that may do nothing now but say why.
+    pub(super) fn tool_or_why(
+        &self,
+        name: impl Into<SharedString>,
+        label: SharedString,
+        picture: &'static str,
+        why: Option<SharedString>,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> Stateful<Div> {
+        let Some(why) = why else {
+            return self.tool(name, label, picture, false, cx, does);
+        };
+        let colors = self.colors();
+        let face = div()
+            .size(rems(1.9))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(rems(0.55))
+            .when(colors.contrast, |d| {
+                let edge = color(colors.edge);
+                d.border_1().border_dashed().border_color(edge)
+            })
+            .child(icon(picture, 1.05, color(colors.faint).opacity(0.55)));
+        let tip = {
+            let (label, why) = (label.clone(), why.clone());
+            self.tip(move || {
+                let label = div().font_weight(FontWeight::SEMIBOLD).child(label.clone());
+                div().child(label).child(why.clone()).into_any_element()
+            })
+        };
+        let region = Some(Region::Page);
+        let tool = self.pressable(name.into(), Role::Button, label, region, cx, does);
+        let tool = tool.flex_none().tooltip(tip).child(face);
+        switched_off(tool).aria_description(why)
     }
 
     /// A button that does nothing now but say why: the keyboard comes to it all the same, so that anybody can find out.
@@ -405,65 +494,150 @@ pub fn switched_off(of: Stateful<Div>) -> Stateful<Div> {
 
 /// What is to be seen of one, within the ring.
 pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
-    let chosen = matches!(kind, Kind::Tab(true) | Kind::Choice(true));
+    let is_one = matches!(kind, Kind::Tab(true) | Kind::Choice(true));
     let is_checked = match kind {
         Kind::Check(is) => Some(is),
         _ => None,
     };
-    let (behind, text, edge) = match kind {
-        _ if chosen => (colors.chosen, colors.on_chosen, colors.edge),
-        Kind::Tab(_) => (colors.side, colors.text, colors.side),
-        Kind::Off => (colors.paper, colors.faint, colors.line),
-        _ => (colors.card, colors.text, colors.edge),
+    let clear = gpui::transparent_black();
+    let (behind, text) = match kind {
+        // In a contrast theme what is chosen has its own colours, and no other shade says it.
+        _ if is_one && colors.contrast => (color(colors.chosen), colors.on_chosen),
+        _ if is_one => (color(colors.raised), colors.text),
+        Kind::Tab(_) | Kind::Choice(_) | Kind::Check(_) => (clear, colors.text),
+        Kind::Off => (color(colors.fill).opacity(0.6), colors.faint),
+        Kind::Button => (color(colors.fill), colors.text),
+        Kind::Main => (color(colors.chosen), colors.on_chosen),
+        Kind::Warns => (color(colors.fill), colors.danger),
+        Kind::Ends if colors.contrast => (color(colors.ends), colors.danger),
+        Kind::Ends => (color(colors.ends), 0xffffff),
+    };
+    let edge = match colors.contrast {
+        true => color(colors.edge),
+        false => clear,
     };
     div()
         .flex()
         .items_center()
         .gap_2()
-        .px_3()
-        .py(rems(0.3))
-        .rounded_md()
+        .px(rems(0.75))
+        .py(rems(0.22))
+        .rounded(rems(0.5))
         .border_1()
-        .border_color(color(edge))
-        .bg(color(behind))
+        .border_color(edge)
+        .bg(behind)
         .text_color(color(text))
-        .when(kind == Kind::Off, |d| d.border_dashed())
-        .when(!chosen, |d| d.hover(|d| d.bg(color(colors.hover))))
-        // Which one it is does not hang on the colour alone.
-        .when(matches!(kind, Kind::Choice(_)), |d| {
-            let dot = div().size(rems(0.45)).rounded_full();
-            let dot = dot.when(chosen, |d| d.bg(color(text)));
-            let ring = div().size(rems(0.9)).flex_none().rounded_full().border_1();
-            d.child(
-                ring.border_color(color(text))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(dot),
-            )
+        .when(kind == Kind::Off && colors.contrast, |d| d.border_dashed())
+        .when(matches!(kind, Kind::Ends | Kind::Main), |d| {
+            d.font_weight(FontWeight::SEMIBOLD)
+                .hover(|d| d.opacity(0.88))
+        })
+        .when(
+            !is_one && !matches!(kind, Kind::Off | Kind::Ends | Kind::Main),
+            |d| d.hover(|d| d.bg(color(colors.fill_hover))),
+        )
+        .when(kind == Kind::Warns, |d| d.font_weight(FontWeight::SEMIBOLD))
+        // Which one it is does not hang on the shade alone.
+        .when(is_one, |d| {
+            d.font_weight(FontWeight::SEMIBOLD)
+                .when(!colors.contrast, |d| d.shadow_sm())
         })
         .when_some(is_checked, |d, is_checked| {
-            let square = div().size(rems(1.)).flex_none().rounded_sm().border_1();
-            d.child(
-                square
-                    .border_color(color(text))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .line_height(gpui::relative(1.))
-                    .when(is_checked, |d| d.child("\u{2713}")),
-            )
-        })
-        .when(kind == Kind::Tab(true), |d| {
-            d.font_weight(gpui::FontWeight::SEMIBOLD)
+            d.child(square(is_checked, colors))
         })
         .child(div().min_w_0().child(label))
 }
 
+/// The mark of what is there or not.
+pub fn square(is_checked: bool, colors: Palette) -> Div {
+    let square = div().size(rems(1.)).flex_none().rounded(rems(0.28));
+    let square = square.flex().items_center().justify_center().border_1();
+    match is_checked {
+        true => square
+            .border_color(color(colors.chosen))
+            .bg(color(colors.chosen))
+            .child(icon(icons::tick, 0.75, color(colors.on_chosen))),
+        false => square.border_color(color(colors.edge)),
+    }
+}
+
+/// The mark of the one of several, where they are one below the other.
+pub fn round(is_chosen: bool, colors: Palette) -> Div {
+    let round = div().size(rems(1.)).flex_none().rounded_full();
+    let round = round.flex().items_center().justify_center().border_1();
+    match is_chosen {
+        true => round
+            .border_color(color(colors.chosen))
+            .bg(color(colors.chosen))
+            .child(
+                div()
+                    .size(rems(0.38))
+                    .rounded_full()
+                    .bg(color(colors.on_chosen)),
+            ),
+        false => round.border_color(color(colors.edge)),
+    }
+}
+
+/// What is on or off, as a switch.
+pub fn switch(is_on: bool, colors: Palette) -> Div {
+    let knob = div().size(rems(1.1)).rounded_full();
+    div()
+        .flex_none()
+        .w(rems(2.3))
+        .h(rems(1.4))
+        .p(rems(0.15))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .when(is_on, |d| d.justify_end())
+        .map(|d| match (is_on, colors.contrast) {
+            (true, false) => d.bg(color(colors.on)),
+            (false, false) => d.bg(color(colors.edge).opacity(0.45)),
+            (true, true) => d.bg(color(colors.chosen)),
+            (false, true) => d.border_1().border_color(color(colors.edge)),
+        })
+        .child(match (is_on, colors.contrast) {
+            (true, true) => knob.bg(color(colors.on_chosen)),
+            (false, true) => knob.bg(color(colors.edge)),
+            _ => knob.bg(gpui::white()).shadow_sm(),
+        })
+}
+
+/// How something is, beside the word that says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    On,
+    Off,
+    Between,
+}
+
+/// None of them is only another colour.
+pub fn dot(of: Dot, colors: Palette) -> Div {
+    let dot = div().flex_none().size(rems(0.48));
+    match of {
+        Dot::On => dot.rounded_full().bg(color(colors.on)),
+        Dot::Off => dot
+            .rounded_full()
+            .border_1()
+            .border_color(color(colors.edge)),
+        Dot::Between => dot.rounded(rems(0.1)).bg(color(colors.lines[1])),
+    }
+}
+
+/// Behind several of which one is chosen, so that they are seen to belong together.
+pub fn together(colors: Palette) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .max_w_full()
+        .rounded(rems(0.7))
+        .when(!colors.contrast, |d| d.bg(color(colors.fill)))
+}
+
 pub fn as_chosen(kind: Kind) -> Option<bool> {
     match kind {
-        Kind::Button | Kind::Off => None,
+        Kind::Button | Kind::Main | Kind::Off | Kind::Ends | Kind::Warns => None,
         Kind::Tab(chosen) | Kind::Choice(chosen) | Kind::Check(chosen) => Some(chosen),
     }
 }

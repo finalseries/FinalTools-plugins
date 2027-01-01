@@ -20,6 +20,7 @@ use crate::links::hub::{Hub, Snapshot};
 use crate::links::table::{Field, Only, COLUMNS};
 use crate::links::{Key, Kind, Link};
 use crate::processes::field::{Part, State as Lacking};
+use crate::processes::Snapshot as Programs;
 use crate::services::{Hosted, Service};
 use crate::settings::Settings;
 use crate::source::Shown;
@@ -38,6 +39,8 @@ pub struct Links {
     pub page: List<OfLinks>,
     pub only: Only,
     kinds: Vec<(Kind, Shown<()>)>,
+    /// The processes, for the names and the icons of their programs only: which one a connection is of is found elsewhere.
+    pub programs: Option<Arc<Programs>>,
     /// Which services run in which process, as of what is shown.
     pub hosted: Shown<Arc<Hosted>>,
     /// Those of the one that is looked at closer, as they were when it was last there: afterwards there may be others in the
@@ -61,6 +64,7 @@ impl Links {
             page: List::new(order, colors, window, cx),
             only: Only::default(),
             kinds: Vec::new(),
+            programs: None,
             hosted: Shown::Reading,
             before: None,
             #[cfg(test)]

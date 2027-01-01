@@ -15,6 +15,7 @@ use super::super::{theme, Begin, Board, From};
 use crate::hands::Held;
 use crate::kept::tests::Temporary;
 use crate::kept::Case;
+use crate::setup::Setup;
 use crate::view::parts::Icons;
 
 fn key(name: &str) -> Event {
@@ -41,9 +42,13 @@ impl Look {
         let begin = Begin {
             folder: kept.0.clone(),
             remote: ft_plugin_guest::Host::default().remote(),
-            emudeck: std::env::var_os("FT_DECK").and_then(|deck| {
-                crate::find::EmuDeck::find(|name| (name == "APPDATA").then(|| (&deck).into()))
-            }),
+            setup: Setup {
+                deck: std::env::var_os("FT_DECK").and_then(|deck| {
+                    crate::find::EmuDeck::find(|name| (name == "APPDATA").then(|| (&deck).into()))
+                }),
+                made: Some(kept.0.join("Documents/复古游戏")),
+                ..Setup::default()
+            },
             test: true,
         };
         let window = cx.update(|cx| {
@@ -233,6 +238,21 @@ async fn all(folder: PathBuf, games: PathBuf, cx: &mut AsyncApp) {
     println!("a picture of the wall: {:?}", sum / 60);
 }
 
+/// Says that there is no emulator for a console. Whichever game is there has to do for it.
+fn needs(system: &'static str) -> impl FnOnce(&mut Board, &mut Context<Board>) {
+    move |b, cx| {
+        b.page = crate::view::Page::Wall;
+        let id = b.games[0].id.clone();
+        b.games[0].found.name = "Tower & Sea".into();
+        b.games[0].found.away = Some(crate::esde::Away {
+            system: system.into(),
+            console: "Sharp X68000".into(),
+            art: None,
+        });
+        b.open_needs(id, cx);
+    }
+}
+
 /// The page about the other consoles, from nothing to all of it.
 async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
     let (kept, own) = (Temporary::new(), Temporary::new());
@@ -240,7 +260,7 @@ async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
     let look = Look::new(&kept, folder, cx).await;
     let shows = |deck: Option<crate::find::EmuDeck>| {
         move |b: &mut Board, cx: &mut Context<Board>| {
-            b.emudeck = deck;
+            b.setup.deck = deck;
             b.open_consoles(cx);
         }
     };
@@ -249,12 +269,45 @@ async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
     let mut other = deck.clone();
     other.own = own.0.join("without");
     look.shows("ways-no-esde", shows(Some(other)), cx).await;
+    // What it asks when games of other consoles are given.
+    let mine = own.0.join("mine");
+    std::fs::create_dir_all(&mine).unwrap();
+    for (name, long) in [
+        ("Tower & Sea.cso", 1_400 << 20),
+        ("Which one.iso", 700 << 20),
+    ] {
+        let file = std::fs::File::create(mine.join(name)).unwrap();
+        file.set_len(long).unwrap();
+    }
+    let bare = crate::esde::tests::bare_deck(&own);
+    let gives = move |b: &mut Board, cx: &mut Context<Board>| {
+        b.setup.deck = Some(bare);
+        let given = ["Tower & Sea.cso", "Which one.iso"];
+        b.add(given.map(|n| mine.join(n)).to_vec(), cx);
+    };
+    look.shows("sort-known", gives, cx).await;
+    look.shows("sort-moves", |b, _| b.pretends_to_move(), cx)
+        .await;
+    look.shows("sort-which", |b, cx| b.stops_pretending(cx), cx)
+        .await;
+    look.shows("sort-after", |b, cx| b.next_batch(cx), cx).await;
     let games = own.0.join("roms");
     std::fs::rename(&games, own.0.join("aside")).unwrap();
     look.shows("ways-no-games", shows(Some(deck.clone())), cx)
         .await;
     std::fs::rename(own.0.join("aside"), &games).unwrap();
     look.shows("ways-all", shows(Some(deck)), cx).await;
+    // A game that nothing here plays, then one whose emulator asks for more, and one that was found.
+    look.shows("needs-deck", needs("psp"), cx).await;
+    let alone = move |b: &mut Board, cx: &mut Context<Board>| {
+        b.setup.deck = None;
+        needs("psp")(b, cx);
+    };
+    look.shows("needs", alone, cx).await;
+    look.shows("needs-more", needs("ps2"), cx).await;
+    look.shows("needs-other", needs("x68000"), cx).await;
+    look.shows("needs-found", |b, cx| b.pretends_to_find(cx), cx)
+        .await;
 }
 
 /// With the games of other consoles: `FT_DECK` is a folder like that of `APPDATA`, with an EmuDeck in it.
@@ -297,7 +350,11 @@ async fn others(folder: PathBuf, cx: &mut AsyncApp) {
     let begins = |b: &mut Board, cx: &mut Context<Board>| {
         let game = b.game().unwrap();
         let name = b.games[game].found.name.clone();
-        b.say_for(Duration::from_secs(60), crate::view::starting(&name), cx);
+        b.say_for(
+            Duration::from_secs(60),
+            crate::view::starting(&name, true),
+            cx,
+        );
     };
     look.shows("others-begins", begins, cx).await;
     // Of only a few consoles. The wall does not know of it, so this is the last one.
@@ -453,6 +510,39 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
         }
         look.window.update(cx, |b, _, cx| b.leave(cx)).unwrap();
     }
+}
+
+/// ES-DE in the window for a while, for another program to show the window and look at it: what the graphics card draws of two
+/// programs is only one on the screen. `FT_ES_DE` is an `ES-DE.exe` with nothing of anybody's beside it.
+#[test]
+#[ignore = "starts the ES-DE in FT_ES_DE"]
+fn es_de() {
+    let program = PathBuf::from(std::env::var_os("FT_ES_DE").expect("FT_ES_DE is a program"));
+    let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
+    Application::with_platform(Rc::new(platform))
+        .with_assets(Icons)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            cx.spawn(async move |cx| {
+                let window = cx.update(|cx| {
+                    cx.open_window(hosted::options(LARGE, cx), |window, cx| {
+                        let stand = hosted::stand(window, cx);
+                        let remote = ft_plugin_guest::Host::default().remote();
+                        cx.new(|cx| super::super::front::Desk::new(remote, stand, program, cx))
+                    })
+                });
+                let window = window.await.unwrap();
+                let shown = Duration::from_secs(14);
+                cx.background_executor().timer(shown).await;
+                let done = window.update(cx, |desk, window, _| {
+                    desk.close();
+                    window.remove_window();
+                });
+                done.unwrap();
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
 }
 
 #[test]

@@ -303,7 +303,7 @@ impl Board {
                 cx,
             );
         }
-        if !sites.amll && !sites.lrclib {
+        if !sites.any() {
             let place = match self.player().apart {
                 true => "「管理中心 › 我的扩展 › 音乐」",
                 false => "右上角的「更多」",
@@ -312,7 +312,7 @@ impl Board {
                 Instead {
                     of: icons::words,
                     title: "没有歌词来源",
-                    how: format!("AMLL 和 lrclib 都关掉了。在{place}里打开一个，就会去查歌词。"),
+                    how: format!("歌词的来源都关掉了。在{place}里打开一个，就会去查歌词。"),
                     button: None,
                 },
                 cx,
@@ -675,7 +675,7 @@ impl Board {
         let meant = sheet.meant.filter(|_| look.meaning);
         let any = |is: fn(&Verse) -> bool| sheet.verses.iter().any(is);
         let others = [
-            ("翻译", meant == Some(Meant::Amll)),
+            ("翻译", meant == Some(Meant::Site)),
             ("注音", look.ruby && any(|v| !v.ruby.is_empty())),
             ("罗马拼音", look.roman && any(|v| !v.roman.is_empty())),
         ];

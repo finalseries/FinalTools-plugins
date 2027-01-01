@@ -6,6 +6,7 @@ use gpui::SharedString;
 
 use super::series::{Series, Why};
 use crate::metrics::outside::Outside;
+use crate::metrics::sys::card::Engine;
 use crate::metrics::sys::plug::Plugged;
 use crate::processes::field::{Cell, Part, State};
 use crate::source::Read;
@@ -35,6 +36,27 @@ pub enum Key {
     Battery,
 }
 
+/// Where a value is on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The one that says the most, in large.
+    First,
+    /// Beside it.
+    Main,
+    /// On the button that shows the curve of it.
+    Engine(Engine),
+    /// Below, with what never changes.
+    Rest,
+}
+
+/// What an item is called on this page: what it is and which of them, in a few words, and then as its maker calls it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Face {
+    pub title: Cell,
+    pub side: Option<SharedString>,
+    pub model: Cell,
+}
+
 /// One value and what it is of.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fact {
@@ -44,8 +66,10 @@ pub struct Fact {
     pub what: Option<Word>,
     /// It is the same as long as the device is there, and is still known of one that is gone.
     stays: bool,
+    pub place: Place,
 }
 
+#[derive(Clone)]
 pub struct Item {
     pub id: u32,
     pub key: Key,
@@ -54,6 +78,13 @@ pub struct Item {
     /// Which one of that name it was. 0 while its name is not known, or if it is this program's.
     pub number: u32,
     pub gone: Option<Instant>,
+    pub face: Face,
+    /// Of a card: how much memory of its own and of the computer's there is for it at most, in bytes.
+    pub most: [Option<f64>; 2],
+    /// And its place among the cards, by which it is numbered.
+    pub card: Option<usize>,
+    /// What its engines are for, as it said when it last answered: what is kept of them can be seen all the same.
+    pub engines: Vec<Engine>,
     /// What the list says of it.
     pub main: Cell,
     pub facts: Vec<Fact>,
@@ -127,6 +158,7 @@ impl Fact {
             cell,
             what: None,
             stays: false,
+            place: Place::Rest,
         }
     }
 
@@ -137,6 +169,11 @@ impl Fact {
 
     pub fn stays(mut self) -> Fact {
         self.stays = true;
+        self
+    }
+
+    pub fn at(mut self, place: Place) -> Fact {
+        self.place = place;
         self
     }
 }

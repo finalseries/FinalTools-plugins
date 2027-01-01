@@ -1,13 +1,14 @@
 //! What is of the page of connections alone among those that are a list.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{div, relative, rems, AnyElement, Context, Div, SharedString, Window};
 
-use super::super::controls::{Kind as Of, Region};
+use super::super::controls::{dot, Dot, Region};
 use super::super::going::HasHost;
-use super::super::listed::{fate, Beside, Column, Fate, Item, List, Pane, Words};
+use super::super::listed::{fate, Beside, Column, Does, Fate, Item, List, Pane, Words};
 use super::super::services::{lacking, names_of};
 use super::super::view::words_of;
 use super::super::{Page, Shell, LINKS_ORDER, LINKS_SORT};
@@ -17,7 +18,9 @@ use crate::links::table::{cell, name_of, Field, Only, Query, ALL, COLUMNS};
 use crate::links::{Link, CONNECTED, LISTENS};
 use crate::processes::copy;
 use crate::processes::field::{Cell, Part, State as Lacking};
+use crate::processes::Entry;
 use crate::source::Shown;
+use crate::theme::Palette;
 use crate::words::{self, Word};
 
 impl Column for Field {
@@ -46,58 +49,33 @@ impl Column for Field {
     }
 }
 
-/// One condition: its name among the controls, what it is with the others that stay, and how it is called.
-type Condition = (&'static str, fn(Only) -> Only, fn(Only) -> bool, Word);
-
-const TCP: Option<bool> = Some(false);
-const UDP: Option<bool> = Some(true);
-
-fn either<T: PartialEq>(now: Option<T>, of: Option<T>) -> Option<T> {
-    match now == of {
-        true => None,
-        false => of,
+/// One of the ways to choose: its name among the controls, what is shown then, and how it is called. What listens or is
+/// connected is always of TCP, so that no two of them together would say more than one does.
+const ONLY: [(&str, Only, Word); 5] = {
+    const ALL: Only = Only {
+        is_udp: None,
+        state: None,
+    };
+    const fn udp(is_udp: bool) -> Only {
+        Only {
+            is_udp: Some(is_udp),
+            state: None,
+        }
     }
-}
-
-/// Of the first two only one can be so, and of the last two.
-const ONLY: [Condition; 4] = [
-    (
-        "tcp",
-        |only| Only {
-            is_udp: either(only.is_udp, TCP),
-            ..only
-        },
-        |only| only.is_udp == TCP,
-        words::LINKS_ONLY_TCP,
-    ),
-    (
-        "udp",
-        |only| Only {
-            is_udp: either(only.is_udp, UDP),
-            ..only
-        },
-        |only| only.is_udp == UDP,
-        words::LINKS_ONLY_UDP,
-    ),
-    (
-        "listening",
-        |only| Only {
-            state: either(only.state, Some(LISTENS)),
-            ..only
-        },
-        |only| only.state == Some(LISTENS),
-        words::LINKS_ONLY_LISTENING,
-    ),
-    (
-        "connected",
-        |only| Only {
-            state: either(only.state, Some(CONNECTED)),
-            ..only
-        },
-        |only| only.state == Some(CONNECTED),
-        words::LINKS_ONLY_CONNECTED,
-    ),
-];
+    const fn state(state: u32) -> Only {
+        Only {
+            is_udp: None,
+            state: Some(state),
+        }
+    }
+    [
+        ("all", ALL, words::LINKS_ALL),
+        ("tcp", udp(false), words::LINKS_ONLY_TCP),
+        ("udp", udp(true), words::LINKS_ONLY_UDP),
+        ("listening", state(LISTENS), words::LINKS_ONLY_LISTENING),
+        ("connected", state(CONNECTED), words::LINKS_ONLY_CONNECTED),
+    ]
+};
 
 impl Pane for OfLinks {
     type Field = Field;
@@ -110,6 +88,7 @@ impl Pane for OfLinks {
     const FIELDS: &'static str = "links-fields";
     const WORDS: Words = Words {
         title: words::LINKS,
+        short: words::LINKS_SEARCH_SHORT,
         hint: words::LINKS_SEARCH,
         count: words::LINKS_COUNT,
         found: words::LINKS_FOUND,
@@ -121,6 +100,17 @@ impl Pane for OfLinks {
         nothing_chosen: words::LINK_NOTHING_CHOSEN,
     };
     const COLUMNS: &'static [Field] = &COLUMNS;
+    const SHOWN: &'static [Field] = &[
+        Field::Process,
+        Field::Pid,
+        Field::Protocol,
+        Field::Remote,
+        Field::Local,
+        Field::State,
+    ];
+    const UNDER: Option<Field> = None;
+    const ROW: f32 = 2.2;
+    const HEAD: Field = Field::Process;
     const ALL: &'static [Field] = &ALL;
     const LINES: [&'static [Field]; 2] = [
         &[Field::Process],
@@ -132,7 +122,7 @@ impl Pane for OfLinks {
             Field::Remote,
         ],
     ];
-    const ROOM: f32 = 60.;
+    const ROOM: f32 = 56.;
     const STAYS: bool = true;
     /// Who has the same number and the same ports later is another.
     const RETURNS: bool = false;
@@ -177,11 +167,11 @@ impl Pane for OfLinks {
 
     fn wide(of: Div, field: Field) -> Div {
         match field {
-            Field::Pid => of.flex_none().w(rems(6.5)),
-            Field::Protocol => of.flex_none().w(rems(5.5)),
-            Field::State => of.flex_none().w(rems(11.)),
-            Field::Process => of.flex_basis(relative(0.36)).flex_grow(1.).min_w_0(),
-            _ => of.flex_basis(relative(0.28)).flex_grow(1.).min_w_0(),
+            Field::Pid => of.flex_none().w(rems(5.)),
+            Field::Protocol => of.flex_none().w(rems(5.8)),
+            Field::State => of.flex_none().w(rems(7.5)),
+            Field::Process => of.flex_basis(relative(0.4)).flex_grow(1.).min_w_0(),
+            _ => of.flex_basis(relative(0.26)).flex_grow(1.).min_w_0(),
         }
     }
 
@@ -191,9 +181,9 @@ impl Pane for OfLinks {
     }
 
     fn filter(shell: &Shell) -> Option<String> {
-        let all = ONLY.iter().filter(|(_, _, is, _)| is(shell.links.only));
-        let all: Vec<_> = all.map(|(.., word)| word.text().to_string()).collect();
-        (!all.is_empty()).then(|| all.join(&words::LIST.text()))
+        let mut all = ONLY[1..].iter();
+        let (_, _, word) = all.find(|(_, only, _)| *only == shell.links.only)?;
+        Some(word.text().to_string())
     }
 
     fn clear_filter(shell: &mut Shell) {
@@ -242,21 +232,87 @@ impl Pane for OfLinks {
         shell.say(word.text(), cx);
     }
 
-    fn above(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
-        let mut all: Vec<AnyElement> = Vec::new();
-        for (key, to, is, word) in ONLY {
-            let only = shell.links.only;
-            let kind = Of::Check(is(only));
-            let does = move |this: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
-                let only = to(this.links.only);
-                this.only_links(only, cx);
-            };
-            let id = format!("links-only-{key}");
-            let region = Some(Region::Page);
-            let check = shell.control(id, word.text(), kind, region, cx, does);
-            all.push(check.into_any_element());
+    fn short(shell: &Shell, row: &Arc<Link>, field: Field, fate: Fate) -> Cell {
+        match (field, fate) {
+            // Its name in English is where it is looked at closer.
+            (Field::State, Fate::Here) => cell(row, field, false),
+            _ => Self::cell(shell, row, field, fate),
         }
-        all.push(shell.go_button::<OfLinks>("links-", false, cx));
+    }
+
+    fn mark(
+        shell: &Shell,
+        row: &Arc<Link>,
+        field: Field,
+        fate: Fate,
+        colors: Palette,
+    ) -> Option<AnyElement> {
+        match field {
+            Field::Process => Some(face(shell, row, 1.5, colors)),
+            Field::State if fate == Fate::Here => {
+                let of = match row.state {
+                    Some(CONNECTED) => Dot::On,
+                    Some(LISTENS) | None => Dot::Off,
+                    _ => Dot::Between,
+                };
+                Some(dot(of, colors).into_any_element())
+            }
+            _ => None,
+        }
+    }
+
+    fn picture(shell: &Shell, row: &Arc<Link>, colors: Palette) -> Option<AnyElement> {
+        Some(face(shell, row, 2.75, colors))
+    }
+
+    fn program<'a>(shell: &'a Shell, row: &Arc<Link>) -> Option<&'a Entry> {
+        let id = row.host.id()?;
+        let all = &shell.links.programs.as_ref()?.all;
+        all.iter().find(|entry| entry.id() == id).map(|of| &**of)
+    }
+
+    fn is_joined(above: &Arc<Link>, row: &Arc<Link>) -> bool {
+        above.key.owner == row.key.owner && above.host.id() == row.host.id()
+    }
+
+    fn joined(count: usize) -> Option<SharedString> {
+        (count > 1).then(|| words::LINKS_JOINED.with(&[&count.to_string()]))
+    }
+
+    /// Several processes may be of one program.
+    fn headline(shell: &Shell) -> SharedString {
+        let all = shell.links.page.table.all();
+        if all.is_empty() {
+            return Self::nothing(shell).text();
+        }
+        let programs = all
+            .iter()
+            .filter_map(|of| match (of.host.name(), of.host.pid()) {
+                (Some(name), _) => Some(name.shown().to_lowercase()),
+                (None, pid) => pid.map(|pid| pid.to_string()),
+            });
+        let count = programs.collect::<HashSet<_>>().len();
+        words::LINKS_HEADLINE.with(&[&count.to_string()])
+    }
+
+    fn remark() -> Word {
+        words::LINKS_REMARK
+    }
+
+    fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        vec![shell.go_button::<OfLinks>("links-", false, cx)]
+    }
+
+    fn above(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        let only = ONLY.iter().map(|(key, only, word)| {
+            let is = shell.links.only == *only;
+            let does = move |this: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                this.only_links(*only, cx);
+            };
+            (*key, *word, is, Box::new(does) as Does)
+        });
+        let only = shell.only_view::<OfLinks>(words::LINKS_ONLY, only.collect(), cx);
+        let mut all: Vec<AnyElement> = vec![only];
         all.push(shell.pause_button::<OfLinks>(Shell::pause_links, cx));
         let paused = shell.paused_in::<OfLinks>();
         all.extend(paused.map(|p| shell.band("links-paused", p).into_any_element()));
@@ -356,6 +412,14 @@ impl HasHost for OfLinks {
             Some(id) => crate::links::host_now(&row.key, id),
             None => row.host.clone(),
         }
+    }
+}
+
+/// The icon of its program.
+fn face(shell: &Shell, row: &Arc<Link>, size: f32, colors: Palette) -> AnyElement {
+    match OfLinks::program(shell, row) {
+        Some(of) => shell.face(of, size, colors),
+        None => shell.face_of(None, size, colors),
     }
 }
 

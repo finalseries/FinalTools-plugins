@@ -1,13 +1,15 @@
-//! 格式转换, in two roles that are two processes of the one program:
+//! 格式转换, in three roles that are processes of the one program:
 //!
 //! - the plug-in ([`Convert`]), which stays with FinalTools for the ring (`drag_ring`) and the menu (`file_menu`), and opens no
 //!   file. Where 快捷圆环 is there too, that has the ring, and hands over what is dropped on it (`ring_link`);
+//! - one for a question ([`ask`]): how large a picture is to be, or which colour is where. It shows the file, so it reads it;
 //! - one for each piece of work ([`work`]), which reads files from anywhere, may crash on them, and takes all its memory with it
 //!   when it is done.
 
 #![cfg(windows)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+mod ask;
 mod hub;
 mod menu;
 mod panel;
@@ -21,6 +23,7 @@ use ft_plugin_guest::core::protocol::ToPlugin;
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
 
+pub use ask::{run as ask, ASK};
 use hub::Word;
 pub use work::{run as work, WORK};
 

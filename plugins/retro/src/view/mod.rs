@@ -5,10 +5,13 @@
 
 mod consoles;
 mod faces;
+pub mod front;
+mod needs;
 mod pages;
 pub mod parts;
 mod photo;
 mod shell;
+mod sorting;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -30,13 +33,14 @@ use gpui::{Context, PathPromptOptions, RenderImage, SharedString, Task};
 use own_window::hosted::{Stand, LARGE};
 
 use crate::esde;
-use crate::find::{self, EmuDeck};
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
 use crate::kept::{Case, Face, Folder, Kept};
-use crate::library::{search, Found, NewSpot, News, Search};
+use crate::library::{self, search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
 use crate::play::{fits, From, Order, Play, State};
+use crate::settings;
+use crate::setup::Setup;
 use crate::wall::{Look, Spot, Wall, NEAR};
 use crate::when;
 use crate::win::Place;
@@ -61,7 +65,7 @@ const FRONT: Duration = Duration::from_millis(1500);
 pub struct Begin {
     pub folder: PathBuf,
     pub remote: Remote,
-    pub emudeck: Option<EmuDeck>,
+    pub setup: Setup,
     /// The person is at a window of a test, which is not on the screen.
     pub test: bool,
 }
@@ -76,6 +80,10 @@ pub enum Page {
     Keys,
     /// The consoles, or how games of others come here.
     Consoles,
+    /// Which console the games are for that the person gave.
+    Sort,
+    /// What is missing for a game to be played.
+    Needs,
 }
 
 pub struct Game {
@@ -189,11 +197,9 @@ pub struct Board {
     stand: Option<Stand>,
     folder: Folder,
     kept: Kept,
-    emudeck: Option<EmuDeck>,
-    /// Where the games are for its ES-DE, when it has that.
+    setup: Setup,
+    /// The folder that has one for every console: EmuDeck's, or the person's own. None when there is no such one yet.
     roms: Option<PathBuf>,
-    /// Its program.
-    app: Option<PathBuf>,
     /// Looks whether the person did what the page about it asks for.
     checks: Task<()>,
     test: bool,
@@ -267,6 +273,8 @@ pub struct Board {
     later: Option<Vec<Found>>,
     /// Files that the person has just given.
     fresh: Vec<PathBuf>,
+    sorting: sorting::Sorting,
+    needs: Option<needs::Needs>,
     _tasks: [Task<()>; 2],
 }
 
@@ -306,9 +314,8 @@ impl Board {
             stand,
             folder,
             kept,
-            roms: begin.emudeck.as_ref().and_then(esde::roms),
-            emudeck: begin.emudeck,
-            app: None,
+            roms: None,
+            setup: begin.setup,
             checks: Task::ready(()),
             test: begin.test,
             games: Vec::new(),
@@ -363,9 +370,12 @@ impl Board {
             looked: false,
             later: None,
             fresh: Vec::new(),
+            sorting: Default::default(),
+            needs: None,
             _tasks: [hears, asks],
         };
         board.look_for_games();
+        board.tell_apart(cx);
         board
     }
 
@@ -375,8 +385,8 @@ impl Board {
             return self.test;
         };
         let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
-        let within =
-            self.page == Page::Consoles || self.page == Page::Results && self.only.is_some();
+        let within = matches!(self.page, Page::Consoles | Page::Sort | Page::Needs)
+            || self.page == Page::Results && self.only.is_some();
         let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
             let kind = Kind::Window {
@@ -396,6 +406,7 @@ impl Board {
     /// The last thing that is done: the game writes down where it is.
     pub fn close(&mut self) {
         self.search = None;
+        self.end_moving();
         self.end_session();
         // The spot that was kept just before may be told of only now.
         while let Some(news) = at_once(&self.news) {
@@ -437,16 +448,22 @@ impl Board {
 
     // ---- the games
 
+    /// What there is now: EmuDeck may have come, or another folder.
+    fn look_around(&mut self) {
+        self.setup = match self.test {
+            true => std::mem::take(&mut self.setup).with(&self.folder),
+            false => Setup::here(&self.folder),
+        };
+        self.roms = esde::home(&self.setup);
+    }
+
     fn look_for_games(&mut self) {
-        let mut places = self.kept.places.clone();
-        let games = self.emudeck.as_ref().map(|d| &d.games);
-        // Mostly those of ES-DE are the same.
-        let roms = self.roms.as_ref().filter(|r| Some(*r) != games);
-        places.extend(games.into_iter().chain(roms).flat_map(|g| find::places(g)));
+        self.look_around();
+        let places = library::places(self.folder.places(), &self.setup);
         self.done = false;
         self.search = Some(search(
             places,
-            self.emudeck.clone(),
+            self.setup.clone(),
             self.kept.known.clone(),
             self.folder.clone(),
             self.page == Page::Play,
@@ -498,9 +515,12 @@ impl Board {
                 }
                 self.write(cx);
             }
-            News::Started(id, Err(words)) => {
+            News::Started(id, Err(trouble)) => {
                 self.starts.remove(&id);
-                self.say(words, cx);
+                match trouble {
+                    esde::Trouble::Words(words) => self.say(words, cx),
+                    esde::Trouble::NoEmulator => self.open_needs(id, cx),
+                }
             }
             News::Spot(new, kept) => {
                 let words = match kept && self.add_spot(new) {
@@ -515,24 +535,30 @@ impl Board {
 
     /// The games in what the person has just given. `all`: those that there are now.
     fn fresh_games<'a>(&self, all: impl Iterator<Item = &'a Found>) -> BTreeSet<String> {
-        if self.fresh.is_empty() {
+        let Some((first, rest)) = self.fresh.split_first() else {
             return BTreeSet::new();
-        }
-        // Sorting only pays off when both the selection and the library are sizeable.
-        let games = self.kept.known.len().max(all.size_hint().0);
-        let mut roots: Vec<&PathBuf> = Vec::new();
-        if self.fresh.len() >= 16 && games >= 16 {
-            roots.extend(&self.fresh);
+        };
+        // As in esde::is_in, compare components only after normalizing both paths.
+        // Avoid indexing a large selection for a single game or when the first folder covers all.
+        let few_games = self.kept.known.len() <= 1 && matches!(all.size_hint().1, Some(0 | 1));
+        let first = esde::known_by(first);
+        let roots = std::cell::LazyCell::new(|| {
+            let mut roots: Vec<PathBuf> = rest.iter().map(|p| esde::known_by(p).into()).collect();
             roots.sort_unstable();
             // In component order a folder is followed by all its descendants.
             // Drop them so only the last root at or before a path can match.
             roots.dedup_by(|path, root| path.starts_with(root));
-        }
+            roots
+        });
         let is_fresh = |path: &PathBuf| {
-            if roots.is_empty() {
-                return self.fresh.iter().any(|f| path.starts_with(f));
+            let path = PathBuf::from(esde::known_by(path));
+            if path.starts_with(&first) {
+                return true;
             }
-            let end = roots.partition_point(|root| *root <= path);
+            if few_games {
+                return rest.iter().any(|p| path.starts_with(esde::known_by(p)));
+            }
+            let end = roots.partition_point(|root| root <= &path);
             roots[..end]
                 .last()
                 .is_some_and(|root| path.starts_with(root))
@@ -585,10 +611,7 @@ impl Board {
             .filter(|n| fresh.contains(&*self.games[*n].id))
             .collect();
         match new[..] {
-            [] => self.say(
-                "里面没有能玩的游戏。支持 .gba、.gb、.gbc 和装着它们的 .zip",
-                cx,
-            ),
+            [] => self.say("里面没有能玩的游戏", cx),
             [one] => {
                 self.go_to(one);
                 self.say(format!("已加入「{}」", self.games[one].found.name), cx);
@@ -598,23 +621,37 @@ impl Board {
                 self.say(format!("已加入 {} 个游戏", new.len()), cx);
             }
         }
+        self.say_trouble(cx);
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() || self.page == Page::Play {
             return;
         }
-        for path in &paths {
-            self.kept.add(path.clone());
-        }
-        self.fresh.extend(paths);
-        if self.session.is_some() {
-            self.say("正在读取。回到游戏库就能看到", cx);
-        }
         self.menu = false;
-        self.write(cx);
-        self.look_for_games();
+        self.take_in(paths, false, cx);
         self.changed(cx);
+    }
+
+    /// The person changed the folders in the settings, and gave these.
+    pub fn other_places(&mut self, given: Vec<PathBuf>, cx: &mut Context<Self>) {
+        match given.is_empty() {
+            true => self.look_for_games(),
+            false => self.take_in(given, true, cx),
+        }
+        self.changed(cx);
+    }
+
+    /// For whoever has no folder for games yet. It is opened, for them to put some into it.
+    fn make_folder(&mut self, cx: &mut Context<Self>) {
+        match settings::make(&self.folder, self.setup.made.clone()) {
+            Ok(made) => {
+                self.other_places(Vec::new(), cx);
+                crate::tell(&self.folder, &self.remote, None);
+                self.open_outside(&made.to_string_lossy(), cx);
+            }
+            Err(words) => self.say(words, cx),
+        }
     }
 
     fn choose(&mut self, folders: bool, cx: &mut Context<Self>) {
@@ -787,9 +824,8 @@ impl Board {
     fn hand_over(&mut self, game: usize, cx: &mut Context<Self>) {
         self.menu = false;
         let found = self.games[game].found.clone();
-        let (Some(away), Some(deck)) = (found.away, self.emudeck.clone()) else {
-            return;
-        };
+        let Some(away) = found.away else { return };
+        let setup = self.setup.clone();
         // Whoever presses again because nothing is to be seen yet wants it once.
         self.starts.retain(|_, at| at.elapsed() < STARTS);
         let id = self.games[game].id.clone();
@@ -797,15 +833,14 @@ impl Board {
             return;
         }
         self.starts.insert(id.clone(), Instant::now());
-        self.say_for(STARTS, starting(&found.name), cx);
+        self.say_for(STARTS, starting(&found.name, setup.deck.is_some()), cx);
         let news = self.news.clone();
         let test = self.test;
         std::thread::spawn(move || {
             // A test starts nothing.
             let done = match test {
-                true if found.path.exists() => Ok(()),
-                true => Err(format!("{} {}", away.system, found.path.display())),
-                false => esde::start(&deck, &away.system, &found.path),
+                true => esde::ready(&setup, &away.system, &found.path).map(drop),
+                false => esde::start(&setup, &away.system, &found.path),
             };
             news.send(News::Started(id, done));
         });
@@ -1011,6 +1046,8 @@ impl Board {
         if let Some(search) = &self.search {
             search.wait(false);
         }
+        // What was given meanwhile.
+        self.ask_console(cx);
         self.changed(cx);
     }
 
@@ -1140,6 +1177,7 @@ impl Board {
             self.leave(cx);
             return self.say("读不出上次停下的地方，所以没有从头开始", cx);
         };
+        let kept = left.is_some();
         if let Some(moment) = left {
             // Without its own picture it has another one. The moment is what counts.
             let own = [Face::Left, Face::Cover];
@@ -1157,6 +1195,9 @@ impl Board {
             }
         }
         self.begin(game, From::Start, cx);
+        if kept {
+            self.say("已从头开始，原来的进度在「存档」里", cx);
+        }
     }
 
     pub fn loud(&mut self, volume: u8, cx: &mut Context<Self>) {
@@ -1359,6 +1400,8 @@ impl Board {
                 cx.notify();
             }
             Page::Consoles => self.key_consoles(key, cx),
+            Page::Sort => self.key_sort(key, cx),
+            Page::Needs => self.key_needs(key, cx),
         }
     }
 
@@ -1552,8 +1595,12 @@ impl Board {
     }
 }
 
-fn starting(name: &str) -> String {
-    format!("正在打开「{name}」。EmuDeck 可能会先同步存档，要等一会儿")
+fn starting(name: &str, deck: bool) -> String {
+    let more = match deck {
+        true => "。EmuDeck 可能会先同步存档，要等一会儿",
+        false => "…",
+    };
+    format!("正在打开「{name}」{more}")
 }
 
 /// News that is there already, for when nobody waits for more.

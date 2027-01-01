@@ -8,19 +8,22 @@ use std::sync::Arc;
 use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, font, pattern_slash, point, px, rems, size, AnyElement, App, Bounds,
-    ContentMask, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent,
-    PathBuilder, Pixels, Role, SharedString, TextAlign, TextRun, Window,
+    canvas, div, fill, pattern_slash, point, px, rems, size, AnyElement, App, Bounds, ContentMask,
+    Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, PathBuilder,
+    Pixels, Role, SharedString, TextAlign, TextRun, Window,
 };
 
 use super::super::controls::Region;
+use super::super::performance::curves::{of_class, paint_below};
 use super::super::values::named_quietly;
 use super::super::view::words_of;
 use super::super::{End, Home, Shell};
 use super::CURVES;
 use crate::history::said;
-use crate::history::track::{plot, At, Laid, Track, What};
+use crate::history::track::{plot, At, Laid, Summary, Track, What};
 use crate::history::view::{Index, Point, Strips};
+use crate::history::Kind;
+use crate::performance::items::Class;
 use crate::theme::{color, Palette};
 use crate::words;
 
@@ -30,6 +33,23 @@ const FIXED: f32 = 4.2;
 /// How high the line is that says when it was, and how much room there is between two.
 const WHEN: f32 = 1.3;
 const APART: f32 = 0.8;
+/// How much room there is above the highest value, for the knob of what is chosen.
+const ABOVE: f32 = 0.55;
+/// How high the first of the curves is, and each that is below it.
+const FIRST: f32 = 11.;
+const NEXT: f32 = 5.;
+
+/// The kind of device, by which it has its colour.
+fn class(of: Kind) -> Class {
+    match of {
+        Kind::Processors => Class::Processors,
+        Kind::Memory => Class::Memory,
+        Kind::Disk => Class::Disk,
+        Kind::Total | Kind::Network => Class::Network,
+        Kind::Card => Class::Card,
+        Kind::Battery => Class::Battery,
+    }
+}
 
 /// What is drawn of one line.
 struct Picture {
@@ -40,6 +60,7 @@ struct Picture {
     top: f64,
     chosen: Option<super::Spot>,
     colors: Palette,
+    shade: Hsla,
 }
 
 impl Picture {
@@ -54,13 +75,14 @@ impl Picture {
         }
         let colors = self.colors;
         let below = window.rem_size() * WHEN;
+        let above = window.rem_size() * ABOVE;
         let view = Bounds::new(
-            bounds.origin,
-            size(bounds.size.width, bounds.size.height - below),
+            bounds.origin + point(px(0.), above),
+            size(bounds.size.width, bounds.size.height - below - above),
         );
         let (wide, whole) = (view.size.width, view.size.height);
         let (line, edge) = (color(colors.line), color(colors.edge));
-        for part in [0.25, 0.5, 0.75] {
+        for part in [0., 0.5] {
             let at = point(view.left(), view.top() + whole * part);
             window.paint_quad(fill(Bounds::new(at, size(wide, px(1.))), line));
         }
@@ -86,13 +108,17 @@ impl Picture {
             point(view.left() + px(x), y)
         };
         for (n, runs) in [&drawn.most, &drawn.average].into_iter().enumerate() {
-            let shade = color(colors.lines[1 - n]);
+            let shade = [color(colors.faint), self.shade][n];
             for run in runs {
                 if let [one] = run[..] {
                     let at = to(one) - point(px(2.5), px(2.5));
                     let dot = fill(Bounds::new(at, size(px(5.), px(5.))), shade);
                     window.paint_quad(dot.corner_radii(px(2.5)));
                     continue;
+                }
+                if n == 1 {
+                    let run: Vec<_> = run.iter().map(|at| to(*at)).collect();
+                    paint_below(&run, view.bottom(), shade, window);
                 }
                 let mut path = PathBuilder::stroke(if n == 0 { px(1.5) } else { LINE });
                 if n == 0 {
@@ -114,10 +140,18 @@ impl Picture {
             let wide = px((end - from).max(1.5));
             let at = point(view.left() + px(from), view.top());
             let mark = Bounds::new(at, size(wide, whole));
-            window.paint_quad(fill(mark, color(colors.text).opacity(0.25)));
+            window.paint_quad(fill(mark, color(colors.text).opacity(0.12)));
             let middle = point(at.x + wide / 2. - px(0.75), at.y);
             let line = Bounds::new(middle, size(px(1.5), whole));
             window.paint_quad(fill(line, color(colors.text)));
+            // It can be taken hold of, and is where nothing else is.
+            let knob = above * 1.6;
+            let at = point(at.x + wide / 2. - knob / 2., view.top() - above);
+            let mut knob = fill(Bounds::new(at, size(knob, knob)), color(colors.card));
+            knob.corner_radii = (above * 0.8).into();
+            knob.border_widths = px(2.).into();
+            knob.border_color = color(colors.text);
+            window.paint_quad(knob);
         }
     }
 
@@ -127,10 +161,11 @@ impl Picture {
         let rem = window.rem_size();
         let small = rem * 0.75;
         let ink = color(self.colors.text);
-        let shape = |text: SharedString, window: &Window| {
+        let quiet = color(self.colors.faint);
+        let shape = |text: SharedString, ink: Hsla, window: &Window| {
             let run = TextRun {
                 len: text.len(),
-                font: font("Microsoft YaHei UI"),
+                font: window.text_style().font(),
                 color: ink,
                 background_color: None,
                 underline: None,
@@ -141,13 +176,13 @@ impl Picture {
         let mut free = view.left();
         let below = view.bottom() + rem * 0.15;
         let end = self.index.time(self.track.end.saturating_sub(1));
-        let end = end.map(|t| shape(said::minute(said::end(t)), window));
+        let end = end.map(|t| shape(said::minute(said::end(t)), quiet, window));
         let last = view.right() - end.as_ref().map_or(px(0.), |e| e.width());
         for (piece, (from, to)) in self.track.pieces.iter().zip(laid) {
             let (from, to) = (view.left() + px(*from), view.left() + px(*to));
             match piece.what {
                 What::Gap(long, _) => {
-                    let text = shape(said::about(long), window);
+                    let text = shape(said::about(long), ink, window);
                     if to - from >= rem * 2. && text.width() + rem * 0.2 <= to - from {
                         let at = point(
                             from + (to - from - text.width()) / 2.,
@@ -184,7 +219,7 @@ impl Picture {
                     if from < free {
                         continue;
                     }
-                    let text = shape(said::minute(time.at), window);
+                    let text = shape(said::minute(time.at), quiet, window);
                     if from + text.width() + rem * APART <= last || self.track.pieces.len() == 1 {
                         let at = point(from, below);
                         let _ = text.paint(at, small * 1.4, TextAlign::Left, None, window, cx);
@@ -205,24 +240,13 @@ impl Shell {
     pub(super) fn history_curves(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
         let history = &self.history;
-        let mut items = history.index.items.iter();
-        let name = items.find(|(key, _)| *key == history.key);
-        let title = said::title(history.key, name.map_or(&None, |(_, name)| name));
-        let heading = div()
-            .id("history-item")
-            .role(Role::Heading)
-            .aria_level(1)
-            .aria_label(super::super::values::spoken(&title))
-            .child(
-                self.in_full(&title)
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD),
-            );
-        let card = self.card().child(heading).child(self.history_moves(cx));
+        let items = self.history_items(cx);
         let (Some(seen), Some(strips)) = (&history.seen, history.strips()) else {
             let reading = words_of("history-values", words::WHY_NOT_LOADED.text());
-            return card.child(reading).into_any_element();
+            let reading = div().h(rems(FIRST + WHEN)).child(reading);
+            return self.card().child(reading).child(items).into_any_element();
         };
+        let shade = color(of_class(class(history.key.kind), colors.of));
         let range = self.range_of_history();
         let mut said = vec![words::HISTORY_PAST.text(), range.clone()];
         for (line, _, text) in &seen.lines {
@@ -241,27 +265,31 @@ impl Shell {
                 top: seen.tops[n],
                 chosen: history.chosen,
                 colors,
+                shade,
             };
             let top = words::TOP_IS.with(&[&line.text(seen.tops[n])]);
             let faint = || div().text_xs().text_color(color(colors.faint));
+            let row = || div().flex().flex_wrap().items_center().gap_x_3();
+            let name = div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(line.name.text());
+            let legend = (n == 0).then(|| {
+                faint().child(
+                    row()
+                        .child(self.history_legend(true, words::HISTORY_AVERAGE.text(), shade))
+                        .child(self.history_legend(false, words::HISTORY_MOST.text(), shade)),
+                )
+            });
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(rems(0.2))
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_x_4()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(line.name.text()),
-                        )
-                        .child(self.history_legend(0, words::HISTORY_AVERAGE.text()))
-                        .child(self.history_legend(1, words::HISTORY_MOST.text())),
+                    row()
+                        .justify_between()
+                        .child(row().child(name).child(faint().child(top)))
+                        .children(legend),
                 )
-                .child(faint().child(top))
                 .child(self.history_plot(n, picture, handle.clone(), window, cx))
                 .child(faint().child(text.clone()))
         });
@@ -271,14 +299,16 @@ impl Shell {
             .aria_description(words::HISTORY_HOW.text())
             .track_focus(&handle)
             .relative()
-            .p_2()
+            // The ring is outside of what it is round.
+            .m(rems(-0.5))
+            .p(rems(0.38))
             .flex()
             .flex_col()
             .gap_3()
-            .rounded_lg()
+            .rounded(rems(0.7))
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus(|d| d.border_color(color(colors.focus)))
+            .focus_visible(|d| d.border_color(color(colors.focus)))
             .child(mark)
             .on_a11y_action(Action::Focus, {
                 let handle = handle.clone();
@@ -305,22 +335,38 @@ impl Shell {
             let text = words_of(name, word.text());
             div().text_xs().text_color(color(colors.faint)).child(text)
         };
-        card.child(words_of("history-range", range))
+        // What the signs are is said only where there are any.
+        let pieces = || seen.track.pieces.iter().map(|p| p.what);
+        let is_missing = |s: &Summary| s.gaps > 0 || s.unsure > 0;
+        let has_gaps = seen.lines.iter().any(|(_, summary, _)| is_missing(summary));
+        let has_marks = pieces()
+            .any(|what| matches!(what, What::Minutes { restarted, set } if restarted || set));
+        let gaps = has_gaps.then(|| faint("history-gap", words::HISTORY_GAP_IS));
+        let marks = has_marks.then(|| faint("history-marks", words::HISTORY_MARKS));
+        let range = words_of("history-range", range);
+        let range = div().text_xs().text_color(color(colors.faint)).child(range);
+        self.card()
+            .child(range)
             .child(whole)
-            .child(faint("history-gap", words::HISTORY_GAP_IS))
-            .child(faint("history-marks", words::HISTORY_MARKS))
-            .child(faint("history-how", words::HISTORY_HOW))
+            .when(has_gaps || has_marks, |d| {
+                d.child(div().mt(rems(-0.5)).children(gaps).children(marks))
+            })
+            .child(div().flex().child(items))
             .into_any_element()
     }
 
     /// As the line is drawn: whole, or in pieces.
-    fn history_legend(&self, n: usize, name: SharedString) -> impl IntoElement {
-        let shade = color(self.colors().lines[n]);
-        let piece = |wide| div().w(px(wide)).h(LINE).bg(shade);
-        let sign = div().flex().gap_1().items_center().map(|d| match n {
-            0 => d.child(piece(24.)),
-            _ => d.child(piece(5.)).child(piece(5.)).child(piece(5.)),
-        });
+    fn history_legend(&self, is_whole: bool, name: SharedString, shade: Hsla) -> impl IntoElement {
+        let faint = color(self.colors().faint);
+        let piece = |wide| div().w(px(wide)).h(LINE);
+        let sign = div()
+            .flex()
+            .gap(px(3.))
+            .items_center()
+            .map(|d| match is_whole {
+                true => d.child(piece(20.).bg(shade)),
+                false => d.children([(); 3].map(|()| piece(5.).bg(faint))),
+            });
         div().flex().items_center().gap_1().child(sign).child(name)
     }
 
@@ -367,7 +413,7 @@ impl Shell {
         div()
             .id(("history-plot", n))
             .w_full()
-            .h(rems(9. + WHEN))
+            .h(rems(if n == 0 { FIRST } else { NEXT } + ABOVE + WHEN))
             .child(canvas.size_full())
             .on_mouse_down(
                 MouseButton::Left,
