@@ -33,6 +33,9 @@ pub struct Needs {
     /// There is one now.
     pub ready: bool,
     _looks: Task<()>,
+    /// The person is asked where it is, and what they said is looked at. Neither is for another game.
+    asks: Option<Task<()>>,
+    tries: Option<Task<()>>,
 }
 
 impl Board {
@@ -67,6 +70,8 @@ impl Board {
             system: away.system.clone(),
             ready: false,
             _looks: looks,
+            asks: None,
+            tries: None,
         });
         (self.page, self.menu, self.said) = (Page::Needs, false, None);
         self.changed(cx);
@@ -124,44 +129,40 @@ impl Board {
             multiple: false,
             prompt: None,
         });
-        cx.spawn(async move |board, cx| {
+        let asks = cx.spawn(async move |board, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
                 let _ = board.update(cx, |board, cx| board.show_emulator(paths, cx));
             }
-        })
-        .detach();
+        });
+        if let Some(needs) = &mut self.needs {
+            needs.asks = Some(asks);
+        }
     }
 
     pub(super) fn show_emulator(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some((program, needs)) = paths.into_iter().next().zip(self.needs.as_ref()) else {
+        let Some((program, needs)) = paths.into_iter().next().zip(self.needs.as_mut()) else {
             return;
         };
         let (system, path) = (needs.system.clone(), needs.path.clone());
-        // Only this one, for it to be the one that is good.
-        let setup = setup::Setup {
-            shown: vec![program.clone()],
-            wide: false,
-            ..self.setup.clone()
-        };
-        let looks = async move { esde::can_play(&setup, &system, &path) };
+        let setup = self.setup.clone();
+        let looks = async move { esde::shown(&setup, &system, &path, &program) };
         let looks = cx.background_executor().spawn(looks);
-        cx.spawn(async move |board, cx| {
-            let good = looks.await;
+        needs.tries = Some(cx.spawn(async move |board, cx| {
+            let shown = looks.await;
             let _ = board.update(cx, |board, cx| {
-                if !good {
+                let Some(shown) = shown else {
                     let with = board.needs.as_ref().and_then(|n| n.with);
                     let which = with.map_or("模拟器".into(), |e| format!(" {} ", e.called));
                     let words = format!("它打不开这个游戏。请选{which}自己的程序（.exe）");
                     return board.say(words, cx);
-                }
-                match board.folder.add_emulator(&program) {
+                };
+                match board.folder.add_emulator(shown) {
                     Ok(()) => board.look_around(),
                     Err(_) => return board.say(CANNOT, cx),
                 }
                 board.has_emulator(cx);
             });
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn key_needs(&mut self, key: &str, cx: &mut Context<Self>) {

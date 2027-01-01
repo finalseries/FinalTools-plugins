@@ -210,12 +210,21 @@ fn whole(found: Vec<(PathBuf, bool)>) -> Vec<(Load, bool)> {
     }
     let mut sheets = Sheets::new();
     let mut all: Vec<Option<(Load, bool)>> = Vec::new();
+    // What a game is made of that cannot be taken. It stays with it, whatever else has a part in it.
+    let mut stays = BTreeSet::new();
     // Which of them a file is in.
     let mut of: BTreeMap<PathBuf, usize> = BTreeMap::new();
     for (path, asked) in given {
-        let load = path.is_file().then(|| load(&path, &mut sheets)).flatten();
-        let Some(load) = load else { continue };
-        let (mut load, mut asked) = (load, asked);
+        if !path.is_file() {
+            continue;
+        }
+        let (mut load, mut asked) = match load(&path, &mut sheets) {
+            Ok(load) => (load, asked),
+            Err(parts) => {
+                stays.extend(parts);
+                continue;
+            }
+        };
         let same: BTreeSet<_> = load
             .files
             .iter()
@@ -231,7 +240,11 @@ fn whole(found: Vec<(PathBuf, bool)>) -> Vec<(Load, bool)> {
         of.extend(load.files.iter().map(|f| (f.clone(), all.len())));
         all.push(Some((load, asked)));
     }
-    all.into_iter().flatten().collect()
+    let goes = |(load, _): &(Load, bool)| {
+        let mut files = load.files.iter();
+        !files.any(|f| stays.contains(&esde::known_by(f)))
+    };
+    all.into_iter().flatten().filter(goes).collect()
 }
 
 fn size(files: &[PathBuf]) -> u64 {
@@ -268,11 +281,12 @@ fn is_sheet(path: &Path) -> bool {
     ["cue", "gdi", "m3u", "toc", "ccd", "mds"].contains(&kind.as_str())
 }
 
-/// The game that a file is of, with everything beside it that belongs to it. None when some of it is somewhere else: it would not
-/// be whole any more.
-fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
-    let root = path.parent()?;
+/// The game that a file is of, with everything beside it that belongs to it. An error when some of it is somewhere else: it would
+/// not be whole any more. Then it is what all of it is known by.
+fn load(path: &Path, sheets: &mut Sheets) -> Result<Load, BTreeSet<String>> {
     let known = |p: PathBuf| (esde::known_by(&p), p);
+    let alone = || BTreeSet::from([esde::known_by(path)]);
+    let root = path.parent().ok_or_else(alone)?;
     let mut all = BTreeMap::from([known(path.into())]);
     if is_sheet(path) || ["bin", "img", "iso", "chd"].contains(&esde::kind(path).as_str()) {
         // Another file beside it may say that this one is a part of it.
@@ -290,7 +304,7 @@ fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
             Some(sheets.map(whole).collect())
         });
         // What belongs to it cannot be told then.
-        let beside = beside.as_ref()?;
+        let beside = beside.as_ref().ok_or_else(alone)?;
         loop {
             let before = all.len();
             for sheet in beside.iter() {
@@ -316,7 +330,7 @@ fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
     // A link is no file that could be taken.
     let is_file = |f: &PathBuf| fs::symlink_metadata(f).is_ok_and(|a| a.is_file());
     if !all.values().all(|f| is_inside(f) && is_file(f)) {
-        return None;
+        return Err(all.into_keys().collect());
     }
     let sheets = all.values().filter(|p| is_sheet(p));
     let parts: BTreeSet<_> = sheets
@@ -326,7 +340,7 @@ fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
     let main = all.iter().find(|(k, _)| !parts.contains(*k));
     let main = main.map_or_else(|| path.into(), |(_, p)| p.clone());
     let files: Vec<_> = all.into_values().collect();
-    Some(Load {
+    Ok(Load {
         size: size(&files),
         root: root.into(),
         files,
@@ -370,6 +384,8 @@ struct Disc {
 }
 
 const SECTOR: usize = 2048;
+/// How many sectors of a disc's own folder are looked at.
+const FOLDER: u32 = 256;
 
 impl Disc {
     fn open(mut file: File) -> Option<Disc> {
@@ -393,18 +409,32 @@ impl Disc {
         Some(all)
     }
 
-    /// The first sector of what is called so in the disc's own folder.
-    fn first_of(&mut self, volume: &[u8; SECTOR], name: &[u8]) -> Option<[u8; SECTOR]> {
-        let at = u32::from_le_bytes(volume[158..162].try_into().ok()?);
-        let folder = self.sector(at)?;
-        let mut rest = &folder[..];
-        while let Some(long) = rest.first().map(|l| usize::from(*l)).filter(|l| *l >= 34) {
-            let one = rest.get(..long)?;
-            let called = one.get(33..33 + usize::from(one[32]))?;
-            if called.starts_with(name) {
-                return self.sector(u32::from_le_bytes(one[2..6].try_into().ok()?));
+    /// The first sector of the file, or the folder, that is called so in the disc's own folder.
+    fn first_of(
+        &mut self,
+        volume: &[u8; SECTOR],
+        name: &[u8],
+        is_folder: bool,
+    ) -> Option<[u8; SECTOR]> {
+        let number = |four: &[u8]| Some(u32::from_le_bytes(four.try_into().ok()?));
+        let (begins, long) = (number(&volume[158..162])?, number(&volume[166..170])?);
+        for n in 0..long.div_ceil(SECTOR as u32).clamp(1, FOLDER) {
+            let folder = self.sector(begins.checked_add(n)?)?;
+            let mut rest = &folder[..];
+            // None goes over the end of a sector: what is left of it is nought.
+            while let Some(long) = rest.first().map(|l| usize::from(*l)).filter(|l| *l >= 34) {
+                let Some(one) = rest.get(..long) else { break };
+                let Some(called) = one.get(33..33 + usize::from(one[32])) else {
+                    break;
+                };
+                // Its version may follow.
+                let bare = called.split(|c| *c == b';').next().unwrap_or_default();
+                let bare = bare.strip_suffix(b".").unwrap_or(bare);
+                if bare.eq_ignore_ascii_case(name) && (one[25] & 2 != 0) == is_folder {
+                    return self.sector(number(&one[2..6])?);
+                }
+                rest = &rest[long..];
             }
-            rest = &rest[long..];
         }
         None
     }
@@ -458,11 +488,11 @@ fn read(path: &Path) -> Option<&'static str> {
     if volume[8..].starts_with(b"PSP GAME") {
         return Some("psp");
     }
-    if disc.first_of(&volume, b"PS3_GAME").is_some() {
+    if disc.first_of(&volume, b"PS3_GAME", true).is_some() {
         return Some("ps3");
     }
     // Both begin with what this says.
-    let begins = disc.first_of(&volume, b"SYSTEM.CNF")?;
+    let begins = disc.first_of(&volume, b"SYSTEM.CNF", false)?;
     let says = |what: &[u8]| begins.windows(what.len()).any(|w| w == what);
     if says(b"BOOT2") {
         Some("ps2")
@@ -494,6 +524,7 @@ pub mod tests {
         put(20, 66, &[1]);
         put(20, 68, &[33 + name.len() as u8 + 1]);
         put(20, 70, &21u32.to_le_bytes());
+        put(20, 93, &[if name == b"PS3_GAME" { 2 } else { 0 }]);
         put(20, 100, &[name.len() as u8]);
         put(20, 101, name);
         put(21, 0, text);
@@ -541,6 +572,13 @@ pub mod tests {
             all[at..at + what.len()].copy_from_slice(what);
             all
         };
+        // What it is told by comes in the second sector of its folder.
+        let mut second = disc(b"PLAYSTATION", b"SYSTEM.CNF;1", b"BOOT2 = cdrom0:x");
+        second.copy_within(21 * SECTOR..22 * SECTOR, 30 * SECTOR);
+        second.copy_within(20 * SECTOR..21 * SECTOR, 21 * SECTOR);
+        second[21 * SECTOR + 70..][..4].copy_from_slice(&30u32.to_le_bytes());
+        second[20 * SECTOR + 68..21 * SECTOR].fill(0);
+        second[16 * SECTOR + 166..][..4].copy_from_slice(&(2 * SECTOR as u32).to_le_bytes());
         let mut packed = begins(0x58 + 0x1c, &[0xc2, 0x33, 0x9f, 0x3d]);
         packed[..4].copy_from_slice(b"RVZ\x01");
         let mut both = begins(0x100, b"SEGA MEGA DRIVE");
@@ -551,6 +589,11 @@ pub mod tests {
             (raw(&two), Some("ps2")),
             (raw(&one), Some("psx")),
             (disc(b"", b"PS3_GAME", b""), Some("ps3")),
+            (disc(b"", b"PS3_GAMES", b""), None),
+            (disc(b"", b"PS3_GAME;1", b""), None),
+            (disc(b"", b"SYSTEM.CNFX;1", b"BOOT2"), None),
+            (second.clone(), Some("ps2")),
+            (raw(&second), Some("ps2")),
             (disc(b"Win32", b"setup.exe", b""), None),
             (box_, Some("xbox")),
             (raw(&begins(0, b"SEGA SEGASATURN ")), Some("saturn")),
@@ -660,6 +703,21 @@ pub mod tests {
             sort(&(&deck).into(), std::slice::from_ref(&there)).there,
             [there]
         );
+    }
+
+    /// The one beside it could be taken, but then the other would have lost a part.
+    #[test]
+    fn what_another_game_needs_where_it_is_stays_there() {
+        let own = Temporary::new();
+        let deck = crate::esde::tests::bare_deck(&own);
+        let bin = disc(b"PLAYSTATION", b"SYSTEM.CNF;1", b"BOOT = cdrom:x");
+        let bin = put(&own, "aside/D.bin", &bin);
+        let near = put(&own, "aside/C.cue", b"FILE \"D.bin\" BINARY");
+        let far = put(&own, "here/D.cue", b"FILE \"../aside/D.bin\" BINARY");
+        let both = sort(&(&deck).into(), &[near.clone(), far]);
+        assert!(both.batches.is_empty());
+        let one = sort(&(&deck).into(), &[near]);
+        assert!(one.batches[0].loads[0].files.contains(&bin));
     }
 
     #[test]

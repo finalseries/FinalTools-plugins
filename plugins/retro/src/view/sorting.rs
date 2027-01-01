@@ -25,8 +25,9 @@ use crate::sort::{sort, Batch, Sorted};
 const ACROSS: usize = 5;
 /// How often it is shown how far it is.
 const TICK: Duration = Duration::from_millis(100);
-/// How long the end waits until what is not whole is gone.
+/// How long the end waits until what is not whole is gone, and until no game is in two places.
 const LAST: Duration = Duration::from_millis(700);
+const WHOLE: Duration = Duration::from_millis(1500);
 /// How long it is said that something could not be moved.
 const LONG: Duration = Duration::from_secs(7);
 /// The same when the person has to do something about it.
@@ -113,9 +114,13 @@ impl Board {
         }
         self.fresh.extend(own.into_iter().chain(there));
         self.look_for_games();
+        // What the person picks for the first of them just now stays.
+        let asks = !self.sorting.left.is_empty() && self.page == Page::Sort;
         self.sorting.left.extend(batches);
         if !self.sorting.left.is_empty() {
-            self.ask_console(cx);
+            if !asks {
+                self.ask_console(cx);
+            }
         } else if nothing {
             self.say("里面没有认得出来的游戏", cx);
         }
@@ -287,7 +292,11 @@ impl Board {
     pub(super) fn end_moving(&self) {
         self.stop_moving();
         let began = Instant::now();
-        let goes = |m: &Moving| !m.over.load(Ordering::Acquire) && began.elapsed() < LAST;
+        let goes = |m: &Moving| {
+            let between = m.way.between.load(Ordering::Acquire);
+            let most = if between { WHOLE } else { LAST };
+            !m.over.load(Ordering::Acquire) && began.elapsed() < most
+        };
         while self.sorting.moving.as_ref().is_some_and(goes) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -522,6 +531,10 @@ mod tests {
             let there = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
             let apart = Trouble::Apart(vec!["X:\\one".into(), "X:\\two".into()]);
             self.troubles = vec![("A".into(), there.into()), ("B".into(), apart)];
+        }
+
+        pub fn waits(&self) -> usize {
+            self.left.len()
         }
 
         /// Whether it asks for games to be moved to this console now.

@@ -26,7 +26,7 @@ use crate::Retro;
 /// process that ends just then hangs in the driver, where Windows cannot end it either.
 const LET_GO: Duration = Duration::from_millis(300);
 /// How long the end waits for that; FinalTools gives two seconds.
-const LAST: Duration = Duration::from_millis(1200);
+const LAST: Duration = Duration::from_millis(1700);
 
 /// What the thread with FinalTools asks of the one with the window.
 pub enum Ask {

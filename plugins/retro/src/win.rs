@@ -1,7 +1,7 @@
 //! What is asked of Windows about the window, the keyboard and the time.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -87,26 +87,66 @@ unsafe fn taken(name: PWSTR) -> PathBuf {
     }
 }
 
-/// Gives a file another place on the same drive. An error when something is there already, which the standard one would write over.
-pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-    let name = |path: &Path| {
-        let mut name = OsString::new();
-        // Longer ones are only taken so.
-        if path.as_os_str().len() > 240
-            && !path.to_string_lossy().starts_with(r"\\")
-            && path.is_absolute()
-        {
-            name.push(r"\\?\");
-        }
-        name.push(path);
-        windows::core::HSTRING::from(name)
-    };
-    let (from, to) = (name(from), name(to));
-    // SAFETY: both live through the call.
-    let done = unsafe { MoveFileExW(&from, &to, MOVEFILE_WRITE_THROUGH) };
+/// Gives this file another place on the same drive, whatever it is called by now. An error when something is there already.
+pub fn rename(file: &std::fs::File, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::*;
+    let mut name = OsString::new();
+    // Longer ones are only taken so.
+    if to.as_os_str().len() > 240 && !to.to_string_lossy().starts_with(r"\\") && to.is_absolute() {
+        name.push(r"\\?\");
+    }
+    name.push(to);
+    let name: Vec<u16> = name.encode_wide().collect();
+    let begins = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // With a nought at its end.
+    let long = (begins + (name.len() + 1) * 2).max(size_of::<FILE_RENAME_INFO>());
+    let mut room = vec![0u64; long.div_ceil(8)];
+    let about = room.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: there is room for it and for the name behind it, where it is as its kind has to be, and all of it was nought: then
+    // nothing is written over. The handle is this file's, and all lives through the call.
+    unsafe {
+        (*about).FileNameLength = (name.len() * 2) as u32;
+        let at = about.cast::<u8>().add(begins).cast::<u16>();
+        at.copy_from_nonoverlapping(name.as_ptr(), name.len());
+        let own = HANDLE(file.as_raw_handle());
+        SetFileInformationByHandle(own, FileRenameInfo, about.cast(), long as u32)
+    }
     // Windows' own number is in the lower half.
-    done.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+/// The very file that is called so, which nobody else changes, moves or deletes for as long as this is there; and whether we may.
+fn itself(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let open = |access: u32| {
+        let mut how = std::fs::OpenOptions::new();
+        how.access_mode(access).share_mode(FILE_SHARE_READ.0);
+        // A link itself, not what it leads to.
+        how.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        how.open(path)
+    };
+    let (own, may) = match open(GENERIC_READ.0 | DELETE.0) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            (open(GENERIC_READ.0)?, false)
+        }
+        own => (own?, true),
+    };
+    if !own.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok((own, may))
+}
+
+/// Takes hold of a file, to give it another place.
+pub fn take(path: &Path) -> std::io::Result<std::fs::File> {
+    let (own, may) = itself(path)?;
+    may.then_some(own)
+        .ok_or(std::io::ErrorKind::PermissionDenied.into())
 }
 
 /// A file that nobody else changes, moves or deletes for as long as this is there.
@@ -122,25 +162,8 @@ impl Held {
     pub fn new(path: &Path) -> std::io::Result<Held> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Foundation::GENERIC_READ;
-        use windows::Win32::Storage::FileSystem::{
-            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        };
-        let open = |access: u32| {
-            let mut how = std::fs::OpenOptions::new();
-            how.access_mode(access).share_mode(FILE_SHARE_READ.0);
-            // A link itself, not what it leads to.
-            how.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-            how.open(path)
-        };
-        let (own, may) = match open(GENERIC_READ.0 | DELETE.0) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                (open(GENERIC_READ.0)?, false)
-            }
-            own => (own?, true),
-        };
-        if !own.metadata()?.is_file() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        let (own, may) = itself(path)?;
         // What a cloud has yet to bring is only read in the usual way.
         let mut how = std::fs::OpenOptions::new();
         how.access_mode(GENERIC_READ.0);
@@ -173,15 +196,15 @@ fn number(file: &std::fs::File) -> std::io::Result<[u32; 3]> {
     Ok([about.dwVolumeSerialNumber, high, low])
 }
 
-/// A new file that is told from every other one by what this gives, also when it is called something else later.
+/// A new file that nobody else changes, moves or deletes for as long as this is there.
 pub fn create(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-    use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ};
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ};
     let mut how = std::fs::OpenOptions::new();
     how.write(true).create_new(true);
     how.access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0);
-    how.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0);
+    how.share_mode(FILE_SHARE_READ.0);
     how.open(path)
 }
 

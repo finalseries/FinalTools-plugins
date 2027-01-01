@@ -40,6 +40,8 @@ const LEAVES: Duration = Duration::from_millis(700);
 /// person may have given it another theme.
 const PICTURES: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(8)];
 const AGAIN: Duration = Duration::from_secs(30);
+/// A picture that takes longer is not wanted any more.
+const LATE: Duration = Duration::from_secs(5);
 
 /// What is told of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +164,16 @@ fn picture(window: HWND) -> Option<RgbaImage> {
     let much = points.iter().filter(differs).count() > points.len() / 50;
     let points = points.as_flattened().to_vec();
     (done && much).then(|| RgbaImage::from_raw(wide as u32, high as u32, points))?
+}
+
+/// The same on a thread of its own: it waits for the other program, which may have much to do and is not to be ended for that.
+fn take_picture(window: HWND) -> Receiver<Option<RgbaImage>> {
+    let (gives, picture) = channel();
+    let window = window.0 as isize;
+    std::thread::spawn(move || {
+        let _ = gives.send(self::picture(HWND(window as _)));
+    });
+    picture
 }
 
 impl Guest {
@@ -319,6 +331,7 @@ impl Guest {
         let here = Instant::now();
         let mut pictures = PICTURES.into_iter();
         let mut next = pictures.next().unwrap_or(AGAIN);
+        let mut taken: Option<(Instant, Receiver<Option<RgbaImage>>)> = None;
         loop {
             match end.recv_timeout(LOOKS) {
                 Err(RecvTimeoutError::Timeout) => {}
@@ -350,13 +363,23 @@ impl Guest {
             if inner(window) != self.size && !self.plays() {
                 self.place(window, SET_WINDOW_POS_FLAGS(0));
             }
-            if seen && here.elapsed() > next && !self.plays() {
-                next = pictures.next().unwrap_or(here.elapsed() + AGAIN);
-                let had_to_end = self.watch(ENDS);
-                let picture = picture(window);
-                if !had_to_end() {
-                    picture.into_iter().for_each(shows);
+            if let Some((since, picture)) = &taken {
+                match picture.try_recv() {
+                    Err(TryRecvError::Empty) => {}
+                    done => {
+                        // What comes late may be of something else.
+                        let good = since.elapsed() < LATE;
+                        done.ok()
+                            .flatten()
+                            .filter(|_| good)
+                            .into_iter()
+                            .for_each(shows);
+                        taken = None;
+                    }
                 }
+            } else if seen && here.elapsed() > next && !self.plays() {
+                next = pictures.next().unwrap_or(here.elapsed() + AGAIN);
+                taken = Some((Instant::now(), take_picture(window)));
             }
         }
     }

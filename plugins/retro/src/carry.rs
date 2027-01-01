@@ -5,9 +5,9 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::win::{create, delete, rename, Held};
+use crate::win::{create, delete, rename, take, Held};
 
 /// How much is written before it is asked again whether the person wants it to stop.
 const PART: usize = 4 << 20;
@@ -21,6 +21,8 @@ pub struct Way {
     pub done: AtomicU64,
     /// The person wants it no more. What is not whole goes, and what was there stays.
     pub stop: AtomicBool,
+    /// Some of a game may be in the one place and some in the other just now. It is for a moment, and not to be cut off.
+    pub between: AtomicBool,
 }
 
 /// From where and to where.
@@ -45,8 +47,8 @@ impl From<io::Error> for Trouble {
     }
 }
 
-/// How often it is tried to bring a file back, and how long apart. Whatever looks at a new file has it for a moment only.
-const BACK: (usize, Duration) = (20, Duration::from_millis(50));
+/// How long it is tried to bring the files back, all together, and how long apart. FinalTools waits two seconds for the end.
+const BACK: (Duration, Duration) = (Duration::from_millis(900), Duration::from_millis(30));
 
 /// Whether every old file is gone afterwards: one that may not be deleted stays where it was, too.
 pub fn carry(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
@@ -77,11 +79,24 @@ impl Way {
 }
 
 fn rename_all(files: &[Pair], way: &Way) -> Result<(), Trouble> {
-    for (n, (from, to)) in files.iter().enumerate() {
-        if let Err(e) = way.goes().and_then(|()| rename(from, to)) {
+    // Nobody moves them, or puts others in their places, from here on until all of it is done.
+    let held: io::Result<Vec<File>> = files.iter().map(|(from, _)| take(from)).collect();
+    let held = held?;
+    way.goes()?;
+    way.between.store(true, Ordering::Release);
+    let done = rename_held(&held, files);
+    way.between.store(false, Ordering::Release);
+    done
+}
+
+fn rename_held(held: &[File], files: &[Pair]) -> Result<(), Trouble> {
+    for (n, (file, (_, to))) in held.iter().zip(files).enumerate() {
+        if let Err(e) = rename(file, to) {
+            let until = Instant::now() + BACK.0;
             // All of them, also when one of them stays.
-            let apart = files[..n].iter().filter(|p| !bring_back(p));
-            let apart: Vec<_> = apart.map(|(_, to)| to.clone()).collect();
+            let gone = held.iter().zip(files).take(n);
+            let apart = gone.filter(|(file, (from, _))| !bring_back(file, from, until));
+            let apart: Vec<_> = apart.map(|(_, (_, to))| to.clone()).collect();
             return Err(match apart.is_empty() {
                 true => e.into(),
                 false => Trouble::Apart(apart),
@@ -91,13 +106,16 @@ fn rename_all(files: &[Pair], way: &Way) -> Result<(), Trouble> {
     Ok(())
 }
 
-fn bring_back((from, to): &Pair) -> bool {
-    (0..BACK.0).any(|n| {
-        if n > 0 {
-            std::thread::sleep(BACK.1);
+fn bring_back(file: &File, from: &Path, until: Instant) -> bool {
+    loop {
+        if rename(file, from).is_ok() {
+            return true;
         }
-        rename(to, from).is_ok()
-    })
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(BACK.1);
+    }
 }
 
 /// A new file beside `to`, for what is not whole yet. Another one that is called so is somebody's.
@@ -128,10 +146,12 @@ fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
             new.push(beside(to)?);
             copy(&held.file, &new[new.len() - 1].1, way)?;
         }
-        for ((path, _), (_, to)) in new.iter().zip(files) {
+        for ((_, file), (_, to)) in new.iter().zip(files) {
             way.goes()?;
-            rename(path, to)?;
+            rename(file, to)?;
             placed += 1;
+            // The old one goes after this.
+            file.sync_all()?;
         }
         Ok(())
     };
@@ -148,9 +168,13 @@ fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
             false => Trouble::Left(left),
         });
     }
-    // Every one of them, also when one stays.
+    // Every one of them, also when one stays. Until then the new ones are held: nobody puts something else there.
+    way.between.store(true, Ordering::Release);
     let stay = old.into_iter().map(Held::delete).filter(|gone| !gone);
-    Ok(stay.count() == 0)
+    let stay = stay.count();
+    drop(new);
+    way.between.store(false, Ordering::Release);
+    Ok(stay == 0)
 }
 
 fn copy(mut old: &File, mut new: &File, way: &Way) -> io::Result<()> {
@@ -176,7 +200,6 @@ fn copy(mut old: &File, mut new: &File, way: &Way) -> io::Result<()> {
     if let Ok(at) = about.modified() {
         let _ = new.set_modified(at);
     }
-    // The old one goes after this.
     new.sync_all()
 }
 
@@ -306,10 +329,12 @@ mod tests {
         let own = Temporary::new();
         let files = two(&own.0);
         fs::create_dir_all(own.0.join("psx")).unwrap();
-        rename(&files[0].0, &files[0].1).unwrap();
+        let file = take(&files[0].0).unwrap();
+        rename(&file, &files[0].1).unwrap();
         // Another one is where it was.
         fs::write(&files[0].0, "new").unwrap();
-        assert!(!bring_back(&files[0]));
+        assert!(!bring_back(&file, &files[0].0, Instant::now()));
+        assert_eq!(fs::read(&files[0].1).unwrap(), b"Disc.cue");
         assert_eq!(fs::read(&files[0].0).unwrap(), b"new");
         let words = why(&Trouble::Apart(files.map(|f| f.1).to_vec()));
         assert!(words.contains("Disc.cue") && words.contains("Disc.bin"));
@@ -317,18 +342,55 @@ mod tests {
         assert!(words.contains("X:\\copy") && words.contains("原来的都在"));
     }
 
+    /// What was moved or written is what is brought back or deleted: no other program puts its own in the place of it meanwhile.
     #[test]
-    fn only_what_was_made_here_is_deleted() {
+    fn nobody_puts_another_in_the_place_of_what_is_moved() {
         let own = Temporary::new();
-        let (path, file) = beside(&own.0.join("Disc.bin")).unwrap();
+        let files = two(&own.0);
+        fs::create_dir_all(own.0.join("psx")).unwrap();
+        let (path, made) = beside(&own.0.join("Disc.bin")).unwrap();
         let to = own.0.join("Disc.bin");
-        rename(&path, &to).unwrap();
-        // Another program puts its own there.
-        fs::rename(&to, own.0.join("aside")).unwrap();
-        fs::write(&to, "theirs").unwrap();
-        assert!(delete(file));
-        assert_eq!(there(&own.0, ""), ["Disc.bin"]);
-        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+        let aside = own.0.join("aside");
+        assert!(fs::rename(&path, &aside).is_err() && fs::remove_file(&path).is_err());
+        rename(&made, &to).unwrap();
+        assert!(fs::rename(&to, &aside).is_err() && fs::write(&to, "theirs").is_err());
+
+        let taken = take(&files[0].0).unwrap();
+        assert!(fs::rename(&files[0].0, &aside).is_err());
+        rename(&taken, &files[0].1).unwrap();
+        assert!(fs::rename(&files[0].1, &aside).is_err());
+        // It is never written over another one.
+        assert!(rename(&taken, &files[1].0).is_err());
+        assert_eq!(fs::read(&files[1].0).unwrap(), b"Disc.bin");
+        assert!(bring_back(&taken, &files[0].0, Instant::now()));
+        assert!(delete(made) && !to.exists());
+        assert_eq!(there(&own.0, "a").len(), 2);
+    }
+
+    /// The second has something in its place that came after it was looked there.
+    #[test]
+    fn what_went_comes_back() {
+        let own = Temporary::new();
+        let files = two(&own.0);
+        fs::create_dir_all(own.0.join("psx")).unwrap();
+        fs::write(&files[1].1, "another").unwrap();
+        let way = Way::default();
+        assert!(matches!(rename_all(&files, &way), Err(Trouble::No(_))));
+        assert!(!way.between.load(Ordering::Acquire));
+        assert_eq!(there(&own.0, "a"), ["Disc.bin", "Disc.cue"]);
+        assert_eq!(there(&own.0, "psx"), ["Disc.bin"]);
+        assert_eq!(fs::read(&files[1].1).unwrap(), b"another");
+    }
+
+    /// To a path that is too long for most programs.
+    #[test]
+    fn a_long_way_is_gone_as_well() {
+        let own = Temporary::new();
+        let files = two(&own.0);
+        let deep = own.0.join("d".repeat(120)).join("e".repeat(120));
+        let to = deep.join("Disc.cue");
+        assert!(carry(&[(files[0].0.clone(), to.clone())], &Way::default()).unwrap());
+        assert_eq!(fs::read(&to).unwrap(), b"Disc.cue");
     }
 
     #[test]

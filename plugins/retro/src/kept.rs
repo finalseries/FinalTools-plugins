@@ -155,6 +155,13 @@ pub const CANNOT: &str = "没能记住这次的改动，磁盘可能满了或不
 static CHANGES: Mutex<()> = Mutex::new(());
 
 /// The plug-in's folder.
+/// An emulator that the person showed: what ES-DE's lists call it, as several have a program of the same name, and where it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub name: String,
+    pub program: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub struct Folder(PathBuf);
 
@@ -261,17 +268,25 @@ impl Folder {
     }
 
     /// The last one first.
-    pub fn emulators(&self) -> Vec<PathBuf> {
-        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
-        let kept = fs::read(self.0.join(EMULATORS)).ok().and_then(read);
-        kept.unwrap_or_default()
+    pub fn emulators(&self) -> Vec<Shown> {
+        self.read_emulators().unwrap_or_default()
     }
 
-    pub fn add_emulator(&self, program: &Path) -> io::Result<()> {
+    /// An error is as with the places.
+    fn read_emulators(&self) -> io::Result<Vec<Shown>> {
+        match fs::read(self.0.join(EMULATORS)) {
+            Ok(all) => serde_json::from_slice(&all)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn add_emulator(&self, new: Shown) -> io::Result<()> {
         let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut all = self.emulators();
-        all.retain(|p| p != program);
-        all.insert(0, program.into());
+        let mut all = self.read_emulators()?;
+        all.retain(|s| *s != new);
+        all.insert(0, new);
         all.truncate(50);
         let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
         put(&self.0.join(EMULATORS), &all)
@@ -535,13 +550,18 @@ pub mod tests {
         let own = Temporary::new();
         let folder = Folder::new(&own.0);
         assert!(folder.emulators().is_empty());
-        for one in ["C:/a.exe", "C:/b.exe", "C:/a.exe"] {
-            folder.add_emulator(Path::new(one)).unwrap();
+        let shown = |name: &str| Shown {
+            name: name.into(),
+            program: "C:/a.exe".into(),
+        };
+        for one in ["A", "B", "A"] {
+            folder.add_emulator(shown(one)).unwrap();
         }
-        assert_eq!(
-            folder.emulators(),
-            ["C:/a.exe", "C:/b.exe"].map(PathBuf::from)
-        );
+        assert_eq!(folder.emulators(), ["A", "B"].map(shown));
+        // What cannot be read now is not written over.
+        fs::write(own.0.join(EMULATORS), "[{").unwrap();
+        assert!(folder.add_emulator(shown("C")).is_err());
+        assert_eq!(fs::read(own.0.join(EMULATORS)).unwrap(), b"[{");
     }
 
     #[test]

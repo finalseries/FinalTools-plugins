@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::find::{self, EmuDeck};
-use crate::kept::Folder;
+use crate::kept::{Folder, Shown};
 use crate::sort::CONSOLES;
 use crate::{esde, settings, win};
 
@@ -146,24 +146,22 @@ impl Alone {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
     pub deck: Option<EmuDeck>,
-    /// Only where there is no EmuDeck.
     pub alone: Option<Alone>,
     /// The folders that the person gave.
     pub own: Vec<PathBuf>,
     /// The one that is made for whoever has none.
     pub made: Option<PathBuf>,
     /// Emulators that the person showed, the last one first.
-    pub shown: Vec<PathBuf>,
+    pub shown: Vec<Shown>,
     /// Emulators are looked for on all of this computer.
     pub wide: bool,
 }
 
 impl Setup {
     pub fn here(folder: &Folder) -> Setup {
-        let deck = EmuDeck::here();
         Setup {
-            alone: if deck.is_none() { Alone::here() } else { None },
-            deck,
+            deck: EmuDeck::here(),
+            alone: Alone::here(),
             made: settings::made(win::documents().as_deref()),
             wide: true,
             ..Setup::default()
@@ -202,6 +200,8 @@ fn places() -> Vec<PathBuf> {
     }
     let steam = of("ProgramFiles(x86)").map(|p| p.join("Steam/steamapps/common"));
     places.extend(steam);
+    // Windows may have some of a person's folders on the network.
+    places.retain(|p| !win::is_far(p));
     places
 }
 
@@ -217,7 +217,7 @@ pub fn programs() -> Vec<PathBuf> {
         .filter_map(of)
         .map(|p| p.join("Microsoft/Windows/Start Menu/Programs"));
     let mut links = Vec::new();
-    for menu in menus.chain(win::desktop()) {
+    for menu in menus.chain(win::desktop()).filter(|m| !win::is_far(m)) {
         esde::look(&menu, &["lnk".into()], 3, &mut links);
     }
     let mut programs = win::lead_to(&links);

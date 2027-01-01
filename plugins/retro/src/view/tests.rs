@@ -851,8 +851,15 @@ fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
     assert_eq!(person.is(|b| b.page), Page::Sort);
     person.press("escape");
     assert_eq!(person.is(|b| (b.page, b.sorting.picked)), (Page::Sort, 1));
+    // More of them come meanwhile, and what is picked stays.
+    let more = put("More.nds");
+    person.does(|b, cx| b.add(vec![more.clone()], cx));
+    person.until(|b| b.sorting.waits() == 2);
+    assert_eq!(person.is(|b| (b.page, b.sorting.picked)), (Page::Sort, 1));
     person.press("enter");
     person.press("enter");
+    person.until(|b| b.sorting.is_at("NDS"));
+    person.press("escape");
     person.until(|b| b.page == Page::Wall && b.games.len() == 2);
     assert!(!disc.is_file() && deck.games.join("ps2/Sea.iso").is_file());
     person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("2 个游戏")));
@@ -964,7 +971,9 @@ fn whoever_has_no_emudeck_plays_all_the_same(cx: &mut TestAppContext) {
     assert!(person.is(|b| b.setup.shown.is_empty()));
     person.does(|b, cx| b.show_emulator(vec![program.clone()], cx));
     person.until(|b| b.needs.as_ref().is_some_and(|n| n.ready));
-    assert_eq!(person.is(|b| b.setup.shown.clone()), [program]);
+    let shown = person.is(|b| b.setup.shown.clone());
+    assert_eq!((shown.len(), &shown[0].program), (1, &program));
+    assert_eq!(shown[0].name, "PPSSPP");
     person.press("enter");
     person.until(|b| b.page == Page::Wall && b.games[0].played > 0);
 

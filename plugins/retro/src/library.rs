@@ -89,10 +89,15 @@ pub fn places(mut given: Vec<PathBuf>, setup: &Setup) -> Vec<PathBuf> {
 pub fn ids(folder: &Folder, setup: &Setup) -> BTreeSet<String> {
     let places = places(folder.places(), setup).into_iter();
     let (far, near): (Vec<_>, Vec<_>) = places.partition(|p| is_far(p));
-    let files: BTreeSet<_> = find::all(&near).into_iter().map(|f| f.path).collect();
-    let is_there = |path: &PathBuf| files.contains(path) || far.iter().any(|f| path.starts_with(f));
+    let files = find::all(&near).into_iter();
+    let files: BTreeMap<_, _> = files.map(|f| (f.path, (f.size, f.changed))).collect();
+    // Another game may be called the same by now.
+    let is_there = |path: &PathBuf, known: &Known| {
+        files.get(path) == Some(&(known.size, known.changed))
+            || far.iter().any(|f| path.starts_with(f))
+    };
     let known = folder.read().known.into_iter();
-    let own = known.filter(|(path, _)| is_there(path));
+    let own = known.filter(|(path, known)| is_there(path, known));
     let away = esde::games(setup, true).into_iter().map(|g| g.id);
     own.filter_map(|(_, k)| k.id).chain(away).collect()
 }
@@ -348,6 +353,13 @@ mod tests {
         let all = ids(&folder, &Setup::default());
         assert_eq!(all, [first.clone(), second.clone()].into());
         assert_eq!(folder.covers(all, 9), [second.clone(), first.clone()]);
+        // Another game is called like one of them now, and was not read yet.
+        let old = fs::read(two.join("game.gb")).unwrap();
+        fs::write(two.join("game.gb"), [tiny::gb(3), vec![0; 9]].concat()).unwrap();
+        assert_eq!(ids(&folder, &Setup::default()), [first.clone()].into());
+        let about = kept.known.get_mut(&two.join("game.gb")).unwrap();
+        fs::write(two.join("game.gb"), old).unwrap();
+        about.changed = find::all(std::slice::from_ref(&two))[0].changed;
         // That of a far one is taken to be as it was.
         let far = PathBuf::from(r"\\far\games");
         let of = kept.known[&one.join("game.gb")].clone();
