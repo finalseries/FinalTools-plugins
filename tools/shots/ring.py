@@ -3,6 +3,10 @@ window of files that is drawn here from `samples/`, or over nothing, so that nob
 
     cargo run --release -p drag-ring --example looks -- <folder>
     python tools/shots/ring.py <folder>
+
+And the one of the windows that ask, from what the test `ask::look::pictures` of 格式转换 wrote into FT_LOOK:
+
+    python tools/shots/ring.py --asked <folder>
 """
 from __future__ import annotations
 
@@ -104,7 +108,24 @@ def pointer(on: Image.Image, x: int, y: int) -> None:
     on.paste(picture, (x - 3, y - 3), picture)
 
 
+def asked(folder: str) -> None:
+    """The colour picker, and beside it the two cards."""
+    page = backdrop()
+    of = lambda name: Image.open(os.path.join(folder, f"{name}-light.png")).convert("RGBA")
+    picker = of("pick").convert("RGB")
+    at = (70, (HIGH - picker.height) // 2)
+    shadow(page, (*at, at[0] + picker.width, at[1] + picker.height), 16, 34, 110)
+    page.paste(picker, at, rounded(picker.size, 16))
+    # Each has its own shadow around it.
+    for name, y in (("size", 75), ("all-films", 528)):
+        card = of(name)
+        page.paste(card, (WIDE - card.width + 6, y), card)
+    page.save(os.path.join(STORE, "asked.png"), optimize=True)
+
+
 def main() -> None:
+    if sys.argv[1] == "--asked":
+        return asked(sys.argv[2])
     drawn = sys.argv[1]
     os.makedirs(STORE, exist_ok=True)
     os.makedirs(OPENS, exist_ok=True)
