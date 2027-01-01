@@ -141,7 +141,7 @@ struct Told {
     cost: String,
     #[serde(default)]
     note: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "page::parts")]
     shots: Vec<ToldShot>,
 }
 
@@ -805,12 +805,8 @@ fn add_pages(
     std::fs::create_dir_all(images).map_err(|e| format!("{}: {e}", images.display()))?;
     for entry in &mut index.plugins {
         let folder = store.join(&entry.id).join("store");
-        if let Some(mut page) = page_of(&folder, &entry.id, &entry.version, Some(images))? {
-            page.icon = icons.remove(&entry.id);
-            page.check(&is_asset)
-                .map_err(|e| format!("{}: {e}", folder.join(STORE_FILE).display()))?;
-            entry.page = Some(page);
-        }
+        let icon = icons.remove(&entry.id);
+        entry.page = page_of(&folder, &entry.id, &entry.version, icon, Some(images))?;
     }
     Ok(())
 }
@@ -822,12 +818,12 @@ fn add_front(index: &mut Index, front: &Path, images: &Path) -> Result<(), Strin
     Ok(())
 }
 
-/// What `folder` tells of plug-in `id` at `version`, without its icon: that is the package's. None when it has no
-/// `store.json`. The pictures are written into `images`, when there is one.
+/// What `folder` tells of plug-in `id` at `version`, with the `icon` its package has. None when it has no `store.json`. The pictures are written into `images`, when there is one.
 fn page_of(
     folder: &Path,
     id: &str,
     version: &str,
+    icon: Option<Image>,
     images: Option<&Path>,
 ) -> Result<Option<Page>, String> {
     let file = folder.join(STORE_FILE);
@@ -872,7 +868,7 @@ fn page_of(
         running: told.running,
         cost: told.cost,
         note: told.note,
-        icon: None,
+        icon,
         shots,
         news,
         category: told.category,
@@ -902,10 +898,23 @@ fn check(
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let plugin = manifest::decode(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        if plugin.id != id {
+            return Err(format!(
+                "{}: its id is {}, not {id}",
+                file.display(),
+                plugin.id
+            ));
+        }
         Ok(plugin.version.to_string())
     };
     let page = |id: &String| {
-        let page = page_of(&plugins.join(id).join("store"), id, &version(id)?, None)?;
+        let page = page_of(
+            &plugins.join(id).join("store"),
+            id,
+            &version(id)?,
+            None,
+            None,
+        )?;
         let page = page.ok_or_else(|| format!("{id} has no {STORE_FILE}"))?;
         Ok(match page.news {
             Some(news) => format!("OK {id}: {:?} of {}, {}", news.kind, news.since, news.title),
@@ -1414,6 +1423,16 @@ mod tests {
         assert!(all.iter().all(Result::is_ok), "{all:?}");
         let some = check(&plugins, &front, &["roon".into(), "nothing".into()]).unwrap();
         assert!(some[0].is_ok() && some[1].is_err() && some.len() == 2);
+    }
+
+    #[test]
+    fn check_refuses_a_folder_that_is_not_named_after_its_plug_in() {
+        let s = Scratch::new("other-id");
+        std::fs::create_dir_all(s.path("other/store")).unwrap();
+        std::fs::write(s.path("other/plugin.json"), MANIFEST).unwrap();
+        let off = check(&s.0, &s.0, &["other".into()]).unwrap().remove(0);
+        let off = off.unwrap_err();
+        assert!(off.ends_with("its id is echo, not other"), "{off}");
     }
 
     /// The store data of this repository's own plug-ins is whole and about the versions they are at.
