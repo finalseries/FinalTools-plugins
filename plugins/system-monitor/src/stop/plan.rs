@@ -23,6 +23,7 @@ pub struct Listed {
     /// The number of the one that started it, whoever has that now.
     pub(super) parent: u32,
     name: Vec<u16>,
+    pub(super) session: u32,
 }
 
 /// All that run at one moment.
@@ -37,6 +38,7 @@ impl Listing {
             id: processes::identity(&raw, sequence),
             parent: raw.parent,
             name: raw.name,
+            session: raw.session,
         });
         Ok(Listing::new(all.collect()))
     }
@@ -103,6 +105,8 @@ pub struct Target {
     /// How far below the one that was chosen.
     pub level: usize,
     pub whose: Whose,
+    /// The person's own rights are not enough for it, and Windows will ask (C20).
+    pub is_beyond: bool,
 }
 
 /// What the person is asked about, and what is ended if they say so: these and no others (SM-REQ-517).
@@ -116,6 +120,28 @@ pub struct Plan {
     pub still: usize,
     /// All that ran when it was made, by their numbers.
     pub(super) known: HashMap<u32, Identity>,
+}
+
+impl Plan {
+    /// These and no others, for whoever was told to end them. Nothing is known of them but who they are.
+    pub fn of(all: Vec<Identity>) -> Plan {
+        let first = all.first().copied();
+        let target = |id| Target {
+            id,
+            name: Outside::new(&[], LONG),
+            path: Shown::Reading,
+            level: 0,
+            whose: Whose::Own,
+            is_beyond: false,
+        };
+        Plan {
+            op: first.map_or(Op::Group(Arc::new([])), Op::One),
+            targets: all.into_iter().map(target).collect(),
+            below: 0,
+            still: 0,
+            known: HashMap::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +258,19 @@ impl Listing {
     }
 }
 
-pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan, NoPlan> {
+/// What the service has said of one that this process may not look at.
+fn told(ours: &Ours, of: &Listed) -> Option<Safety> {
+    let facts = crate::facts::client::of(&of.id)?;
+    Some(ours.look_told(of.id.pid, of.session, &facts))
+}
+
+/// `may_ask`: there is a program that ends what the person's own may not, for which Windows asks.
+pub fn plan(
+    op: &Op,
+    still: &HashSet<Identity>,
+    ours: &Arc<Ours>,
+    may_ask: bool,
+) -> Result<Plan, NoPlan> {
     let until = Instant::now() + WHOLE;
     if let Op::One(id) = op {
         if still.contains(id) {
@@ -289,6 +327,12 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
                 }
             },
         };
+        let is_beyond = may_ask && safety == Safety::Unsure(Lack::Administrator);
+        let is_beyond = is_beyond && before <= super::beyond::MOST;
+        let safety = match is_beyond.then(|| told(ours, &list.all[n])).flatten() {
+            Some(told) => told,
+            None => safety,
+        };
         match safety {
             Safety::Kept(why) => refuse(Why::Kept(why)),
             Safety::Unsure(lack) => refuse(Why::Unsure(lack)),
@@ -300,6 +344,7 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
                     path: Shown::Reading,
                     level,
                     whose,
+                    is_beyond,
                 });
             }
         }
@@ -341,6 +386,7 @@ mod tests {
             },
             parent,
             name: Vec::new(),
+            session: 1,
         }
     }
 

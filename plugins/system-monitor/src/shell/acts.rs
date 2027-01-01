@@ -16,7 +16,8 @@ pub(super) fn why_not_done(of: Outcome) -> Option<SharedString> {
         Outcome::NotAdministrator => words::HEAT_NOT_ADMINISTRATOR,
         Outcome::Changed => words::ACT_CHANGED,
         Outcome::Busy => words::SWITCH_WHY_BUSY,
-        Outcome::Unknown => words::LACK_UNKNOWN,
+        // Of processes it is told of each ([`crate::stop::beyond`]).
+        Outcome::Unknown | Outcome::Process(..) => words::LACK_UNKNOWN,
         Outcome::Failed(5) => words::ACT_DENIED,
         Outcome::Failed(1051) => words::SERVICE_NEEDED_BY_SOME,
         Outcome::Failed(1052 | 1061) => words::SERVICE_STAYS,

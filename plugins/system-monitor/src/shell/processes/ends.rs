@@ -234,6 +234,8 @@ fn why_so(of: End) -> Option<SharedString> {
         End::NotDone(NotDone::Unknown(lack)) => words::KEPT_UNKNOWN_WHY.with(&[&why(lack).text()]),
         End::NotDone(NotDone::Others) => words::END_OTHERS.text(),
         End::NotDone(NotDone::Closing) => words::END_CLOSED.text(),
+        End::NotDone(NotDone::Declined) => words::HEAT_REFUSED.text(),
+        End::NotDone(NotDone::NotRun) => words::END_NOT_RUN.text(),
     })
 }
 
@@ -409,6 +411,7 @@ impl Asked {
         };
         note(words::END_OTHER, self.count(|t| t.whose == Whose::Other));
         note(words::END_SYSTEM, self.count(|t| t.whose == Whose::System));
+        note(words::END_BEYOND, self.count(|t| t.is_beyond));
         note(below, plan.below);
         note(words::END_HIDDEN, self.hidden);
         note(words::END_STILL, plan.still);
@@ -444,6 +447,9 @@ impl Asked {
                 Whose::Own => {}
                 Whose::Other => cell.push(own(words::END_TAG_OTHER.text())),
                 Whose::System => cell.push(own(words::END_TAG_SYSTEM.text())),
+            }
+            if of.is_beyond {
+                cell.push(own(words::END_TAG_BEYOND.text()));
             }
             if self.seen.ended.get(n) == Some(&true) {
                 cell.push(own(words::END_TAG_ENDED.text()));
@@ -696,15 +702,17 @@ impl Shell {
         ends.now = Now::Planning;
         self.processes.word = words::END_LOOKING.text();
         cx.notify();
+        let may_ask = self.can_act();
         let ends = &mut self.processes.ends;
         #[cfg(test)]
         if let Some(given) = &mut ends.given {
             return given.push(op);
         }
         let (number, mail) = (ends.number, self.mail.clone());
-        ends.stopper.plan(op, ends.still.clone(), move |news| {
-            mail.send(super::Letter::Ends(number, news));
-        });
+        ends.stopper
+            .plan(op, ends.still.clone(), may_ask, move |news| {
+                mail.send(super::Letter::Ends(number, news));
+            });
     }
 
     pub(in super::super) fn ends_news(
@@ -862,6 +870,8 @@ impl Shell {
 
     /// The person has said so: only now is anything done.
     pub(in super::super) fn end_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = || crate::system::handle(window).map(|own| own.0 as isize);
+        let asks = self.can_act().then(owner);
         let ends = &mut self.processes.ends;
         let asked = match std::mem::replace(&mut ends.now, Now::Acting) {
             Now::Asking(asked) if !asked.have_all_ended() && !self.closing => asked,
@@ -876,7 +886,7 @@ impl Shell {
             ends.confirmed += usize::from(ends.given.is_some());
         }
         if let Some(watch) = asked.watch {
-            ends.stopper.act(asked.plan, watch, move |news| {
+            ends.stopper.act(asked.plan, watch, asks, move |news| {
                 mail.send(super::Letter::Ends(number, news));
             });
         }

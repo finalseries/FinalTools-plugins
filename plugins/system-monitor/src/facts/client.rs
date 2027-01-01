@@ -24,6 +24,12 @@ pub fn of(id: &Identity) -> Option<Facts> {
     all().get(&(id.pid, id.created?)).cloned()
 }
 
+/// As if the service had said it.
+#[cfg(test)]
+pub fn give(id: &Identity, of: Facts) {
+    all().insert((id.pid, id.created.unwrap()), of);
+}
+
 /// As long as it is kept. What was told before stays.
 pub struct Listening {
     _ear: Ear,

@@ -10,7 +10,7 @@ use super::*;
 use crate::metrics::details::{program, Letters};
 use crate::metrics::identity::Sequence;
 use crate::metrics::sys::process::{Process, Rights};
-use crate::stop::guard::Kept;
+use crate::stop::guard::{Kept, Whose};
 
 /// Ended with the test, however that goes.
 struct Own(Child);
@@ -53,7 +53,7 @@ fn ours() -> Arc<Ours> {
 }
 
 fn planned(op: Op) -> Result<Plan, NoPlan> {
-    plan(&op, &HashSet::new(), &ours())
+    plan(&op, &HashSet::new(), &ours(), false)
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn this_program_and_its_host_are_refused_and_with_them_all_above_them() {
 fn whoever_was_asked_to_end_before_is_waited_for() {
     let one = waits();
     let of = id(one.0.id());
-    let again = plan(&Op::One(of), &HashSet::from([of]), &ours());
+    let again = plan(&Op::One(of), &HashSet::from([of]), &ours(), false);
     assert!(matches!(again, Err(NoPlan::Still)));
 }
 
@@ -226,4 +226,68 @@ fn one_that_was_there_is_not_new_when_less_was_read_of_it() {
         .new
         != 1
     {}
+}
+
+/// The same as the program does it that Windows has asked about, with the rights there are.
+#[test]
+fn whoever_is_told_to_end_some_ends_these_and_no_others() {
+    use crate::acts::{ends::end_all, NoEnd, Outcome};
+    let (mut one, mut two, mut other) = (waits(), waits(), waits());
+    let ids = vec![id(one.0.id()), id(two.0.id())];
+
+    // One of them is another by now: then nobody is ended.
+    let mut wrong = ids.clone();
+    wrong[1].created = Some(1);
+    wrong.push(id(std::process::id()));
+    let own = Outcome::Process(2, NoEnd::Kept(Kept::Own));
+    assert_eq!(end_all(wrong), own);
+    assert!(runs(&mut one) && runs(&mut two));
+
+    assert_eq!(end_all(ids.clone()), Outcome::Done);
+    assert!(!runs(&mut one) && !runs(&mut two) && runs(&mut other));
+    assert_eq!(end_all(ids), Outcome::Done, "they have ended");
+}
+
+/// What this process may not look at is judged by what the service said of it, and then Windows is to ask.
+#[test]
+fn one_of_windows_is_asked_about_only_where_there_is_what_ends_it() {
+    use crate::facts::{client::give, Facts};
+    use crate::metrics::sys::process::tests::account;
+    if crate::system::is_elevated() {
+        return;
+    }
+    let list = plan::Listing::read().unwrap();
+    let is_hidden = |id: &Identity| {
+        let refused = match plan(&Op::One(*id), &HashSet::new(), &ours(), true) {
+            Err(NoPlan::Refused(all)) => all,
+            _ => return false,
+        };
+        refused[0].why == Why::Unsure(Lack::Administrator)
+    };
+    // Where nobody is signed in: a service, or what Windows has beside them.
+    let services = list.all.iter().filter(|p| p.session == 0).map(|p| p.id);
+    let hidden: Vec<_> = services.filter(is_hidden).collect();
+    let of = hidden.last().expect("a service");
+    let facts = |critical| Facts {
+        path: Ok(r"\Device\HarddiskVolume3\a.exe".encode_utf16().collect()),
+        account: Ok(account(5, &[18])),
+        integrity: Ok(0x4000),
+        critical: Ok(critical),
+    };
+    give(of, facts(true));
+    let critical = plan(&Op::One(*of), &HashSet::new(), &ours(), true);
+    let Err(NoPlan::Refused(all)) = critical else {
+        panic!("{critical:?}");
+    };
+    assert!(matches!(all[0].why, Why::Kept(_)));
+
+    give(of, facts(false));
+    let refused = plan(&Op::One(*of), &HashSet::new(), &ours(), false);
+    assert!(matches!(refused, Err(NoPlan::Refused(_))));
+    let asked = plan(&Op::One(*of), &HashSet::new(), &ours(), true).unwrap();
+    assert!(asked.targets[0].is_beyond);
+    assert_eq!(asked.targets[0].whose, Whose::System);
+    // No test ever says yes to Windows.
+    let ends = super::beyond::act(&asked, None);
+    assert_eq!(ends, [End::NotDone(NotDone::Declined)]);
 }

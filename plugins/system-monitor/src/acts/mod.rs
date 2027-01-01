@@ -7,11 +7,15 @@
 //! the plug-in: nobody else can have changed what the person agrees to (SM-REQ-121).
 
 #[allow(unsafe_code)]
+pub(crate) mod ends;
+#[allow(unsafe_code)]
 mod services;
 mod startup;
 
 use crate::heat::setup;
 use crate::heat::sys::{run_as_administrator, NotRun};
+use crate::metrics::identity::Identity;
+pub use ends::NoEnd;
 pub use startup::Switch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +24,8 @@ pub enum Act {
     StartService(Vec<u16>),
     StopService(Vec<u16>),
     Startup(Switch),
+    /// These, or none of them.
+    End(Vec<Identity>),
 }
 
 /// The most of the name of a service that Windows takes.
@@ -32,6 +38,7 @@ impl Act {
             Act::StartService(name) => format!("start-service {}", hex(name)),
             Act::StopService(name) => format!("stop-service {}", hex(name)),
             Act::Startup(of) => of.written(),
+            Act::End(all) => ends::written(all),
         }
     }
 
@@ -39,6 +46,9 @@ impl Act {
     pub fn read(with: &[String]) -> Option<Act> {
         if with.first().is_some_and(|what| what == startup::WORD) {
             return Switch::read(&with[1..]).map(Act::Startup);
+        }
+        if with.first().is_some_and(|what| what == ends::WORD) {
+            return ends::read(&with[1..]).map(Act::End);
         }
         let [what, name] = with else { return None };
         let name = of_hex(name).filter(|name| is_name(name, NAME))?;
@@ -87,6 +97,8 @@ pub enum Outcome {
     Busy,
     /// Nobody can say how it is now.
     Unsure,
+    /// Of the processes, this one stood in the way, by its place among them. Those before it may have been ended.
+    Process(u16, NoEnd),
     /// Windows did not do it, by its number.
     Failed(u32),
     /// It did not say.
@@ -110,6 +122,9 @@ impl Outcome {
         if let Outcome::Failed(number) = self {
             return OF_WINDOWS | number & 0xffff;
         }
+        if let Outcome::Process(at, why) = self {
+            return ends::code(at, why);
+        }
         let own = CODES.iter().find(|(of, _)| *of == self);
         own.map_or(1, |(_, code)| *code)
     }
@@ -117,6 +132,9 @@ impl Outcome {
     fn of(code: u32) -> Outcome {
         if code & 0xffff_0000 == OF_WINDOWS {
             return Outcome::Failed(code & 0xffff);
+        }
+        if let Some(of_one) = ends::of_code(code) {
+            return of_one;
         }
         let own = CODES.iter().find(|(_, of)| *of == code);
         own.map_or(Outcome::Unknown, |(of, _)| *of)
@@ -162,6 +180,7 @@ pub fn does(with: &[String]) -> Outcome {
         Some(Act::StartService(name)) => services::start(&name),
         Some(Act::StopService(name)) => services::stop(&name),
         Some(Act::Startup(of)) => of.does(),
+        Some(Act::End(all)) => ends::end(all),
         None => Outcome::Unknown,
     }
 }

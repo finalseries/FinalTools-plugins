@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_
 
 use super::ask::Outcome;
 use super::plan::{self, Failed, Hands, PAWNIO_NAME};
-use super::SERVICE;
+use super::{EDITION, SERVICE};
 use crate::words;
 
 /// Version 2.2.0, as its maker has published and signed it. It may be given on unchanged (pawnio/README.md).
@@ -236,7 +236,9 @@ fn list(program: &Path) -> windows::core::Result<()> {
     set_text(w!("DisplayIcon"), &format!("{program}"))?;
     set_text(w!("UninstallString"), &format!("\"{program}\" uninstall"))?;
     set_number(w!("NoModify"), 1)?;
-    set_number(w!("NoRepair"), 1)
+    set_number(w!("NoRepair"), 1)?;
+    // Last, as it says that all of it is this one.
+    set_number(w!("Edition"), EDITION)
 }
 
 struct Handle(SC_HANDLE);

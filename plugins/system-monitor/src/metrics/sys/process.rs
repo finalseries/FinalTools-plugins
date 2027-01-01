@@ -257,7 +257,8 @@ impl Process {
     }
 }
 
-fn is_place(path: &[u16]) -> bool {
+/// A file, and not only a name: the kernel's own have that.
+pub fn is_place(path: &[u16]) -> bool {
     path.first() == Some(&u16::from(b'\\'))
 }
 

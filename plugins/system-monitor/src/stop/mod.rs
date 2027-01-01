@@ -7,6 +7,7 @@
 //!    that is done for all of them ends one after the other.
 
 pub mod act;
+pub mod beyond;
 pub mod each;
 pub mod guard;
 pub mod plan;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use crate::metrics::identity::Identity;
 use crate::source::Lack;
-use act::Report;
+use act::{End, Report};
 use each::WHOLE;
 use guard::Ours;
 use plan::{NoPlan, Plan};
@@ -88,11 +89,18 @@ impl Stopper {
     }
 
     /// `still` are those that were asked to end and have not yet.
-    pub fn plan(&self, op: Op, still: HashSet<Identity>, tell: impl Fn(News) + Send + 'static) {
+    /// `may_ask` as [`plan::plan`] has it.
+    pub fn plan(
+        &self,
+        op: Op,
+        still: HashSet<Identity>,
+        may_ask: bool,
+        tell: impl Fn(News) + Send + 'static,
+    ) {
         let ours = self.ours.clone();
         std::thread::spawn(move || {
             let (to, planned) = channel();
-            std::thread::spawn(move || drop(to.send(plan::plan(&op, &still, &ours))));
+            std::thread::spawn(move || drop(to.send(plan::plan(&op, &still, &ours, may_ask))));
             let late = |_| Err(NoPlan::Unread(Lack::NoAnswer));
             tell(News::Planned(
                 planned.recv_timeout(WHOLE).unwrap_or_else(late),
@@ -100,14 +108,37 @@ impl Stopper {
         });
     }
 
-    /// The person has said so. `watch` has looked on since they were asked.
-    pub fn act(&self, plan: Arc<Plan>, watch: Watch, tell: impl Fn(News) + Send + Sync + 'static) {
+    /// The person has said so. `watch` has looked on since they were asked. Where their own rights are not enough Windows asks
+    /// for more, if there is a program for that: then `asks` has the window that question belongs to.
+    pub fn act(
+        &self,
+        plan: Arc<Plan>,
+        watch: Watch,
+        asks: Option<Option<isize>>,
+        tell: impl Fn(News) + Send + Sync + 'static,
+    ) {
         let (ours, go) = (self.ours.clone(), self.brake.go());
         std::thread::spawn(move || {
-            let (ends, still) = act::act(&plan, &ours, go);
+            let is_beyond = plan.targets.iter().any(|t| t.is_beyond);
+            let (ends, still) = match is_beyond {
+                true => (Vec::new(), Vec::new()),
+                false => act::act(&plan, &ours, go),
+            };
+            // All is done or nothing, so nothing is when Windows refused the right to one of them before the first was ended.
+            let is_refused = ends.contains(&End::Refused(Lack::Administrator));
+            let is_begun = ends.iter().any(|e| matches!(e, End::Ended | End::NotYet));
+            let Some(owner) = asks.filter(|_| is_beyond || is_refused && !is_begun) else {
+                let new = watch.finish();
+                tell(News::Done(Report { plan, ends, new }));
+                return act::wait(still, move |of| tell(News::Stopped(of)));
+            };
+            let ends = beyond::act(&plan, owner);
+            let all = plan.targets.iter().zip(&ends);
+            let still = all.filter(|(_, end)| **end == End::NotYet);
+            let still = still.map(|(of, _)| of.id).collect();
             let new = watch.finish();
             tell(News::Done(Report { plan, ends, new }));
-            act::wait(still, move |of| tell(News::Stopped(of)));
+            beyond::wait(still, move |of| tell(News::Stopped(of)));
         });
     }
 }

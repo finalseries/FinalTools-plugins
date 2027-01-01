@@ -18,6 +18,7 @@ fn target(pid: u32, name: &str, level: usize) -> Target {
         path: Shown::Value(outside(&format!(r"C:\Apps\{name}"))),
         level,
         whose: Whose::Own,
+        is_beyond: false,
     }
 }
 
@@ -242,6 +243,7 @@ fn what_the_question_says(cx: &mut TestAppContext) {
     targets[1].whose = Whose::Other;
     targets.push(target(9, "c.exe", 2));
     targets[2].whose = Whose::System;
+    targets[2].is_beyond = true;
     let tree = Plan::given(Op::Tree(id(1)), targets, 3, 4);
     press_tree(&shell, cx);
     assert_eq!(planned(&shell, cx, Ok(tree)), Op::Tree(id(1)));
@@ -251,19 +253,20 @@ fn what_the_question_says(cx: &mut TestAppContext) {
     let notes = [
         words::END_OTHER.with(&["1"]),
         words::END_SYSTEM.with(&["1"]),
+        words::END_BEYOND.with(&["1"]),
         words::END_BELOW.with(&["3"]),
         words::END_HIDDEN.with(&["2"]),
         words::END_STILL.with(&["4"]),
         words::END_CERTAIN.text(),
     ];
-    assert_eq!(said[..6], notes.map(|n| n.to_string()));
+    assert_eq!(said[..7], notes.map(|n| n.to_string()));
     // A name is never taken for a word of this program's own.
-    assert!(said[6].starts_with("取消（1），建立于"), "{said:?}");
-    assert!(said[6].ends_with("第 1 层"), "{said:?}");
-    assert!(said[7].contains("[U+202E]"), "{said:?}");
-    assert!(said[7].ends_with("第 2 层，其他用户的进程"), "{said:?}");
+    assert!(said[7].starts_with("取消（1），建立于"), "{said:?}");
+    assert!(said[7].ends_with("第 1 层"), "{said:?}");
+    assert!(said[8].contains("[U+202E]"), "{said:?}");
+    assert!(said[8].ends_with("第 2 层，其他用户的进程"), "{said:?}");
     assert!(
-        said[8].ends_with("第 3 层，Windows 服务账号的进程"),
+        said[9].ends_with("第 3 层，Windows 服务账号的进程，要管理员身份"),
         "{said:?}"
     );
     assert!(said.iter().all(|line| !line.contains("--run")));

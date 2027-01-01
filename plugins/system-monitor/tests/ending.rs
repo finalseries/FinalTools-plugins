@@ -111,7 +111,7 @@ impl<'a> Ends<'a> {
     /// The right to end anything is not asked for as long as nobody has said yes.
     fn plan(&self, op: &Op) -> Result<Plan, NoPlan> {
         let before = to_end(self.wishes.said("rights.txt"));
-        let plan = plan(op, &HashSet::new(), &self.ours);
+        let plan = plan(op, &HashSet::new(), &self.ours, false);
         assert_eq!(to_end(self.wishes.said("rights.txt")), before);
         plan
     }

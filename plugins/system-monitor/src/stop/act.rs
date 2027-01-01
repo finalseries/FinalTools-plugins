@@ -39,6 +39,10 @@ pub enum NotDone {
     Others,
     /// This program is closing.
     Closing,
+    /// Windows asked, and the person did not agree.
+    Declined,
+    /// The program that would have done it did not run, or did not say.
+    NotRun,
 }
 
 impl End {
