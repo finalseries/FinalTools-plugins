@@ -27,6 +27,7 @@ pub fn answer(bytes: &[u8], id: &Id) -> Option<SocketAddrV4> {
     if long != rest.len() || !long.is_multiple_of(4) {
         return None;
     }
+    let mut found = None;
     while let Some((about, more)) = rest.split_first_chunk::<4>() {
         let kind = u16::from_be_bytes([about[0], about[1]]);
         let long = usize::from(u16::from_be_bytes([about[2], about[3]]));
@@ -36,11 +37,11 @@ pub fn answer(bytes: &[u8], id: &Id) -> Option<SocketAddrV4> {
             let port = u16::from_be_bytes([*p0, *p1]) ^ (COOKIE >> 16) as u16;
             let ip = u32::from_be_bytes([*a, *b, *c, *d]) ^ COOKIE;
             let place = SocketAddrV4::new(Ipv4Addr::from(ip), port);
-            return is_ones_own(&place).then_some(place);
+            found = found.or(Some(place));
         }
-        rest = more.get(long.next_multiple_of(4)..).unwrap_or_default();
+        rest = more.get(long.next_multiple_of(4)..)?;
     }
-    None
+    found.filter(is_ones_own)
 }
 
 #[cfg(test)]
@@ -78,6 +79,12 @@ pub mod tests {
         let mut empty = says.clone();
         empty[3] = 0;
         assert_eq!(answer(&empty, &[7; 12]), None);
+        // One with something after the address that is cut off.
+        let mut broken = [&says[..], &[0x80, 0x22, 0, 9, 1, 2, 3, 4]].concat();
+        broken[3] += 8;
+        assert_eq!(answer(&broken, &[7; 12]), None);
+        broken[says.len() + 3] = 3;
+        assert_eq!(answer(&broken, &[7; 12]), Some(place));
         let longer = [&says[..], &[0; 4]].concat();
         assert_eq!(answer(&longer, &[7; 12]), None);
         for end in 0..says.len() {

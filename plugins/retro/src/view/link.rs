@@ -427,7 +427,7 @@ fn says(linking: &Linking) -> Says {
                 linking.name
             ),
             small: Some(
-                tr!("游戏要支持连接线联机，而且两个人都要有对方玩的那个游戏的文件。\n为了找到彼此，会向 Cloudflare 和 Google 的公共服务器问自己的网络地址，别的只在两台电脑之间传。", "The game has to support the link cable, and you both need the files of the games you’re both playing.\nPublic servers from Cloudflare and Google are asked for your internet address. Everything else goes straight between your PCs."),
+                tr!("游戏要支持连接线联机，而且两个人都要有对方玩的那个游戏的文件。\n接上后，你们会把各自这个游戏的存档传给对方，也包括别的模拟器留在游戏文件旁边的。\n网络地址要问 Cloudflare 和 Google 的公共服务器，别的只在两台电脑之间传。", "The game has to support the link cable, and you both need the files of the games you’re both playing.\nOnce connected, you each send the other your save for your game, also one that another emulator left next to the game file.\nCloudflare and Google servers are asked for your internet address. Everything else goes straight between your PCs."),
             ),
             keys: vec![
                 ("room", parts::friends, tr!("开房间", "Open a Room"), Board::open_room),

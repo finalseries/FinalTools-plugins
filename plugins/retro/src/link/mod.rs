@@ -57,6 +57,8 @@ const CLOCKS: std::ops::Range<i64> = 0..7_258_118_400_000;
 const LATEST: u64 = mgba_core::LATEST as u64;
 /// How many pictures later buttons are felt, at least and at most.
 const DELAYS: (u32, u32) = (2, 12);
+/// How many pictures further than where somebody is their buttons can be given, which is one more than they are felt later.
+const AHEAD: u32 = DELAYS.1 + 1;
 /// The pictures of a GBA in a millisecond.
 const PICTURES: f64 = mgba_core::RATE / 1000.;
 
@@ -894,15 +896,17 @@ impl Inside {
 
     fn take_keys(&self, state: &mut State, keys: Keys) {
         let flow = &mut state.flow;
-        // It cannot have played, or have, what this one never gave, and nothing of it goes back. Nothing in there is true then.
+        // It cannot have played, or have, what this one never gave, nor give what is not its turn yet, and nothing of it goes back.
+        // So no more than a few are ever kept here either.
         let given = flow.mine_first + flow.mine.len() as u32;
         let more = keys.at > keys.needs || keys.needs > given || keys.saw > flow.turn;
         let less = keys.at < flow.other_at
             || keys.needs < flow.mine_first
             || keys.saw < flow.other_saw
             || keys.turn < flow.other_turn;
-        if more || less {
-            return;
+        let ends = keys.first.checked_add(keys.down.len() as u32);
+        if more || less || ends.is_none_or(|ends| ends > keys.at.saturating_add(AHEAD)) {
+            return self.end(state, End::Version, Some(Bye::Version));
         }
         flow.begun = true;
         (flow.other_at, flow.other_when) = (keys.at, Instant::now());

@@ -516,27 +516,6 @@ fn an_old_answer_of_a_server_changes_nothing() {
 }
 
 #[test]
-fn buttons_of_no_picture_are_not_taken() {
-    let game = tiny::gba();
-    let offers = [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")]));
-    let links = two(offers, |place| place);
-    links.iter().for_each(|l| drop(deal(l)));
-    let mut state = links[0].0.lock();
-    for first in [u32::MAX, u32::MAX - 1, u32::MAX - 2] {
-        let down = vec![7; 2];
-        links[0].0.take_keys(
-            &mut state,
-            Keys {
-                first,
-                down,
-                ..Keys::default()
-            },
-        );
-    }
-    assert!(state.flow.theirs.is_empty());
-}
-
-#[test]
 fn another_guest_gets_in_when_the_first_gave_up() {
     another_guest(false);
 }
@@ -781,13 +760,7 @@ fn the_last_time_they_are_compared_counts_too() {
 }
 
 #[test]
-fn what_cannot_be_is_not_believed() {
-    let links = same_game(|place| place);
-    links.iter().for_each(|l| drop(deal(l)));
-    links[0].put(1);
-    links[0].put(1);
-    links[0].stand(true);
-    let mut state = links[0].0.lock();
+fn what_cannot_be_ends_it() {
     let says = |at, needs, saw| Keys {
         turn: 7,
         saw,
@@ -796,25 +769,44 @@ fn what_cannot_be_is_not_believed() {
         down: vec![1; 9],
         ..Keys::default()
     };
-    for keys in [says(3, 3, 1), says(0, 3, 1), says(2, 1, 1), says(2, 2, 2)] {
-        links[0].0.take_keys(&mut state, keys);
-        let flow = &state.flow;
-        assert_eq!(
-            (flow.other_at, flow.other_turn, flow.theirs.len()),
-            (0, 0, 0)
-        );
-    }
-    links[0].0.take_keys(&mut state, says(2, 2, 1));
-    assert_eq!((state.flow.other_at, state.flow.theirs.len()), (2, 9));
-    // Nothing goes back.
+    let from = |first, keys| Keys { first, ..keys };
     let before = Keys {
         turn: 5,
         ..says(2, 2, 1)
     };
-    for keys in [says(1, 2, 1), says(1, 1, 1), says(2, 2, 0), before] {
-        links[0].0.take_keys(&mut state, keys);
-        let flow = &state.flow;
-        assert_eq!((flow.other_at, flow.other_saw, flow.other_turn), (2, 1, 7));
+    // What it says first, if anything, and then what cannot be.
+    let good = says(2, 2, 1);
+    for (first, then) in [
+        // More than there is.
+        (None, says(3, 3, 1)),
+        (None, says(0, 3, 1)),
+        (None, says(2, 1, 1)),
+        (None, says(2, 2, 2)),
+        // Buttons of pictures that are far away, or are none.
+        (None, from(AHEAD - 8, says(0, 0, 0))),
+        (None, from(u32::MAX, says(0, 0, 0))),
+        (None, from(u32::MAX - 9, says(0, 0, 0))),
+        // Back again.
+        (Some(&good), says(1, 2, 1)),
+        (Some(&good), says(1, 1, 1)),
+        (Some(&good), says(2, 2, 0)),
+        (Some(&good), before),
+    ] {
+        let links = same_game(|place| place);
+        links.iter().for_each(|l| drop(deal(l)));
+        links[0].put(1);
+        links[0].put(1);
+        links[0].stand(true);
+        let mut state = links[0].0.lock();
+        if let Some(first) = first {
+            links[0].0.take_keys(&mut state, first.clone());
+            assert_eq!((state.flow.other_at, state.flow.theirs.len()), (2, 9));
+        }
+        assert!(!state.is_over());
+        let kept = state.flow.theirs.len();
+        links[0].0.take_keys(&mut state, then);
+        assert_eq!(state.phase, Phase::Ends(End::Version));
+        assert_eq!(state.flow.theirs.len(), kept);
     }
 }
 
