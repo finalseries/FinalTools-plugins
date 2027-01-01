@@ -206,36 +206,55 @@ fn the_keyboard_comes_to_everything_and_back(cx: &mut TestAppContext) {
         assert_eq!(shell.update(cx, |s, _| s.page), *page);
         let first = at(&shell, cx);
         // What is read comes when it comes, and brings its own, such as the tiles above the processes. A round in which that
-        // happened says nothing: another is made.
-        let seen = (0..20).find_map(|_| {
-            let all = |cx: &mut VisualTestContext| {
-                shell.update(cx, |s, _| s.controls.borrow().names().len())
-            };
+        // happened says nothing, there or back: another is made.
+        let all =
+            |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.controls.borrow().names().len());
+        let is_done = (0..20).any(|_| {
+            tab_to(&shell, cx, &first);
             let before = all(cx);
-            let mut seen = vec![first.clone()];
-            loop {
-                cx.simulate_keystrokes("tab");
-                cx.run_until_parked();
-                let now = at(&shell, cx);
-                if now == first {
-                    break;
-                }
-                assert!(!seen.contains(&now), "{now} twice in {seen:?}");
-                seen.push(now);
-            }
+            let round = there_and_back(&shell, cx, &first, before);
             if all(cx) != before {
-                return None;
+                return false;
             }
-            assert_eq!(seen.len(), before, "{seen:?}");
-            Some(seen)
+            round.unwrap();
+            true
         });
-        let seen = seen.expect("a round in which nothing comes");
-        for name in seen.iter().rev() {
-            cx.simulate_keystrokes("shift-tab");
-            cx.run_until_parked();
-            assert_eq!(at(&shell, cx), *name);
+        assert!(is_done, "a round in which nothing comes");
+    }
+}
+
+/// From `first` through all of them to `first` again, and the same way back.
+fn there_and_back(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    first: &str,
+    all: usize,
+) -> Result<(), String> {
+    let mut seen = vec![first.to_string()];
+    loop {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let now = at(shell, cx);
+        if now == first {
+            break;
+        }
+        if seen.contains(&now) {
+            return Err(format!("{now} twice in {seen:?}"));
+        }
+        seen.push(now);
+    }
+    if seen.len() != all {
+        return Err(format!("{all} are there, not {seen:?}"));
+    }
+    for name in seen.iter().rev() {
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        let now = at(shell, cx);
+        if now != *name {
+            return Err(format!("back at {now}, not at {name}"));
         }
     }
+    Ok(())
 }
 
 #[gpui::test]
