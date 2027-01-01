@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "retro"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "ft-plugin-guest",
