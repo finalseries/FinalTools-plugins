@@ -264,6 +264,8 @@ impl Desk {
             }
         }
         self.hold = None;
+        // The last one that was asked for is the one that comes, and none while a question is open about this one.
+        self.opening = None;
         self.settle(cx);
         if self.is_new() {
             self.card = Some(Card::Lose(Next::Open(what)));
@@ -374,6 +376,8 @@ impl Desk {
             self.next = Some(Next::Close);
             return false;
         }
+        // Nobody waits for another picture any more, and it is not to come while there is a question about one.
+        self.opening = None;
         self.settle(cx);
         // What was copied is nowhere once something else is on the clipboard.
         let number = number(cx);

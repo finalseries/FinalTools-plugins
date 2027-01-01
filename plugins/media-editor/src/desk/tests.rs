@@ -577,6 +577,33 @@ fn what_would_be_lost_is_exported_from_the_question(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn no_other_picture_comes_while_there_is_a_question(cx: &mut TestAppContext) {
+    let folder = Folder::new("question");
+    let (desk, cx) = with(&folder, cx);
+    let (b, c) = (folder.picture("b.png"), folder.picture("c.png"));
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    cx.simulate_keystrokes("ctrl-c");
+    until(&desk, cx, |d| d.saving.is_none());
+    take(&desk, What::File(b), cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("words".into()));
+    let closes = cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            d.open(What::File(c), window, cx);
+            d.may_close(window, cx)
+        })
+    });
+    assert!(!closes);
+    // Long enough for it to have come.
+    for _ in 0..30 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(look(&desk, cx).marks.len(), 1);
+    assert!(desk.update(cx, |d, _| d.card.is_some() && d.opening.is_none()));
+}
+
+#[gpui::test]
 fn without_a_folder_for_pictures_nothing_is_written(cx: &mut TestAppContext) {
     let folder = Folder::new("nowhere");
     let (desk, cx) = open(&folder, cx);

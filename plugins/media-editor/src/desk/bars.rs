@@ -602,7 +602,7 @@ impl Desk {
                     Next::Close => ("关掉", "不要了", "导出并关掉"),
                     Next::Open(_) => ("换一张", "不要了", "导出再换"),
                 };
-                let says = format!("{copied}{then}以后，改过的就没有了。导出的图会放在{place}。");
+                let says = format!("{copied}{then}以后，改过的就没有了。\n导出的图会放在{place}。");
                 let export = self.main("first", export, cx, |d, w, cx| d.export_first(w, cx));
                 let stay = self.pill("stay", "继续改", cx, |d, _, _| d.card = None);
                 let lose = self
