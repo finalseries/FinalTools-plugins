@@ -17,7 +17,9 @@ def frame(shot, box, ground, out, part=False, flush=False):
     if flush:
         right = bottom = 1
     room = (round(w * (right - left)), round(h * (bottom - top)))
-    piece = Image.open(shot).convert("RGB").crop(box)
+    piece = Image.open(shot).convert("RGBA").crop(box)
+    # What is see-through there shows the ground here.
+    piece = Image.alpha_composite(Image.new("RGBA", piece.size, ground), piece).convert("RGB")
     k = min(1, (max if flush else min)(room[0] / piece.width, room[1] / piece.height))
     piece = piece.resize((round(piece.width * k), round(piece.height * k)), Image.LANCZOS)
     if flush:

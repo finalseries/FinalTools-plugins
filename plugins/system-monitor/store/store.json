@@ -2,6 +2,8 @@
   "version": "0.3.0",
   "released": "2027-01-01",
   "summary": "看看电脑在忙什么，也能回头查之前在忙什么",
+  "category": "system",
+  "online": false,
   "features": [
     "进程：分组、列表和树状三种看法，看得到每个程序用了多少处理器、内存、网络、显卡和显存",
     "结束进程、整个分组或进程树：每次都先列出会结束哪些，再问一次；Windows 的关键进程不能结束",
@@ -22,6 +24,22 @@
     "历史页多了“最忙的时刻”，按一下就跳到最高的那一分钟",
     "启动项多了开关，连接按程序排在一起"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2027-01-01",
+    "title": "电脑在忙什么，一看就懂",
+    "lead": "处理器、内存、网络和显卡都有曲线，还写着哪个程序用得最多。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#0F4C63",
+      "ink": "light"
+    },
+    "en": {
+      "title": "See what’s keeping your PC busy",
+      "lead": "Graphs for the processor, memory, network, and graphics card, and which apps use the most."
+    }
+  },
   "needs": "64 位 Windows 11 24H2 或更新。默认用管理员身份读取，第一次打开时 Windows 会问一次，不允许也能用；留在后台要 FinalTools 0.18.0 或更新",
   "network": "不联网，也不接受连接",
   "running": "关闭窗口就完全结束。你开启后台运行，它才留在任务栏",

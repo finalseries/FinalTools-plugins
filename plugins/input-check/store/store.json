@@ -2,6 +2,8 @@
   "version": "0.2.5",
   "released": "2026-12-30",
   "summary": "碰一下，就知道键盘、鼠标、手柄有没有毛病",
+  "category": "system",
+  "online": false,
   "features": [
     "碰哪个设备就显示哪个，不用选，也没有步骤",
     "打开就锁定，Win、Alt+Tab 也只用来检测；按住 Esc 两秒解锁，三份结果并排留着",
@@ -14,6 +16,22 @@
   "changes": [
     "在任务管理器和音量合成器里显示自己的名称和图标"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-25",
+    "title": "键盘鼠标坏没坏，碰一下就知道",
+    "lead": "碰哪个就测哪个，手柄也能测，不用设置。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#1F3B57",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Is your keyboard or mouse faulty?",
+      "lead": "Touch a device to test it. Controllers work, too, with nothing to set up."
+    }
+  },
   "needs": "Xbox 手柄能测全部项目；其他手柄只显示按键编号和摇杆，不能震动",
   "network": "不联网，也不记录你按了什么",
   "running": "面板关掉就结束；只在锁定时检测",

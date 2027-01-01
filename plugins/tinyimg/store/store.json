@@ -2,6 +2,8 @@
   "version": "0.4.0",
   "released": "2026-12-31",
   "summary": "把图片拖进来就压小，不动原图",
+  "category": "files",
+  "online": true,
   "features": [
     "支持 PNG、JPG、WebP，一次最多 500 张",
     "压好就自动存在原图旁边，也可以选择替换原图",
@@ -15,6 +17,22 @@
     "画质的三档和压缩一起选，还在面板里",
     "原来的设置和密钥照旧，不用重新设置"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-19",
+    "title": "图片拖进来，马上变小",
+    "lead": "一次最多 500 张，压好存在原图旁边，原图不动。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#1E5A3A",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Drop in pictures to make them smaller",
+      "lead": "Up to 500 at a time. Smaller copies are saved next to your originals."
+    }
+  },
   "network": "默认不联网；填了 Tinify 密钥并选云端时才上传",
   "running": "关掉面板就结束",
   "cost": "免费；云端压缩按 Tinify 的额度",

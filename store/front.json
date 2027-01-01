@@ -1,4 +1,284 @@
 {
-  "news": [],
-  "collections": []
+  "news": [
+    {
+      "kind": "feature",
+      "since": "0.20.0",
+      "date": "2026-12-31",
+      "title": "选中文件，右边就看到内容",
+      "lead": "图片、文本、PDF、影片和压缩文件，不打开就能看。",
+      "cover": {
+        "file": "news-preview.png",
+        "background": "#22476E",
+        "ink": "light"
+      },
+      "points": [
+        "可以接着打字、换文件",
+        "影片和声音按了才播放",
+        "不想要，按 Alt+P 关掉"
+      ],
+      "before": "要打开文件，才知道是不是要找的那个。",
+      "now": "选中就看到里面，不对就换下一个。",
+      "sections": [
+        {
+          "title": "边找边看",
+          "text": "在输入窗搜索文件，选中一个，右边就显示它的内容。在预览里可以用鼠标滚动、缩放和翻页。"
+        },
+        {
+          "title": "想看大小和位置",
+          "text": "按 Alt+I，或在「操作」里选「显示信息」，会再展开一栏：类型、大小、修改时间和位置。"
+        },
+        {
+          "title": "第一次会先问你",
+          "text": "预览要「文件预览」扩展。第一次选中文件时，右边会问要不要安装，按「安装」才下载。"
+        },
+        {
+          "title": "只看你选中的那个",
+          "text": "预览只读取你选中的那一个文件，在本机处理，不上传，也不记录看过什么。"
+        }
+      ],
+      "steps": [
+        "打开输入窗，打文件名里的几个字",
+        "选中一个文件",
+        "看右边的内容"
+      ],
+      "requires": "开启「搜索文件」，并安装「文件预览」扩展",
+      "en": {
+        "title": "Select a file to see what’s inside",
+        "lead": "Look at pictures, text, PDFs, videos, and archives without opening them.",
+        "points": [
+          "Keep typing and switch files",
+          "Videos and sound play when you say so",
+          "Press Alt+P to turn it off"
+        ],
+        "before": "You had to open a file to know if it was the right one.",
+        "now": "Select it to look inside. Not it? Go to the next one.",
+        "sections": [
+          {
+            "title": "Look as you search",
+            "text": "Search for a file and select one to see its contents on the right. Scroll, zoom, and turn pages with your mouse."
+          },
+          {
+            "title": "Size, date, and location",
+            "text": "Press Alt+I, or choose Show Info under Actions, to see the file’s type, size, date modified, and location."
+          },
+          {
+            "title": "It asks first",
+            "text": "Previews need the File Preview extension. The first time you select a file, you’re asked. It’s downloaded only if you choose Install."
+          },
+          {
+            "title": "Only the file you select",
+            "text": "Only the file you select is read, on your PC. Nothing is uploaded, and what you’ve looked at isn’t recorded."
+          }
+        ],
+        "steps": [
+          "Open the launcher and type part of a file name",
+          "Select a file",
+          "See its contents on the right"
+        ],
+        "requires": "File Search turned on, and the File Preview extension installed"
+      }
+    },
+    {
+      "kind": "feature",
+      "since": "0.19.0",
+      "date": "2026-12-31",
+      "title": "打一个算式，答案就出来",
+      "lead": "在输入窗里直接算，按 Enter 就复制答案。",
+      "cover": {
+        "file": "news-sum.png",
+        "background": "#5B3A12",
+        "ink": "light"
+      },
+      "points": [
+        "认得百分数和「1.5万」",
+        "刚复制的算式也会算",
+        "打「截图」，找以前的截图"
+      ],
+      "sections": [
+        {
+          "title": "打了就有答案",
+          "text": "打 128*1.13，答案马上出现，按 Enter 复制。加减乘除、乘方、括号和百分数都行。"
+        },
+        {
+          "title": "复制的算式也行",
+          "text": "刚复制了算式，打开输入窗就能看到结果。"
+        },
+        {
+          "title": "也能找截图和录屏",
+          "text": "打「截图」或「录屏」，就找到以前的截图、录屏和其他图片。后面可以加时间，例如「截图 昨天」。"
+        },
+        {
+          "title": "按图里的文字找",
+          "text": "这一项默认关闭。开启后用 Windows 自带的识别，图片不会上传，认出的文字加密保存在本机。"
+        }
+      ],
+      "steps": [
+        "打开输入窗",
+        "打一个算式，例如 128*1.13",
+        "按 Enter 复制答案"
+      ],
+      "en": {
+        "title": "Type a sum and get the answer",
+        "lead": "Do the math right in the launcher, and press Enter to copy the answer.",
+        "points": [
+          "Percentages work, too",
+          "Solves a sum you’ve just copied",
+          "Type “screenshot” to find past ones"
+        ],
+        "sections": [
+          {
+            "title": "Type it, and it’s done",
+            "text": "Type 128*1.13 and the answer appears right away. Press Enter to copy it. Powers, parentheses, and percentages work, too."
+          },
+          {
+            "title": "Copied sums work, too",
+            "text": "Just copied a sum? Open the launcher to see the answer."
+          },
+          {
+            "title": "Find screenshots and recordings",
+            "text": "Type “screenshot” or “recording” to find past ones and other pictures. Add a time, like “screenshot yesterday.”"
+          },
+          {
+            "title": "Search the text in pictures",
+            "text": "This is off by default. It uses Windows’ own recognition. Pictures aren’t uploaded, and the text is kept encrypted on your PC."
+          }
+        ],
+        "steps": [
+          "Open the launcher",
+          "Type a sum, like 128*1.13",
+          "Press Enter to copy the answer"
+        ]
+      }
+    },
+    {
+      "kind": "feature",
+      "since": "0.18.0",
+      "date": "2026-12-30",
+      "title": "打几个字，找到任何文件",
+      "lead": "这台电脑上的文件和文件夹，直接在输入窗里找。",
+      "cover": {
+        "file": "news-find.png",
+        "background": "#0B4F7A",
+        "ink": "light"
+      },
+      "points": [
+        "只找名称，不读内容",
+        "文件名留在本机，不上传",
+        "找哪些地方，可以自己选"
+      ],
+      "sections": [
+        {
+          "title": "先问你，才开始",
+          "text": "输入窗会问你一次，点「开启」之后才扫描硬盘。不想要，就点「不搜索文件」。"
+        },
+        {
+          "title": "找哪里由你决定",
+          "text": "可以选所有文件、常用文件或个人文件夹，以后在「设置 › 搜索文件」里随时能改。"
+        },
+        {
+          "title": "只打类型，最近的在前",
+          "text": "打 pdf、docx 或 png，这类文件就由新到旧排在前面。这一项要 FinalTools 0.21.0 或更新。"
+        }
+      ],
+      "steps": [
+        "打开输入窗，点「开启」",
+        "打文件名里的几个字",
+        "按 Enter 打开文件"
+      ],
+      "en": {
+        "title": "Type a few letters to find any file",
+        "lead": "Find files and folders on your PC right from the launcher.",
+        "points": [
+          "Searches names, not contents",
+          "File names stay on your PC",
+          "You choose where to look"
+        ],
+        "sections": [
+          {
+            "title": "It asks first",
+            "text": "You’re asked once, and your drives are scanned only after you choose Turn On. If you don’t want it, choose Don’t Search."
+          },
+          {
+            "title": "You choose where",
+            "text": "Search all files, everyday files, or personal folders. Change it anytime in Settings, under File Search."
+          },
+          {
+            "title": "Type a kind, newest first",
+            "text": "Type pdf, docx, or png to see those files, newest first. This needs FinalTools 0.21.0 or later."
+          }
+        ],
+        "steps": [
+          "Open the launcher and choose Turn On",
+          "Type part of a file name",
+          "Press Enter to open the file"
+        ]
+      }
+    }
+  ],
+  "collections": [
+    {
+      "title": "打一句话就行",
+      "lead": "问 AI、换汇率、查单词、开灯",
+      "background": "#3A2E6E",
+      "ink": "light",
+      "plugins": [
+        "gemini",
+        "currency",
+        "dictionary",
+        "homeassistant"
+      ],
+      "en": {
+        "title": "Just type it",
+        "lead": "Ask AI, convert money, look up words, turn on lights"
+      }
+    },
+    {
+      "title": "处理手边的文件",
+      "lead": "先看里面，再转格式、压小、修改",
+      "background": "#262B55",
+      "ink": "light",
+      "plugins": [
+        "preview",
+        "convert",
+        "tinyimg",
+        "editor"
+      ],
+      "en": {
+        "title": "Work on your files",
+        "lead": "Look inside, then convert, shrink, or edit"
+      }
+    },
+    {
+      "title": "电脑哪里不对劲",
+      "lead": "查网络、硬盘、键盘和处理器",
+      "background": "#0F4C63",
+      "ink": "light",
+      "plugins": [
+        "netspeed",
+        "system-monitor",
+        "disk-health",
+        "disk-space",
+        "input-check"
+      ],
+      "en": {
+        "title": "What’s wrong with my PC?",
+        "lead": "Check your network, drives, keyboard, and processor"
+      }
+    },
+    {
+      "title": "动手做一张图",
+      "lead": "画图、改照片、画分镜",
+      "background": "#4B2A63",
+      "ink": "light",
+      "plugins": [
+        "imagegen",
+        "media-editor",
+        "storyboard"
+      ],
+      "en": {
+        "title": "Make something",
+        "lead": "Create images, edit photos, draw storyboards"
+      }
+    }
+  ]
 }

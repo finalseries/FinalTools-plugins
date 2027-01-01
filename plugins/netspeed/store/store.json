@@ -2,6 +2,8 @@
   "version": "0.2.0",
   "released": "2027-01-01",
   "summary": "测网速和延迟，也查出线路卡在哪一段",
+  "category": "system",
+  "online": true,
   "features": [
     "按一下表盘就测速，再按一下停止；按了才会测",
     "下载、上传、延迟和抖动一次测完，还测网络忙的时候延迟有多高",
@@ -14,6 +16,84 @@
     "新增「检查线路」：约 10 秒，看出哪一段在丢包、哪一段慢，并告诉你先做什么",
     "名字从「网速测试」改成「网络诊断」，以前的结果都还在"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.2.0",
+    "date": "2027-01-01",
+    "title": "网络卡，查出是哪一段",
+    "lead": "约 10 秒就知道，丢包是在家里、宽带线路，还是外面的网络。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#1B4A86",
+      "ink": "light"
+    },
+    "points": [
+      "写明你先做什么",
+      "每台设备多慢，都看得到",
+      "一键复制给客服"
+    ],
+    "before": "只能测出网速和延迟，不知道问题在哪里。",
+    "now": "按「检查线路」，看得到是哪一段出了问题。",
+    "sections": [
+      {
+        "title": "一句话说清楚",
+        "text": "按「检查线路」，约 10 秒后写明哪一段在丢包、哪一段慢，还有先做什么，例如重启路由器或找运营商。",
+        "shot": "broken.png"
+      },
+      {
+        "title": "每一站都看得到",
+        "text": "按「每一站」，看经过的每台设备有多慢、丢了多少。柱子越高越慢。",
+        "shot": "hops.png"
+      },
+      {
+        "title": "查某个网站的线路",
+        "text": "在输入框打网址或 IP，就查到那台服务器的线路。"
+      },
+      {
+        "title": "要留意的事",
+        "text": "按了才会检查，路上的每台设备会看到你的 IP 地址。开着 VPN 时，查到的是经过 VPN 的线路。这个扩展原来叫「网速测试」。"
+      }
+    ],
+    "steps": [
+      "在输入栏输入「检查线路」，打开网络诊断",
+      "按「检查线路」，等约 10 秒",
+      "要找客服，按「复制给客服」"
+    ],
+    "en": {
+      "title": "Slow internet? Find out which part",
+      "lead": "In about 10 seconds, see if data is lost at home, on your broadband line, or beyond.",
+      "points": [
+        "Says what to try first",
+        "See how slow each device is",
+        "Copy the results for support"
+      ],
+      "before": "It measured speed and delay, but not where the problem was.",
+      "now": "Check the route to see which part has the problem.",
+      "sections": [
+        {
+          "title": "A clear answer",
+          "text": "Run the check, and in about 10 seconds it shows which part drops data or is slow, and what to try first, like restarting your router."
+        },
+        {
+          "title": "See every stop",
+          "text": "See how slow each device along the way is, and how much it loses. Taller bars are slower."
+        },
+        {
+          "title": "Check the way to a website",
+          "text": "Type a web address or an IP address to check the route to that server."
+        },
+        {
+          "title": "Good to know",
+          "text": "It runs only when you start it, and devices along the way see your IP address. With a VPN on, it checks the route through the VPN."
+        }
+      ],
+      "steps": [
+        "Type “ping” in the launcher to open it",
+        "Start the route check and wait about 10 seconds",
+        "Copy the results if you need to contact support"
+      ]
+    }
+  },
   "needs": "FinalTools 0.9.0 或更新的版本；更早的版本只能按 Enter 开始",
   "network": "只在你按了之后连接。测速连接 Cloudflare 的测速服务器；检查线路问到服务器路上的每一台设备。它们会看到你的 IP 地址",
   "running": "关掉面板就停止",

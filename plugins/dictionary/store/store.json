@@ -2,6 +2,8 @@
   "version": "0.3.0",
   "released": "2026-12-31",
   "summary": "复制英文或日语词，呼出就看到意思",
+  "category": "ask",
+  "online": true,
   "features": [
     "复制英文词再打开 FinalTools，第一行就是音标和意思；直接打一个英文词也行",
     "日语也能查：食べました 会还原成 食べる，附假名、声调和意思",
@@ -17,6 +19,22 @@
     "英文界面打英文词，列出中文怎么说，每个都有拼音；日语词的意思也是英文的",
     "本机多带 12 万条中文词，断网也能查；中文界面和以前一样"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-31",
+    "title": "复制一个词，意思就来了",
+    "lead": "复制英文或日语词，再打开 FinalTools，第一行就是意思。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#21466B",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Copy a word, see what it means",
+      "lead": "Copy a Chinese or Japanese word, open FinalTools, and its meaning is on the first line."
+    }
+  },
   "needs": "第一行直接看意思、贴回原窗口，要 FinalTools 0.19.0 或更新；直接打日语、用英文界面，要比 0.20.0 新的版本。旧版打「fy」照样能查",
   "network": "例句、发音、新词和中文找外文会把要查的词发给有道词典；在设置里关掉「联网查词」就不发送",
   "running": "关掉面板就停止，不在后台运行",

@@ -2,6 +2,8 @@
   "version": "0.2.0",
   "released": "2026-12-31",
   "summary": "选中文件按空白键，马上看到里面是什么",
+  "category": "files",
+  "online": false,
   "features": [
     "在文件资源管理器或桌面选中文件，按空白键打开预览，再按一次关闭；换选别的文件，预览跟着换",
     "图片：JPG、PNG、GIF、WebP、BMP、TIFF 和 ICO，能放大、复制，动图会动",
@@ -17,6 +19,22 @@
     "旁边的预览不抢键盘，影片和声音按「播放」才开始，换文件或收起就停；只读取选中的那一个，内容不离开这台电脑",
     "不需要时，在 FinalTools 的设置里关闭「预览文件」，空白键预览不受影响"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-31",
+    "title": "按一下空白键，就看到里面",
+    "lead": "先选中文件。图片、PDF、影片和压缩文件都能看。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#33405C",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Press Space to see what’s inside",
+      "lead": "Select a file first. Works with pictures, PDFs, videos, and archives."
+    }
+  },
   "needs": "Windows 自带的解码器。HEIC、AVIF、HEVC 等要这台电脑已经能解读",
   "network": "不联网。Markdown 里的网址，你确认后才交给浏览器",
   "running": "在后台听空白键，不拦按键，也不记录。面板里可以关掉",

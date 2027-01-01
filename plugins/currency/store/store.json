@@ -2,6 +2,8 @@
   "version": "0.4.2",
   "released": "2026-12-30",
   "summary": "打「100 usd」，马上看到等于多少人民币",
+  "category": "ask",
+  "online": true,
   "features": [
     "打了就有答案，按 Enter 复制",
     "常用货币、两种货币的换算和大走势图一屏看完，每种都有国旗",
@@ -15,6 +17,22 @@
   "changes": [
     "在任务管理器和音量合成器里显示自己的名称和图标"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-24",
+    "title": "打「100 usd」，马上是人民币",
+    "lead": "159 种货币和 24 种加密货币，打了就有答案，断网也能用上次的汇率。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#7A3B12",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Type “100 usd” and see what it’s worth",
+      "lead": "159 currencies and 24 cryptocurrencies. Just type an amount. Offline, it uses the last rates."
+    }
+  },
   "network": "从 Frankfurter 和 CoinGecko 下载整张表，连不上时改用 currency-api 和 Coinbase；你打的金额和货币不会送出去",
   "running": "关掉面板就结束",
   "cost": "免费",
