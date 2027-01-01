@@ -6,6 +6,7 @@ use lopdf::{Dictionary, Document, Object, Stream};
 use super::notes::{Kind, Look};
 use super::paper::{Paper, Source};
 use super::read::Text;
+use lang::Spoken;
 
 fn name(text: &str) -> Object {
     Object::Name(text.into())
@@ -184,7 +185,7 @@ fn widest_page_tracks_edits_within_a_step_and_after_rollback() {
     };
     let failed = paper.change(0, |p| {
         rotate(p)?;
-        Err::<(), _>("cancel".into())
+        Err::<(), _>(Spoken::default())
     });
     assert!(failed.is_err());
     assert_eq!(paper.widest(), 400.);
@@ -309,7 +310,7 @@ fn a_step_keeps_the_first_version_of_each_page_even_if_pages_move() {
         assert_eq!(state(&paper), before);
         let failed = paper.change(1, |p| {
             edit(p)?;
-            Err::<(), _>("cancel".into())
+            Err::<(), _>(Spoken::default())
         });
         assert!(failed.is_err());
         assert_eq!(state(&paper), before);
@@ -388,14 +389,14 @@ fn pages_are_turned_moved_removed_and_added() {
     assert_eq!(order(&paper), "1");
 }
 
-fn retype(paper: &mut Paper, find: &str, new: &str) -> Result<(), String> {
+fn retype(paper: &mut Paper, find: &str, new: &str) -> Result<(), Spoken> {
     let plan = paper.plan(0)?;
     let at = plan
         .text
         .index()
         .find(&find.to_lowercase())
         .first()
-        .ok_or("not found")?
+        .ok_or(lang::Text::new("没有找到", "Not found"))?
         .0;
     let piece = paper.piece(0, &plan, at)?;
     let new = piece.text.replacen(find, new, 1);

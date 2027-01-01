@@ -3,6 +3,7 @@
 //! Everything is held by [`Rc`], so a copy of the document costs nothing: undo keeps whole documents, and what two of
 //! them have in common is the same block. A block that was not changed keeps the bytes it was read from.
 
+use lang::{trf, Spoken, Text};
 use std::rc::Rc;
 
 use super::xml::{self, El, Node};
@@ -82,7 +83,7 @@ pub struct Object {
     /// Whether it is inside a run.
     pub run: bool,
     /// What it is and all it says, in words, for what cannot be drawn.
-    pub label: String,
+    pub label: Spoken,
     pub picture: Option<Picture>,
 }
 
@@ -271,7 +272,7 @@ fn inline(kids: &[Node], within: &mut Vec<Rc<Wrap>>, out: &mut Vec<Item>) {
                 What::Object(Rc::new(Object {
                     xml: e.xml(),
                     run: false,
-                    label: label("公式", &text),
+                    label: label(Text::new("公式", "Equation"), &text),
                     picture: None,
                 }))
             }
@@ -344,21 +345,27 @@ fn wrap(e: &El) -> (Wrap, &[Node]) {
     (Wrap { open, close, kind }, inside)
 }
 
-fn label(kind: &str, text: &str) -> String {
+fn label(kind: Text, text: &str) -> Spoken {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return kind.into();
     }
-    format!("{kind}：{text}")
+    Spoken::of(|| trf!("{kind}：{text}", "{kind}: {text}"))
 }
 
 impl Object {
     /// The label as it is shown among the words: only how it begins.
     pub fn short(&self) -> String {
-        let begins = self.label.find('：').map_or(0, |at| at + '：'.len_utf8());
-        match self.label[begins..].char_indices().nth(24) {
-            Some((end, _)) => format!("{}…", &self.label[..begins + end]),
-            None => self.label.clone(),
+        // Once: between two looks at it the language may be another.
+        let label: &str = &self.label;
+        // One language: what `label` puts after the kind, in either.
+        let rest = label
+            .split_once(['：', ':'])
+            .map(|(_, rest)| rest.trim_start());
+        let begins = rest.map_or(0, |rest| label.len() - rest.len());
+        match label[begins..].char_indices().nth(24) {
+            Some((end, _)) => format!("{}…", &label[..begins + end]),
+            None => label.into(),
         }
     }
 }
@@ -374,7 +381,7 @@ fn run(e: &El, within: &[Rc<Wrap>], out: &mut Vec<Item>) {
                 kind,
             }))
         };
-        let object = |label: String, picture| {
+        let object = |label: Spoken, picture| {
             What::Object(Rc::new(Object {
                 xml: kid.xml(),
                 run: true,
@@ -394,7 +401,7 @@ fn run(e: &El, within: &[Rc<Wrap>], out: &mut Vec<Item>) {
             }
             "w:tab" => What::Tab,
             "w:br" | "w:cr" => What::Break(kid.clone()),
-            "w:noBreakHyphen" => object("-".into(), None),
+            "w:noBreakHyphen" => object(Text::same("-").into(), None),
             "w:lastRenderedPageBreak" => mark(Pair::None),
             "w:softHyphen" | "w:delText" | "w:delInstrText" | "w:annotationRef" => mark(Pair::Keep),
             "w:instrText" => mark(Pair::FieldPart),
@@ -404,14 +411,16 @@ fn run(e: &El, within: &[Rc<Wrap>], out: &mut Vec<Item>) {
                 Some("end") => Pair::FieldEnd,
                 _ => Pair::Keep,
             }),
-            "w:footnoteReference" | "w:endnoteReference" => object("[注]".into(), None),
-            "w:footnoteRef" | "w:endnoteRef" => object("[注]".into(), None),
+            "w:footnoteReference" | "w:endnoteReference" => {
+                object(Text::new("[注]", "[Note]").into(), None)
+            }
+            "w:footnoteRef" | "w:endnoteRef" => object(Text::new("[注]", "[Note]").into(), None),
             "w:commentReference" => {
                 let id = kid.attr("w:id").unwrap_or_default();
                 // It goes with the range it is about.
                 mark(Pair::End(format!("w:commentReference{id}")))
             }
-            "w:sym" => object(symbol(kid), None),
+            "w:sym" => object(Spoken::of(|| symbol(kid)), None),
             "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent" => {
                 let picture = picture(kid);
                 let mut text = String::new();
@@ -420,23 +429,23 @@ fn run(e: &El, within: &[Rc<Wrap>], out: &mut Vec<Item>) {
                 first.all_text(&["w:t", "a:t"], &mut text);
                 let kind = if first.deep("wps:txbx").is_some() || first.deep("v:textbox").is_some()
                 {
-                    "文本框"
+                    Text::new("文本框", "Text Box")
                 } else if first.deep("c:chart").is_some() {
-                    "图表"
+                    Text::new("图表", "Chart")
                 } else if first.deep("dgm:relIds").is_some() {
-                    "SmartArt"
+                    Text::same("SmartArt")
                 } else if kid.name == "w:object" {
-                    "嵌入的对象"
+                    Text::new("嵌入的对象", "Embedded object")
                 } else if picture.is_some() {
-                    "图片"
+                    Text::new("图片", "Image")
                 } else {
-                    "图形"
+                    Text::new("图形", "Shape")
                 };
                 object(label(kind, &text), picture)
             }
-            "w:ptab" => object("　".into(), None),
+            "w:ptab" => object(Text::same("\u{3000}").into(), None),
             "w:pgNum" | "w:dayLong" | "w:dayShort" | "w:monthLong" | "w:monthShort"
-            | "w:yearLong" | "w:yearShort" => object("[域]".into(), None),
+            | "w:yearLong" | "w:yearShort" => object(Text::new("[域]", "[Field]").into(), None),
             _ => mark(Pair::Keep),
         };
         out.push(Item {

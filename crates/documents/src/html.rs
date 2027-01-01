@@ -2,6 +2,7 @@
 //!
 //! Source that is shown here as it is, such as HTML in Markdown, is shown so on the page as well. It is never run.
 
+use lang::{tr, Spoken, Text};
 use std::cell::Cell;
 use std::fmt::Write as _;
 
@@ -36,7 +37,7 @@ struct Pictures<'a> {
     left: Cell<Option<usize>>,
 }
 
-pub fn make(blocks: &[Block], title: &str, images: Images) -> Result<String, String> {
+pub fn make(blocks: &[Block], title: &str, images: Images) -> Result<String, Spoken> {
     up_to(MOST, blocks, title, images)
 }
 
@@ -82,13 +83,17 @@ pub fn of_text(text: &str, title: &str) -> String {
     page
 }
 
-fn up_to(most: usize, blocks: &[Block], title: &str, images: Images) -> Result<String, String> {
+fn up_to(most: usize, blocks: &[Block], title: &str, images: Images) -> Result<String, Spoken> {
     let left = Cell::new(Some(most));
     let pictures = Pictures { images, left };
     let mut page = header(title);
     write(blocks, &pictures, false, &mut page);
     if pictures.left.get().is_none() {
-        return Err("图片太多或太大，放不进一个网页".into());
+        return Err(Text::new(
+            "图片太多或太大，放不进一个网页",
+            "The images are too many or too large for one webpage",
+        )
+        .into());
     }
     page += END;
     Ok(page)
@@ -252,7 +257,11 @@ fn image(src: &str, alt: &str, title: &str, linked: bool, images: &Pictures) -> 
     let ready = ready.and_then(|bytes| photo::ready(&bytes));
     let Some((bytes, kind, (w, _))) = ready else {
         // Where it is on the network can be gone to; the page does not fetch it by itself.
-        let words = if alt.is_empty() { "图片" } else { alt };
+        let words = if alt.is_empty() {
+            tr!("图片", "Image")
+        } else {
+            alt
+        };
         let words = format!("[{}]", escape(words));
         let there = src.starts_with("http://") || src.starts_with("https://");
         return match there && !linked {

@@ -21,8 +21,26 @@ pub mod text;
 pub mod word;
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 
+use lang::{tr, trf, Spoken};
 use md::{Block, Source};
+
+/// Why a file cannot be had or written, in the language in use. Windows' own words are in the one it is in.
+pub fn reason(e: &std::io::Error) -> String {
+    match (e.kind(), e.raw_os_error()) {
+        (ErrorKind::PermissionDenied, _) => tr!(
+            "没有权限，或文件正被别的程序占用",
+            "You don’t have permission, or another app is using the file"
+        )
+        .into(),
+        (ErrorKind::StorageFull, _) => tr!("磁盘满了", "The disk is full").into(),
+        (ErrorKind::NotFound, _) => tr!("找不到这个位置", "This location can’t be found").into(),
+        (_, Some(32 | 33)) => tr!("文件正被别的程序占用", "Another app is using the file").into(),
+        (_, Some(code)) => trf!("错误 {code}", "Error {code}"),
+        _ => e.to_string(),
+    }
+}
 
 /// The bytes of a picture, by its address in the document.
 pub type Images<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
@@ -38,7 +56,7 @@ pub struct Markdown {
 }
 
 /// Blocks as Markdown, whose pictures will be in the folder of this name.
-pub fn markdown(mut blocks: Vec<Block>, folder: &str, images: Images) -> Result<Markdown, String> {
+pub fn markdown(mut blocks: Vec<Block>, folder: &str, images: Images) -> Result<Markdown, Spoken> {
     // What is no letter or digit may mean something in an address.
     let mut address = String::new();
     for c in folder.chars() {
@@ -69,7 +87,15 @@ pub fn markdown(mut blocks: Vec<Block>, folder: &str, images: Images) -> Result<
         true
     });
     let done = md::write(&Source::new(""), blocks);
-    let done = done.map_err(|e| format!("Markdown 写不出“{}”这一段", e.0))?;
+    let done = done.map_err(|e| {
+        Spoken::of(|| {
+            trf!(
+                "Markdown 写不出“{}”这一段",
+                "Markdown has no way to write the part “{}”",
+                e.0
+            )
+        })
+    })?;
     Ok(Markdown {
         text: done.text,
         pictures,

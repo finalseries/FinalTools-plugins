@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::{outlive, Remote};
+use lang::tr;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -169,11 +170,23 @@ pub fn leave(place: &Place, remote: Remote, stay: Arc<AtomicBool>) -> bool {
             return;
         }
         if !started {
-            remote.notify("大窗口没有打开，可以先用小面板", Level::Error);
+            remote.notify(
+                tr!(
+                    "大窗口没有打开，可以先用小面板",
+                    "The window didn’t open. Use the panel for now"
+                ),
+                Level::Error,
+            );
         } else if tell(&place) {
             remote.close();
         } else {
-            remote.notify("大窗口又关上了，可以先用小面板", Level::Error);
+            remote.notify(
+                tr!(
+                    "大窗口又关上了，可以先用小面板",
+                    "The window closed again. Use the panel for now"
+                ),
+                Level::Error,
+            );
         }
     });
     true
@@ -183,6 +196,7 @@ fn start(place: &Place) -> std::io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg(WINDOW).arg(&place.folder);
     command.arg(host().unwrap_or_default());
+    command.env(lang::VARIABLE, lang::tag());
     // Its working folder is held open for as long as it runs: not one that the store or a removal wants to move.
     command.current_dir(std::env::temp_dir());
     let child = outlive(&mut command, 0).spawn()?;

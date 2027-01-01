@@ -2,11 +2,15 @@
   "api": 2,
   "id": "editor",
   "name": "文件编辑器",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "author": "FinalTools",
   "description": "轻巧的文件编辑器：改 Word、PDF、Markdown 和 .txt 等文本文件。PDF 能改原有的字、高亮、加字、签名、调整页面。可以导出成 Word、PDF、Markdown、网页或纯文本。没改过的内容原样保留；不联网。",
   "keywords": ["编辑", "editor", "word", "pdf", "markdown", "md", "txt", "bj"],
   "entry": "editor.exe",
   "icon": "icon.png",
-  "panel": false
+  "panel": false,
+  "en": {
+    "name": "File Editor",
+    "description": "A light editor for Word, PDF, Markdown, and text files such as .txt. In a PDF, you can change text that’s already there, highlight, add text, sign, and rearrange pages. Export to Word, PDF, Markdown, a webpage, or plain text. What you don’t change stays exactly as it was. It doesn’t go online."
+  }
 }

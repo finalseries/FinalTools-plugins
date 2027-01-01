@@ -6,13 +6,24 @@ use std::path::Path;
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use lang::{trf, Spoken};
+
+use crate::reason;
 
 /// Larger files are no pictures for a document.
 const LARGEST: u64 = 64 << 20;
 
 /// The bytes of a picture file, or why they cannot be had.
-pub fn load(path: &Path) -> Result<Vec<u8>, String> {
-    let no = |e: std::io::Error| format!("图片读不出来：{e}");
+pub fn load(path: &Path) -> Result<Vec<u8>, Spoken> {
+    let no = |e: std::io::Error| {
+        Spoken::of(|| {
+            trf!(
+                "图片读不出来：{}",
+                "Couldn’t read the image. {}",
+                reason(&e)
+            )
+        })
+    };
     let file = File::open(path).map_err(no)?;
     let size = file.metadata().map_err(no)?.len();
     let mut bytes = Vec::new();
@@ -22,7 +33,13 @@ pub fn load(path: &Path) -> Result<Vec<u8>, String> {
         file.read_to_end(&mut bytes).map_err(no)?;
     }
     if size > LARGEST || bytes.len() as u64 > LARGEST {
-        return Err(format!("图片有 {} MB，太大了", size >> 20));
+        return Err(Spoken::of(|| {
+            trf!(
+                "图片有 {} MB，太大了",
+                "The image is {} MB, which is too large",
+                size >> 20
+            )
+        }));
     }
     Ok(bytes)
 }

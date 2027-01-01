@@ -12,6 +12,7 @@ use gpui::{
     div, fill, point, prelude::*, px, relative, rems, rgba, size, AnyElement, App, Bounds,
     ClipboardItem, Context, Entity, FontWeight, Global, Hsla, KeyBinding, Keystroke, Window,
 };
+use lang::{tr, trf};
 
 use crate::nodes::{FILE, RAW_BLOCK, RAW_INLINE};
 use crate::theme;
@@ -106,7 +107,7 @@ fn image() -> Plugin {
                 .into_iter()
                 .find(|w| !w.is_empty())
                 .unwrap_or_default();
-            format!("[图片：{words}]")
+            trf!("[图片：{words}]", "[Image: {words}]")
         });
     })
 }
@@ -267,7 +268,7 @@ fn blocks() -> ViewPlugin {
             box_of_code(body, Some(label), false)
         })
         .wrap_node(RAW_BLOCK, |_, body, _, _| {
-            box_of_code(body, Some("源码".into()), true)
+            box_of_code(body, Some(tr!("源码", "Source").into()), true)
         })
         .wrap_node("blockquote", |_, body, _, _| {
             div()

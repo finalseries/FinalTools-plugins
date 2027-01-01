@@ -7,11 +7,14 @@ use std::sync::{Arc, OnceLock};
 
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, Point, Rect};
+use lang::{trf, Spoken, Text};
 use lopdf::xref::XrefType;
 use lopdf::{Dictionary, Document, IncrementalDocument, Object, ObjectId, SaveOptions, Stream};
 
 /// What pages may have from the nodes above them.
 pub(super) const INHERITED: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
+
+pub(super) const DAMAGED: Text = Text::new("文件的结构有损坏", "This file’s structure is damaged");
 
 /// How a page is drawn: from the file, or from a small one that has nothing but this page as it is now.
 #[derive(Clone)]
@@ -85,7 +88,7 @@ pub struct Paper {
     /// The largest number of an object in the file.
     first_new: u32,
     /// Why it may only be looked at.
-    pub locked: Option<&'static str>,
+    pub locked: Option<Text>,
     leaves: Vec<Leaf>,
     /// Cached between changes. Pages can change in a step or when swapping one back.
     widest: OnceLock<f32>,
@@ -130,32 +133,41 @@ pub(super) fn array_of(rect: Rect) -> Object {
 }
 
 impl Paper {
-    pub fn open(bytes: Vec<u8>) -> Result<Paper, String> {
+    pub fn open(bytes: Vec<u8>) -> Result<Paper, Spoken> {
         let bytes = Arc::new(bytes);
         let file = Pdf::new(bytes.clone()).map_err(|e| match e {
-            LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
-                "要密码才能打开，请先用别的程序去掉密码"
+            LoadPdfError::Decryption(DecryptionError::PasswordProtected) => Text::new(
+                "要密码才能打开，请先用别的程序去掉密码",
+                "It needs a password. Remove the password in another app first",
+            ),
+            LoadPdfError::Decryption(_) => Text::new(
+                "加密的方式这里不认得",
+                "It’s encrypted in a way that File Editor doesn’t support",
+            ),
+            LoadPdfError::Invalid => {
+                Text::new("不是 PDF，或已经损坏", "It isn’t a PDF, or it’s damaged")
             }
-            LoadPdfError::Decryption(_) => "加密的方式这里不认得",
-            LoadPdfError::Invalid => "不是 PDF，或已经损坏",
         })?;
         if file.pages().is_empty() {
-            return Err("里面没有一页".into());
+            return Err(Text::new("里面没有一页", "It has no pages").into());
         }
         let mut locked = None;
         let doc = match Document::load_mem(&bytes) {
             Ok(doc) if doc.is_encrypted() || doc.was_encrypted() => {
-                locked = Some("文件加了密");
+                locked = Some(Text::new("文件加了密", "This file is encrypted"));
                 doc
             }
             Ok(doc) => {
                 if signed(&doc) {
-                    locked = Some("文件有数字签名，改了签名就失效");
+                    locked = Some(Text::new(
+                        "文件有数字签名，改了签名就失效",
+                        "This file has a digital signature, which any change would break",
+                    ));
                 }
                 doc
             }
             Err(_) => {
-                locked = Some("文件的结构有损坏");
+                locked = Some(DAMAGED);
                 Document::new()
             }
         };
@@ -165,7 +177,7 @@ impl Paper {
             let id = page.raw().obj_id();
             let id = id.map_or((0, 0), |id| (id.obj_number, id.gen_number as u16));
             if locked.is_none() && ids.get(nth) != Some(&id) {
-                locked = Some("文件的结构有损坏");
+                locked = Some(DAMAGED);
             }
             let (w, h) = page.render_dimensions();
             leaves.push(Leaf {
@@ -177,7 +189,7 @@ impl Paper {
             });
         }
         if locked.is_none() && ids.len() != leaves.len() {
-            locked = Some("文件的结构有损坏");
+            locked = Some(DAMAGED);
         }
         Ok(Paper {
             next: leaves.len() as u64,
@@ -230,8 +242,8 @@ impl Paper {
     pub fn change<T>(
         &mut self,
         page: usize,
-        work: impl FnOnce(&mut Paper) -> Result<T, String>,
-    ) -> Result<T, String> {
+        work: impl FnOnce(&mut Paper) -> Result<T, Spoken>,
+    ) -> Result<T, Spoken> {
         if let Some(why) = self.locked {
             return Err(why.into());
         }
@@ -433,13 +445,18 @@ impl Paper {
     }
 
     /// A page as its objects are now.
-    pub(super) fn leaf(&mut self, id: ObjectId) -> Result<Leaf, String> {
+    pub(super) fn leaf(&mut self, id: ObjectId) -> Result<Leaf, Spoken> {
         let bytes = self.alone(id)?;
-        let pdf = Pdf::new(Arc::new(bytes)).map_err(|_| "这一页改完就读不出来了，没有改")?;
-        let page = pdf
-            .pages()
-            .first()
-            .ok_or("这一页改完就读不出来了，没有改")?;
+        let pdf = Pdf::new(Arc::new(bytes)).map_err(|_| {
+            Text::new(
+                "这一页改完就读不出来了，没有改",
+                "Not changed, because the page couldn’t be read after the change",
+            )
+        })?;
+        let page = pdf.pages().first().ok_or(Text::new(
+            "这一页改完就读不出来了，没有改",
+            "Not changed, because the page couldn’t be read after the change",
+        ))?;
         let (w, h) = page.render_dimensions();
         let view = Affine::new(page.initial_transform(true).as_coeffs());
         Ok(Leaf {
@@ -452,7 +469,7 @@ impl Paper {
     }
 
     /// A page was changed.
-    pub(super) fn renew(&mut self, nth: usize) -> Result<(), String> {
+    pub(super) fn renew(&mut self, nth: usize) -> Result<(), Spoken> {
         let leaf = self.leaf(self.leaves[nth].id)?;
         if let Some(step) = &mut self.now {
             match &step.leaves {
@@ -468,9 +485,12 @@ impl Paper {
     }
 
     /// A file with one page and what that needs.
-    fn alone(&self, id: ObjectId) -> Result<Vec<u8>, String> {
+    fn alone(&self, id: ObjectId) -> Result<Vec<u8>, Spoken> {
         let mut out = Document::with_version("1.7");
-        let mut page = self.dict(id).ok_or("找不到这一页")?.clone();
+        let mut page = self
+            .dict(id)
+            .ok_or(Text::new("找不到这一页", "This page can’t be found"))?
+            .clone();
         for key in INHERITED {
             if let Some(value) = self.inherited(id, key.as_bytes()) {
                 page.set(key, value);
@@ -545,18 +565,26 @@ impl Paper {
         let catalog = out.add_object(catalog);
         out.trailer.set("Root", catalog);
         let mut bytes = Vec::new();
-        out.save_to(&mut bytes).map_err(|e| e.to_string())?;
+        out.save_to(&mut bytes)
+            .map_err(|e| Spoken::of(|| e.to_string()))?;
         Ok(bytes)
     }
 
     /// The file as it is now. Where nothing went, what is new follows what was there, which stays as it is byte for byte.
-    pub fn write(&self) -> Result<Vec<u8>, String> {
+    pub fn write(&self) -> Result<Vec<u8>, Spoken> {
         if self.done.is_empty() {
             return Ok(self.bytes.to_vec());
         }
         let erased = self.done.iter().any(|s| s.erased) || self.doc.xref_recovery.is_some();
         let bytes = if erased { self.whole() } else { self.more() };
-        let bytes = bytes.map_err(|e| format!("写不出来，没有保存：{e}"))?;
+        let bytes = bytes.map_err(|e| {
+            Spoken::of(|| {
+                trf!(
+                    "写不出来，没有保存：{e}",
+                    "Not saved, because the file couldn’t be written: {e}"
+                )
+            })
+        })?;
         self.check(bytes)
     }
 
@@ -669,8 +697,11 @@ impl Paper {
     }
 
     /// Reads what is about to be written, and compares the pages that were changed.
-    fn check(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-        let wrong = "写出来的文件和看到的不一样，没有保存";
+    fn check(&self, bytes: Vec<u8>) -> Result<Vec<u8>, Spoken> {
+        let wrong = Text::new(
+            "写出来的文件和看到的不一样，没有保存",
+            "Not saved, because what was written doesn’t match what you see",
+        );
         let bytes = Arc::new(bytes);
         let made = Pdf::new(bytes.clone()).map_err(|_| wrong)?;
         let pages = made.pages();
@@ -694,13 +725,13 @@ impl Paper {
     }
 
     /// Puts all pages below one node, each with what it had from those above it, so that they can be put in any order.
-    pub(super) fn flatten(&mut self) -> Result<ObjectId, String> {
+    pub(super) fn flatten(&mut self) -> Result<ObjectId, Spoken> {
         let root = self
             .doc
             .catalog()
             .ok()
             .and_then(|c| c.get(b"Pages").ok()?.as_reference().ok());
-        let root = root.ok_or("文件的结构有损坏")?;
+        let root = root.ok_or(DAMAGED)?;
         // What only the pages may have from now on.
         let bare = self
             .dict(root)

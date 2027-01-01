@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{px, rgb, Font, FontFallbacks, FontStyle, FontWeight, ShapedLine, TextRun, Window};
+use lang::tr;
 
 use super::breaks::{self, LineRange, OBJECT};
 use super::cut::Pos;
@@ -495,8 +496,8 @@ impl Layouter {
                         continue;
                     }
                     let name = match kind.as_deref() {
-                        Some("page") => "┄┄┄┄ 分页 ┄┄┄┄",
-                        Some("column") => "┄┄┄┄ 分栏 ┄┄┄┄",
+                        Some("page") => tr!("┄┄┄┄ 分页 ┄┄┄┄", "┄┄┄┄ Page Break ┄┄┄┄"),
+                        Some("column") => tr!("┄┄┄┄ 分栏 ┄┄┄┄", "┄┄┄┄ Column Break ┄┄┄┄"),
                         _ => "",
                     };
                     let note = self.intern(Look {
@@ -860,6 +861,7 @@ impl Layouter {
         }
         if out.pieces.is_empty() && out.shots.is_empty() {
             let look = shown.looks.get(r.start).unwrap_or(mark).clone();
+            // One language: a letter to measure, which nobody sees.
             let line = self.shape(&look, true, "国".into(), work.window);
             (above, below) = (line.ascent.into(), line.descent.into());
         }

@@ -1,5 +1,5 @@
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "released": "2027-01-01",
   "summary": "按住 Ctrl 拖文件，在圆环上选格式就转好",
   "features": [
@@ -13,14 +13,7 @@
     "结果存在原文件旁边，不改原文件，也不覆盖任何文件；也可以把文件拖进面板来转"
   ],
   "changes": [
-    "右键菜单里的「文件工具」改名「FinalTools」：右键点文件，选「显示更多选项」›「FinalTools」",
-    "视频可以压缩（智能，或不超过 50、25、20、5 MB）、调整尺寸和旋转",
-    "图片可以转成 WebP、AVIF、HEIC、ICO、GIF、BMP、SVG",
-    "视频可以转成 MOV、MKV、AVI、FLV；音频可以转成 AIFF、AAC、OGG、WMA",
-    "新的「文字识别」：把图片里的字存成 TXT，用 Windows 自带的识别，不联网",
-    "新的「去除纯色背景」：存成透明的 PNG",
-    "新的「取色器」：放大图片，点一下复制颜色",
-    "压缩和调整尺寸可以自己填数字"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "needs": "HEIC、AVIF 和相机 RAW 要装微软商店里对应的扩展，没装时会说明",
   "network": "平时不联网，文件不上传。只有第一次处理视频、音频，或转成 WebP、AVIF 时，问过你才从 GitHub 下载 FFmpeg",
@@ -33,5 +26,33 @@
     { "file": "words.png", "title": "Word 转 Markdown、网页、TXT" },
     { "file": "files.png", "title": "也可以拖进面板" },
     { "file": "asked.png", "title": "取色器、调整尺寸和压缩视频" }
-  ]
+  ],
+  "en": {
+    "summary": "Hold Ctrl, drag files, and drop them on a format in the ring",
+    "features": [
+      "Hold Ctrl, then drag files. A ring appears by the pointer. Drop them on the format you want to convert them",
+      "Turn HEIC, camera RAW, and other images into JPG, PNG, or PDF, as well as WebP, AVIF, HEIC, ICO, GIF, BMP, or SVG",
+      "Right-click images to compress, resize, or rotate them, extract text, remove a solid background, pick a color, or remove metadata",
+      "Right-click videos to get them under a size such as 20 MB, resize or rotate them, or turn them into MOV, MKV, AVI, or FLV",
+      "Turn video into MP4, WebM, or GIF, or keep only the sound. Turn audio into MP3, WAV, FLAC, M4A, and more",
+      "Combine images and PDFs into one PDF that keeps links and bookmarks. Split a PDF into single pages, or turn pages into images",
+      "Convert between Word, Markdown, and TXT, or turn them into a webpage",
+      "Results are saved next to the originals. Originals don’t change, and nothing is overwritten. You can also drag files into the panel"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "HEIC, AVIF, and camera RAW need their extensions from Microsoft Store. If one is missing, you’re told which",
+    "network": "Normally offline, and files are never uploaded. It asks before downloading FFmpeg from GitHub the first time you convert video or audio, or make WebP or AVIF",
+    "running": "Waits in the background for you to hold Ctrl and drag files. You can turn this off in Management Center › My Extensions",
+    "cost": "Free",
+    "note": "The ring doesn’t appear in windows that run as administrator",
+    "shots": [
+      { "file": "ring-en.png", "title": "Hold Ctrl, drag, and choose a format" },
+      { "file": "film-en.png", "title": "Video to MP4 or GIF, or just the sound" },
+      { "file": "words-en.png", "title": "Word to Markdown, a webpage, or TXT" },
+      { "file": "files-en.png", "title": "You can also drag files into the panel" },
+      { "file": "asked-en.png", "title": "Color picker, resizing, and video compression" }
+    ]
+  }
 }

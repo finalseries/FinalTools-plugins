@@ -2,6 +2,7 @@
 //! and the page it begins with.
 
 use gpui::{Div, ElementId, FontWeight, Stateful};
+use lang::{tr, trf};
 
 use super::tools::{bar, icon, tip};
 use super::*;
@@ -52,26 +53,32 @@ impl Desk {
             let name = div().flex_none().px(px(4.)).child(name);
             name.text_color(theme::faint())
         };
-        let bar = bar().h(px(36.)).border_b_1().gap(px(3.));
+        // In a narrow window there is not room for all of it in one line.
+        let bar = bar().min_h(px(36.)).flex_wrap().py(px(3.));
+        let bar = bar.border_b_1().gap(px(3.));
         let bar = match what {
             For::Find => {
                 let count = match nth {
-                    Some((0, _)) => "没有找到".into(),
+                    Some((0, _)) => tr!("没有找到", "Not found").into(),
                     Some((nth, all)) => format!("{nth}/{all}"),
                     None => String::new(),
                 };
                 let up = self.button(
-                    "上一个",
-                    "上一个　Shift+Enter",
+                    tr!("上一个", "Previous"),
+                    tr!("上一个　Shift+Enter", "Previous  Shift+Enter"),
                     false,
                     cx,
                     |d, w, cx| d.entered(true, w, cx),
                 );
-                let down = self.button("下一个", "下一个　Enter", false, cx, |d, w, cx| {
-                    d.entered(false, w, cx)
-                });
+                let down = self.button(
+                    tr!("下一个", "Next"),
+                    tr!("下一个　Enter", "Next  Enter"),
+                    false,
+                    cx,
+                    |d, w, cx| d.entered(false, w, cx),
+                );
                 let bar = bar
-                    .child(name("查找"))
+                    .child(name(tr!("查找", "Find")))
                     .child(boxed(field, 260., cx))
                     .child(up.child(icon(icons::UP)))
                     .child(down.child(icon(icons::DOWN)))
@@ -85,14 +92,19 @@ impl Desk {
                     );
                 match with {
                     Some(with) => bar
-                        .child(name("替换为"))
+                        .child(name(tr!("替换为", "With")))
                         .child(boxed(with, 260., cx))
-                        .child(self.words("替换", "Enter", cx, |d, w, cx| d.replace(false, w, cx)))
-                        .child(self.words("全部替换", "Ctrl+Enter", cx, |d, w, cx| {
-                            d.replace(true, w, cx)
-                        })),
+                        .child(self.words(tr!("替换", "Replace"), "Enter", cx, |d, w, cx| {
+                            d.replace(false, w, cx)
+                        }))
+                        .child(self.words(
+                            tr!("全部替换", "Replace All"),
+                            "Ctrl+Enter",
+                            cx,
+                            |d, w, cx| d.replace(true, w, cx),
+                        )),
                     None if self.replaces(cx) => bar.child(self.words(
-                        "替换…",
+                        tr!("替换…", "Replace…"),
                         "Ctrl+H",
                         cx,
                         |d, w, cx| d.enter_replace(w, cx),
@@ -102,17 +114,23 @@ impl Desk {
             }
             For::Link | For::Language => {
                 let words = if *what == For::Link {
-                    "链接地址"
+                    tr!("链接地址", "Link Address")
                 } else {
-                    "代码语言"
+                    tr!("代码语言", "Code Language")
                 };
                 let bar = bar.child(name(words)).child(boxed(field, 460., cx));
-                bar.child(self.words("确定", "Enter", cx, |d, w, cx| d.entered(false, w, cx)))
+                bar.child(self.words(tr!("确定", "OK"), "Enter", cx, |d, w, cx| {
+                    d.entered(false, w, cx)
+                }))
             }
         };
-        let close = self.button("关闭", "关闭　Esc", false, cx, |d, w, cx| {
-            d.leave(w, cx)
-        });
+        let close = self.button(
+            tr!("关闭", "Close"),
+            tr!("关闭　Esc", "Close  Esc"),
+            false,
+            cx,
+            |d, w, cx| d.leave(w, cx),
+        );
         Some(
             bar.child(div().flex_1())
                 .child(close.child(icon(icons::CLOSE))),
@@ -133,11 +151,19 @@ impl Desk {
                     editor.word_count()
                 };
                 self.count.set((now, count));
-                format!("{count} 字")
+                trf!(
+                    zh: ("{count} 字"),
+                    en: ("{}", lang::count(count, "word", "words"))
+                )
             }
             Page::Pdf(view) => {
                 let view = view.read(cx);
-                format!("第 {} / {} 页", view.here() + 1, view.paper.leaves().len())
+                trf!(
+                    "第 {} / {} 页",
+                    "Page {} of {}",
+                    view.here() + 1,
+                    view.paper.leaves().len()
+                )
             }
             _ => self.file.form.name(),
         }
@@ -154,7 +180,7 @@ impl Desk {
             theme::faint()
         };
         let status = div().flex_1().min_w_0().truncate().text_color(color);
-        let status = status.child(self.status.clone());
+        let status = status.child(self.status.to_string());
         let bar = bar()
             .h(px(26.))
             .border_t_1()
@@ -179,9 +205,15 @@ impl Desk {
             .cursor_pointer()
             .child(format!("{:.0}%", self.zoom(cx) * 100.))
             .tooltip(tip(if self.kind == Kind::Pdf {
-                "Ctrl+滚轮缩放，点一下适合窗口"
+                tr!(
+                    "Ctrl+滚轮缩放，点一下适合窗口",
+                    "Ctrl+scroll to zoom. Click to fit the window"
+                )
             } else {
-                "Ctrl+滚轮缩放，点一下回到 100%"
+                tr!(
+                    "Ctrl+滚轮缩放，点一下回到 100%",
+                    "Ctrl+scroll to zoom. Click for 100%"
+                )
             }))
             .on_click(cx.listener(|desk, _, _, cx| desk.step_zoom(None, cx)));
         let zoom = div()
@@ -209,7 +241,7 @@ impl Desk {
                     desk.answer(then, window, cx);
                 };
                 self.button(("answer", i), "", false, cx, act)
-                    .child(*label)
+                    .child(label.s())
                     .px(px(16.))
                     .border_1()
                     .border_color(theme::line())
@@ -234,14 +266,14 @@ impl Desk {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(question.text.clone()),
+                    .child(question.text.to_string()),
             )
-            .when(!question.detail.is_empty(), |d| {
+            .when_some(question.detail, |d, words| {
                 let detail = div()
                     .pt(px(6.))
                     .text_size(px(13.))
                     .text_color(theme::faint());
-                d.child(detail.child(question.detail.clone()))
+                d.child(detail.child(words.s()))
             })
             .child(
                 div()
@@ -281,11 +313,15 @@ impl Desk {
             .hover(|d| d.bg(theme::button().opacity(0.88)))
             .text_color(gpui::white())
             .child(icon(icons::OPEN).text_color(gpui::white()))
-            .child("打开文件");
+            .child(tr!("打开文件", "Open File"));
         let new = [
-            ("新建 Word", "", Kind::Word),
-            ("新建 Markdown", "Ctrl+N", Kind::Markdown),
-            ("新建文本", "Ctrl+Shift+N", Kind::Text),
+            (tr!("新建 Word", "New Word Document"), "", Kind::Word),
+            (
+                tr!("新建 Markdown", "New Markdown File"),
+                "Ctrl+N",
+                Kind::Markdown,
+            ),
+            (tr!("新建文本", "New Text File"), "Ctrl+Shift+N", Kind::Text),
         ];
         let new = new.map(|(name, keys, kind)| {
             self.button(name, keys, false, cx, move |d, w, cx| {
@@ -305,8 +341,12 @@ impl Desk {
             .child(open)
             .children(new);
         let drafts = self.drafts.iter().enumerate().map(|(i, (place, draft))| {
-            let name = draft.path.as_deref().map_or("未命名".into(), short);
-            let (one, lost) = (place.clone(), name.clone());
+            let (one, path) = (place.clone(), draft.path.clone());
+            let called = move || {
+                let path = path.as_deref();
+                path.map_or(tr!("未命名", "Untitled").into(), short)
+            };
+            let name = called();
             let kind = draft.kind;
             // Keep the snapshot this button shows. Only copy its contents on restore.
             let draft = Rc::clone(draft);
@@ -317,14 +357,23 @@ impl Desk {
                 .child(
                     self.button(
                         ("drop", i),
-                        "不要这份修改了",
+                        tr!("不要这份修改了", "Discard these changes"),
                         false,
                         cx,
                         move |d, w, cx| {
                             d.ask(
-                                format!("丢弃“{lost}”没保存的修改？"),
-                                "丢掉就找不回来了。",
-                                vec![("丢弃", Then::Drop(i)), ("取消", Then::Nothing)],
+                                Spoken::of(|| {
+                                    trf!(
+                                        "丢弃“{}”没保存的修改？",
+                                        "Discard the unsaved changes to “{}”?",
+                                        called()
+                                    )
+                                }),
+                                Some(Text::new("丢掉就找不回来了。", "You can’t get them back.")),
+                                vec![
+                                    (Text::new("丢弃", "Discard"), Then::Drop(i)),
+                                    (CANCEL, Then::Nothing),
+                                ],
                                 w,
                                 cx,
                             );
@@ -332,7 +381,7 @@ impl Desk {
                     )
                     .debug_selector(|| format!("drop-{i}"))
                     .px(px(10.))
-                    .child("丢弃"),
+                    .child(tr!("丢弃", "Discard")),
                 )
                 .child(
                     self.button(("back", i), "", true, cx, move |d, w, cx| {
@@ -343,7 +392,7 @@ impl Desk {
                     .bg(theme::button())
                     .hover(|d| d.bg(theme::button().opacity(0.88)))
                     .text_color(gpui::white())
-                    .child("恢复"),
+                    .child(tr!("恢复", "Restore")),
                 )
         });
         let drafts: Vec<_> = drafts.collect();
@@ -374,7 +423,13 @@ impl Desk {
                     if !path.exists() {
                         cx.global::<Shared>().store.forget(&path);
                         desk.home(cx);
-                        desk.warn(format!("“{}”已经不在原来的位置", short(&path)));
+                        desk.warn(Spoken::of(|| {
+                            trf!(
+                                "“{}”已经不在原来的位置",
+                                "“{}” is no longer where it was",
+                                short(&path)
+                            )
+                        }));
                         return;
                     }
                     desk.open(Begin::File(path.clone()), window, cx);
@@ -397,7 +452,10 @@ impl Desk {
                     .border_1()
                     .border_color(theme::accent().opacity(0.45))
                     .bg(theme::accent().opacity(0.07))
-                    .child(div().px(px(10.)).pb(px(4.)).child("上次有没保存的修改"));
+                    .child(div().px(px(10.)).pb(px(4.)).child(tr!(
+                        "上次有没保存的修改",
+                        "You have unsaved changes from last time"
+                    )));
                 d.child(card.text_size(px(14.)).children(drafts))
             })
             .child(buttons)
@@ -406,20 +464,29 @@ impl Desk {
                     .pt(px(12.))
                     .text_size(px(13.))
                     .text_color(theme::faint())
-                    .child("Word、PDF、Markdown 和文本文件，拖进来也能打开。"),
+                    .child(tr!(
+                        "Word、PDF、Markdown 和文本文件，拖进来也能打开。",
+                        "Opens Word, PDF, Markdown, and text files. You can also drag them here."
+                    )),
             )
             .when(!recent.is_empty(), |d| {
-                d.child(heading("最近打开")).children(recent)
+                d.child(heading(tr!("最近打开", "Recent"))).children(recent)
             })
             .when(backups.exists(), |d| {
                 let open = self.button(
                     "backups",
-                    "保存前的旧文件，留最近 50 份",
+                    tr!(
+                        "保存前的旧文件，留最近 50 份",
+                        "Files as they were before you saved, up to the last 50"
+                    ),
                     false,
                     cx,
                     move |_, _, cx: &mut Context<Desk>| cx.open_with_system(&backups),
                 );
-                let open = open.px(px(10.)).ml(px(-10.)).child("打开备份文件夹");
+                let open = open
+                    .px(px(10.))
+                    .ml(px(-10.))
+                    .child(tr!("打开备份文件夹", "Open Backups Folder"));
                 d.child(
                     div()
                         .pt(px(20.))

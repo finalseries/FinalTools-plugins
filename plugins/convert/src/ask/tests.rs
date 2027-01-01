@@ -136,7 +136,9 @@ fn a_picture_that_cannot_be_read_has_no_sides(cx: &mut TestAppContext) {
     let (card, said, cx) = card(Ask::Size, &["a.jpg"], cx);
     press("by-sides", cx);
     cx.simulate_keystrokes("enter");
-    card.update(cx, |card, cx| card.unseen("读不了".into(), cx));
+    card.update(cx, |card, cx| {
+        card.unseen(Spoken::of(|| "读不了".into()), cx)
+    });
     cx.simulate_keystrokes("enter");
     assert_eq!(said.take(), []);
 }
@@ -164,6 +166,23 @@ fn the_line_is_pulled_from_one_to_a_hundred(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("enter");
         assert_eq!(said.take(), [Some(To::Scaled(percent))]);
     }
+}
+
+/// Regression: the fields were called what they were as the card was made.
+#[gpui::test]
+fn in_another_language_the_number_stays_chosen(cx: &mut TestAppContext) {
+    let (card, said, cx) = card(Ask::Size, &["a.jpg"], cx);
+    cx.simulate_input("45");
+    card.update(cx, |card, cx| {
+        lang::with(lang::Lang::En, || card.reword(cx))
+    });
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), [Some(To::Scaled(45))]);
+    cx.simulate_keystrokes("ctrl-a");
+    card.update(cx, |card, cx| card.reword(cx));
+    cx.simulate_input("7");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), [Some(To::Scaled(7))]);
 }
 
 #[gpui::test]
@@ -252,6 +271,21 @@ fn beside_the_picture_nothing_is_taken(cx: &mut TestAppContext) {
     assert_eq!(copied(cx), "none");
 }
 
+/// Regression: the title stayed in the language the window was opened in.
+#[gpui::test]
+fn the_title_is_in_another_language_too(cx: &mut TestAppContext) {
+    let (pick, cx) = pick(dots(4, 4), cx);
+    for (lang, title) in [
+        (lang::Lang::En, "a.png - Color Picker"),
+        (lang::Lang::Zh, "a.png - 取色器"),
+    ] {
+        pick.update_in(cx, |pick, window, cx| {
+            lang::with(lang, || pick.reword(window, cx));
+        });
+        assert_eq!(cx.window_title().as_deref(), Some(title));
+    }
+}
+
 #[gpui::test]
 fn what_cannot_be_seen_is_not_taken(cx: &mut TestAppContext) {
     let clear = Dots {
@@ -263,7 +297,9 @@ fn what_cannot_be_seen_is_not_taken(cx: &mut TestAppContext) {
     press("picture", cx);
     press("hsl", cx);
     assert_eq!(copied(cx), "none");
-    pick.update(cx, |pick, cx| pick.seen(Err("读不了".into()), cx));
+    pick.update(cx, |pick, cx| {
+        pick.seen(Err(Spoken::of(|| "读不了".into())), cx)
+    });
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
     assert_eq!(copied(cx), "none");

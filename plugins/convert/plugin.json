@@ -2,12 +2,16 @@
   "api": 2,
   "id": "convert",
   "name": "格式转换",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "FinalTools",
   "description": "图片、PDF、视频、音频和文档转格式，也能压缩、调整尺寸和旋转。HEIC、相机 RAW 等图片转成 JPG、PNG、PDF、WebP，多个文件合成一个 PDF，PDF 拆成单页或转成图片，视频转成 MP4、GIF、MOV 或只留声音，音频转成 MP3、WAV、FLAC，Word、Markdown 和 TXT 互转。先按住 Ctrl 再拖文件，在鼠标旁的圆环上选格式；右键点文件，「FinalTools」里还有把视频压到 20 MB 以下、文字识别、去除纯色背景、取色器和清除拍摄信息。结果存在原文件旁边，不改原文件，不覆盖任何文件，不上传。只有第一次处理视频、音频，或转成 WebP、AVIF 时，会先问你，再从 GitHub 下载 FFmpeg。",
   "keywords": ["转换", "convert", "zhuanhuan", "heic", "转jpg", "转pdf", "转mp4", "转mp3"],
   "entry": "convert.exe",
   "background": true,
   "settings": true,
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "File Converter",
+    "description": "Convert images, PDFs, video, audio, and documents, or compress, resize, and rotate them. Turn HEIC and camera RAW into JPG, PNG, PDF, or WebP, combine files into one PDF, or split one. Hold Ctrl, then drag files and choose a format in the ring by the pointer. Or right-click files for more. Results are saved next to the originals, which don’t change. Nothing is overwritten or uploaded. The first time you convert video or audio, or make WebP or AVIF, it asks before downloading FFmpeg from GitHub."
+  }
 }

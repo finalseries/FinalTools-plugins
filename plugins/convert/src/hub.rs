@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use convert_core::{offers, To};
+use convert_core::{offers, Spoken, To};
 use drag_ring::{Hears, Next, Part, Ring, Say};
 use file_menu::Menu;
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Lang, Text};
 use ring_link::{Offer, Provides, Served, CONVERT};
 
 use crate::ask::{self, Ask, Asking};
@@ -24,6 +25,8 @@ pub enum Word {
     Event(Event),
     Close,
     Dark(bool),
+    /// It is another one: what is there is said again.
+    Language,
     Page(Sender<Page>),
     Set(String, Value, Sender<Result<(), String>>),
     /// Dropped on the ring.
@@ -62,7 +65,7 @@ pub struct Job {
     pub to: To,
     pub files: Vec<PathBuf>,
     /// Of each file. Of one PDF of all there is one, at the first or at the one it failed at.
-    pub results: Vec<Option<Result<PathBuf, String>>>,
+    pub results: Vec<Option<Result<PathBuf, Spoken>>>,
     /// How much of each is done, where that is known.
     pub parts: Vec<f32>,
     /// How much of FFmpeg is there, while it is fetched.
@@ -116,25 +119,36 @@ impl Job {
             n => format!(" {n}%"),
         };
         if self.fetched.is_some() {
-            return format!("正在下载 FFmpeg{percent}");
+            return trf!("正在下载 FFmpeg{percent}", "Downloading FFmpeg{percent}");
         }
         let done = self.results.iter().flatten().count();
         match self.files.len() {
-            1 => format!("正在{}{percent}", work::into(self.to)),
-            all if self.to == To::OnePdf => format!("正在把 {all} 个文件合成一个 PDF"),
-            all if work::is_other(self.to) => format!("正在转换 {done} / {all}"),
-            all => format!("正在{} {done} / {all}", work::into(self.to)),
+            1 => format!("{}{percent}", work::doing(self.to)),
+            all if self.to == To::OnePdf => {
+                trf!(
+                    "正在把 {all} 个文件合成一个 PDF",
+                    "Combining {all} files into one PDF"
+                )
+            }
+            all if work::is_other(self.to) => {
+                trf!("正在转换 {done} / {all}", "Converting {done} of {all}")
+            }
+            all => trf!(
+                "{} {done} / {all}",
+                "{}, {done} of {all}",
+                work::doing(self.to)
+            ),
         }
     }
 
     /// For the same reason all of it that nothing was heard of. Of one PDF of all there is one result.
-    fn fails(&mut self, why: &str) {
+    fn fails(&mut self, why: &Spoken) {
         let is_one = self.to == To::OnePdf;
         for n in 0..self.results.len() {
             if is_one && self.results.iter().any(Option::is_some) {
                 return;
             }
-            self.results[n].get_or_insert_with(|| Err(why.into()));
+            self.results[n].get_or_insert_with(|| Err(why.clone()));
         }
     }
 
@@ -143,11 +157,9 @@ impl Job {
         let all = self.files.len();
         if !self.ended {
             let what = if self.fetched.is_some() {
-                "下载 FFmpeg".into()
-            } else if self.to == To::OnePdf {
-                "合成 PDF".into()
+                tr!("下载 FFmpeg", "Getting FFmpeg").into()
             } else {
-                work::into(self.to)
+                work::briefly_doing(self.to)
             };
             // Of one there is nothing to count.
             let is_one = all == 1 || self.to == To::OnePdf || self.fetched.is_some();
@@ -159,20 +171,23 @@ impl Job {
         let failed = self.failed();
         if failed == 0 && self.is_as_small() {
             return Say::Done {
-                what: "已经够小了".into(),
-                then: "没有另存".into(),
+                what: tr!("已经够小了", "Small enough").into(),
+                then: tr!("没有另存", "No copy saved").into(),
             };
         }
         if let (0, Some(percent)) = (failed, self.saved()) {
             return Say::Done {
-                what: format!("小了 {percent}%"),
-                then: "打开文件夹".into(),
+                what: trf!("小了 {percent}%", "{percent}% smaller"),
+                then: tr!("打开文件夹", "Open folder").into(),
             };
         }
         if failed == 0 {
             return Say::Done {
-                what: self.says(),
-                then: "打开文件夹".into(),
+                what: match self.cancelled {
+                    true => self.says(),
+                    false => work::briefly_did(self.to),
+                },
+                then: tr!("打开文件夹", "Open folder").into(),
             };
         }
         let mut why = self
@@ -181,12 +196,15 @@ impl Job {
             .flatten()
             .filter_map(|r| r.as_ref().err());
         let not = match work::is_other(self.to) {
-            true => "没转成",
-            false => "没做成",
+            true => tr!("没转成", "not converted"),
+            false => tr!("没做成", "not finished"),
         };
         let (what, then) = match (why.next(), self.made()) {
             (Some(why), None) if failed == 1 || self.cancelled => work::briefly(why),
-            _ => (format!("{failed} 个{not}"), "打开面板查看".into()),
+            _ => (
+                trf!("{failed} 个{not}", "{failed} {not}"),
+                tr!("打开面板查看", "See the panel").into(),
+            ),
         };
         Say::Failed { what, then }
     }
@@ -215,7 +233,8 @@ struct Hub {
     ring: Option<Ring>,
     /// Whether that opens for what is dragged, or only says something.
     rings: bool,
-    menu: Option<Menu>,
+    /// And the language it is in.
+    menu: Option<(Menu, Lang)>,
     /// What was asked last, if it is not answered: its number, and the files it is about.
     question: Option<(u64, Vec<PathBuf>, Asking)>,
     questions: u64,
@@ -225,7 +244,7 @@ struct Hub {
     panel: Option<Remote>,
     drawn: Option<Tree>,
     picked: Vec<PathBuf>,
-    trouble: Option<String>,
+    trouble: Option<Spoken>,
     /// The last one, going or done.
     job: Option<Job>,
     running: Option<Running>,
@@ -379,11 +398,24 @@ impl Hub {
                     asking.dark(dark);
                 }
             }
+            Word::Language => {
+                if let Some((_, _, asking)) = &mut self.question {
+                    asking.language();
+                }
+                // File Explorer has the words of the menu as they were handed over.
+                if self.menu.take_if(|m| m.1 != lang::current()).is_some() {
+                    self.start_menu();
+                }
+                if let (Some(ring), Some(say)) = (&self.ring, self.holds()) {
+                    ring.say(say);
+                }
+            }
             Word::Page(answer) => {
                 let _ = answer.send(panel::page(self.store.now, self.is_elsewhere()));
             }
             Word::Set(id, value, answer) => {
                 let set = value.on().map_or(Ok(()), |on| self.set(&id, on));
+                let set = set.map_err(|why| why.to_string());
                 let _ = answer.send(set);
             }
             Word::Chosen(files, number) => {
@@ -409,8 +441,8 @@ impl Hub {
                     Some(To::OnePdf) if files.len() == 1 => {
                         if let Some(ring) = &self.ring {
                             ring.say(Say::Failed {
-                                what: "只选了 1 个".into(),
-                                then: "合成要选几个文件".into(),
+                                what: tr!("只选了 1 个", "Only 1 selected").into(),
+                                then: tr!("合成要选几个文件", "Select more files").into(),
                             });
                         }
                     }
@@ -463,7 +495,7 @@ impl Hub {
                 self.comes();
                 if let Some(ring) = &self.ring {
                     ring.say(Say::Failed {
-                        what: "没有打开".into(),
+                        what: tr!("没有打开", "Couldn’t open").into(),
                         then: work::say(&e),
                     });
                 }
@@ -511,7 +543,7 @@ impl Hub {
         }
     }
 
-    fn set(&mut self, id: &str, on: bool) -> Result<(), String> {
+    fn set(&mut self, id: &str, on: bool) -> Result<(), Spoken> {
         let mut now = self.store.now;
         match id {
             panel::RING => now.ring = on,
@@ -554,7 +586,15 @@ impl Hub {
                     started.dark(self.dark);
                     (self.ring, self.rings) = (Some(started), ring);
                 }
-                Some(Err(e)) => self.trouble = Some(format!("现在没有圆环：{}", work::say(&e))),
+                Some(Err(e)) => {
+                    self.trouble = Some(Spoken::of(|| {
+                        trf!(
+                            "现在没有圆环：{}",
+                            "The ring isn’t available now. {}",
+                            work::say(&e)
+                        )
+                    }))
+                }
                 None => {}
             }
         } else if !ring && !menu && self.served.is_none() {
@@ -563,13 +603,28 @@ impl Hub {
         if !menu {
             self.menu = None;
         } else if self.menu.is_none() {
-            let words = self.words.clone();
-            let chosen = move |files, number| {
-                let _ = words.send(Word::Menu(files, number));
-            };
-            match crate::menu::start(&self.folder.with_file_name("menu"), chosen) {
-                Ok(menu) => self.menu = Some(menu),
-                Err(e) => self.trouble = Some(format!("右键菜单没有加上：{}", work::say(&e))),
+            self.start_menu();
+        }
+    }
+
+    fn start_menu(&mut self) {
+        let words = self.words.clone();
+        let chosen = move |files, number| {
+            let _ = words.send(Word::Menu(files, number));
+        };
+        // One for all of its words: it may be another by the time the menu is there.
+        let language = lang::current();
+        let folder = self.folder.with_file_name("menu");
+        match lang::with(language, || crate::menu::start(&folder, chosen)) {
+            Ok(menu) => self.menu = Some((menu, language)),
+            Err(e) => {
+                self.trouble = Some(Spoken::of(|| {
+                    trf!(
+                        "右键菜单没有加上：{}",
+                        "The right-click menu couldn’t be added. {}",
+                        work::say(&e)
+                    )
+                }))
             }
         }
     }
@@ -600,11 +655,7 @@ impl Hub {
         if from_ring {
             (self.on_ring, self.ring_made) = (Some(self.jobs), None);
             if let (Some(ring), true) = (&self.ring, self.running.is_some()) {
-                ring.say(Say::Going {
-                    count: None,
-                    part: 0.0,
-                    what: "等前一批做完".into(),
-                });
+                ring.say(waits());
             }
         }
         self.next();
@@ -624,7 +675,8 @@ impl Hub {
             match started {
                 Ok(running) => self.running = Some(running),
                 Err(e) => {
-                    job.fails(&format!("没有开始：{}", work::say(&e)));
+                    let why = || trf!("没有开始：{}", "Couldn’t start. {}", work::say(&e));
+                    job.fails(&Spoken::of(why));
                     job.ended = true;
                 }
             }
@@ -646,7 +698,7 @@ impl Hub {
         let was_there = self.asks.drain(..).any(|j| Some(j.number) == self.on_ring);
         if let (Some(ring), true) = (&self.ring, was_there) {
             ring.say(Say::Failed {
-                what: "已取消".into(),
+                what: tr!("已取消", "Canceled").into(),
                 then: String::new(),
             });
         }
@@ -676,7 +728,7 @@ impl Hub {
                     }
                 }
                 if let Some(place) = job.results.get_mut(file) {
-                    *place = Some(result);
+                    *place = Some(result.map_err(|[zh, en]| Spoken { zh, en }));
                 }
             }
             // It is asked for when the process has ended: its end is not to be taken for that of the next one.
@@ -704,21 +756,18 @@ impl Hub {
                 return self.next();
             }
             if let (Some(ring), true) = (&self.ring, self.on_ring == Some(job.number)) {
-                ring.say(Say::Ask {
-                    what: "还缺 FFmpeg".into(),
-                    then: format!("点这里下载 {}", panel::SIZE),
-                });
+                ring.say(asks());
             }
             self.asks.extend(self.job.take());
             return self.next();
         }
         // It ended, and whatever it said nothing of did not come about.
         let why = if job.cancelled {
-            "已取消"
+            Text::new("已取消", "Canceled")
         } else {
-            "意外中断了"
+            Text::new("意外中断了", "Stopped unexpectedly")
         };
-        job.fails(why);
+        job.fails(&why.into());
         (job.ended, job.fetched) = (true, None);
         self.say();
         self.next();
@@ -731,7 +780,7 @@ impl Hub {
             .any(|j| Some(j.number) == self.on_ring);
         if let (Some(ring), true) = (&self.ring, was_waiting) {
             ring.say(Say::Failed {
-                what: "已取消".into(),
+                what: tr!("已取消", "Canceled").into(),
                 then: String::new(),
             });
         }
@@ -739,6 +788,19 @@ impl Hub {
             job.cancelled = true;
             running.stop();
         }
+    }
+
+    /// What stands where the ring was until something comes of it.
+    fn holds(&self) -> Option<Say> {
+        let on_ring = |job: &&Job| Some(job.number) == self.on_ring;
+        if self.asks.iter().any(|job| on_ring(&job)) {
+            return Some(asks());
+        }
+        if self.waiting.iter().any(|job| on_ring(&job)) {
+            return Some(waits());
+        }
+        let job = self.job.as_ref().filter(on_ring);
+        job.filter(|job| job.is_going()).map(Job::on_ring)
     }
 
     /// Says where the ring was how it goes.
@@ -773,6 +835,23 @@ impl Hub {
             remote.ui(tree.clone());
             self.drawn = Some(tree);
         }
+    }
+}
+
+/// What the ring says of what waits for the one before it.
+fn waits() -> Say {
+    Say::Going {
+        count: None,
+        part: 0.0,
+        what: tr!("等前一批做完", "Waiting").into(),
+    }
+}
+
+/// What it says of what cannot be done without FFmpeg.
+fn asks() -> Say {
+    Say::Ask {
+        what: tr!("还缺 FFmpeg", "Needs FFmpeg").into(),
+        then: trf!("点这里下载 {}", "Download {}", panel::SIZE),
     }
 }
 

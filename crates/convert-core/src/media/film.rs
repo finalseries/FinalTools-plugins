@@ -1,5 +1,7 @@
 //! A film that stays one: in another size, turned, or in fewer bytes.
 
+use lang::tr;
+
 use super::*;
 use crate::{own, place, within, Dots};
 
@@ -199,7 +201,8 @@ fn smaller(
         about.seconds = Some(measured(program, from, pictures, None, go)?);
     }
     let is_small = Cell::new(false);
-    let made = place::named(&[from], "-压缩", To::Mp4.extension(), go, |out| {
+    let more = tr!("-压缩", "-compressed");
+    let made = place::named(&[from], more, To::Mp4.extension(), go, |out| {
         match most {
             Some(most) => within_bytes(program, from, &about, size, most, out, go, tell)?,
             None => {

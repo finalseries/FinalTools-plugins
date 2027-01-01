@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lang::{tr, trf, Spoken, Text};
 use tinyimg_core::{size_text, Error, Format, Outcome, Probe, Unsupported};
 
 use crate::desktop::Desktop;
@@ -74,7 +75,7 @@ pub struct Made {
 /// Why a picture has no result, in the person's words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fail {
-    pub why: String,
+    pub why: Spoken,
     /// Trying again may help.
     pub retry: bool,
 }
@@ -181,7 +182,13 @@ impl Shared {
         }));
         if done.is_err() {
             self.change(|s| match of {
-                Ok(file) => s.fail(file, Fail::again("处理这张图片时出错")),
+                Ok(file) => s.fail(
+                    file,
+                    Fail::again(Text::new(
+                        "处理这张图片时出错",
+                        "Something went wrong with this image.",
+                    )),
+                ),
                 // This one, and not another the person went on to.
                 Err(look) => s.looked(look, None),
             });
@@ -269,7 +276,10 @@ impl Shared {
             // The result in the original's place stays: without it nothing would be there.
             Ok(None) if entry.replaced() => {
                 drop(state);
-                let why = "这样压不小，保留了之前的结果";
+                let why = Text::new(
+                    "这样压不小，保留了之前的结果",
+                    "This didn’t make it any smaller, so the earlier result was kept.",
+                );
                 return self.change(|s| s.fail(file, Fail::for_good(why)));
             }
             Ok(made) => made,
@@ -277,7 +287,10 @@ impl Shared {
             Err(fail) => {
                 let bin = entry.replaced().then(|| entry.original.clone());
                 drop(state);
-                let gone = "原图已经不在回收站里，保留了之前的结果";
+                let gone = Text::new(
+                    "原图已经不在回收站里，保留了之前的结果",
+                    "The original is no longer in the Recycle Bin, so the earlier result was kept.",
+                );
                 let fail = match bin {
                     Some(bin) if files::gone(&bin) => Fail::for_good(gone),
                     _ => fail,
@@ -300,7 +313,7 @@ impl Shared {
                     Ok(note) => {
                         (entry.written, entry.phase, entry.note) = (None, Phase::Small, note)
                     }
-                    Err(e) => entry.changed(&e.to_string()),
+                    Err(e) => entry.changed(reason(&e)),
                 }
             });
         };
@@ -311,7 +324,10 @@ impl Shared {
             let Some(entry) = s.entry(file) else { return };
             let written = written.unwrap_or_else(|_| Err(ErrorKind::Other.into()));
             if matches!(&written, Err(e) if e.kind() == ErrorKind::ResourceBusy) {
-                return entry.changed("原图刚被改过，没有替换");
+                return entry.changed(Text::new(
+                    "原图刚被改过，没有替换",
+                    "The original was just changed, so it wasn’t replaced.",
+                ));
             }
             entry.phase = match written {
                 Ok(put) => {
@@ -327,14 +343,20 @@ impl Shared {
                     }
                 }
                 // In the person's words: where a file is that could not go back.
-                Err(e) if e.get_ref().is_some() => Phase::Failed(Fail::again(&e.to_string())),
+                Err(e) if e.get_ref().is_some() => Phase::Failed(Fail::again(reason(&e))),
                 Err(e) => Phase::Failed(Fail::again(match e.kind() {
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
-                        "原图所在的文件夹不能写入"
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Text::new(
+                        "原图所在的文件夹不能写入",
+                        "You can’t save files in the original’s folder.",
+                    ),
+                    ErrorKind::AlreadyExists => Text::new(
+                        "原处刚有了别的文件，没有写入",
+                        "Another file just appeared there, so nothing was saved.",
+                    ),
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+                        Text::new("磁盘空间不够", "There isn’t enough disk space.")
                     }
-                    ErrorKind::AlreadyExists => "原处刚有了别的文件，没有写入",
-                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "磁盘空间不够",
-                    _ => "写入失败",
+                    _ => Text::new("写入失败", "The file couldn’t be saved."),
                 })),
             };
         });
@@ -349,7 +371,7 @@ impl Shared {
                 Placed::Replaced(written, bin) => {
                     // The one written beside it before is not needed any more.
                     if let Some(before) = &place.before {
-                        note = before.remove().unwrap_or_else(|e| Some(e.to_string()));
+                        note = before.remove().unwrap_or_else(|e| Some(reason(&e)));
                     }
                     let bin = Some(bin);
                     return Ok(Put { written, bin, note });
@@ -360,7 +382,7 @@ impl Shared {
         let before = place.before.as_ref();
         let (written, cleanup) = files::write(&place.path, made.format, before, &made.bytes)?;
         let note = match (note, cleanup) {
-            (Some(reason), Some(warning)) => Some(format!("{reason} · {warning}")),
+            (Some(reason), Some(warning)) => Some(Spoken::of(|| format!("{reason} · {warning}"))),
             (one, other) => one.or(other),
         };
         let bin = None;
@@ -424,16 +446,26 @@ impl Place {
     }
 
     /// The one written under other settings goes: it is not what these give. Not when it is all that is left.
-    fn leave_nothing(&self) -> std::io::Result<Option<String>> {
+    fn leave_nothing(&self) -> std::io::Result<Option<Spoken>> {
         let Some(before) = &self.before else {
             return Ok(None);
         };
         if !self.original.as_ref().is_some_and(Known::untouched) {
-            let why = "原图刚被改过或不见了，保留了之前的结果";
-            return Err(std::io::Error::other(why));
+            let why = Text::new(
+                "原图刚被改过或不见了，保留了之前的结果",
+                "The original was just changed or is missing, so the earlier result was kept.",
+            );
+            return Err(std::io::Error::other(Spoken::from(why)));
         }
         before.remove()
     }
+}
+
+/// Why, in the person's words where they are given ([`files`]), and else in Windows'.
+fn reason(e: &std::io::Error) -> Spoken {
+    let given = e.get_ref().and_then(|e| e.downcast_ref::<Spoken>());
+    let given = given.cloned();
+    given.unwrap_or_else(|| Spoken::of(|| files::said(e)))
 }
 
 /// Where a result is.
@@ -441,7 +473,7 @@ struct Put {
     written: Known,
     /// The original, when the result took its place.
     bin: Option<PathBuf>,
-    note: Option<String>,
+    note: Option<Spoken>,
 }
 
 struct Room<'a> {
@@ -500,36 +532,50 @@ fn a_picture_taken_out_of_the_list_stops_waiting_for_pixels() {
 
 fn read(path: &Path) -> Result<(Known, Vec<u8>), Fail> {
     let read = Known::read(path, MAX_FILE_BYTES).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => Fail::again("文件不见了"),
+        ErrorKind::NotFound => Fail::again(Text::new("文件不见了", "The file is missing.")),
         ErrorKind::FileTooLarge => {
             let size = std::fs::metadata(path).map_or(0, |m| m.len());
             Fail::too_large(size.max(MAX_FILE_BYTES + 1))
         }
-        _ => Fail::again("读不了这个文件，可能正被其他程序占用"),
+        _ => Fail::again(Text::new(
+            "读不了这个文件，可能正被其他程序占用",
+            "The file couldn’t be opened. Another app may be using it.",
+        )),
     })?;
     if read.1.is_empty() {
-        return Err(Fail::for_good("空文件"));
+        return Err(Fail::for_good(Text::new("空文件", "The file is empty.")));
     }
     Ok(read)
 }
 
 fn explain(e: Error) -> Fail {
-    let why = match e {
-        Error::Unrecognised => "内容不是 PNG、JPG 或 WebP".into(),
-        Error::Unsupported(Unsupported::Animated) => "暂不支持动图".into(),
+    let why: Spoken = match e {
+        Error::Unrecognised => Text::new(
+            "内容不是 PNG、JPG 或 WebP",
+            "This isn’t a PNG, JPG, or WebP image."
+        ).into(),
+        Error::Unsupported(Unsupported::Animated) => Text::new(
+            "暂不支持动图",
+            "Animated images aren’t supported yet."
+        ).into(),
         Error::Unsupported(Unsupported::SixteenBitLossless) => {
-            "16 位 PNG 不能无损压缩，可改用「均衡」".into()
+            Text::new(
+                "16 位 PNG 不能无损压缩，可改用「均衡」",
+                "A 16-bit PNG can’t be compressed losslessly. Try Balanced instead."
+            ).into()
         }
         Error::Unsupported(Unsupported::ColourMetadata) => {
-            "色彩描述档不是 RGB 或灰阶（如 CMYK），压缩会变色".into()
+            Text::new(
+                "色彩描述档不是 RGB 或灰阶（如 CMYK），压缩会变色",
+                "The color profile isn’t RGB or grayscale (it may be CMYK), so compressing would change the colors."
+            ).into()
         }
-        Error::TooLarge { width, height } => format!(
-            "图片太大（{width}×{height}，上限 {} 万像素、单边 {}）",
-            tinyimg_core::MAX_PIXELS / 10_000,
-            tinyimg_core::MAX_SIDE
-        ),
-        Error::Decode(_) => "文件已损坏或不完整".into(),
-        Error::Encode(_) => "编码失败".into(),
+        Error::TooLarge { width, height } => Spoken::of(|| trf!(
+            zh: ("图片太大（{width}×{height}，上限 {} 万像素、单边 {}）", tinyimg_core::MAX_PIXELS / 10_000, tinyimg_core::MAX_SIDE),
+            en: ("The image is too large ({width}×{height}; the limit is {} megapixels and {} px on a side).", tinyimg_core::MAX_PIXELS / 1_000_000, tinyimg_core::MAX_SIDE)
+        )),
+        Error::Decode(_) => Text::new("文件已损坏或不完整", "The file is damaged or incomplete.").into(),
+        Error::Encode(_) => Text::new("编码失败", "The image couldn’t be compressed.").into(),
     };
     Fail { why, retry: false }
 }
@@ -537,7 +583,7 @@ fn explain(e: Error) -> Fail {
 /// How much smaller `after` is than `before`.
 pub fn saved(before: u64, after: u64) -> String {
     match 100 - (after * 100).div_ceil(before.max(1)).min(100) {
-        0 => "不到 1%".into(),
+        0 => tr!("不到 1%", "<1%").into(),
         n => format!("{n}%"),
     }
 }

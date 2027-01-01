@@ -49,7 +49,8 @@ fn hidden(options: WindowOptions) -> WindowOptions {
 }
 
 async fn all(folder: &Path, cx: &mut AsyncApp) {
-    let photo = folder.join("照片.jpg");
+    let photo = lang::tr!("照片.jpg", "Photo.jpg");
+    let (shown, photo) = (photo, folder.join(photo));
     let files = [photo.clone(), folder.join("b.jpg"), folder.join("c.jpg")];
     let (size, small) = convert_core::seen(&photo, Some(card::SEEN)).unwrap();
     for (ask, count, name, is_film) in [
@@ -86,7 +87,7 @@ async fn all(folder: &Path, cx: &mut AsyncApp) {
         }
         let _ = window.update(cx, |_, window, _| window.remove_window());
     }
-    for (file, name) in [("照片.jpg", "pick"), ("icon.png", "pick-icon")] {
+    for (file, name) in [(shown, "pick"), ("icon.png", "pick-icon")] {
         let window = cx.update(|cx| {
             let options = hidden(framed(file, cx));
             cx.open_window(options, |window, cx| {
@@ -116,7 +117,7 @@ async fn all(folder: &Path, cx: &mut AsyncApp) {
 }
 
 #[test]
-#[ignore = "writes pictures to the folder in FT_LOOK, which has 照片.jpg, b.jpg, c.jpg and icon.png"]
+#[ignore = "writes pictures to the folder in FT_LOOK, which has 照片.jpg (or Photo.jpg with FT_PLUGIN_LANGUAGE=en), b.jpg, c.jpg and icon.png"]
 fn pictures() {
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();

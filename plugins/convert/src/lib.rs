@@ -25,6 +25,7 @@ use ft_plugin_guest::{Host, Plugin};
 
 pub use ask::{run as ask, ASK};
 use hub::Word;
+use lang::tr;
 pub use work::{run as work, WORK};
 
 /// The work has a moment to take away what it was making.
@@ -70,6 +71,8 @@ impl Plugin for Convert {
     }
 
     fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+        let _ = self.words.send(Word::Language);
         let _ = self.words.send(Word::Dark(host.dark()));
     }
 
@@ -77,12 +80,22 @@ impl Plugin for Convert {
         let _ = self.words.send(Word::Dark(dark));
     }
 
+    fn language(&mut self, language: &str, host: &mut Host) {
+        lang::told(language);
+        let _ = self.words.send(Word::Language);
+        let page = self.settings(host);
+        host.settings(page);
+    }
+
     fn settings(&mut self, _: &mut Host) -> Page {
         self.hear(Word::Page).unwrap_or_default()
     }
 
     fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
-        let (id, late) = (id.to_owned(), Err("没有保存，请再试一次".into()));
+        let (id, late) = (
+            id.to_owned(),
+            Err(tr!("没有保存，请再试一次", "That wasn’t saved. Try again.").into()),
+        );
         self.hear(|done| Word::Set(id, value, done)).unwrap_or(late)
     }
 

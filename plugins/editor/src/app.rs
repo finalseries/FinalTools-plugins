@@ -13,6 +13,7 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
 
+use lang::tr;
 use windows::Win32::Foundation::{HWND, POINT};
 
 use crate::desk::{Begin, Desk};
@@ -25,6 +26,8 @@ enum Ask {
     /// The plug-in was chosen. Its folder comes with it.
     Show(PathBuf, bool),
     Theme(bool),
+    /// The interface is in another language.
+    Language,
     /// True only if every window kept its latest changes.
     Keep(mpsc::Sender<bool>),
 }
@@ -51,6 +54,15 @@ impl Plugin for Guest {
         }
     }
 
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        Guest::send(Ask::Language);
+    }
+
     fn theme(&mut self, dark: bool, _: &mut Host) {
         Guest::send(Ask::Theme(dark));
     }
@@ -61,8 +73,20 @@ impl Plugin for Guest {
         // FinalTools waits two seconds.
         match rx.recv_timeout(Duration::from_millis(1700)) {
             Ok(true) => {}
-            Ok(false) => eprintln!("退出时有草稿未能保存"),
-            Err(_) => eprintln!("退出时未能确认草稿是否保存"),
+            Ok(false) => eprintln!(
+                "{}",
+                tr!(
+                    "退出时有草稿未能保存",
+                    "Some drafts couldn’t be saved before quitting"
+                )
+            ),
+            Err(_) => eprintln!(
+                "{}",
+                tr!(
+                    "退出时未能确认草稿是否保存",
+                    "Couldn’t confirm that drafts were saved before quitting"
+                )
+            ),
         }
     }
 }
@@ -169,6 +193,14 @@ fn answer(ask: Ask, cx: &mut AsyncApp) {
                 let _ = desk.update(cx, |desk, window, cx| desk.retint(window, cx));
             }
         }
+        Ask::Language => {
+            let Some(shared) = cx.try_global::<Shared>() else {
+                return;
+            };
+            for desk in shared.desks.clone() {
+                let _ = desk.update(cx, |desk, window, cx| desk.reword(window, cx));
+            }
+        }
         Ask::Keep(done) => {
             let mut kept = true;
             if cx.has_global::<Shared>() {
@@ -211,7 +243,7 @@ pub fn open(begin: Begin, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(420.), px(320.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("文件编辑器".into()),
+            title: Some(tr!("文件编辑器", "File Editor").into()),
             ..Default::default()
         }),
         focus: !quiet,

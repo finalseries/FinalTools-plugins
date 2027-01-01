@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lang::{tr, trf, Spoken, Text};
 use tinyimg_core::Format;
 
 use crate::desktop::{move_new, on_fat, READ_AND_MOVE};
@@ -104,7 +105,7 @@ impl Known {
     }
 
     /// Takes it away again, unless somebody changed it.
-    pub fn remove(&self) -> io::Result<Option<String>> {
+    pub fn remove(&self) -> io::Result<Option<Spoken>> {
         Ok(self.take_aside()?.and_then(discard))
     }
 
@@ -147,7 +148,7 @@ fn read_bytes(file: impl Read, len: u64, most: u64) -> io::Result<Vec<u8>> {
 }
 
 /// The old name is free even if Windows refuses to delete the file under its temporary name.
-fn discard(aside: PathBuf) -> Option<String> {
+fn discard(aside: PathBuf) -> Option<Spoken> {
     #[cfg(test)]
     let _lock = crate::tests::LOCK_DISCARD.replace(false).then(|| {
         OpenOptions::new()
@@ -159,7 +160,13 @@ fn discard(aside: PathBuf) -> Option<String> {
     match fs::remove_file(&aside) {
         Ok(()) => None,
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(_) => Some(format!("旧结果未能删除，临时文件在 {}", aside.display())),
+        Err(_) => Some(Spoken::of(|| {
+            trf!(
+                "旧结果未能删除，临时文件在 {}",
+                "Couldn’t delete the earlier result. A temporary file is at {}",
+                aside.display()
+            )
+        })),
     }
 }
 
@@ -194,7 +201,12 @@ fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
             Ok(()) if n == 1 => return Ok(()),
             Ok(()) => {
                 let now = part(to.file_name());
-                let why = format!("原处刚有了别的文件；之前的文件现在叫 {now}");
+                let why = Spoken::of(|| {
+                    trf!(
+                        "原处刚有了别的文件；之前的文件现在叫 {now}",
+                        "Another file just appeared there. The earlier file is now named {now}"
+                    )
+                });
                 return Err(io::Error::other(why));
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -204,24 +216,67 @@ fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
         }
     }
     let now = part(aside.file_name());
-    Err(io::Error::other(match aside.try_exists() {
-        Ok(true) => format!("之前的文件没能改回原名，现在叫 {now}"),
-        Ok(false) => "之前的文件不见了".into(),
-        Err(e) => format!("之前的文件没能改回原名，可能还叫 {now}，但无法确认：{e}"),
-    }))
+    let why: Spoken = match aside.try_exists() {
+        Ok(true) => Spoken::of(|| {
+            trf!(
+                "之前的文件没能改回原名，现在叫 {now}",
+                "The earlier file couldn’t get its name back. It’s now named {now}"
+            )
+        }),
+        Ok(false) => Text::new("之前的文件不见了", "The earlier file is missing.").into(),
+        Err(e) => Spoken::of(|| {
+            trf!(
+                "之前的文件没能改回原名，可能还叫 {now}，但无法确认：{}",
+                "The earlier file couldn’t get its name back. It may still be named {now}, but that couldn’t be confirmed. {}",
+                said(&e)
+            )
+        }),
+    };
+    Err(io::Error::other(why))
+}
+
+/// What went wrong, in the language in use. Windows' own words are in the one it is in.
+pub fn said(e: &io::Error) -> String {
+    match (e.kind(), e.raw_os_error()) {
+        (ErrorKind::PermissionDenied, _) => tr!(
+            "没有权限，或文件正被别的程序占用",
+            "You don’t have permission, or another app is using the file"
+        )
+        .into(),
+        (ErrorKind::StorageFull, _) => tr!("磁盘满了", "The disk is full").into(),
+        (ErrorKind::NotFound, _) => tr!("找不到这个位置", "This location can’t be found").into(),
+        (_, Some(32 | 33)) => tr!("文件正被别的程序占用", "Another app is using the file").into(),
+        (_, Some(code)) => trf!("错误 {code}", "Error {code}"),
+        _ => e.to_string(),
+    }
 }
 
 /// Brings an original back from the recycle bin. The error says, for the person, where it is.
 fn bring_back(bin: &Path, path: &Path) -> io::Result<()> {
     move_new(bin, path).map_err(|e| {
-        io::Error::other(match bin.try_exists() {
-            Ok(false) => "没能替换，原图也已经不在回收站里".into(),
+        let why: Spoken = match bin.try_exists() {
+            Ok(false) => Text::new(
+                "没能替换，原图也已经不在回收站里",
+                "Couldn’t replace the original, and it’s no longer in the Recycle Bin."
+            ).into(),
             Ok(true) if e.kind() == ErrorKind::AlreadyExists => {
-                "原处刚有了别的文件；原图在回收站里".into()
+                Text::new(
+                    "原处刚有了别的文件；原图在回收站里",
+                    "Another file just appeared there. The original is in the Recycle Bin."
+                ).into()
             }
-            Ok(true) => format!("没能把原图放回原处；原图在回收站里：{e}"),
-            Err(e) => format!("没能把原图放回原处；原图应该在回收站里，但无法确认：{e}"),
-        })
+            Ok(true) => Spoken::of(|| trf!(
+                "没能把原图放回原处；原图在回收站里：{}",
+                "Couldn’t put the original back. It’s in the Recycle Bin. {}",
+                said(&e)
+            )),
+            Err(e) => Spoken::of(|| trf!(
+                "没能把原图放回原处；原图应该在回收站里，但无法确认：{}",
+                "Couldn’t put the original back. It should be in the Recycle Bin, but that couldn’t be confirmed. {}",
+                said(&e)
+            )),
+        };
+        io::Error::other(why)
     })
 }
 
@@ -231,7 +286,7 @@ pub fn write(
     format: Format,
     before: Option<&Known>,
     bytes: &[u8],
-) -> io::Result<(Known, Option<String>)> {
+) -> io::Result<(Known, Option<Spoken>)> {
     if let Some(before) = before.filter(|b| b.seems_at(&b.path)) {
         if let Some(written) = replace(before, bytes)? {
             return Ok(written);
@@ -259,7 +314,7 @@ pub enum Placed {
     /// It is there; the original is in the recycle bin, at this path.
     Replaced(Known, PathBuf),
     /// The result is nowhere yet, for this reason.
-    Kept(&'static str),
+    Kept(Text),
 }
 
 /// Puts `bytes` where `original` is, once `recycle` has it in the recycle bin. The original is never deleted: the result is
@@ -272,7 +327,10 @@ pub fn replace_original(
 ) -> io::Result<Placed> {
     let path = original.path.as_path();
     if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
-        return Ok(Placed::Kept("原图只读，没有替换"));
+        return Ok(Placed::Kept(Text::new(
+            "原图只读，没有替换",
+            "The original is read-only, so it wasn’t replaced",
+        )));
     }
     let new = New::beside(path, bytes)?;
     let placed = || {
@@ -281,9 +339,15 @@ pub fn replace_original(
         }
         let Some(bin) = recycle(path) else {
             return Ok(Placed::Kept(if gone(path) {
-                "原图不见了，没有替换"
+                Text::new(
+                    "原图不见了，没有替换",
+                    "The original is missing, so it wasn’t replaced",
+                )
             } else {
-                "原图不能移到回收站，没有替换"
+                Text::new(
+                    "原图不能移到回收站，没有替换",
+                    "The original can’t be moved to the Recycle Bin, so it wasn’t replaced",
+                )
             }));
         };
         let moved = if original.is_at(&bin) {
@@ -340,7 +404,7 @@ fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
 }
 
 /// The old file goes when the new one is there whole. `None`: somebody changed the old one, which stays.
-fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<(Known, Option<String>)>> {
+fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<(Known, Option<Spoken>)>> {
     let new = New::beside(&before.path, bytes)?;
     let placed = before.take_aside().and_then(|old| {
         let Some(old) = old else { return Ok(None) };
@@ -687,7 +751,11 @@ mod tests {
         dir.file("aside.tmp", b"ours");
         let nowhere = dir.0.join("none").join("a.png");
         assert!(said(put_back(&aside, &nowhere)).ends_with("现在叫 aside.tmp"));
-        assert!(said(bring_back(&aside, &nowhere)).starts_with("没能把原图放回原处"));
+        let back = || said(bring_back(&aside, &nowhere));
+        assert!(back().starts_with("没能把原图放回原处"));
+        // Regression: why it was so was in the language Windows is in.
+        let back = lang::with(lang::Lang::En, back);
+        assert!(back.ends_with("This location can’t be found"), "{back}");
         assert_eq!(fs::read(&aside).unwrap(), b"ours");
     }
 

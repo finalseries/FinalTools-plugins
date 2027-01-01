@@ -5,6 +5,7 @@ use gpui::{fill, img, point, AnyElement, Bounds, MouseButton, PathBuilder, Pixel
 use hayro::kurbo::{BezPath, Cap, Join, Stroke};
 use hayro::vello_cpu::color::palette::css::BLACK;
 use hayro::vello_cpu::{Pixmap, RenderContext, Resources};
+use lang::tr;
 
 use super::menus::{floating, line, Menu};
 use super::tools::icon;
@@ -139,6 +140,8 @@ impl Desk {
                 // Ink is black, so it is on paper in the dark, too.
                 let card = div()
                     .id(("signature", i))
+                    // Not as wide as the picture is by itself.
+                    .min_w_0()
                     .flex_1()
                     .h(px(60.))
                     .flex()
@@ -160,7 +163,7 @@ impl Desk {
                     .child(picture);
                 let gone = self.button(
                     ("no signature", i),
-                    "不再保留",
+                    tr!("不再保留", "Remove"),
                     false,
                     cx,
                     move |_, _, _| {
@@ -178,7 +181,7 @@ impl Desk {
         let x = self.menu.map_or(8., |m| m.1);
         let draw = self.choice(
             "draw",
-            "手写一个签名…",
+            tr!("手写一个签名…", "Draw a Signature…"),
             false,
             cx,
             move |d, _, _| {
@@ -187,9 +190,13 @@ impl Desk {
             },
         );
         all.push(draw.child(icon(icons::DRAW)).into_any_element());
-        let read = self.choice("read", "用签名的图片…", false, cx, |d, w, cx| {
-            d.ask_signature(w, cx)
-        });
+        let read = self.choice(
+            "read",
+            tr!("用签名的图片…", "Use an Image…"),
+            false,
+            cx,
+            |d, w, cx| d.ask_signature(w, cx),
+        );
         all.push(read.child(icon(icons::PICTURE)).into_any_element());
         all
     }
@@ -199,7 +206,7 @@ impl Desk {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择签名图片".into()),
+            prompt: Some(tr!("选择签名图片", "Choose Signature").into()),
         });
         cx.spawn_in(window, async move |desk, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
@@ -275,7 +282,7 @@ impl Desk {
             .child(paper.absolute().inset_0());
         let empty = self.ink.area().is_none();
         let hint = if self.ink.lines.is_empty() {
-            "按住鼠标在上面写"
+            tr!("按住鼠标在上面写", "Hold the mouse button and write")
         } else {
             ""
         };
@@ -299,12 +306,12 @@ impl Desk {
                     .text_color(theme::faint())
                     .child(hint),
             )
-            .child(clear.px(px(12.)).child("重写"))
+            .child(clear.px(px(12.)).child(tr!("重写", "Clear")))
             .child(
                 done.px(px(14.))
                     .bg(theme::button().opacity(if empty { 0.4 } else { 1. }))
                     .text_color(gpui::white())
-                    .child("用这个签名"),
+                    .child(tr!("用这个签名", "Use Signature")),
             );
         let close = self.button("no pad", "", false, cx, |d, w, cx| {
             d.menu = None;
@@ -314,7 +321,12 @@ impl Desk {
             .flex()
             .items_center()
             .pb(px(4.))
-            .child(div().flex_1().px(px(6.)).child("手写签名"))
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(6.))
+                    .child(tr!("手写签名", "Draw a Signature")),
+            )
             .child(close.child(icon(icons::CLOSE)));
         vec![
             above.into_any_element(),
@@ -372,7 +384,12 @@ impl Desk {
         };
         match &chosen {
             Chosen::Text => {
-                all.push(words("copy", "复制", Rc::new(|v, cx| v.copy(cx)), cx));
+                all.push(words(
+                    "copy",
+                    tr!("复制", "Copy"),
+                    Rc::new(|v, cx| v.copy(cx)),
+                    cx,
+                ));
                 if free {
                     all.push(part());
                     all.extend(markers(cx));
@@ -419,16 +436,36 @@ impl Desk {
                 all.push(part());
             }
             Chosen::Changing => {
-                all.push(words("done", "确定", Rc::new(|v, cx| v.settle(cx)), cx));
-                all.push(words("cancel", "取消", Rc::new(|v, cx| v.cancel(cx)), cx));
+                all.push(words(
+                    "done",
+                    tr!("确定", "OK"),
+                    Rc::new(|v, cx| v.settle(cx)),
+                    cx,
+                ));
+                all.push(words(
+                    "cancel",
+                    tr!("取消", "Cancel"),
+                    Rc::new(|v, cx| v.cancel(cx)),
+                    cx,
+                ));
             }
             Chosen::Note(..) => {}
         }
         if matches!(chosen, Chosen::Note(..)) {
-            all.push(words("delete", "删除", Rc::new(|v, cx| v.remove(cx)), cx));
+            all.push(words(
+                "delete",
+                tr!("删除", "Delete"),
+                Rc::new(|v, cx| v.remove(cx)),
+                cx,
+            ));
         }
         if let Chosen::Typing(_) = chosen {
-            all.push(words("done", "完成", Rc::new(|v, cx| v.settle(cx)), cx));
+            all.push(words(
+                "done",
+                tr!("完成", "Done"),
+                Rc::new(|v, cx| v.settle(cx)),
+                cx,
+            ));
         }
         // Above it where there is room, else below; the bounds are those of the window.
         let up = f32::from(at.top() - room.top());

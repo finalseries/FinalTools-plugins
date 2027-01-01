@@ -17,4 +17,4 @@ pub mod store;
 pub mod theme;
 pub mod word;
 
-pub use documents::{md, photo, text};
+pub use documents::{md, photo, reason, text};

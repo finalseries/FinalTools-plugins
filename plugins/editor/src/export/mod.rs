@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use documents::{blocks, docx, html, plain, Images};
 use gpui::Window;
+use lang::{tr, trf, Spoken, Text};
 
 use crate::file::{File, Kind, SaveError, Whole};
 use crate::md::Block;
@@ -48,11 +49,11 @@ impl Format {
 
     pub fn name(self) -> &'static str {
         match self {
-            Format::Word => "Word 文档",
+            Format::Word => tr!("Word 文档", "Word Document"),
             Format::Pdf => "PDF",
             Format::Markdown => "Markdown",
-            Format::Html => "网页",
-            Format::Text => "纯文本",
+            Format::Html => tr!("网页", "Webpage"),
+            Format::Text => tr!("纯文本", "Plain Text"),
         }
     }
 
@@ -84,7 +85,7 @@ pub struct Made {
     /// Pictures that go into a folder beside it.
     pub beside: Option<Beside>,
     /// What the person should know that is not in it.
-    pub lacks: Option<String>,
+    pub lacks: Option<Spoken>,
 }
 
 /// What was taken from the window, to be made into a file elsewhere: that may take a while.
@@ -108,7 +109,7 @@ pub enum Next {
 }
 
 impl Taken {
-    pub fn make(self) -> Result<Next, String> {
+    pub fn make(self) -> Result<Next, Spoken> {
         match self {
             Taken::Said {
                 blocks,
@@ -131,9 +132,13 @@ impl Taken {
 }
 
 /// The lines of a PDF as another file.
-fn read(pages: &[Vec<Written>], format: Format) -> Result<Next, String> {
+fn read(pages: &[Vec<Written>], format: Format) -> Result<Next, Spoken> {
     if pages.iter().all(|lines| lines.is_empty()) {
-        return Err("这份 PDF 里没有文字（可能是扫描件），导不出来".into());
+        return Err(Text::new(
+            "这份 PDF 里没有文字（可能是扫描件），导不出来",
+            "This PDF has no text to export. It may be a scan",
+        )
+        .into());
     }
     let bytes = match format {
         Format::Word => docx::make(&of_pages(pages), &|_| None)?,
@@ -148,23 +153,47 @@ fn read(pages: &[Vec<Written>], format: Format) -> Result<Next, String> {
     };
     Ok(Next::Made(Made {
         bytes,
-        lacks: Some("只有文字，图片、表格和版面没有带过去".into()),
+        lacks: Some(
+            Text::new(
+                "只有文字，图片、表格和版面没有带过去",
+                "It has the text only, without images, tables, or layout",
+            )
+            .into(),
+        ),
         ..Made::default()
     }))
 }
 
-fn lacks(missing: &Missing) -> Option<String> {
+fn lacks(missing: &Missing) -> Option<Spoken> {
     let Missing { letters, pictures } = missing;
+    let is_whole = *pictures == 0 && letters.is_empty();
+    (!is_whole).then(|| Spoken::of(|| lacking(missing)))
+}
+
+fn lacking(Missing { letters, pictures }: &Missing) -> String {
     let mut out = Vec::new();
     if *pictures > 0 {
-        out.push(format!("有 {pictures} 张图片读不出来，PDF 里是空白的"));
+        out.push(trf!(
+            zh: ("有 {pictures} 张图片读不出来，PDF 里是空白的"),
+            en: (
+                "The PDF is blank in place of {} that couldn’t be read",
+                lang::count(*pictures, "image", "images")
+            )
+        ));
     }
     if !letters.is_empty() {
         let first: String = letters.iter().take(5).collect();
-        let more = if letters.len() > 5 { "等" } else { "" };
-        out.push(format!("没有字体写得出“{first}”{more}，用方框代替了"));
+        let more = if letters.len() > 5 {
+            tr!("等", " and others")
+        } else {
+            ""
+        };
+        out.push(trf!(
+            "没有字体写得出“{first}”{more}，用方框代替了",
+            "No font has “{first}”{more}, so boxes are shown instead"
+        ));
     }
-    (!out.is_empty()).then(|| out.join("；"))
+    out.join(tr!("；", ". "))
 }
 
 /// A Word document, to become another file at `to`.
@@ -214,12 +243,12 @@ fn take(
 }
 
 /// Lays out a Word file that was made.
-pub fn lay(bytes: Vec<u8>, window: &Window) -> Result<Taken, String> {
+pub fn lay(bytes: Vec<u8>, window: &Window) -> Result<Taken, Spoken> {
     let editor = Editor::open(bytes.into())?;
     Ok(Taken::Drawn(print::pages(&editor, window)))
 }
 
-fn said(blocks: Vec<Block>, images: Images, format: Format, to: &Path) -> Result<Next, String> {
+fn said(blocks: Vec<Block>, images: Images, format: Format, to: &Path) -> Result<Next, Spoken> {
     let title = to.file_stem().unwrap_or_default().to_string_lossy();
     let mut made = Made::default();
     made.bytes = match format {
@@ -232,8 +261,16 @@ fn said(blocks: Vec<Block>, images: Images, format: Format, to: &Path) -> Result
             let folder = free(to);
             let done = documents::markdown(blocks, &folder, images)?;
             made.beside = (!done.pictures.is_empty()).then_some((folder, done.pictures));
-            made.lacks =
-                (done.lost > 0).then(|| format!("有 {} 处格式在 Markdown 里写不出来", done.lost));
+            let lost = || {
+                trf!(
+                    zh: ("有 {} 处格式在 Markdown 里写不出来", done.lost),
+                    en: (
+                        "Markdown couldn’t express the formatting in {}",
+                        lang::count(done.lost, "place", "places")
+                    )
+                )
+            };
+            made.lacks = (done.lost > 0).then(|| Spoken::of(lost));
             done.text.into_bytes()
         }
     };
@@ -253,11 +290,19 @@ fn free(to: &Path) -> String {
 }
 
 /// Writes it. `there` is what [`crate::file::seen`] said of the place when the person chose it.
-pub fn write(made: &Made, to: &Path, there: Option<u64>, backups: &Path) -> Result<(), String> {
+pub fn write(made: &Made, to: &Path, there: Option<u64>, backups: &Path) -> Result<(), Spoken> {
     let folder = match &made.beside {
         Some((name, files)) => {
             let folder = to.with_file_name(name);
-            let failed = |e: std::io::Error| format!("图片写不进去，没有导出：{e}");
+            let failed = |e: std::io::Error| {
+                Spoken::of(|| {
+                    trf!(
+                        "图片写不进去，没有导出：{}",
+                        "Not exported, because the images couldn’t be written. {}",
+                        crate::reason(&e)
+                    )
+                })
+            };
             // One that somebody else made since its name was chosen is not touched.
             fs::create_dir(&folder).map_err(failed)?;
             for (n, (name, bytes)) in files.iter().enumerate() {
@@ -280,7 +325,11 @@ pub fn write(made: &Made, to: &Path, there: Option<u64>, backups: &Path) -> Resu
         }
         match why {
             SaveError::Failed(why) => why,
-            _ => "这个位置的文件刚被别的程序改过，没有导出".into(),
+            _ => Text::new(
+                "这个位置的文件刚被别的程序改过，没有导出",
+                "Not exported, because another app just changed the file there",
+            )
+            .into(),
         }
     })
 }

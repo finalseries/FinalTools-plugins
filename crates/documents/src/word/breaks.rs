@@ -32,10 +32,12 @@ pub fn wide(text: &[char]) -> Vec<bool> {
     out
 }
 
+// One language: the marks that lines of text in files do not start with.
 fn never_starts(c: char) -> bool {
     "，。、；：？！）】》〉」』”’…—·,.;:?!)]}%‰℃°々ー～〕｝］％．ぁぃぅぇぉっゃゅょァィゥェォッャュョ".contains(c)
 }
 
+// One language: the marks that they do not end with.
 fn never_ends(c: char) -> bool {
     "（【《〈「『“‘([{〔｛［￥＄$￡".contains(c)
 }

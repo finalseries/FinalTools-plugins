@@ -1,6 +1,6 @@
 {
-  "version": "0.3.4",
-  "released": "2026-12-31",
+  "version": "0.4.0",
+  "released": "2027-01-01",
   "summary": "改 Word、PDF、Markdown 和文本文件",
   "features": [
     "Word：样式、字体、字号、颜色、对齐、列表、缩进、表格、图片、链接、查找替换",
@@ -13,9 +13,7 @@
     "没改过的内容原样保留；没保存的修改自动留成草稿，保存前的旧文件自动备份"
   ],
   "changes": [
-    "Word：表格里合并过的单元格，加行或删列后光标不再落到看不见的格子里，删掉的列不再留下内容",
-    "Word：选中的文字里有链接时，可以一次去掉；大写的网址不再重复加 https://",
-    "导出：很大的编号不再写错，说明文字带格式的图片也会放进去，开头是分隔线的 Markdown 不再少内容，文本框里的字不再只有开头"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "network": "不联网，Markdown 里的网络图片也不下载",
   "running": "窗口全关掉就结束",
@@ -26,5 +24,31 @@
     { "file": "pdf.png", "title": "直接改 PDF 上的字" },
     { "file": "sign.png", "title": "高亮、批注和签名" },
     { "file": "document.png", "title": "在排版后的样子里改 Markdown" }
-  ]
+  ],
+  "en": {
+    "summary": "Edit Word, PDF, Markdown, and text files",
+    "features": [
+      "Word: styles, fonts, sizes, colors, alignment, lists, indents, tables, images, links, and find and replace",
+      "Edit text in a PDF: click a line on the page and change it. New text uses the file’s own font, and system fonts fill in letters it lacks",
+      "Annotate a PDF: highlight, add text, and place images. Sign by hand or with an image, and your signature is kept for next time",
+      "PDF pages: rotate, delete, drag to reorder, or insert another PDF. Select and copy text, and search the whole file",
+      "Markdown: headings, lists, checklists, tables, code blocks, links, and images. Edit what you see, or switch to the source at any time",
+      "Export to Word, PDF, Markdown, a webpage, or plain text",
+      "Opens text in GBK, Big5, and UTF-16, and saves it in its original encoding",
+      "What you don’t change stays as it was. Unsaved changes are kept as drafts, and the old file is backed up before you save"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "network": "Doesn’t go online. Online images in Markdown aren’t downloaded either",
+    "running": "Stops when you close all its windows",
+    "cost": "Free",
+    "note": "Old .doc files can’t be opened. PDFs that are encrypted or have a digital signature, and Word documents with a digital signature, are view-only",
+    "shots": [
+      { "file": "word-en.png", "title": "Edit Word documents" },
+      { "file": "pdf-en.png", "title": "Change the text right on a PDF" },
+      { "file": "sign-en.png", "title": "Highlight, annotate, and sign" },
+      { "file": "document-en.png", "title": "Edit Markdown as it will look" }
+    ]
+  }
 }

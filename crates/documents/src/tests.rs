@@ -5,7 +5,7 @@ use crate::md::{self, Block, Inline, Kind, Marks, Source, What};
 use crate::word::pack::{self, Now, Pack, Parts};
 use crate::word::xml::escape;
 use crate::word::Editor;
-use crate::{docx, html, plain, Images};
+use crate::{docx, html, plain, reason, Images};
 
 /// A picture of one colour.
 fn png(w: u32, h: u32) -> Vec<u8> {
@@ -614,4 +614,25 @@ fn a_list_that_shows_nothing_is_no_list() {
     let unsaid = old.replace("<w:start w:val=\"3\"/>", "");
     assert_ne!(unsaid, old);
     assert_eq!(said(unsaid), "0. 甲\n1. 乙\n");
+}
+
+/// Regression: what Windows says about a file is in the language it is in.
+#[test]
+fn why_a_file_cannot_be_had_is_in_the_language_in_use() {
+    use std::io::{Error, ErrorKind};
+    let said = |e: Error| {
+        let both = [lang::Lang::Zh, lang::Lang::En];
+        both.map(|lang| lang::with(lang, || reason(&e)))
+    };
+    let of = Error::from_raw_os_error;
+    let gone = ["找不到这个位置", "This location can’t be found"];
+    assert_eq!(said(of(2)), gone);
+    assert_eq!(said(ErrorKind::NotFound.into()), gone);
+    let taken = ["文件正被别的程序占用", "Another app is using the file"];
+    assert_eq!(said(of(32)), taken);
+    assert_eq!(said(of(1117)), ["错误 1117", "Error 1117"]);
+    // What this program says itself.
+    let own = lang::Text::new("和写的不一样", "It is not what was written");
+    let own = said(Error::other(lang::Spoken::from(own)));
+    assert_eq!(own, ["和写的不一样", "It is not what was written"]);
 }

@@ -1,5 +1,6 @@
 //! What documents of other kinds say, as the blocks Markdown has.
 
+use lang::tr;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -182,7 +183,11 @@ pub fn pictures(blocks: &mut [Block], change: &mut dyn FnMut(&mut String) -> boo
         for run in runs {
             if let What::Image { src, alt, .. } = &mut run.what {
                 if !change(src) {
-                    let words = if alt.is_empty() { "图片" } else { alt };
+                    let words = if alt.is_empty() {
+                        tr!("图片", "Image")
+                    } else {
+                        alt
+                    };
                     run.what = What::Text(format!("[{words}]"));
                 }
             }
@@ -390,10 +395,10 @@ impl Reader<'_> {
                 model::What::Object(object) => match &object.picture {
                     Some(picture) => What::Image {
                         src: picture.rel.clone(),
-                        alt: "图片".into(),
+                        alt: tr!("图片", "Image").into(),
                         title: String::new(),
                     },
-                    None => What::Text(object.label.clone()),
+                    None => What::Text(object.label.to_string()),
                 },
                 model::What::Mark(_) => continue,
             };

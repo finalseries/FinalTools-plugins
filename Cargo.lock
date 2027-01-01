@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "convert"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "convert-core",
  "drag-ring",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "editor"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "documents",
  "encoding_rs",
@@ -5404,7 +5404,7 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

@@ -15,9 +15,13 @@ use super::fonts::{Run, Set, Style};
 use super::paper::Paper;
 use super::read::{Letter, Text, MARK};
 use super::tokens::{self, Value};
+use lang::Spoken;
 
 /// Said when a text cannot be changed; the person may cover it instead.
-const NO: &str = "这一行的写法比较特别，不能直接改";
+const NO: lang::Text = lang::Text::new(
+    "这一行的写法比较特别，不能直接改",
+    "This line is set in an unusual way and can’t be edited directly",
+);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
@@ -224,7 +228,7 @@ impl Paper {
     }
 
     /// The same page with other bytes to draw it, read.
-    fn reread(&mut self, page: usize, bytes: Vec<u8>) -> Result<Text, String> {
+    fn reread(&mut self, page: usize, bytes: Vec<u8>) -> Result<Text, Spoken> {
         let id = self.leaves()[page].id;
         let content = self.add_stream(Dictionary::new(), bytes);
         self.page(page, |d| d.set("Contents", content));
@@ -236,8 +240,11 @@ impl Paper {
     }
 
     /// Reads a page to change its text.
-    pub fn plan(&mut self, page: usize) -> Result<Plan, String> {
-        let bytes = self.content(page).ok_or("这一页的内容读不出来，不能改字")?;
+    pub fn plan(&mut self, page: usize) -> Result<Plan, Spoken> {
+        let bytes = self.content(page).ok_or(lang::Text::new(
+            "这一页的内容读不出来，不能改字",
+            "This page’s contents can’t be read, so its text can’t be edited",
+        ))?;
         let (shows, aloud) = shows(&bytes, self.leaves()[page].view);
         let marked: Vec<_> = shows
             .iter()
@@ -255,7 +262,7 @@ impl Paper {
         let mut text = None;
         let _: Result<(), _> = self.change(page, |p| {
             text = Some(p.reread(page, marked));
-            Err(String::new())
+            Err(Spoken::default())
         });
         let text = text.unwrap_or_else(|| Err(self.locked.unwrap_or(NO).into()))?;
         let mut counts = vec![0; shows.len()];
@@ -296,23 +303,40 @@ impl Paper {
     }
 
     /// The piece of a line around a letter.
-    pub fn piece(&self, page: usize, plan: &Plan, at: usize) -> Result<Piece, String> {
+    pub fn piece(&self, page: usize, plan: &Plan, at: usize) -> Result<Piece, Spoken> {
         let letters = &plan.text.letters;
-        let here = letters.get(at).ok_or("这里没有字")?;
+        let here = letters
+            .get(at)
+            .ok_or(lang::Text::new("这里没有字", "There’s no text here"))?;
         let show = |l: &Letter| plan.shows.get(l.by?.0 as usize);
-        let first = show(here).ok_or("这些字在图形或表单里，不能直接改")?;
+        let first = show(here).ok_or(lang::Text::new(
+            "这些字在图形或表单里，不能直接改",
+            "This text is part of a graphic or a form and can’t be edited directly",
+        ))?;
         if here.hidden {
-            return Err("这是扫描件，字在图片里，不能直接改".into());
+            return Err(lang::Text::new(
+                "这是扫描件，字在图片里，不能直接改",
+                "This is a scan. The text is part of an image and can’t be edited directly",
+            )
+            .into());
         }
         if here.upright {
-            return Err("竖排的字不能直接改".into());
+            return Err(lang::Text::new(
+                "竖排的字不能直接改",
+                "Vertical text can’t be edited directly",
+            )
+            .into());
         }
         let std::ops::Range {
             start: from,
             end: to,
         } = plan.text.piece(at, |l| l.by.is_some());
         if letters[from..to].iter().any(|l| l.text.is_empty()) {
-            return Err("这一行的字认不出是什么，不能直接改".into());
+            return Err(lang::Text::new(
+                "这一行的字认不出是什么，不能直接改",
+                "The text in this line can’t be recognized, so it can’t be edited directly",
+            )
+            .into());
         }
         let (called, flags) = self.font(page, &first.font).unwrap_or_default();
         let mut style = Style::like(&called, flags);
@@ -338,7 +362,7 @@ impl Paper {
         plan: &Plan,
         piece: &Piece,
         new: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Spoken> {
         if new == piece.text {
             return Ok(());
         }
@@ -381,7 +405,7 @@ impl Paper {
         &mut self,
         page: usize,
         part: &[u8],
-    ) -> Result<(Option<i64>, Option<Vec<u8>>), String> {
+    ) -> Result<(Option<i64>, Option<Vec<u8>>), Spoken> {
         let mut read = Content::decode(part).map_err(|_| NO)?;
         let [_, about] = &mut read.operations.first_mut().ok_or(NO)?.operands[..] else {
             return Err(NO.into());
@@ -417,7 +441,7 @@ impl Paper {
     }
 
     /// Gives a page a font or something else to draw with under a name it has not used.
-    fn lend(&mut self, page: usize, kind: &str, font: ObjectId) -> Result<Vec<u8>, String> {
+    fn lend(&mut self, page: usize, kind: &str, font: ObjectId) -> Result<Vec<u8>, Spoken> {
         let id = self.leaves()[page].id;
         let from = self.inherited(id, b"Resources");
         let from = from.and_then(|r| self.doc.dereference(&r).ok()?.1.as_dict().ok().cloned());
@@ -486,7 +510,7 @@ impl Paper {
         plan: &Plan,
         piece: &Piece,
         new: &str,
-    ) -> Result<(Vec<Written>, Set), String> {
+    ) -> Result<(Vec<Written>, Set), Spoken> {
         let letters = &plan.text.letters;
         let mut items: Vec<(Item, &str)> = Vec::new();
         for i in piece.letters.clone() {
@@ -526,7 +550,7 @@ impl Paper {
             return Err(NO.into());
         }
         let at = |i: usize| letters[i].origin.to_vec2().dot(way);
-        let end = |i: usize| -> Result<f64, String> {
+        let end = |i: usize| -> Result<f64, Spoken> {
             let show = &plan.shows[letters[i].by.ok_or(NO)?.0 as usize];
             Ok(at(i) + show.advance(&letters[i]) * show.unit.hypot())
         };
@@ -813,7 +837,7 @@ pub(super) fn escaped(name: &[u8]) -> Vec<u8> {
 }
 
 /// Whether all letters but those of the piece are where they were, and the piece says what it is to say.
-fn unmoved(plan: &Plan, piece: &Piece, now: &Text, new: &str) -> Result<(), String> {
+fn unmoved(plan: &Plan, piece: &Piece, now: &Text, new: &str) -> Result<(), Spoken> {
     let old = &plan.text.letters;
     let after = old.len() - piece.letters.end;
     let range = piece.letters.start..now.letters.len().saturating_sub(after);
@@ -837,7 +861,11 @@ fn unmoved(plan: &Plan, piece: &Piece, now: &Text, new: &str) -> Result<(), Stri
             .count()
     };
     if cut(&now.letters) > cut(old) {
-        return Err("改后太长了，超出版面的字会看不见".into());
+        return Err(lang::Text::new(
+            "改后太长了，超出版面的字会看不见",
+            "The new text is too long. What’s past the edge of the page wouldn’t be seen",
+        )
+        .into());
     }
     Ok(())
 }

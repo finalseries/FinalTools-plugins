@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use encoding_rs::{Encoding, BIG5, GB18030, GBK};
+use lang::tr;
 
 use crate::md::matches;
 
@@ -61,7 +62,7 @@ pub struct Form {
 impl Form {
     pub fn name(&self) -> String {
         let end = match self.end {
-            _ if self.mixed => "混合换行",
+            _ if self.mixed => tr!("混合换行", "Mixed line endings"),
             End::Lf => "LF",
             End::CrLf => "CRLF",
             End::Cr => "CR",

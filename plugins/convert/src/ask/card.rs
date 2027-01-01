@@ -5,12 +5,13 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use convert_core::{Dots, To};
+use convert_core::{Dots, Spoken, To};
 use gpui::prelude::*;
 use gpui::{
     canvas, div, img, px, relative, AnyElement, Bounds, Context, Div, Entity, Focusable,
     FontWeight, MouseButton, Pixels, Role, SharedString, Size, Subscription, Toggled, Window,
 };
+use lang::{tr, trf, Text};
 use line_field::{Field, Said};
 
 use super::parts::{button, letters, ring, shadow, tap};
@@ -40,7 +41,8 @@ pub type Done = Rc<dyn Fn(Option<To>)>;
 pub struct Card {
     ask: Ask,
     about: About,
-    name: SharedString,
+    /// Of the one, if it is one.
+    name: Option<SharedString>,
     small: Shown,
     percent: Entity<Field>,
     wide: Entity<Field>,
@@ -58,6 +60,14 @@ pub struct Card {
     done: Done,
     _hears: [Subscription; 4],
 }
+
+/// What the fields are called for somebody who does not see them: of a hundred, width, height and bytes.
+const NAMES: [Text; 4] = [
+    Text::new("百分比", "Percent"),
+    Text::new("宽", "Width"),
+    Text::new("高", "Height"),
+    Text::new("最多多少 MB", "Largest size in MB"),
+];
 
 impl Card {
     pub fn new(
@@ -77,21 +87,19 @@ impl Card {
             largest: files.iter().map(bytes).max().unwrap_or(0),
         };
         let name = match files {
-            [one] => name(one),
-            all if about.is_film => format!("{} 个视频", all.len()),
-            all => format!("{} 张图片", all.len()),
+            [one] => Some(name(one).into()),
+            _ => None,
         };
         let mut number = |text, name| field(text, name, 16., cx);
-        let percent = number("60", "百分比");
-        let wide = number("1920", "宽");
-        let high = number("1080", "高");
-        let most = number(if about.is_film { "20" } else { "2" }, "最多多少 MB");
+        let most = if about.is_film { "20" } else { "2" };
+        let [percent, wide, high, most] =
+            [0, 1, 2, 3].map(|n| number(["60", "1920", "1080", most][n], NAMES[n].s()));
         let hears = [&percent, &wide, &high, &most];
         let hears = hears.map(|f| cx.subscribe_in(f, window, Self::heard));
         let card = Card {
             ask,
             about,
-            name: name.into(),
+            name,
             small: None,
             percent,
             wide,
@@ -112,6 +120,15 @@ impl Card {
             true
         });
         card
+    }
+
+    /// It is in another language now. What is typed and chosen stays.
+    pub fn reword(&mut self, cx: &mut Context<Self>) {
+        let fields = [&self.percent, &self.wide, &self.high, &self.most];
+        for (field, name) in fields.into_iter().zip(NAMES) {
+            field.update(cx, |f, cx| f.rename("", name.s(), cx));
+        }
+        cx.notify();
     }
 
     /// The number has the keyboard, and the next key writes another.
@@ -148,7 +165,7 @@ impl Card {
     }
 
     /// It cannot be read, for this reason.
-    pub fn unseen(&mut self, why: String, cx: &mut Context<Self>) {
+    pub fn unseen(&mut self, why: Spoken, cx: &mut Context<Self>) {
         if self.about.count == 1 {
             self.about.unread = Some(why);
         }
@@ -261,15 +278,19 @@ impl Card {
 
     fn head(&self) -> Div {
         let title = match self.ask {
-            Ask::Bytes => "压缩",
-            _ => "调整尺寸",
+            Ask::Bytes => tr!("压缩", "Compress"),
+            _ => tr!("调整尺寸", "Resize"),
         };
         let more = match (self.ask, self.about.size) {
             (Ask::Bytes, _) if self.about.count > 1 => {
-                format!("，最大的 {}", worth::bytes(self.about.largest))
+                trf!(
+                    "，最大的 {}",
+                    ", largest {}",
+                    worth::bytes(self.about.largest)
+                )
             }
-            (Ask::Bytes, _) => format!("，{}", worth::bytes(self.about.largest)),
-            (_, Some(size)) => format!("，{}", worth::sides(size)),
+            (Ask::Bytes, _) => trf!("，{}", ", {}", worth::bytes(self.about.largest)),
+            (_, Some(size)) => trf!("，{}", ", {}", worth::sides(size)),
             _ => String::new(),
         };
         let small = div()
@@ -280,7 +301,19 @@ impl Card {
             .when_some(self.small.clone(), |d, small| {
                 d.child(img(small).size_full().rounded(px(8.)))
             });
-        let name = div().min_w_0().truncate().child(self.name.clone());
+        let count = self.about.count;
+        let name = self.name.clone().unwrap_or_else(|| {
+            let all = match self.about.is_film {
+                true => {
+                    trf!(zh: ("{count} 个视频"), en: ("{}", lang::count(count, "video", "videos")))
+                }
+                false => {
+                    trf!(zh: ("{count} 张图片"), en: ("{}", lang::count(count, "image", "images")))
+                }
+            };
+            all.into()
+        });
+        let name = div().min_w_0().truncate().child(name);
         let under = div()
             .flex()
             .text_size(px(12.))
@@ -328,8 +361,8 @@ impl Card {
             .p(px(2.))
             .rounded(px(9.))
             .bg(theme::fill())
-            .child(one("by-percent", "百分比", false, cx))
-            .child(one("by-sides", "像素", true, cx))
+            .child(one("by-percent", tr!("百分比", "Percent"), false, cx))
+            .child(one("by-sides", tr!("像素", "Pixels"), true, cx))
     }
 
     /// A box with a number and what it counts.
@@ -382,7 +415,7 @@ impl Card {
             .id("percent")
             .debug_selector(|| "percent".into())
             .role(Role::Slider)
-            .aria_label("百分比")
+            .aria_label(tr!("百分比", "Percent"))
             .aria_value(format!("{percent}%"))
             .relative()
             .flex()
@@ -412,15 +445,27 @@ impl Card {
         let row = div().flex().items_center().gap(px(10.)).h(px(ROW));
         match (self.ask, self.by_sides) {
             (Ask::Bytes, _) => row
-                .child(div().flex_none().child(match self.about.is_film {
-                    true => "每个不超过",
-                    false => "每张不超过",
-                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(match (self.about.is_film, self.about.count) {
+                            (true, 1) => tr!("每个不超过", "Up to"),
+                            (false, 1) => tr!("每张不超过", "Up to"),
+                            (true, _) => tr!("每个不超过", "Each up to"),
+                            (false, _) => tr!("每张不超过", "Each up to"),
+                        }),
+                )
                 .child(self.number(&self.most, "MB", window, cx).flex_1()),
             (_, true) => row
-                .child(self.number(&self.wide, "宽", window, cx).flex_1())
+                .child(
+                    self.number(&self.wide, tr!("宽", "Width"), window, cx)
+                        .flex_1(),
+                )
                 .child(div().flex_none().text_color(theme::ink2()).child("×"))
-                .child(self.number(&self.high, "高", window, cx).flex_1()),
+                .child(
+                    self.number(&self.high, tr!("高", "Height"), window, cx)
+                        .flex_1(),
+                ),
             _ => {
                 let slider = self.slider(cx);
                 let number = self.number(&self.percent, "%", window, cx);
@@ -454,16 +499,22 @@ impl Render for Card {
         };
         let (no, yes) = (cx.entity(), cx.entity());
         let does = match self.ask {
-            Ask::Bytes => "压缩",
-            _ => "调整",
+            Ask::Bytes => tr!("压缩", "Compress"),
+            _ => tr!("调整", "Resize"),
         };
         let foot = div()
             .mt(px(14.))
             .flex()
             .gap(px(8.))
-            .child(button("no", "取消", false, true, move |_, cx| {
-                no.update(cx, |card, _| (card.done)(None));
-            }))
+            .child(button(
+                "no",
+                tr!("取消", "Cancel"),
+                false,
+                true,
+                move |_, cx| {
+                    no.update(cx, |card, _| (card.done)(None));
+                },
+            ))
             .child(button("yes", does, true, is_ready, move |_, cx| {
                 yes.update(cx, |card, cx| card.go(cx));
             }));
