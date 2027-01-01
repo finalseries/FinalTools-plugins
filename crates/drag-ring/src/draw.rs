@@ -41,10 +41,16 @@ pub struct Scene<'a> {
     pub scale: f32,
 }
 
+/// The unlit disc at its last size.
+#[derive(Default)]
+pub(crate) struct Background {
+    cached: Option<([u32; 4], Pixmap)>,
+}
+
 /// Keeps what takes long and is the same in the next picture.
 #[derive(Default)]
 pub struct Painter {
-    disc: Option<([u32; 3], Pixmap)>,
+    background: Background,
     words: HashMap<(String, u32, bool), Mask>,
     /// By where the picture is in memory, which it keeps, and the size.
     icons: HashMap<(usize, u32), (Icon, Pixmap)>,
@@ -61,17 +67,27 @@ impl Painter {
     }
 
     pub fn paint(&mut self, scene: &Scene) -> Option<Pixmap> {
+        self.paint_on(scene, None)
+    }
+
+    /// The two windows bring their own backgrounds. Standalone pictures use the painter's.
+    pub(crate) fn paint_on(
+        &mut self,
+        scene: &Scene,
+        background: Option<&mut Background>,
+    ) -> Option<Pixmap> {
         let now = &scene.now;
         let zoom = mix(0.62, 1.0, now.show);
         // A size nobody can tell from the last one is not drawn anew.
         let far = (now.size * scene.scale * zoom * 8.0).round() / 8.0;
         let small = ((BIG - now.size) / (BIG - SMALL)).clamp(0.0, 1.0);
         let grid = 1.0 - 0.44 * (small * 16.0).round() / 16.0;
-        let key = [far, grid, f32::from(scene.dark)].map(f32::to_bits);
-        if self.disc.as_ref().is_none_or(|d| d.0 != key) {
-            self.disc = Some((key, disc(scene.scale, far, grid, scene.dark)?));
+        let key = [far, grid, scene.scale, f32::from(scene.dark)].map(f32::to_bits);
+        let cached = &mut background.unwrap_or(&mut self.background).cached;
+        if cached.as_ref().is_none_or(|d| d.0 != key) {
+            *cached = Some((key, disc(scene.scale, far, grid, scene.dark)?));
         }
-        let map = self.disc.as_ref()?.1.clone();
+        let map = cached.as_ref()?.1.clone();
         let middle = (map.width() / 2) as f32;
         let mut on = On {
             map,
@@ -774,6 +790,57 @@ fn put(to: &mut Pixmap, mask: &Mask, at: (f32, f32), times: f32, colour: Colour,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_ring() -> Scene<'static> {
+        Scene {
+            parts: &[],
+            files: 0,
+            now: crate::motion::Motion::opened(None).now(),
+            say: None,
+            time: 0.0,
+            said: 0.0,
+            dark: false,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn alternating_rings_keep_their_own_backgrounds() {
+        let mut painter = Painter::default();
+        let mut ring = Background::default();
+        let mut after = Background::default();
+        let big = empty_ring();
+        let mut small = empty_ring();
+        small.now.size = SMALL;
+        small.scale = 1.5;
+        let paint = |p: &mut Painter, scene: &Scene, background: &mut Background| {
+            let map = p.paint_on(scene, Some(background)).unwrap();
+            (map, background.cached.as_ref().unwrap().1.data().as_ptr())
+        };
+        let first = paint(&mut painter, &big, &mut ring);
+        let second = paint(&mut painter, &small, &mut after);
+        assert!(painter.background.cached.is_none());
+        assert_eq!(paint(&mut painter, &big, &mut ring), first);
+        assert_eq!(paint(&mut painter, &small, &mut after), second);
+
+        small.scale = 0.0;
+        assert!(painter.paint_on(&small, Some(&mut after)).is_none());
+        small.scale = 1.5;
+        assert_eq!(paint(&mut painter, &small, &mut after), second);
+    }
+
+    #[test]
+    fn equal_radii_at_different_scales_need_different_backgrounds() {
+        let mut painter = Painter::default();
+        let mut scene = empty_ring();
+        assert_eq!(painter.paint(&scene).unwrap().width(), side(1.0));
+        // Partway through opening on another monitor, the radius in pixels can be the same.
+        scene.scale = 1.25;
+        scene.now.show = (1.0 / scene.scale - 0.62) / 0.38;
+        assert_eq!(painter.paint(&scene), Painter::default().paint(&scene));
+        painter.forget();
+        assert!(painter.background.cached.is_none());
+    }
 
     #[test]
     fn a_picture_is_as_light_when_it_is_smaller() {
