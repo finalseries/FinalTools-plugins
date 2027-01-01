@@ -47,7 +47,7 @@ const SLEEPS: Duration = Duration::from_secs(30 * 60);
 const DOZES: Duration = Duration::from_secs(20);
 /// How long it may take to be there again. One that takes longer is started anew.
 const WAKES: Duration = Duration::from_secs(3);
-/// How long it is waited for what may have changed while it slept.
+/// How long it is waited for what may have changed while it slept, before it is shown and that is still looked for.
 const CHANGED: Duration = Duration::from_millis(150);
 /// How long it may read its games before it is shown in any case.
 const READS: Duration = Duration::from_secs(6);
@@ -148,8 +148,8 @@ struct Guest {
 
 /// What became of it while it slept.
 enum Slept {
-    /// It is in our window again.
-    Woke,
+    /// It is in our window again. What may have changed is still looked for when that takes long.
+    Woke(Option<Receiver<bool>>),
     Ended,
     /// It is to go, and whoever wants that is to be told.
     Goes(Option<Sender<()>>),
@@ -179,6 +179,16 @@ fn stamp(program: &Path) -> Receiver<u64> {
         let _ = gives.send(crate::esde::stamp(&program));
     });
     stamp
+}
+
+/// Whether that is another one by now, told by a thread of its own as well.
+fn changed(before: Receiver<u64>, now: impl FnOnce() -> u64 + Send + 'static) -> Receiver<bool> {
+    let (gives, changed) = channel();
+    std::thread::spawn(move || {
+        let before = before.recv();
+        let _ = gives.send(before.is_ok_and(|before| before != now()));
+    });
+    changed
 }
 
 /// How large the inner part of a window is.
@@ -411,6 +421,8 @@ impl Guest {
         let mut pictures = PICTURES.into_iter();
         let mut next = pictures.next().unwrap_or(AGAIN);
         let mut taken: Option<(Instant, Receiver<Option<RgbaImage>>)> = None;
+        let mut late: Option<Receiver<bool>> = None;
+        let mut stale = false;
         loop {
             if let Err(out) = hear(words.recv_timeout(LOOKS)) {
                 self.leave(nest, window, frame, out);
@@ -428,13 +440,15 @@ impl Guest {
             // While a game runs it only waits, and is wanted again.
             let (rests, other) = (!seen && since.elapsed() > UNSEEN, inner(own) != self.size);
             if (rests || seen && other) && !self.plays() {
-                let slept = match rests && !other {
+                // While it is not known what changed, it is not to be taken for the same from here on.
+                let slept = match rests && !other && late.is_none() {
                     true => self.sleep(nest, window, frame, words, tell),
                     false => Slept::Goes(None),
                 };
                 match slept {
-                    Slept::Woke => {
+                    Slept::Woke(still) => {
                         tell(News::Here);
+                        late = still;
                         unseen = None;
                         // One that was begun waited for it, and is of something in between.
                         taken = None;
@@ -447,6 +461,15 @@ impl Guest {
                         return News::Away;
                     }
                 }
+            }
+            match late.as_ref().map(Receiver::try_recv) {
+                None | Some(Err(TryRecvError::Empty)) => {}
+                Some(said) => (late, stale) = (None, said == Ok(true)),
+            }
+            // Not in the middle of a game.
+            if stale && !self.plays() {
+                self.leave(nest, window, frame, None);
+                return News::Away;
             }
             // It makes itself a little wider while a game runs.
             if inner(window) != self.size && !self.plays() {
@@ -546,7 +569,6 @@ impl Guest {
                 Err(out) => break Some(out),
             }
         };
-        let now = out.is_none().then(|| stamp(&self.with.program));
         // SAFETY: as above. It was stopped once.
         unsafe { NtResumeProcess(self.process.0) };
         if let Some(out) = out {
@@ -555,6 +577,8 @@ impl Guest {
         if inner(own) != self.size {
             return Slept::Goes(None);
         }
+        let program = self.with.program.clone();
+        let changed = changed(before, move || crate::esde::stamp(&program));
         let had_to_end = self.watch(WAKES);
         if begun.elapsed() > DOZES {
             stir(window);
@@ -563,15 +587,13 @@ impl Guest {
         if had_to_end() || !is_in || self.is_over(Duration::ZERO) {
             return Slept::Ended;
         }
-        // What cannot be told in time is taken for the same.
-        let now = now.and_then(|now| now.recv_timeout(CHANGED).ok());
-        if let (Some(now), Ok(before)) = (now, before.try_recv()) {
-            if now != before {
-                return Slept::Goes(None);
-            }
-        }
+        let late = match changed.recv_timeout(CHANGED) {
+            Ok(true) => return Slept::Goes(None),
+            Ok(false) => None,
+            Err(_) => Some(changed),
+        };
         self.show(nest, window);
-        Slept::Woke
+        Slept::Woke(late)
     }
 
     fn place(&self, window: HWND, more: SET_WINDOW_POS_FLAGS) {
@@ -878,6 +900,20 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn what_changed_is_told_however_long_it_takes() {
+        for (now, differs) in [(1, false), (2, true)] {
+            let (gives, before) = channel();
+            let changed = changed(before, move || {
+                std::thread::sleep(Duration::from_millis(40));
+                now
+            });
+            assert!(changed.recv_timeout(Duration::from_millis(5)).is_err());
+            gives.send(1).unwrap();
+            assert_eq!(changed.recv_timeout(Duration::from_secs(5)), Ok(differs));
+        }
     }
 
     /// Writes what it looks like to the folder in `FT_INTO`.

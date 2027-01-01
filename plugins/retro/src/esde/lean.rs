@@ -4,6 +4,7 @@
 //! So it is given a place of its own, where its list has only the consoles that have games. All the rest in there are links to
 //! the person's own folders: what ES-DE writes, it writes where it always does. Nothing of the person's is changed.
 
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::*;
@@ -203,18 +204,22 @@ fn lay(data: &Path, to: &Path, list: &str) -> io::Result<()> {
     fs::write(own.join(SYSTEMS), list)
 }
 
-/// Tells whether ES-DE would find something else now than it did: games, a list or a setting. It is not looked into files, and
-/// only as deep as most have their games.
+/// At how many folders is looked for what is new.
+const MOST: usize = 10_000;
+
+/// Tells whether ES-DE would find something else now than it did: games, a list or a setting. It is not looked into files.
 pub fn stamp(program: &Path) -> u64 {
     let mut all = DefaultHasher::new();
     let mut add = |path: &Path| {
         let changed = fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len())));
         (path, changed.ok()).hash(&mut all);
     };
+    // The folders in one, and whether each is there itself and not a link.
     let folders = |path: &Path| {
         let inside = fs::read_dir(path).into_iter().flatten().flatten();
-        let folders = inside.filter(|one| one.file_type().is_ok_and(|t| !t.is_file()));
-        let mut folders: Vec<_> = folders.map(|one| one.path()).collect();
+        let about = inside.filter_map(|one| Some((one.path(), one.file_type().ok()?)));
+        let folders = about.filter(|(_, what)| !what.is_file());
+        let mut folders: Vec<_> = folders.map(|(path, what)| (path, what.is_dir())).collect();
         folders.sort();
         folders
     };
@@ -240,15 +245,33 @@ pub fn stamp(program: &Path) -> u64 {
     add(&data.join(LOGS).join("es_log.txt"));
     add(&data.join("themes"));
     add(&data.join("collections"));
-    for console in folders(&data.join("gamelists")) {
+    for (console, _) in folders(&data.join("gamelists")) {
         add(&console.join("gamelist.xml"));
     }
     let usual = || Some(data.parent()?.join("ROMs"));
+    let mut next = VecDeque::new();
     if let Some(games) = games.and_then(long).or_else(usual) {
         add(&games);
-        for console in folders(&games) {
-            add(&console);
-            folders(&console).iter().for_each(|f| add(f));
+        // A console's folder may be a link to where there is more room.
+        next.extend(folders(&games).into_iter().map(|(console, _)| console));
+    }
+    // A console of the person's own may be anywhere.
+    let own = without_remarks(&read(&data.join(CUSTOM).join(SYSTEMS)).unwrap_or_default());
+    let paths = own.split("<path>").skip(1);
+    let paths = paths.filter_map(|rest| Some(rest.split_once("</path>")?.0.trim()));
+    let apart = paths.filter(|path| !path.contains("%ROMPATH%"));
+    next.extend(apart.filter_map(|path| long(path.replace("&amp;", "&"))));
+    for _ in 0..MOST {
+        let Some(folder) = next.pop_front() else {
+            break;
+        };
+        add(&folder);
+        for (one, is_itself) in folders(&folder) {
+            match is_itself {
+                true => next.push_back(one),
+                // It may lead back here.
+                false => add(&one),
+            }
         }
     }
     all.finish()
@@ -416,11 +439,17 @@ mod tests {
         let own = Temporary::new();
         let program = es_de(&own.0);
         let data = program.parent().unwrap().join("ES-DE");
+        let apart = own.0.join("apart");
+        fs::create_dir_all(apart.join("more")).unwrap();
+        let custom = format!("<systemList><system><path>{}</path>", apart.display());
+        put(data.join("custom_systems/es_systems.xml"), &custom);
         let mut last = stamp(&program);
         assert_eq!(stamp(&program), last);
         for file in [
             own.0.join("roms/c5/New.iso"),
             own.0.join("roms/c3/deep/New.iso"),
+            own.0.join("roms/c3/deep/er/New.iso"),
+            own.0.join("apart/more/New.iso"),
             data.join("gamelists/c5/gamelist.xml"),
             data.join("logs/es_log.txt"),
         ] {
@@ -447,6 +476,21 @@ mod tests {
             let last = stamp(&program);
             put(beside.join(format!("ROMs/new-{n}/a.iso")), "x");
             assert_ne!(stamp(&program), last, "{written}");
+        }
+    }
+
+    #[test]
+    fn what_is_new_is_seen_where_portable_txt_says() {
+        let own = Temporary::new();
+        let program = es_de(&own.0);
+        let beside = program.parent().unwrap();
+        fs::write(beside.join("portable.txt"), "../home\r\n").unwrap();
+        let home = own.0.join("home");
+        put(home.join("ES-DE/settings/es_settings.xml"), "x");
+        for file in ["ES-DE/gamelists/c1/gamelist.xml", "ROMs/c1/a.iso"] {
+            let last = stamp(&program);
+            put(home.join(file), "x");
+            assert_ne!(stamp(&program), last, "{file}");
         }
     }
 

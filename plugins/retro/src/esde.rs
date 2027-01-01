@@ -1093,10 +1093,17 @@ pub fn program(deck: Option<&EmuDeck>) -> Option<PathBuf> {
 /// Where this ES-DE has what it writes.
 fn data(program: &Path) -> Option<PathBuf> {
     let own = program.parent()?;
-    Some(match own.join("portable.txt").is_file() {
-        true => own.join("ES-DE"),
-        false => Path::new(&std::env::var_os("USERPROFILE")?).join("ES-DE"),
-    })
+    // With nothing in it, it is for the folder that it is in, or else for the one that it names from there.
+    let named = fs::read_to_string(own.join("portable.txt")).ok();
+    let named = named.map(|n| match n.lines().next().unwrap_or_default() {
+        "" => own.into(),
+        name => PathBuf::from(format!("{}/{name}", own.display())),
+    });
+    let home = match named.filter(|home| home.is_dir()) {
+        Some(home) => home,
+        None => std::env::var_os("USERPROFILE")?.into(),
+    };
+    Some(home.join("ES-DE"))
 }
 
 /// A picture of this ES-DE as it looks with the theme that the person chose: those who made the themes have one of each in the
