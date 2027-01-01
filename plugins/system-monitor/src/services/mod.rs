@@ -1,5 +1,6 @@
 //! The services Windows knows of (08), without their page: what each is, and in which process it runs. Nothing here can
-//! change one, or ask one for anything: [`sys`] has only the rights to list them and to read what is written of them
+//! change one, or ask one for anything: [`sys`] has only the rights to list them and to read what is written of them, and
+//! what does so for an administrator is a program of its own ([`crate::acts`])
 //! (SM-REQ-834).
 
 pub mod hub;
@@ -79,6 +80,8 @@ pub struct Service {
     pub is: Is,
     pub kind: u32,
     pub host: Host,
+    /// It can be told to stop.
+    pub stops: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +196,7 @@ fn together(
             is: Is::of(s.state),
             kind: s.kind,
             host,
+            stops: s.stops,
         })
     };
     let new = after.iter().filter(|s| !before.contains_key(&*s.name));
@@ -248,6 +252,13 @@ impl Hosted {
         let is_its = |of: &Arc<Service>| of.host.id().is_some_and(|host| host.is(id));
         all.first().is_some_and(is_its).then_some(all)
     }
+}
+
+/// Those that run and need it, as people know them: Windows does not stop one before these are.
+pub fn needed_by(name: &[u16]) -> Vec<Outside> {
+    let all = sys::Manager::open().map(|manager| manager.needed_by(name));
+    let all = all.unwrap_or_default().into_iter();
+    all.map(|name| Outside::new(&name, LONG)).collect()
 }
 
 /// In which process it is now, before the person is taken there (SM-REQ-815).
@@ -325,6 +336,19 @@ pub(crate) mod tests {
             kind: 0x10,
             state,
             pid,
+            stops: state == 4,
+        }
+    }
+
+    /// The same with another way to begin, or that cannot be stopped.
+    pub fn other(of: hub::Row, start: Start, stops: bool) -> hub::Row {
+        let mut config = Config::clone(of.config.as_ref().value().unwrap());
+        config.start = Ok(start);
+        let mut service = Service::clone(&of.of);
+        service.stops = stops;
+        hub::Row {
+            of: Arc::new(service),
+            config: Shown::Value(Arc::new(config)),
         }
     }
 

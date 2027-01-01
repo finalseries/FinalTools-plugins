@@ -2,6 +2,7 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod acts;
 mod aloud;
 mod background;
 mod controls;
@@ -117,6 +118,10 @@ pub enum Letter {
     Heat,
     /// It was put into place or taken away, or not.
     HeatDone(crate::heat::ask::Verb, crate::heat::ask::Outcome),
+    /// One that is started for every account was switched, or not: which, whether off, and what came of it.
+    StartupDone(crate::startup::Key, bool, crate::acts::Outcome),
+    /// A service was started or stopped, or not.
+    ServiceDone(services::Came),
     #[cfg(feature = "trial")]
     Trial,
 }
@@ -347,6 +352,9 @@ pub struct Shell {
     before: Before,
     look: Look,
     elevated: bool,
+    /// As if the program were in its place that does what an administrator may.
+    #[cfg(test)]
+    has_acts: bool,
     build: u32,
     shown_as: String,
     private: bool,
@@ -495,6 +503,8 @@ impl Shell {
             before: start.before,
             look: start.look,
             elevated: start.elevated,
+            #[cfg(test)]
+            has_acts: false,
             build: start.build,
             shown_as: start.shown_as,
             private: start.private,
@@ -690,6 +700,10 @@ impl Shell {
             Letter::Kept(result) => self.kept(result, window, cx),
             Letter::Heat => self.offer_reader(window, cx),
             Letter::HeatDone(verb, outcome) => self.heat_done(verb, outcome, window, cx),
+            Letter::StartupDone(key, to_off, came) => {
+                self.startup_acted(&key, to_off, came, window, cx)
+            }
+            Letter::ServiceDone(came) => self.service_done(came, window, cx),
             #[cfg(feature = "trial")]
             // Twenty a second: without them the window is to be drawn as seldom as in what is shipped.
             Letter::Trial => return trial::look(self, cx),

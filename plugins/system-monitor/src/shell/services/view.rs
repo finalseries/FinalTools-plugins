@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{div, rems, AnyElement, Context, Div, Role, SharedString, Window};
+use gpui::{
+    div, rems, AnyElement, ClickEvent, Context, Div, MouseButton, MouseDownEvent, Role,
+    SharedString, Window,
+};
 
 use super::super::controls::{dot, together, Dot, Kind, Region};
 use super::super::going::HasHost;
@@ -13,7 +16,7 @@ use super::super::processes::Pause;
 use super::super::values::whole_of;
 use super::super::view::words_of;
 use super::super::{Letter, Page, Shell, SERVICES_ORDER, SERVICES_SORT};
-use super::{lacking, OfServices};
+use super::{is_to_stop, lacking, OfServices};
 use crate::processes::field::{Cell, Part, State as Lacking};
 use crate::services::hub::Row;
 use crate::services::table::{cell, has_trigger, name_of, state, Field, Only, Query, ALL, COLUMNS};
@@ -188,6 +191,62 @@ impl Pane for OfServices {
         (field == Field::Display && fate == Fate::Here).then(|| dot(of, colors).into_any_element())
     }
 
+    fn end_room(shell: &Shell) -> f32 {
+        match shell.can_act() {
+            true => 5.2,
+            false => 0.,
+        }
+    }
+
+    /// For the pointer alone. The keyboard and a screen reader have the same in the menu, and in the button above.
+    fn end(
+        shell: &Shell,
+        row: &Row,
+        colors: Palette,
+        cx: &mut Context<Shell>,
+    ) -> Option<AnyElement> {
+        if !shell.can_act() {
+            return None;
+        }
+        let why = shell.why_not_acted(row);
+        let id = format!("services-end-{}", row.of.name.shown());
+        let own = row.clone();
+        let pressed = cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation());
+        let does = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if this.is_reached(Some(Region::Page)) {
+                this.press_listed::<OfServices>(&own.of.key, cx);
+                this.act_on_service(&own, window, cx);
+            }
+        });
+        let is_off = why.is_some();
+        let text = color(colors.text).opacity(if is_off { 0.45 } else { 1. });
+        let face = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.25))
+            .px(rems(0.55))
+            .py(rems(0.2))
+            .rounded_full()
+            .text_xs()
+            .text_color(text)
+            .map(|d| match colors.contrast {
+                true => d.border_1().border_color(color(colors.edge)),
+                false => d.bg(color(colors.fill)),
+            })
+            .when(is_off && colors.contrast, |d| d.border_dashed())
+            .child(icons::icon(icons::shield, 0.85, text))
+            .child(act_word(row).text());
+        let tip = why.map(|why| shell.tip(move || div().child(why.clone()).into_any_element()));
+        let button = div()
+            .id(SharedString::from(id))
+            .when(!is_off, |d| d.cursor_pointer())
+            .on_mouse_down(MouseButton::Left, pressed)
+            .on_click(does)
+            .when_some(tip, |d, tip| d.tooltip(tip))
+            .child(face);
+        Some(button.into_any_element())
+    }
+
     fn headline(shell: &Shell) -> SharedString {
         let all = shell.services.page.table.all();
         if all.is_empty() {
@@ -197,8 +256,11 @@ impl Pane for OfServices {
         words::SERVICES_HEADLINE.with(&[&count.to_string()])
     }
 
-    fn remark(_: &Shell) -> SharedString {
-        words::SERVICES_REMARK.text()
+    fn remark(shell: &Shell) -> SharedString {
+        match shell.can_act() {
+            true => words::SERVICES_ASKS.text(),
+            false => words::SERVICES_REMARK.text(),
+        }
     }
 
     fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
@@ -285,8 +347,14 @@ impl Pane for OfServices {
         shell.service_buttons(prefix, true, cx)
     }
 
-    fn menu(shell: &Shell, _: &Row) -> Vec<Item> {
+    fn menu(shell: &Shell, row: &Row) -> Vec<Item> {
+        let own = row.clone();
         vec![
+            (
+                act_word(row).text(),
+                shell.why_not_acted(row),
+                Box::new(move |this, window, cx| this.act_on_service(&own, window, cx)),
+            ),
             (
                 words::GO_TO_PROCESS.text(),
                 shell.why_no_way::<OfServices>(false),
@@ -331,7 +399,21 @@ impl Shell {
             cx,
             move |this, _, cx| this.open_place_of_service(is_closer, cx),
         );
-        vec![go, place.into_any_element()]
+        // Of one that is gone its name is all there is.
+        let row = self.meant_in::<OfServices>(is_closer).cloned();
+        let why = match &row {
+            Ok(row) => self.why_not_acted(row),
+            Err(why) => Some(why.clone()),
+        };
+        let label = row.as_ref().map_or(words::SERVICE_STOP, act_word).text();
+        let does = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| match &row
+        {
+            Ok(row) => this.act_on_service(row, window, cx),
+            Err(why) => this.say(why.clone(), cx),
+        };
+        let id = format!("{prefix}act");
+        let act = self.button_or_why(id, label, why, Region::Page, cx, does);
+        vec![go, place.into_any_element(), act.into_any_element()]
     }
 
     /// Which of them are shown.
@@ -442,6 +524,13 @@ impl Shell {
                     .into_any_element()
             }))
             .into_any_element()
+    }
+}
+
+fn act_word(row: &Row) -> Word {
+    match is_to_stop(row) {
+        true => words::SERVICE_STOP,
+        false => words::SERVICE_START_IT,
     }
 }
 

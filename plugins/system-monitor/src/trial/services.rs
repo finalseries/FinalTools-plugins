@@ -30,6 +30,8 @@ struct Made {
     #[serde(default)]
     pid: u32,
     #[serde(default)]
+    stops: bool,
+    #[serde(default)]
     command: String,
     #[serde(default)]
     account: String,
@@ -62,6 +64,7 @@ pub fn states(mut all: Vec<RawService>) -> Vec<RawService> {
                 kind: 0x10,
                 state: of.state,
                 pid: of.pid,
+                stops: of.stops,
             });
         }
     }

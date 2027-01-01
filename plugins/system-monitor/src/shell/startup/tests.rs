@@ -362,6 +362,16 @@ fn what_is_not_switched_here_says_why(cx: &mut TestAppContext) {
     let why = words::LOCKED_MACHINE.text();
     assert_eq!(word(&shell, cx), format!("不能启用：{why}"));
 
+    // With the program in its place that may, Windows asks: no test ever says yes.
+    shell.update(cx, |s, _| s.has_acts = true);
+    wait(&shell, cx);
+    press(&shell, cx, "startup-switch");
+    until(&shell, cx, |s| !s.startup.is_busy());
+    let now = word(&shell, cx);
+    assert!(now.starts_with("没有改变"), "{now}");
+    assert!(now.contains(&*words::HEAT_REFUSED.text()));
+    shell.update(cx, |s, _| s.has_acts = false);
+
     // Nothing is switched off that could not be written down.
     give(&shell, cx, three(), Some(Told::Busy));
     tab_to(&shell, cx, LIST);

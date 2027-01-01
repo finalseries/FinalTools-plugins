@@ -146,6 +146,9 @@ pub trait Pane: Sized + 'static {
     const ROW: f32;
     /// The room for what is at the end of a row.
     const END: f32 = 0.;
+    fn end_room(_: &Shell) -> f32 {
+        Self::END
+    }
     /// The same where that is not always so.
     fn shown(_: &Shell) -> &'static [Self::Field] {
         Self::SHOWN

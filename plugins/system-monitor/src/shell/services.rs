@@ -1,6 +1,6 @@
 //! The page of services (08): when they are read, and what is said of them there. The page of processes and that of
 //! connections have the names of services beside those of processes, so they are read for these too, but not what is written
-//! of each. Nothing here changes a service. [`view`] draws the page.
+//! of each. One of them is started or stopped here, by [`crate::acts`] and after Windows has asked. [`view`] draws the page.
 
 #[cfg(test)]
 mod tests;
@@ -14,19 +14,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString, Task, Window};
+use windows::core::HSTRING;
 
+use super::acts::why_not_done;
 use super::listed::{Fate, List};
 use super::processes::Pause;
 use super::{Letter, Page, Shell, SERVICES_ORDER, SERVICES_SORT};
+use crate::acts::{self, Act, Outcome};
 use crate::metrics::details::About;
 use crate::metrics::outside::Outside;
 use crate::metrics::sys::device::Power;
 use crate::processes::field::State as Lacking;
-use crate::services::hub::{Hub, Pace, Snapshot};
+use crate::services::hub::{Hub, Pace, Row, Snapshot};
 #[cfg(test)]
 use crate::services::table::ALL;
 use crate::services::table::{name_of, Field, Only, COLUMNS};
-use crate::services::{Hosted, Service};
+use crate::services::{key, Hosted, Is, Service, Start};
 use crate::settings::Settings;
 use crate::source::Shown;
 use crate::startup::item::Program;
@@ -53,6 +56,8 @@ pub struct Services {
     about: Shown<Arc<About>>,
     /// Which run in which process now.
     pub hosted: Shown<Arc<Hosted>>,
+    /// One is being started or stopped, or the person is being asked by Windows.
+    acting: bool,
     /// Tests give the pages what they show, unless they want it read.
     #[cfg(test)]
     pub is_read: bool,
@@ -75,10 +80,29 @@ impl Services {
             refused: 0,
             about: Shown::Reading,
             hosted: Shown::Reading,
+            acting: false,
             #[cfg(test)]
             is_read: false,
         }
     }
+}
+
+/// What became of one that was to be started or stopped.
+pub struct Came {
+    name: String,
+    stops: bool,
+    how: How,
+}
+
+enum How {
+    Did(Outcome),
+    /// Nothing was asked for: these need it, and they run.
+    Needed(Vec<String>),
+}
+
+/// It is stopped unless it is stopped already.
+pub(super) fn is_to_stop(row: &Row) -> bool {
+    row.of.is != Is::Stopped
 }
 
 /// Those that run in one process, as they are said and as they are written where the keyboard is.
@@ -243,6 +267,90 @@ impl Shell {
     fn pause_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pause_in::<OfServices>(cx);
         self.begin_or_end_services(window, cx);
+    }
+
+    /// Why this one cannot be started or stopped now.
+    fn why_not_acted(&self, row: &Row) -> Option<SharedString> {
+        let start = row.config.as_ref().value().map(|config| config.start);
+        let word = match row.of.is {
+            _ if !self.can_act() => words::ACT_NEEDS_READER,
+            _ if self.services.acting => words::SWITCH_BUSY,
+            _ if self.closing => words::END_CLOSING,
+            _ if row.of.key == key(&HSTRING::from(crate::heat::SERVICE)) => words::SERVICE_OWN,
+            Is::Starting | Is::Stopping | Is::Resuming | Is::Pausing => words::SERVICE_CHANGES,
+            Is::Odd(_) => words::UNSURE,
+            Is::Running | Is::Paused if !row.of.stops => words::SERVICE_STAYS,
+            Is::Stopped if start == Some(Ok(Start::Disabled)) => words::SERVICE_DISABLED,
+            Is::Running | Is::Paused | Is::Stopped => return None,
+        };
+        Some(word.text())
+    }
+
+    /// Starts or stops it, whichever it was drawn with. Windows asks the person.
+    fn act_on_service(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, stops) = (Self::service_name(row), is_to_stop(row));
+        if let Some(why) = self.why_not_acted(row) {
+            let word = match stops {
+                true => words::SERVICE_NOT_STOPPED,
+                false => words::SERVICE_NOT_STARTED,
+            };
+            return self.say(word.with(&[&name, &why]), cx);
+        }
+        self.services.acting = true;
+        let owner = crate::system::handle(window).map(|own| own.0 as isize);
+        let (mail, of) = (self.mail.clone(), row.of.name.kept().to_vec());
+        let word = match stops {
+            true => words::SERVICE_STOPS,
+            false => words::SERVICE_STARTS,
+        };
+        self.say(word.with(&[&name]), cx);
+        std::thread::spawn(move || {
+            // Before Windows asks: the answer would be of no use.
+            let needed = match stops {
+                true => crate::services::needed_by(&of),
+                false => Vec::new(),
+            };
+            let how = match (needed.is_empty(), stops) {
+                (false, _) => How::Needed(needed.iter().map(Outside::within).collect()),
+                (true, true) => How::Did(acts::have(&Act::StopService(of), owner)),
+                (true, false) => How::Did(acts::have(&Act::StartService(of), owner)),
+            };
+            mail.send(Letter::ServiceDone(Came { name, stops, how }));
+        });
+    }
+
+    fn service_name(row: &Row) -> String {
+        name_of(&row.of).within()
+    }
+
+    pub(super) fn service_done(&mut self, came: Came, window: &mut Window, cx: &mut Context<Self>) {
+        self.services.acting = false;
+        let Came { name, stops, how } = came;
+        let word = match how {
+            How::Needed(all) => {
+                let some = all.iter().take(SAID).cloned().collect::<Vec<_>>();
+                let some = some.join(&words::LIST.text());
+                let why = match all.len() > SAID {
+                    true => words::SERVICE_NEEDED_BY_MORE.with(&[&some, &all.len().to_string()]),
+                    false => words::SERVICE_NEEDED_BY.with(&[&some]),
+                };
+                words::SERVICE_NOT_STOPPED.with(&[&name, &why])
+            }
+            How::Did(outcome) => match (why_not_done(outcome), stops) {
+                (None, _) if outcome == Outcome::Unsure => words::SERVICE_AT_IT.with(&[&name]),
+                (Some(why), true) => words::SERVICE_NOT_STOPPED.with(&[&name, &why]),
+                (Some(why), false) => words::SERVICE_NOT_STARTED.with(&[&name, &why]),
+                (None, _) if outcome == Outcome::StillAtIt => words::SERVICE_AT_IT.with(&[&name]),
+                (None, _) if outcome == Outcome::Ended => words::SERVICE_ENDED.with(&[&name]),
+                (None, true) => words::SERVICE_IS_STOPPED.with(&[&name]),
+                (None, false) => words::SERVICE_IS_STARTED.with(&[&name]),
+            },
+        };
+        self.say_on(Page::Services, word, cx);
+        if let Some(hub) = &mut self.services.hub {
+            hub.hurry();
+            self.read_services(window, cx);
+        }
     }
 
     fn only_services(&mut self, only: Only, cx: &mut Context<Self>) {

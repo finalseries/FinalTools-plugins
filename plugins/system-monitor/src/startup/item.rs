@@ -89,6 +89,11 @@ impl Item {
         if self.key.origin.is_machine() {
             return Some(Locked::Machine);
         }
+        self.locked_for_all()
+    }
+
+    /// The same for an administrator, who may also switch those that are there for every account.
+    pub fn locked_for_all(&self) -> Option<Locked> {
         if self.key.origin == Origin::Tasks {
             return Some(Locked::Package);
         }

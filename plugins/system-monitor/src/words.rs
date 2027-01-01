@@ -294,7 +294,7 @@ words! {
     SERVICES_NONE_READ = "没有读到任何服务，原因在下面";
     SERVICES_NONE_FOUND = "没有符合条件的服务";
     SEARCH_AND_FILTER_CLEAR = "清除搜索和筛选";
-    SERVICES_WHAT = "这里列出 Windows 的服务，只供查看。不包含驱动程序，也不包含每位用户的服务所用的模板。目前账号没有权限查询的服务，Windows 会直接略过而不告知，所以清单可能不完整。要管理服务，可以使用 Windows 的“服务”工具；系统监控不会代为打开它。";
+    SERVICES_WHAT = "这里列出 Windows 的服务。不包含驱动程序，也不包含每位用户的服务所用的模板。目前账号没有权限查询的服务，Windows 会直接略过而不告知，所以清单可能不完整。要改启动类型，可以使用 Windows 的“服务”工具；系统监控不会代为打开它。";
     SERVICES_LACK = "服务清单{}";
     SERVICE_CONFIGS_LACK = "启动类型、说明、命令行和账号{}";
     SERVICES_REFUSED = "有 {} 个服务的部分内容被 Windows 拒绝，管理员才看得到。";
@@ -334,7 +334,35 @@ words! {
     SERVICES_ONLY_STOPPED = "已停止";
     SERVICES_ONLY = "看哪些服务";
     SERVICES_HEADLINE = "{} 个服务正在执行";
-    SERVICES_REMARK = "只能查看。";
+    SERVICES_REMARK = "只能查看。在设置里打开管理员后，可以启动和停止。";
+    SERVICES_ASKS = "启动或停止服务时，Windows 会再问你一次。";
+    SERVICE_STOP = "停止";
+    SERVICE_START_IT = "启动";
+    SERVICE_STOPS = "正在停止 {}，请在 Windows 的窗口里确认";
+    SERVICE_STARTS = "正在启动 {}，请在 Windows 的窗口里确认";
+    SERVICE_IS_STOPPED = "已停止 {}";
+    SERVICE_IS_STARTED = "已启动 {}";
+    SERVICE_ENDED = "{} 启动后自己停止了。有些服务没有事情可做时会这样";
+    SERVICE_AT_IT = "{} 还没有完成，请看清单里的状态";
+    SERVICE_NOT_STOPPED = "没有停止 {}：{}";
+    SERVICE_NOT_STARTED = "没有启动 {}：{}";
+    SERVICE_NEEDED_BY = "正在运行的 {} 需要它。要先停止那些服务";
+    SERVICE_NEEDED_BY_MORE = "正在运行的 {} 等 {} 个服务需要它。要先停止那些服务";
+    SERVICE_NEEDED_BY_SOME = "正在运行的其他服务需要它";
+    SERVICE_STAYS = "它现在不接受停止";
+    SERVICE_SILENT = "它没有及时回应 Windows";
+    SERVICE_DISABLED = "它的启动类型是“已禁用”，Windows 不会启动它";
+    SERVICE_NO_LONGER = "已经没有这个服务";
+    SERVICE_NEEDS_OTHER = "它需要的另一个服务没有启动";
+    SERVICE_CHANGES = "它正在改变状态";
+    SERVICE_OWN = "系统监控正在用它读取数据";
+    /// Of whatever is done once for an administrator.
+    ACT_NEEDS_READER = "要先在设置里打开“用管理员身份读取”";
+    ACT_ASKS = "正在处理 {}，请在 Windows 的窗口里确认";
+    ACT_CHANGED = "它已经和画面显示的不同，请看过更新后的内容再操作";
+    ACT_NO_READER = "读取服务不在这台电脑上，请在设置里重新打开“用管理员身份读取”";
+    ACT_DENIED = "Windows 连管理员也不允许";
+    ACT_FAILED = "Windows 没有完成，错误编号 {}";
     NOT_COPIED_SERVICE = "没有复制：“{}”可能含有密码或个人信息，系统监控不提供复制它的方式";
     GO_TO_PROCESS = "前往进程";
     GO_TO_PROCESS_NOT = "不能前往进程：{}";
@@ -578,6 +606,7 @@ words! {
     /// Not all places could be read, or of some it is not known whether they are started.
     STARTUP_HEADLINE_LEAST = "登录时至少会启动 {} 个程序";
     STARTUP_REMARK = "停用的下次登录就不会启动，程序本身还在。";
+    STARTUP_REMARK_ALL = "停用的下次登录就不会启动，程序本身还在。改所有用户的启动项时，Windows 会再问你一次。";
     STARTUP_NONE = "这些来源里没有启动项";
     STARTUP_NONE_READ = "没有读到任何启动项，原因在下面";
     STARTUP_NONE_FOUND = "没有符合搜索的启动项";
@@ -597,7 +626,7 @@ words! {
     SWITCH_NOT_ON = "不能启用：{}";
     SWITCHING = "正在处理：{}";
     SWITCH_BUSY = "前一次操作还没有结果，请等它完成";
-    LOCKED_MACHINE = "它影响这台电脑的所有账号，系统监控不修改这种启动项。需要时，请到 Windows 启动设置里改";
+    LOCKED_MACHINE = "它影响这台电脑的所有账号。在设置里打开“用管理员身份读取”后可以改，也可以到 Windows 启动设置里改";
     LOCKED_PACKAGE = "应用包的启动项只能在 Windows 启动设置里改";
     LOCKED_BAD = "它不是有效的启动命令，系统监控不修改它";
     LOCKED_NAME = "它的名称里有 U+0000，不能保证只改到这一个";

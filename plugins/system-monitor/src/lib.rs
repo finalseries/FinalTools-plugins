@@ -3,6 +3,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod acts;
 pub mod app;
 pub mod between;
 pub mod clipboard;

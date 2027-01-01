@@ -58,6 +58,11 @@ fn folder() -> Option<PathBuf> {
     }
 }
 
+/// Where the program of the service is, if it is.
+pub fn program() -> Option<PathBuf> {
+    folder().map(|folder| folder.join(super::PROGRAM))
+}
+
 pub fn install(with_driver: bool) -> Outcome {
     go(|hands, folder, own| plan::install(hands, folder, own, with_driver))
 }

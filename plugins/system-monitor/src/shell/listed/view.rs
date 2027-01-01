@@ -303,7 +303,8 @@ impl Shell {
                     .collect()
             }
         };
-        let end = (has_columns && P::END > 0.).then(|| div().flex_none().w(rems(P::END)));
+        let end = Some(P::end_room(self)).filter(|room| has_columns && *room > 0.);
+        let end = end.map(|room| div().flex_none().w(rems(room)));
         let titles = div()
             .flex_none()
             .w_full()
@@ -685,7 +686,7 @@ impl Shell {
                 .border_color(color(ring))
         });
         let end = end.map(|end| {
-            let of = div().flex_none().w(rems(P::END));
+            let of = div().flex_none().w(rems(P::end_room(self)));
             of.flex().justify_center().child(end)
         });
         let inside = inside

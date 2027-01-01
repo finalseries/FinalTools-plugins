@@ -12,7 +12,7 @@ use crate::metrics::identity::Sequence;
 use crate::processes::field::Part;
 use crate::processes::tests::id;
 use crate::services::hub::Row;
-use crate::services::tests::{hosted, row};
+use crate::services::tests::{hosted, other, row};
 use crate::source::Lack;
 
 const LIST: &str = OfServices::LIST;
@@ -157,7 +157,7 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(names(&shell, cx), ["gamma", "delta", "beta", "alpha"]);
 }
 
-/// There is no way to change one (SM-REQ-834): the page has no control that is not known here.
+/// There is no way to change one but to start or stop it (SM-REQ-834, C20): the page has no control that is not known here.
 #[gpui::test]
 fn nothing_is_there_that_changes_a_service(cx: &mut TestAppContext) {
     let stage = Stage::new();
@@ -188,10 +188,110 @@ fn nothing_is_there_that_changes_a_service(cx: &mut TestAppContext) {
             "pause",
             "close",
             "copy",
+            // The only one that does, and only after Windows has asked (C20).
+            "act",
         ];
         let is_title = name.starts_with("title-");
         assert!(known.contains(&name) || is_title, "{name}");
     }
+}
+
+fn to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    tab_to(shell, cx, LIST);
+    key(cx, "home");
+    settle(cx);
+    while chosen(shell, cx).as_deref() != Some(name) {
+        key(cx, "down");
+        settle(cx);
+    }
+}
+
+#[gpui::test]
+fn one_is_started_or_stopped_only_when_it_can_be(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    let never = other(row("never", 1, None), Start::Disabled, false);
+    let stays = other(row("stays", 4, Some(id(3))), Start::Automatic, false);
+    let own = row(crate::heat::SERVICE, 4, Some(id(4)));
+    let mut all = four();
+    all.extend([never, stays, own, row("begins", 2, None)]);
+    give(&shell, cx, all.clone());
+
+    // Without the program that does it there is no button in the rows, and the one above says what is missing.
+    to(&shell, cx, "alpha");
+    press(&shell, cx, "services-act");
+    assert!(word(&shell, cx).contains(&*words::ACT_NEEDS_READER.text()));
+
+    shell.update(cx, |s, cx| {
+        s.has_acts = true;
+        cx.notify();
+    });
+    settle(cx);
+    let why = |shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str| {
+        shell.update(cx, |s, _| {
+            let all = s.services.page.table.all();
+            let row = all.iter().find(|r| r.of.name.shown() == name).unwrap();
+            s.why_not_acted(row).map(|why| why.to_string())
+        })
+    };
+    for (name, word) in [
+        ("never", words::SERVICE_DISABLED),
+        ("stays", words::SERVICE_STAYS),
+        ("begins", words::SERVICE_CHANGES),
+        (crate::heat::SERVICE, words::SERVICE_OWN),
+    ] {
+        assert_eq!(why(&shell, cx, name).as_deref(), Some(&*word.text()));
+    }
+    for name in ["alpha", "delta"] {
+        assert_eq!(why(&shell, cx, name), None, "{name}");
+    }
+
+    // No test starts or stops anything: it is as if the person had said no to Windows.
+    for (name, word_of) in [
+        ("alpha", words::SERVICE_NOT_STOPPED),
+        ("delta", words::SERVICE_NOT_STARTED),
+    ] {
+        to(&shell, cx, name);
+        press(&shell, cx, "services-act");
+        until(&shell, cx, |s| !s.services.acting);
+        let name = Outside::of(&format!("The {name}"), 64).within();
+        let refused = word_of.with(&[&name, &words::HEAT_REFUSED.text()]);
+        assert_eq!(word(&shell, cx), refused.to_string());
+    }
+    // The same with a right click or the key for the menu.
+    key(cx, "shift-f10");
+    key(cx, "enter");
+    until(&shell, cx, |s| !s.services.acting);
+    assert!(word(&shell, cx).contains("The delta"));
+}
+
+#[gpui::test]
+fn what_became_of_it_is_said_by_what_windows_says(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    give(&shell, cx, four());
+    let mut said = |stops: bool, how: How| {
+        shell.update_in(cx, |s, window, cx| {
+            let name = "The alpha".to_owned();
+            s.service_done(Came { name, stops, how }, window, cx);
+            s.services.page.word.to_string()
+        })
+    };
+    let did = |outcome| How::Did(outcome);
+    assert!(said(true, did(Outcome::Done)).starts_with("已停止"));
+    assert!(said(false, did(Outcome::Done)).starts_with("已启动"));
+    assert!(said(false, did(Outcome::Ended)).contains("自己停止"));
+    assert!(said(true, did(Outcome::StillAtIt)).contains("还没有完成"));
+    assert!(said(true, did(Outcome::Failed(1234))).contains("1234"));
+    assert!(said(true, did(Outcome::Failed(5))).contains(&*words::ACT_DENIED.text()));
+    let few = said(true, How::Needed(vec!["x".into(), "y".into()]));
+    assert!(few.contains("x") && few.contains("y") && !few.contains('2'));
+    let many = (0..30).map(|n| format!("s{n}")).collect();
+    let many = said(true, How::Needed(many));
+    assert!(
+        many.contains("s7") && !many.contains("s8") && many.contains("30"),
+        "{many}"
+    );
 }
 
 #[gpui::test]
