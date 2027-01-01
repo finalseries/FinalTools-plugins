@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use lang::tr;
+
 /// The least time between two looks at the volumes.
 pub const GAP: Duration = Duration::from_millis(50);
 /// When to look again though nothing was heard, while there is no device or Windows does not answer.
@@ -215,9 +217,9 @@ impl Numbers {
                 None => programs.push(Program {
                     id,
                     name: if system {
-                        "系统声音".into()
+                        tr!("系统声音", "System Sounds").into()
                     } else {
-                        named(&s.name, "未知应用")
+                        named(&s.name, tr!("未知应用", "Unknown App"))
                     },
                     icon: s.icon,
                     percent,
@@ -234,7 +236,7 @@ impl Numbers {
                 owner: None,
             }),
             output: output.id,
-            name: named(&output.name, "未知设备"),
+            name: named(&output.name, tr!("未知设备", "Unknown Device")),
             icon: output.icon,
             default: output.default,
             percent: percent(output.volume),

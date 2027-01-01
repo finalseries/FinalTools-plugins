@@ -41,6 +41,7 @@ pub fn plain(text: &str) -> String {
 }
 
 fn does(word: &str) -> Option<Does> {
+    // One language: what may be typed is the same in both.
     match word {
         "静音" | "mute" => return Some(Does::Muted(true)),
         "恢复" | "unmute" => return Some(Does::Muted(false)),
@@ -63,6 +64,7 @@ fn does(word: &str) -> Option<Does> {
 
 /// The plain form of what an input method writes wide, and of the other minus signs.
 fn narrow(c: char) -> char {
+    // One language: the letters of an input method.
     match c {
         '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '−' | '–' | '—' => '-',

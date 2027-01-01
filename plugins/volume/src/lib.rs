@@ -151,6 +151,22 @@ mod plugin {
             }
         }
 
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
+        /// The names of what Windows has none for are in the language too: everything is read again.
+        fn language(&mut self, language: &str, host: &mut Host) {
+            lang::told(language);
+            let Some(typed) = self.open.as_ref().map(|o| o.panel().text().to_string()) else {
+                return;
+            };
+            self.open(host);
+            if let Some(open) = &self.open {
+                open.panel().typed(&typed);
+            }
+        }
+
         fn quit(&mut self, _: &mut Host) {
             self.close();
             if let Some(last) = &self.last {

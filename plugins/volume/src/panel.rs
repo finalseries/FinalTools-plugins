@@ -19,6 +19,7 @@ use ft_plugin_guest::core::ui::{
     Event, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 
 use crate::mixer::{Change, Device, Done, Icon, Order, Program};
 use crate::typed::{self, Does, Typed};
@@ -29,6 +30,9 @@ pub const MAX_PROGRAMS: usize = 100;
 const STEP: i32 = 2;
 /// The room for a name before the slider, in half widths of a Chinese character. A longer one would take a second line.
 const NAME: usize = 28;
+
+const MUTE: Text = Text::new("静音", "Mute");
+const UNMUTE: Text = Text::new("恢复", "Unmute");
 
 pub struct Panel {
     remote: Remote,
@@ -152,6 +156,11 @@ impl Panel {
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// What is typed after the keyword.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     pub fn is_closed(&self) -> bool {
@@ -449,16 +458,32 @@ impl Panel {
     fn tree(&mut self) -> Tree {
         let mut lines = Vec::new();
         match &self.found {
-            Found::NotYet => lines.push(hint("state", "正在读取音量…")),
-            Found::Nothing => lines.push(hint("state", "读取不到 Windows 的音量，正在重试…")),
+            Found::NotYet => lines.push(hint(
+                "state",
+                tr!("正在读取音量…", "Loading volume levels…"),
+            )),
+            Found::Nothing => lines.push(hint(
+                "state",
+                tr!(
+                    "读取不到 Windows 的音量，正在重试…",
+                    "Couldn’t read the volume from Windows. Trying again…"
+                ),
+            )),
             Found::Devices(devices) => {
                 let shown = showing(&self.found, self.chosen.as_deref(), self.missing);
                 let several = devices.len() > 1 || (shown.is_none() && !devices.is_empty());
                 match shown {
                     None if self.missing => {
-                        lines.push(hint("state", "读取不到要显示的播放设备，正在重试…"));
+                        let text = tr!(
+                            "读取不到要显示的播放设备，正在重试…",
+                            "Couldn’t read this playback device. Trying again…"
+                        );
+                        lines.push(hint("state", text));
                     }
-                    None if devices.is_empty() => lines.push(hint("state", "没有可用的播放设备")),
+                    None if devices.is_empty() => lines.push(hint(
+                        "state",
+                        tr!("没有可用的播放设备", "No playback devices are available"),
+                    )),
                     None => {}
                     Some(device) => {
                         if self.shown.replace(device.id) != Some(device.id) {
@@ -513,14 +538,17 @@ impl Panel {
             }
         }
         if let Some((_, name)) = failed.first() {
-            let more = match failed.len() {
-                1 => String::new(),
-                several => format!("等 {several} 项"),
+            let text = match failed.len() {
+                1 => trf!(
+                    "没能更改「{name}」，请再试一次",
+                    "Couldn’t change “{name}”. Try again."
+                ),
+                several => trf!(
+                    zh: ("没能更改「{name}」等 {several} 项，请再试一次"),
+                    en: ("Couldn’t change “{name}” and {}. Try again.", lang::count(several - 1, "other", "others"))
+                ),
             };
-            lines.push(hint(
-                "failed",
-                &format!("没能更改「{name}」{more}，请再试一次"),
-            ));
+            lines.push(hint("failed", &text));
         }
         Tree {
             root: node("all", Kind::Column { children: lines }),
@@ -616,18 +644,30 @@ fn enter(does: Does, target: &Target) -> Node {
     let (name, at, to) = (target.name, target.at, target.after(does));
     if target.has(does) {
         let is = match does {
-            Does::Muted(true) => "静音了".into(),
-            Does::Muted(false) => "有声音".into(),
-            _ => format!("是 {to}%"),
+            Does::Muted(true) => trf!("「{name}」已经静音了", "“{name}” is already muted"),
+            Does::Muted(false) => trf!("「{name}」已经有声音", "“{name}” isn’t muted"),
+            _ => trf!("「{name}」已经是 {to}%", "“{name}” is already at {to}%"),
         };
-        return hint("typed", &format!("「{name}」已经{is}"));
+        return hint("typed", &is);
     }
     let (says, label) = match does {
-        Does::Muted(true) => (format!("按 Enter 静音「{name}」"), "静音".into()),
-        Does::Muted(false) => (format!("按 Enter 恢复「{name}」的声音"), "恢复".into()),
+        Does::Muted(true) => (
+            trf!("按 Enter 静音「{name}」", "Press Enter to mute “{name}”"),
+            MUTE.into(),
+        ),
+        Does::Muted(false) => (
+            trf!(
+                "按 Enter 恢复「{name}」的声音",
+                "Press Enter to unmute “{name}”"
+            ),
+            UNMUTE.into(),
+        ),
         _ => (
-            format!("按 Enter 调整「{name}」：{at}% → {to}%"),
-            format!("设为 {to}%"),
+            trf!(
+                "按 Enter 调整「{name}」：{at}% → {to}%",
+                "Press Enter to adjust “{name}”: {at}% → {to}%"
+            ),
+            trf!("设为 {to}%", "Set to {to}%"),
         ),
     };
     let button = Kind::Button {
@@ -650,8 +690,12 @@ fn choice(devices: &[Device], shown: Option<&Device>, apart: Option<i32>) -> Nod
     let option = |d: &&Device| {
         let is_shown = shown.is_some_and(|s| s.id == d.id);
         let apart = apart.filter(|_| is_shown);
-        let apart = apart.map_or(String::new(), |is| format!("实际 {is}% · "));
-        let default = if d.default { " · 默认" } else { "" };
+        let apart = apart.map_or(String::new(), really);
+        let default = if d.default {
+            tr!(" · 默认", " · Default")
+        } else {
+            ""
+        };
         RowButton {
             id: format!("device.{}", d.id),
             label: format!("{apart}{}{default}", d.name),
@@ -661,7 +705,7 @@ fn choice(devices: &[Device], shown: Option<&Device>, apart: Option<i32>) -> Nod
         label: String::new(),
         options: offered.iter().map(option).collect(),
         chosen: shown.map_or(String::new(), |s| format!("device.{}", s.id)),
-        placeholder: "请选一个播放设备".into(),
+        placeholder: tr!("请选一个播放设备", "Choose a playback device").into(),
         enabled: true,
     };
     node("device", select)
@@ -705,13 +749,25 @@ fn programs(
         lines.push(line(puts, p.id, head, p.percent, muted));
     }
     if shown.count == 0 && !whole {
-        lines.push(hint("none", "有应用读取不到，正在重试…"));
+        lines.push(hint(
+            "none",
+            tr!(
+                "有应用读取不到，正在重试…",
+                "Couldn’t read some apps. Trying again…"
+            ),
+        ));
     } else if places.is_empty() {
-        lines.push(hint("none", "没有应用在这个设备上播放声音"));
+        lines.push(hint(
+            "none",
+            tr!(
+                "没有应用在这个设备上播放声音",
+                "No apps are playing sound on this device"
+            ),
+        ));
     } else if shown.count == 0 {
-        lines.push(hint("none", "没有匹配的应用"));
+        lines.push(hint("none", tr!("没有匹配的应用", "No matching apps")));
     } else if shown.pages > 1 {
-        let of = format!("共 {} 个应用", shown.count);
+        let of = trf!(zh: ("共 {} 个应用", shown.count), en: ("{}", lang::count(shown.count, "app", "apps")));
         lines.push(turner(shown.at, shown.pages, &of));
     }
 }
@@ -729,11 +785,15 @@ fn turner(page: usize, pages: usize, of: &str) -> Node {
             },
         )
     };
-    let at = format!("第 {} / {pages} 页，{of}", page + 1);
+    let at = trf!(
+        "第 {} / {pages} 页，{of}",
+        "Page {} of {pages}, {of}",
+        page + 1
+    );
     let children = vec![
         hint("page.at", &at),
-        button("back", "上一页", page > 0),
-        button("next", "下一页", page + 1 < pages),
+        button("back", tr!("上一页", "Previous"), page > 0),
+        button("next", tr!("下一页", "Next"), page + 1 < pages),
     ];
     node("page.turn", Kind::Row { children })
 }
@@ -767,11 +827,16 @@ fn apart(puts: &HashMap<u32, Put>, id: u32, percent: Option<i32>) -> Option<i32>
     percent.filter(|is| put.stood.is_some() && put.value != *is)
 }
 
+/// What stands before a name whose volume is not where its slider is.
+fn really(is: i32) -> String {
+    trf!("实际 {is}% · ", "Actual {is}% · ")
+}
+
 /// A name with where it is `apart` before it, in one line: of a long one the end is left out.
 fn fitting(name: &str, apart: Option<i32>) -> String {
     let wide = |c: char| if c < '\u{1100}' { 1 } else { 2 };
     let width = |s: &str| s.chars().map(wide).sum::<usize>();
-    let before = apart.map_or(String::new(), |is| format!("实际 {is}% · "));
+    let before = apart.map_or(String::new(), really);
     let room = NAME.saturating_sub(width(&before));
     if width(name) <= room {
         return format!("{before}{name}");
@@ -810,9 +875,9 @@ fn line(
     // The button's id says what it does, so that a press made just as the sound was muted elsewhere is not turned into the
     // opposite: that button is gone, and the press with it. It is filled for what is muted, which is seen at a glance.
     let (does, label) = match muted {
-        Some(true) => ("unmute", "恢复"),
-        Some(false) => ("mute", "静音"),
-        None => ("wait", "稍候"),
+        Some(true) => ("unmute", UNMUTE.s()),
+        Some(false) => ("mute", MUTE.s()),
+        None => ("wait", tr!("稍候", "Wait")),
     };
     let button = Kind::Button {
         label: label.into(),
@@ -1558,6 +1623,40 @@ mod tests {
         p.event(entered("web 恢复"));
         let muted = |to, number| set(4, Change::Muted(to), number);
         assert_eq!(asked(&rx), [muted(true, 1), muted(false, 2)]);
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let all = |text: &str, count: u32| {
+                let (mut p, _rx) = panel();
+                p.draw();
+                assert_eq!(drawn().unwrap(), ["Loading volume levels…"]);
+                let programs = (10..10 + count).map(|id| program(id, "App", 50, true));
+                let mut devices = vec![device(1, "Speakers", true, programs.collect())];
+                devices.push(device(7, "Headphones", false, vec![]));
+                found(&mut p, Some(devices), 0);
+                p.typed(text);
+                let shown = drawn().unwrap();
+                assert!(!lang::has_chinese(&shown.join("\n")), "{shown:?}");
+                shown
+            };
+            assert_eq!(
+                all("", 1)[0],
+                "<*Speakers · Default|Headphones> 60% [Mute mute.1]"
+            );
+            assert_eq!(all("", 0)[2], "No apps are playing sound on this device");
+            assert_eq!(
+                all("", 201)[102],
+                "Page 1 of 3, 201 apps [Previous page.back off] [Next page.next]"
+            );
+            assert_eq!(
+                all("80", 1)[0],
+                "Press Enter to adjust “Speakers”: 60% → 80% [Set to 80%! enter.1.80]"
+            );
+            assert_eq!(all("unmute", 1)[0], "“Speakers” isn’t muted");
+            assert_eq!(all("nothing 80", 1)[0], "No matching apps");
+        });
     }
 
     #[test]
