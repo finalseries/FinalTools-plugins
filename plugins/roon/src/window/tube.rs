@@ -59,7 +59,7 @@ impl Board {
             if source != Source::YouTube && panel.tab == super::panel::Tab::Lists {
                 panel.tab = super::panel::Tab::Next;
             }
-            panel.begins = true;
+            (panel.begins, panel.sings) = (true, false);
             panel.turn.go(source, cx);
             self.shine.again();
             // It is still in FinalTools' box.

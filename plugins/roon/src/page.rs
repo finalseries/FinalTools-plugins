@@ -25,18 +25,19 @@ const STRIPS: [(&str, &str); 2] = [("words", "三行歌词"), ("classic", "经�
 pub fn page(kept: &Kept, taken: &[Press]) -> Page {
     let look = &kept.look;
     let sites = Sites {
+        library: look.library,
         amll: look.amll,
         lrclib: look.lrclib,
     };
-    let of = match (look.lyrics, look.amll || look.lrclib) {
-        (false, _) => "",
+    let of = match (look.lyrics, sites.any()) {
+        (false, _) => String::new(),
         (true, true) => sites.names(),
-        (true, false) => "没有来源",
+        (true, false) => "没有来源".into(),
     };
     let words = Group::titled("歌词")
         .toggle("lyrics", "显示歌词", look.lyrics)
-        .detail(sites.told())
-        .link("sites", "来源、翻译和特效", "words", of);
+        .detail(&sites.told())
+        .link("sites", "来源、翻译和特效", "words", &of);
     let strip = Group::titled("输入框上方的长条").segments(
         "strip",
         "样子",
@@ -59,6 +60,8 @@ pub fn page(kept: &Kept, taken: &[Press]) -> Page {
 
 fn words(look: &Look) -> Vec<Group> {
     let from = Group::titled("来源")
+        .toggle("library", "FinalLyrics", look.library)
+        .detail("最先查，有就不再问别的。翻译和注音多半由 AI 补上。歌名、歌手、专辑和时长会发给它")
         .toggle("amll", "AMLL", look.amll)
         .detail("逐字时间和翻译。在本机的清单里找，只下载这首歌的歌词")
         .toggle("lrclib", "lrclib", look.lrclib)
@@ -72,10 +75,10 @@ fn words(look: &Look) -> Vec<Group> {
         .toggle("under_first", "电视上用中文大字", look.under_first)
         .detail("有翻译时，中文是大字，原文在下面")
         .enabled(look.meaning)
-        .note("注音和罗马拼音只有部分 AMLL 歌词有，长条上不显示。");
+        .note("注音和罗马拼音只有部分歌词有，长条上不显示。");
     let sung = Group::titled("唱的样子")
         .toggle("duet", "对唱分左右", look.duet)
-        .detail("只有部分 AMLL 歌词有，长条上不显示")
+        .detail("只有部分歌词有，长条上不显示")
         .toggle("effects", "歌词特效", look.effects)
         .detail("长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来");
     vec![from, under, sung]
@@ -122,6 +125,7 @@ fn source(kept: &Kept) -> Group {
 pub fn look(look: &mut Look, id: &str, value: &Value) -> bool {
     let own = match id {
         "lyrics" => &mut look.lyrics,
+        "library" => &mut look.library,
         "amll" => &mut look.amll,
         "lrclib" => &mut look.lrclib,
         "meaning" => &mut look.meaning,
@@ -190,7 +194,7 @@ mod tests {
                     ..Kept::default()
                 };
                 let look_ = &mut kept.look;
-                for id in ["lyrics", "amll", "lrclib", "meaning", "effects"] {
+                for id in ["lyrics", "library", "amll", "lrclib", "meaning", "effects"] {
                     assert!(look(look_, id, &Value::On(on)));
                 }
                 if on {
