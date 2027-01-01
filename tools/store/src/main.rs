@@ -1465,7 +1465,7 @@ mod tests {
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         let s = Scratch::new("pages");
-        let mut zips = Vec::new();
+        let (mut zips, mut in_english) = (Vec::new(), BTreeSet::new());
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
             if folder.join("UNRELEASED").exists() {
@@ -1473,11 +1473,11 @@ mod tests {
             }
             let text = std::fs::read_to_string(folder.join(manifest::FILE)).unwrap();
             let plugin = manifest::decode(&text).unwrap();
-            let en = plugin
-                .en
-                .unwrap_or_else(|| panic!("{} has no English", plugin.id));
-            let names = [(0x804, plugin.name.as_str()), (0x409, en.name.as_str())];
-            let names = &names[..if en.name == plugin.name { 1 } else { 2 }];
+            // Those that are in Chinese alone get their English one by one; one that has it, has all of it.
+            let en = plugin.en.as_ref().map_or(&plugin.name, |en| &en.name);
+            in_english.extend(plugin.en.as_ref().map(|_| plugin.id.clone()));
+            let names = [(0x804, plugin.name.as_str()), (0x409, en.as_str())];
+            let names = &names[..if *en == plugin.name { 1 } else { 2 }];
             std::fs::write(s.path("p.exe"), program_for(names, CHINESE)).unwrap();
             let zip = pack(
                 &folder,
@@ -1499,10 +1499,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} has no store.json", entry.id));
             let bytes = std::fs::read(plugins.join(&entry.id).join("icon.png")).unwrap();
             assert_eq!(page.icon.unwrap().sha256, sha256(&bytes), "{}", entry.id);
-            let en = page
-                .en
-                .unwrap_or_else(|| panic!("the store.json of {} has no English", entry.id));
-            assert_eq!(en.shots.len(), page.shots.len(), "{}", entry.id);
+            let told = page.en.as_ref().map(|en| en.shots.len());
+            let wanted = in_english.contains(&entry.id).then_some(page.shots.len());
+            assert_eq!(
+                told, wanted,
+                "the English in the store.json of {}",
+                entry.id
+            );
         }
     }
 

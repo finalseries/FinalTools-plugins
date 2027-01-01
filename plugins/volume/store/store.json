@@ -1,6 +1,6 @@
 {
-  "version": "0.3.2",
-  "released": "2026-12-30",
+  "version": "0.4.0",
+  "released": "2027-01-01",
   "summary": "分别调整每个应用的音量，一键静音",
   "features": [
     "播放设备一条滑杆，下面每个应用各一条",
@@ -11,8 +11,7 @@
     "别处改了音量，面板会跟着变"
   ],
   "changes": [
-    "用 Windows 媒体引擎放声音的程序，不再显示成「未知应用」",
-    "在任务管理器和音量合成器里显示自己的名称和图标"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "network": "不联网，不录音，不读取正在播放的内容",
   "running": "关掉面板就结束",
@@ -20,5 +19,26 @@
   "shots": [
     { "file": "programs.png", "title": "每个应用一条滑杆" },
     { "file": "typed.png", "title": "打字就能调" }
-  ]
+  ],
+  "en": {
+    "summary": "Set the volume of each app, and mute in one click",
+    "features": [
+      "One slider for the output device, and one below it for each app",
+      "When an app plays sound, light moves in its slider",
+      "Mute in one click, and click again to unmute",
+      "Type to adjust: “volume 30”, “volume +10”, or “volume chrome mute”",
+      "Switch between output devices when you have more than one",
+      "The panel follows changes you make anywhere else"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "network": "Doesn’t go online, record audio, or read what’s playing",
+    "running": "Ends when you close the panel",
+    "cost": "Free",
+    "shots": [
+      { "file": "programs.png", "title": "A slider for each app" },
+      { "file": "typed.png", "title": "Type to adjust" }
+    ]
+  }
 }
