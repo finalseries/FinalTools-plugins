@@ -119,6 +119,13 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     if client::is_possible() && !client::is_in_place() {
         person.answers(words::READER_ASK, words::READER_LATER);
     }
+    // All it reads of this computer's network and of what guards it, it reads without a library for the network.
+    person.presses(&words::OVERVIEW.text());
+    // The first of that name is the window's own menu.
+    person.presses_last(&words::SYS_SYSTEM.text());
+    person.waits_for(&words::SYS_ANTIVIRUS.text(), LONG);
+    person.presses(&words::SYS_PRIVATE.text());
+    person.waits_for(&words::SYS_USER.text(), LONG);
     person.presses(&words::ABOUT.text());
     let rights = if system::is_elevated() {
         words::ADMINISTRATOR_WHY

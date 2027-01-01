@@ -125,7 +125,6 @@ words! {
     SYS_FIREWALL = "防火墙", "Firewall";
     SYS_HEALTH_GOOD = "正常", "Good";
     SYS_HEALTH_POOR = "需要处理", "Needs attention";
-    SYS_HEALTH_UNWATCHED = "Windows 没有监控", "Not monitored by Windows";
     SYS_HEALTH_RESTS = "暂时停用", "Snoozed";
     SYS_UPDATES = "已安装的更新", "Installed updates";
     SYS_BROWSER = "默认浏览器", "Default browser";

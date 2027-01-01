@@ -17,17 +17,14 @@ fn graphics_drivers_discard_placeholders_duplicates_and_paths() {
 }
 
 #[test]
-fn local_addresses_use_network_order_without_dns() {
-    assert_eq!(
-        personal::parse_ip(&[2, 0, 0, 0, 192, 0, 2, 12]).as_deref(),
-        Some("192.0.2.12")
-    );
-    let mut v6 = [0u8; 24];
-    v6[0] = 23;
-    v6[23] = 1;
-    assert_eq!(personal::parse_ip(&v6).as_deref(), Some("::1"));
-    assert!(personal::parse_ip(&v6[..23]).is_none());
-    assert!(personal::parse_ip(&[2]).is_none());
+fn local_addresses_are_read_as_what_they_are() {
+    use ::windows::Win32::Networking::WinSock::SOCKADDR_INET;
+    use std::net::SocketAddr;
+    for ip in ["192.0.2.12", "::1", "2001:db8::12"] {
+        let of = SOCKADDR_INET::from(SocketAddr::new(ip.parse().unwrap(), 0));
+        assert_eq!(personal::address(&of), ip.parse().ok());
+    }
+    assert_eq!(personal::address(&SOCKADDR_INET::default()), None);
 }
 
 #[test]
@@ -755,4 +752,32 @@ fn write_this_computer() {
         println!("picture: {:?}, {} bytes", begin.elapsed(), png.len());
         std::fs::write(std::path::Path::new(&path).with_extension(end), png).unwrap();
     }
+}
+
+#[test]
+fn what_guards_the_computer_is_told_by_the_best_of_each_kind() {
+    let guard = |states: &[u32]| programs::guard(states.iter().copied());
+    // On, off, out of date and put off, as Windows writes them.
+    let (on, off, old, rests) = (0x61100, 0x60100, 0x61110, 0x62100);
+    assert_eq!(guard(&[]), None);
+    assert_eq!(guard(&[on]), Some(words::SYS_HEALTH_GOOD));
+    assert_eq!(guard(&[off]), Some(words::SYS_HEALTH_POOR));
+    assert_eq!(guard(&[old]), Some(words::SYS_HEALTH_POOR));
+    assert_eq!(guard(&[off, rests]), Some(words::SYS_HEALTH_RESTS));
+    // Windows' own is off while there is another.
+    assert_eq!(guard(&[off, on]), Some(words::SYS_HEALTH_GOOD));
+
+    let firewall = programs::own_firewall;
+    assert_eq!(firewall([None; 3]), None);
+    assert_eq!(firewall([Some(1); 3]), Some(words::SYS_HEALTH_GOOD));
+    let one_off = [Some(1), Some(0), Some(1)];
+    assert_eq!(firewall(one_off), Some(words::SYS_HEALTH_POOR));
+}
+
+#[test]
+fn the_servers_of_names_are_read_from_both_ways_of_writing_them() {
+    let all = personal::servers_in;
+    assert_eq!(all("192.0.2.1,2001:db8::1"), ["192.0.2.1", "2001:db8::1"]);
+    assert_eq!(all("192.0.2.1 192.0.2.2"), ["192.0.2.1", "192.0.2.2"]);
+    assert!(all("").is_empty() && all("name.example").is_empty());
 }

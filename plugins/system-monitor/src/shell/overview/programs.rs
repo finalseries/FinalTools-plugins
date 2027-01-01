@@ -3,14 +3,11 @@
 use std::collections::BTreeSet;
 
 use gpui::SharedString;
-use windows::core::{s, w, HRESULT};
-use windows::Win32::System::SecurityCenter::*;
 
-use super::library::function;
 use super::registry::{is_there, number, string, subkeys, CU, LM};
 use super::{is_day, public, Inventory, Rows};
 use crate::processes::copy::Names;
-use crate::words;
+use crate::words::{self, Word};
 
 const UNINSTALL: [&str; 2] = [
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -321,31 +318,71 @@ fn updates() -> Vec<SharedString> {
     all.into_iter().map(Into::into).collect()
 }
 
-type Health = unsafe extern "system" fn(u32, *mut WSC_SECURITY_PROVIDER_HEALTH) -> HRESULT;
+const CENTRE: &str = r"SOFTWARE\Microsoft\Security Center\Provider";
+const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
-/// Whether Windows is content with what guards it. Which program that is it does not say here.
-#[allow(unsafe_code)]
+/// What the programs of one kind have told Windows' Security Center: whether each is on, and then whether it is up to date.
+/// The best of them counts. None when there is none.
+pub fn guard(states: impl Iterator<Item = u32>) -> Option<Word> {
+    let one = |state: u32| match (state >> 12 & 0xf, state >> 4 & 0xf) {
+        (1, 0) => (0, words::SYS_HEALTH_GOOD),
+        (2, _) => (1, words::SYS_HEALTH_RESTS),
+        _ => (2, words::SYS_HEALTH_POOR),
+    };
+    states
+        .map(one)
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, word)| word)
+}
+
+/// Windows' own firewall: it is to be on for each kind of network. None when that is not said of any.
+pub fn own_firewall(kinds: [Option<u32>; 3]) -> Option<Word> {
+    let mut all = kinds.iter().flatten().peekable();
+    all.peek()?;
+    Some(match all.all(|on| *on == 1) {
+        true => words::SYS_HEALTH_GOOD,
+        false => words::SYS_HEALTH_POOR,
+    })
+}
+
+/// Whether what guards this computer is on. Windows' own library for it (wscapi) loads one for the network (urlmon), so it is
+/// read where the Security Center keeps it.
 fn guards(rows: &mut Rows) {
-    for (label, of) in [
-        (words::SYS_ANTIVIRUS, WSC_SECURITY_PROVIDER_ANTIVIRUS),
-        (words::SYS_FIREWALL, WSC_SECURITY_PROVIDER_FIREWALL),
+    // A service that may not start leaves what it last knew.
+    let may_run =
+        |name| number(LM, &format!(r"{SERVICES}\{name}"), "Start").is_some_and(|start| start != 4);
+    let told = |kind| {
+        let path = format!(r"{CENTRE}\{kind}");
+        let ids = subkeys(LM, &path, 64).into_iter();
+        let states = ids.filter_map(|id| number(LM, &format!(r"{path}\{id}"), "STATE"));
+        may_run("wscsvc").then(|| guard(states)).flatten()
+    };
+    let firewall = || {
+        if !may_run("mpssvc") {
+            return Some(words::SYS_HEALTH_POOR);
+        }
+        // What an organisation has set counts before what was set here, which has another name for one.
+        own_firewall(
+            [
+                ("Domain", "Domain"),
+                ("Private", "Standard"),
+                ("Public", "Public"),
+            ]
+            .map(|(rule, own)| {
+                let rule = format!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\{rule}Profile");
+                let own =
+                    format!(r"{SERVICES}\SharedAccess\Parameters\FirewallPolicy\{own}Profile");
+                let on = |path: &str| number(LM, path, "EnableFirewall");
+                on(&rule).or_else(|| on(&own))
+            }),
+        )
+    };
+    let other = told("Fw").filter(|word| *word == words::SYS_HEALTH_GOOD);
+    for (label, word) in [
+        (words::SYS_ANTIVIRUS, told("Av")),
+        (words::SYS_FIREWALL, other.or_else(firewall)),
     ] {
-        // It stays at that when the service that knows it is not there.
-        let mut health = WSC_SECURITY_PROVIDER_HEALTH(-1);
-        // SAFETY: one place that outlives the call.
-        let read = unsafe {
-            let ask: Option<Health> =
-                function(w!("wscapi.dll"), s!("WscGetSecurityProviderHealth"));
-            ask.is_some_and(|ask| ask(of.0 as u32, &mut health).is_ok())
-        };
-        let word = match health {
-            _ if !read || health.0 < 0 => words::UNAVAILABLE,
-            WSC_SECURITY_PROVIDER_HEALTH_GOOD => words::SYS_HEALTH_GOOD,
-            WSC_SECURITY_PROVIDER_HEALTH_NOTMONITORED => words::SYS_HEALTH_UNWATCHED,
-            WSC_SECURITY_PROVIDER_HEALTH_SNOOZE => words::SYS_HEALTH_RESTS,
-            _ => words::SYS_HEALTH_POOR,
-        };
-        rows.push((label.text(), word.text()));
+        rows.push((label.text(), word.unwrap_or(words::UNAVAILABLE).text()));
     }
 }
 

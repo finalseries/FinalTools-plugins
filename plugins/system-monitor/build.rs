@@ -21,10 +21,12 @@ fn main() {
             "icuuc",
             "iphlpapi",
             "netapi32",
+            "powrprof",
             "uiautomationcore",
             "userenv",
             "wevtapi",
             "winmm",
+            "wtsapi32",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");
         }
