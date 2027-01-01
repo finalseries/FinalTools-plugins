@@ -193,6 +193,24 @@ impl Tree {
         parent: Option<u32>,
     ) -> Range<u32> {
         let from = self.nodes.len() as u32;
+        let here = &self.order[all.start as usize..all.end as usize];
+        if let Some(text) = common_folder(items, reading, here, deep) {
+            // All are already together, in the order they would be put in this folder.
+            self.nodes.push(Node {
+                what: What::Folder,
+                item: here[0],
+                is_own: false,
+                deep,
+                again: false,
+                open: false,
+                parent,
+                all,
+                inside: None,
+                hash: self.hash_of(&text),
+            });
+            return from..from + 1;
+        }
+
         // For each name which one it is, how many there are of it, and whether one is a folder.
         #[derive(Clone, Copy)]
         struct Same {
@@ -205,7 +223,6 @@ impl Tree {
         let mut new: Vec<Node> = Vec::new();
         // Which folder each that is deeper is in.
         let mut inner: Vec<(u32, u32)> = Vec::new();
-        let here = &self.order[all.start as usize..all.end as usize];
         let known = each(here.len(), |at| {
             let item = items.get(here[at]);
             let at = locate(reading, &item, deep)?;
@@ -760,6 +777,45 @@ struct At {
     is_inner: bool,
 }
 
+/// A single implicit folder. Only try this when opening a large folder, so a
+/// late mismatch never adds a pass over the archive on initial display.
+fn common_folder<'a>(
+    items: &'a Items,
+    reading: &Reading,
+    here: &[u32],
+    deep: u8,
+) -> Option<Cow<'a, str>> {
+    if deep == 0 || here.len() < 32 {
+        return None;
+    }
+    let first = items.get(here[0]);
+    let at = locate(reading, &first, deep)?;
+    if !at.is_inner || first.name.end.is_some() {
+        return None;
+    }
+    // With the same encoding and bytes through the separator, even a backslash
+    // within a letter is read the same way. Require another step after it.
+    let prefix = &first.name.bytes[..=at.step.end];
+    let fits = |&n: &u32| {
+        let name = items.get(n).name;
+        name.sure == first.name.sure
+            && name.end.is_none()
+            && name.bytes.starts_with(prefix)
+            && name
+                .bytes
+                .get(prefix.len())
+                .is_some_and(|b| !matches!(b, b'.' | b'/' | b'\\'))
+    };
+    // Check every name, working from both ends to catch a different group early.
+    let mut rest = here[1..].iter();
+    while let Some(n) = rest.next() {
+        if !fits(n) || rest.next_back().is_some_and(|n| !fits(n)) {
+            return None;
+        }
+    }
+    Some(reading.text(&first.name.bytes[at.step], first.name.sure))
+}
+
 /// None if it is the folder itself.
 fn locate(reading: &Reading, item: &Item, deep: u8) -> Option<At> {
     let name = &item.name;
@@ -932,6 +988,50 @@ pub(crate) mod tests {
                 made(&self.reading, place, &opened);
             }
         }
+    }
+
+    #[test]
+    fn a_shared_path_keeps_every_item_and_opens_as_before() {
+        let mut all = All::of(&[&b"a/b/file"[..]; 40]);
+        all.open_everything();
+        let seen = all.seen();
+        assert_eq!(seen[..2], ["a-", " b-"]);
+        assert_eq!(seen[2..], ["  file*"; 40]);
+        for (i, &n) in all.tree.rows[2..].iter().enumerate() {
+            assert_eq!(all.tree.node(n).item, i as u32);
+        }
+        all.is_kept_in_others(17, "a/b/file");
+    }
+
+    #[test]
+    fn one_name_among_many_can_change_the_folder() {
+        let mut names = [&b"a/b/file"[..]; 40];
+        names[38] = b"a/c/file";
+        let mut all = All::of(&names);
+        all.turn(0);
+        assert_eq!(all.seen(), ["a-", " b+", " c+"]);
+
+        for name in [&b"a/b/"[..], b"a/b//", b"a/b/./"] {
+            names[17] = name;
+            names[38] = b"a/b/file";
+            let mut all = All::of(&names);
+            all.turn(0);
+            assert_eq!(all.seen(), ["a-", " b+"]);
+            let b = all.tree.node(all.tree.rows[1]);
+            assert!(b.is_own && b.item == 17);
+        }
+    }
+
+    #[test]
+    fn a_backslash_in_a_shared_prefix_can_belong_to_a_letter() {
+        let mut group = [item(b"a/\xA5\\d/file"); 40];
+        group[17].name.sure = true;
+        let mut items = Items::default();
+        items.add(&part(&group), |_| (), |_| ());
+        let reading = Reading::new(Encoding::BIG5, Some(Code::Of(Encoding::BIG5)));
+        let mut tree = Tree::new(&items, &reading);
+        tree.turn(&items, &reading, tree.rows[0]);
+        assert_eq!(tree.rows.len(), 3);
     }
 
     #[test]
