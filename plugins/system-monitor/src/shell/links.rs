@@ -16,14 +16,16 @@ use super::listed::{Fate, List};
 use super::processes::Pause;
 use super::services::lacking;
 use super::{Letter, Page, Shell, LINKS_ORDER, LINKS_SORT};
+use crate::flows::groups::with_speeds;
+use crate::flows::speed::Now;
 use crate::links::hub::{Hub, Snapshot};
-use crate::links::table::{Field, Only, COLUMNS};
-use crate::links::{Key, Kind, Link};
+use crate::links::table::{Field, Only, ORDERS};
+use crate::links::{By, Key, Kind, Link};
 use crate::processes::field::{Part, State as Lacking};
 use crate::processes::Snapshot as Programs;
 use crate::services::{Hosted, Service};
 use crate::settings::Settings;
-use crate::source::Shown;
+use crate::source::{Lack, Shown};
 use crate::theme::Palette;
 use crate::words;
 
@@ -38,6 +40,11 @@ pub struct Links {
     timer: Option<Task<()>>,
     pub page: List<OfLinks>,
     pub only: Only,
+    pub by: By,
+    /// How fast all are, which only the service can say.
+    pub speeds: Shown<Arc<Now>>,
+    /// What was read last, for when it is put together in another way.
+    last: Option<Snapshot>,
     kinds: Vec<(Kind, Shown<()>)>,
     /// The processes, for the names and the icons of their programs only: which one a connection is of is found elsewhere.
     pub programs: Option<Arc<Programs>>,
@@ -63,6 +70,9 @@ impl Links {
             timer: None,
             page: List::new(order, colors, window, cx),
             only: Only::default(),
+            by: By::default(),
+            speeds: Shown::Unavailable(Lack::Administrator),
+            last: None,
             kinds: Vec::new(),
             programs: None,
             hosted: Shown::Reading,
@@ -106,7 +116,7 @@ impl Links {
 
 /// By what they are in order, and whether the largest is first.
 pub fn order_of_links(settings: &Settings) -> (Field, bool) {
-    let field = COLUMNS[settings.value(LINKS_SORT)];
+    let field = ORDERS[settings.value(LINKS_SORT)];
     (field, settings.value(LINKS_ORDER) == 0)
 }
 
@@ -122,6 +132,7 @@ impl Shell {
 
     pub(super) fn begin_or_end_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.links.timer = None;
+        self.begin_or_end_served();
         if !self.is_at_links() {
             self.links.page.left();
         }
@@ -163,12 +174,25 @@ impl Shell {
             cx.background_executor().timer(rest).await;
             let _ = this.update_in(cx, |this, window, cx| this.read_links(window, cx));
         }));
-        if is_new {
+        // That they came, or come no more, is not to wait for the connections to be read again.
+        let speeds = self.served.speeds();
+        let is_other = speeds.is_some_and(|speeds| {
+            std::mem::discriminant(&speeds) != std::mem::discriminant(&self.links.speeds)
+        });
+        if is_new || is_other {
             self.show_links(now, cx);
         }
     }
 
     fn show_links(&mut self, now: Instant, cx: &mut Context<Self>) {
+        #[cfg(feature = "trial")]
+        {
+            let speeds = crate::trial::links::speeds().ok_or(Lack::Administrator);
+            self.links.speeds = speeds.map(Arc::new).into();
+        }
+        if let Some(speeds) = self.served.speeds() {
+            self.links.speeds = speeds;
+        }
         if let Some(hub) = &self.links.hub {
             let snapshot = hub.snapshot(now);
             self.show_links_as(snapshot, cx);
@@ -182,7 +206,10 @@ impl Shell {
         if links.page.pause == Pause::Ending && is_reading {
             return;
         }
-        links.kinds = snapshot.kinds;
+        let rows = with_speeds(&snapshot.rows, links.by, &links.speeds);
+        let clock = snapshot.clock;
+        links.kinds.clone_from(&snapshot.kinds);
+        links.last = Some(snapshot);
         let kinds = links.kinds.clone();
         let why = |kind: Kind| {
             let shown = kinds.iter().find(|(of, _)| *of == kind);
@@ -193,7 +220,7 @@ impl Shell {
         if closer.is_some_and(|closer| self.links.services_before(&closer.row).is_none()) {
             self.links.note_services();
         }
-        self.take_rows::<OfLinks>(snapshot.rows, |key| why(Kind::of(key)), snapshot.clock, cx);
+        self.take_rows::<OfLinks>(rows, |key| why(Kind::of(key)), clock, cx);
         self.links.note_services();
     }
 
@@ -201,6 +228,26 @@ impl Shell {
         self.pause_in::<OfLinks>(cx);
         self.begin_or_end_links(window, cx);
         self.begin_or_end_services(window, cx);
+    }
+
+    /// Puts them together by something else, the fastest first. Many of them are others then, and nothing is said to be gone.
+    fn links_by(&mut self, by: By, cx: &mut Context<Self>) {
+        if self.links.by == by {
+            return;
+        }
+        self.links.by = by;
+        self.links.page.table.choose_none();
+        self.links.page.still = None;
+        self.links.page.closer = None;
+        self.links.before = None;
+        let speed = ORDERS.len() - 1;
+        self.show_by([(LINKS_ORDER, 0), (LINKS_SORT, speed)], cx);
+        if let Some(last) = self.links.last.take() {
+            let is_paused = self.links.page.pause;
+            self.show_links_as(last, cx);
+            self.links.page.pause = is_paused;
+        }
+        cx.notify();
     }
 
     fn only_links(&mut self, only: Only, cx: &mut Context<Self>) {

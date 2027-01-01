@@ -2,13 +2,18 @@
 //!
 //!   links-tcp4-NAME, links-tcp6-NAME, links-udp4-NAME, links-udp6-NAME    as for all sources
 //!   links.json     more of them, that are made up: see [`Made`]
+//!   flows.json     how fast they are, as if the service had said it: see [`Went`]
 //!   go-waits       it was chosen to go to a process, and nothing was looked at yet; it is noted in links.txt
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use super::{text, wait_there};
+use crate::flows::here::Here;
+use crate::flows::speed::Now;
+use crate::flows::{Event, Flow, Sums, Tally};
 use crate::links::{End, Kind, Raw};
 
 #[derive(Deserialize)]
@@ -61,6 +66,53 @@ pub fn made_up(kind: Kind, mut all: Vec<Raw>) -> Vec<Raw> {
         }));
     }
     all
+}
+
+/// What went between two ends within a second.
+#[derive(Deserialize)]
+struct Went {
+    #[serde(default)]
+    udp: bool,
+    owner: u32,
+    local: (IpAddr, u16),
+    remote: (IpAddr, u16),
+    #[serde(default)]
+    received: u64,
+    #[serde(default)]
+    sent: u64,
+}
+
+/// None when nobody says it.
+pub fn speeds() -> Option<Now> {
+    let all: Vec<Went> = serde_json::from_str(&text("flows.json")?).ok()?;
+    let mut now = Now {
+        tally: Tally::default(),
+        over: Duration::from_secs(1),
+        // As if it had just been heard.
+        at: crate::heat::sys::ticks(),
+        is_short: false,
+    };
+    let end = |(address, port)| End {
+        address,
+        zone: 0,
+        port,
+    };
+    for of in all {
+        let event = Event {
+            flow: Flow {
+                is_udp: of.udp,
+                owner: of.owner,
+                local: end(of.local),
+                remote: end(of.remote),
+            },
+            sums: Sums {
+                received: of.received,
+                sent: of.sent,
+            },
+        };
+        now.tally.add(event, &Here::default());
+    }
+    Some(now)
 }
 
 pub fn before_going() {

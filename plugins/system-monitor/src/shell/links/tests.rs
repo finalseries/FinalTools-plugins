@@ -7,8 +7,9 @@ use super::super::listed::{fate, Fate, Pane};
 use super::super::processes::tests::{few, open as open_processes, Taken};
 use super::super::tests::{at, key, press, until, Stage};
 use super::*;
+use crate::flows::groups::tests::{link as made, now};
 use crate::links::table::ALL;
-use crate::links::tests::link;
+use crate::links::tests::{end, key as tcp, link};
 use crate::links::{CONNECTED, LISTENS};
 use crate::processes::table::Go;
 use crate::processes::tests::id;
@@ -337,6 +338,141 @@ fn one_that_is_over_and_still_in_the_list_has_no_services_of_now(cx: &mut TestAp
     give(&shell, cx, three().split_off(1));
     host(&shell, cx, &["beta"]);
     assert_eq!(said(&shell, cx), (true, 0, 1));
+}
+
+/// Programs of one name, a listener, and one port of UDP with two at the other end.
+fn busy() -> (Vec<Arc<Link>>, Shown<Arc<Now>>) {
+    let there = |n: u8| end(&format!("198.51.100.{n}"), 443);
+    let here = |port| end("192.0.2.1", port);
+    let mut rows = vec![
+        made(tcp(false, 2, here(1), Some(there(1))), Some("Slow.exe")),
+        made(tcp(false, 3, here(2), Some(there(2))), Some("Fast.exe")),
+        made(tcp(false, 4, here(3), Some(there(1))), Some("fast.exe")),
+        made(tcp(false, 4, end("0.0.0.0", 8080), None), Some("fast.exe")),
+        made(tcp(true, 2, end("0.0.0.0", 5000), None), Some("Slow.exe")),
+    ];
+    for row in rows.iter_mut().filter(|row| !row.key.is_udp) {
+        let is_connected = row.key.remote.is_some();
+        let state = if is_connected { CONNECTED } else { LISTENS };
+        Arc::make_mut(row).state = Some(state);
+    }
+    let speeds = now(&[
+        (false, 2, here(1), there(1), 2048),
+        (false, 3, here(2), there(2), 4096),
+        (false, 4, here(3), there(1), 3072),
+        (true, 2, here(5000), there(3), 1024),
+        (true, 2, here(5000), there(4), 0),
+    ]);
+    (rows, speeds)
+}
+
+/// Each row as it is seen, without the local end and what is the same everywhere.
+fn seen(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Vec<String> {
+    shell.update(cx, |s, _| {
+        let rows = s.links.page.table.rows().iter();
+        let row = |row: &Arc<Link>| {
+            let fields = OfLinks::shown(s).iter().take(5);
+            let cells = fields.map(|field| {
+                let cell = OfLinks::short(s, row, *field, Fate::Here);
+                let parts = cell.iter().map(|part| match part {
+                    Part::Own(text) => text.to_string(),
+                    Part::Outside(text) => text.shown(),
+                    _ => "?".into(),
+                });
+                parts.collect::<String>()
+            });
+            cells.collect::<Vec<_>>().join(" ")
+        };
+        rows.map(|of| row(&of.row)).collect()
+    })
+}
+
+#[gpui::test]
+fn the_fastest_are_first_and_those_of_one_program_or_address_together(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    let (rows, speeds) = busy();
+    shell.update(cx, |s, _| s.links.speeds = speeds);
+    give(&shell, cx, rows);
+    assert_eq!(
+        seen(&shell, cx),
+        [
+            "Fast.exe TCP IPv4 198.51.100.2:443 4.0 KB/s 0 KB/s",
+            "fast.exe TCP IPv4 198.51.100.1:443 3.0 KB/s 0 KB/s",
+            "fast.exe TCP IPv4 在端口 8080 等待 0 KB/s 0 KB/s",
+            "Slow.exe TCP IPv4 198.51.100.1:443 2.0 KB/s 0 KB/s",
+            "Slow.exe UDP IPv4 端口 5000 1.0 KB/s 0 KB/s",
+        ]
+    );
+    let joined =
+        |shell: &Entity<Shell>, cx: &mut VisualTestContext, all: std::ops::Range<usize>| {
+            shell.update(cx, |s, _| {
+                let rows = s.links.page.table.rows();
+                let all: Vec<_> = rows[all].iter().map(|of| &of.row).collect();
+                let is_one = all.windows(2).all(|two| OfLinks::is_joined(two[0], two[1]));
+                assert!(is_one);
+                OfLinks::joined(&all).map(|word| word.to_string())
+            })
+        };
+    let word = "3 个连接　↓ 7.0 KB/s　↑ 0 KB/s";
+    assert_eq!(joined(&shell, cx, 0..3).as_deref(), Some(word));
+    let head = shell.update(cx, |s, _| (OfLinks::headline(s), OfLinks::remark(s)));
+    assert_eq!(head.0, "↓ 10.0 KB/s　↑ 0 KB/s");
+    assert!(head.1.starts_with("2 个程序，"), "{}", head.1);
+
+    // What was chosen is another thing by address, and is not said to be gone.
+    look(&shell, cx, 3);
+    press(&shell, cx, "links-by-address");
+    settle(cx);
+    assert!(shell.update(cx, |s, _| s.links.page.closer.is_none()));
+    assert_eq!(super::tests::word(&shell, cx), "");
+    assert_eq!(
+        seen(&shell, cx),
+        [
+            "198.51.100.1 fast.exe TCP :443 3.0 KB/s 0 KB/s",
+            "198.51.100.1 Slow.exe TCP :443 2.0 KB/s 0 KB/s",
+            "198.51.100.2 Fast.exe TCP :443 4.0 KB/s 0 KB/s",
+            "198.51.100.3 Slow.exe UDP :443 1.0 KB/s 0 KB/s",
+            "198.51.100.4 Slow.exe UDP :443 0 KB/s 0 KB/s",
+        ]
+    );
+    let word = "2 个连接　↓ 5.0 KB/s　↑ 0 KB/s";
+    assert_eq!(joined(&shell, cx, 0..2).as_deref(), Some(word));
+    // By another order, and back to the fastest first.
+    press(&shell, cx, "links-title-process");
+    settle(cx);
+    assert!(seen(&shell, cx)[0].contains("Fast.exe"));
+    press(&shell, cx, "links-by-program");
+    settle(cx);
+    assert!(seen(&shell, cx)[0].starts_with("Fast.exe TCP IPv4 198.51.100.2"));
+}
+
+#[gpui::test]
+fn without_an_administrator_no_speed_is_made_up(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    let (rows, _) = busy();
+    give(&shell, cx, rows);
+    let all = seen(&shell, cx);
+    // By their names, as none is known to be faster.
+    assert_eq!(
+        all[0],
+        "fast.exe TCP IPv4 在端口 8080 等待 \u{2014} \u{2014}"
+    );
+    assert!(all[4].starts_with("Slow.exe"), "{all:?}");
+    shell.update(cx, |s, _| {
+        assert_eq!(OfLinks::headline(s), words::LINKS_HEADLINE.with(&["2"]));
+        assert_eq!(OfLinks::remark(s), words::LINKS_REMARK.text());
+        let row = &s.links.page.table.rows()[0].row;
+        assert!(!OfLinks::is_said(row, Field::Received));
+        // Why it is not known is in full where it is looked at closer.
+        let cell = OfLinks::cell(s, row, Field::Received, Fate::Here);
+        let why = Lacking::Unavailable(Lack::Administrator);
+        assert!(matches!(&cell[..], [Part::State(of)] if *of == why));
+    });
+    press(&shell, cx, "links-by-address");
+    settle(cx);
+    assert_eq!(seen(&shell, cx).len(), 3, "of UDP nobody knows an address");
 }
 
 #[test]

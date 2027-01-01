@@ -1,5 +1,6 @@
 //! Where Windows keeps what it starts and the switches of it. All that this program ever writes there goes through
-//! [`Roots::set`], which writes or removes one switch of the person's own and can write nothing else (SM-REQ-712).
+//! [`Roots::set`], which writes or removes one switch of the person's own and can write nothing else (SM-REQ-712). Those that
+//! are there for every account have [`Roots::set_for_all`], which only the program uses that Windows has asked about (C20).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -491,13 +492,29 @@ impl Roots {
 
     /// The one thing that is ever written. Only for what is the person's own.
     pub fn set(&self, key: &Key, to: &Saved) -> Result<(), i32> {
-        let path = switches(key.origin).filter(|_| key.origin.is_own());
-        let path = path.ok_or(ERROR_ACCESS_DENIED).map_err(number)?;
-        let open = match open(self.user, &path, KEY_SET_VALUE).map_err(number)? {
+        match key.origin.is_own() {
+            true => self.switch(key, to),
+            false => Err(number(ERROR_ACCESS_DENIED)),
+        }
+    }
+
+    /// The same for what is there for every account. Without the rights of an administrator Windows refuses it.
+    pub fn set_for_all(&self, key: &Key, to: &Saved) -> Result<(), i32> {
+        match key.origin.is_machine() {
+            true => self.switch(key, to),
+            false => Err(number(ERROR_ACCESS_DENIED)),
+        }
+    }
+
+    fn switch(&self, key: &Key, to: &Saved) -> Result<(), i32> {
+        let root = self.root(key.origin);
+        let path = switches(key.origin).ok_or(ERROR_ACCESS_DENIED);
+        let path = path.map_err(number)?;
+        let open = match open(root, &path, KEY_SET_VALUE).map_err(number)? {
             Some(open) => open,
             None if *to == Saved::None => return Ok(()),
             // As Windows does when the first is switched.
-            None => Open(create(self.user, &path).map_err(number)?),
+            None => Open(create(root, &path).map_err(number)?),
         };
         let name = counted(&key.name).map_err(|e| e.0)?;
         // SAFETY: all outlive the calls.

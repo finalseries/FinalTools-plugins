@@ -217,23 +217,28 @@ fn result(of: End) -> Word {
     match of {
         End::Ended => words::END_ENDED,
         End::Before => words::END_BEFORE,
+        End::Gone => words::END_GONE,
         End::Refused(_) => words::END_REFUSED,
         End::NotYet => words::END_NOT_YET,
+        End::Unsaid => words::END_UNSAID,
         End::NotDone(_) => words::END_NOT_DONE,
     }
 }
 
 fn why_so(of: End) -> Option<SharedString> {
     Some(match of {
-        End::Ended | End::Before => return None,
+        End::Ended | End::Before | End::Gone => return None,
         End::Refused(Lack::Denied) => clause(&words::REFUSED_ALWAYS.text()),
         End::Refused(lack) => why(lack).text(),
         End::NotYet => words::END_NOT_YET_WHY.text(),
+        End::Unsaid => words::END_UNSAID_WHY.text(),
         End::NotDone(NotDone::Kept(of)) => kept(of),
         End::NotDone(NotDone::Unsure(lack)) => words::KEPT_UNSURE.with(&[&why(lack).text()]),
         End::NotDone(NotDone::Unknown(lack)) => words::KEPT_UNKNOWN_WHY.with(&[&why(lack).text()]),
         End::NotDone(NotDone::Others) => words::END_OTHERS.text(),
         End::NotDone(NotDone::Closing) => words::END_CLOSED.text(),
+        End::NotDone(NotDone::Declined) => words::HEAT_REFUSED.text(),
+        End::NotDone(NotDone::NotRun) => words::END_NOT_RUN.text(),
     })
 }
 
@@ -251,7 +256,8 @@ fn clause(text: &str) -> SharedString {
     text.trim_end_matches('\u{3002}').to_owned().into()
 }
 
-fn refused(all: Vec<Refusal>) -> Told {
+/// `can_act`: it is read as an administrator already, and only that has not come yet.
+fn refused(all: Vec<Refusal>, can_act: bool) -> Told {
     let may_be_let = all
         .iter()
         .any(|r| r.why == Why::Unsure(Lack::Administrator));
@@ -261,7 +267,10 @@ fn refused(all: Vec<Refusal>) -> Told {
     }
     .to_string();
     if may_be_let {
-        text.push_str(&words::MAY_BE_REFUSED.text());
+        text.push_str(&match can_act {
+            true => words::MAY_BE_LATE.text(),
+            false => words::MAY_BE_REFUSED.text(),
+        });
     }
     let lines = all.iter().map(|r| Line {
         cell: vec![
@@ -308,8 +317,10 @@ fn text_of(report: &Report) -> String {
         let kinds = [
             End::Ended,
             End::Before,
+            End::Gone,
             End::Refused(Lack::Unknown),
             End::NotYet,
+            End::Unsaid,
             End::NotDone(NotDone::Others),
         ];
         let counts = kinds.into_iter().filter_map(|kind| {
@@ -333,7 +344,7 @@ fn text_of(report: &Report) -> String {
         let causes = (0..ends.len()).filter(|n| own(&ends[*n]));
         causes.take(NAMED).for_each(|n| text.push_str(&one(n)));
     }
-    let has_ended = ends.contains(&End::Ended);
+    let has_ended = ends.iter().any(|e| matches!(e, End::Ended | End::Gone));
     if has_ended && ends.iter().any(|e| matches!(e, End::NotDone(_))) {
         text.push_str(&words::END_LASTS.text());
     }
@@ -409,6 +420,7 @@ impl Asked {
         };
         note(words::END_OTHER, self.count(|t| t.whose == Whose::Other));
         note(words::END_SYSTEM, self.count(|t| t.whose == Whose::System));
+        note(words::END_BEYOND, self.count(|t| t.is_beyond));
         note(below, plan.below);
         note(words::END_HIDDEN, self.hidden);
         note(words::END_STILL, plan.still);
@@ -444,6 +456,9 @@ impl Asked {
                 Whose::Own => {}
                 Whose::Other => cell.push(own(words::END_TAG_OTHER.text())),
                 Whose::System => cell.push(own(words::END_TAG_SYSTEM.text())),
+            }
+            if of.is_beyond {
+                cell.push(own(words::END_TAG_BEYOND.text()));
             }
             if self.seen.ended.get(n) == Some(&true) {
                 cell.push(own(words::END_TAG_ENDED.text()));
@@ -696,15 +711,17 @@ impl Shell {
         ends.now = Now::Planning;
         self.processes.word = words::END_LOOKING.text();
         cx.notify();
+        let may_ask = self.can_act();
         let ends = &mut self.processes.ends;
         #[cfg(test)]
         if let Some(given) = &mut ends.given {
             return given.push(op);
         }
         let (number, mail) = (ends.number, self.mail.clone());
-        ends.stopper.plan(op, ends.still.clone(), move |news| {
-            mail.send(super::Letter::Ends(number, news));
-        });
+        ends.stopper
+            .plan(op, ends.still.clone(), may_ask, move |news| {
+                mail.send(super::Letter::Ends(number, news));
+            });
     }
 
     pub(in super::super) fn ends_news(
@@ -763,7 +780,7 @@ impl Shell {
             Ok(plan) => Arc::new(plan),
             Err(why) => {
                 let told = match why {
-                    NoPlan::Refused(all) => refused(all),
+                    NoPlan::Refused(all) => refused(all, self.can_act()),
                     NoPlan::Gone => plain(words::NOT_ENDED_GONE.text()),
                     NoPlan::Still => plain(words::NOT_ENDED_STILL.text()),
                     NoPlan::Alone => plain(words::NOT_ENDED_ALONE.text()),
@@ -862,6 +879,8 @@ impl Shell {
 
     /// The person has said so: only now is anything done.
     pub(in super::super) fn end_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = || crate::system::handle(window).map(|own| own.0 as isize);
+        let asks = self.can_act().then(owner);
         let ends = &mut self.processes.ends;
         let asked = match std::mem::replace(&mut ends.now, Now::Acting) {
             Now::Asking(asked) if !asked.have_all_ended() && !self.closing => asked,
@@ -876,7 +895,7 @@ impl Shell {
             ends.confirmed += usize::from(ends.given.is_some());
         }
         if let Some(watch) = asked.watch {
-            ends.stopper.act(asked.plan, watch, move |news| {
+            ends.stopper.act(asked.plan, watch, asks, move |news| {
                 mail.send(super::Letter::Ends(number, news));
             });
         }

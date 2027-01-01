@@ -528,6 +528,60 @@ fn whoever_gets_the_number_of_a_service_next_is_not_its_process_ten_times() {
 // --- 3. in which process a connection is ---
 
 /// Looked for by its port, it is of nobody who is known, stays so, and leads to no process.
+/// C20: only with what does it, each time by that and nothing else, and what became of it is told. What is asked for here is
+/// written down and done by nobody.
+#[test]
+fn an_administrator_has_one_started_or_stopped() {
+    let place = Place::new("service-acts");
+    let mut runs = service("FtMadeRuns", 4, 0);
+    runs["stops"] = json!(true);
+    with_services(&place, &[runs, service("FtMadeRests", 1, 0)]);
+    let person = open(&place);
+    person.presses(&t(words::SERVICES));
+    person.waits_for(&t(words::SERVICES_REMARK), LONG);
+    person.searches(&t(words::SERVICES_SEARCH), "FtMade");
+    waits_for_row(&person, "FtMadeRuns", "");
+    person.presses_row("FtMadeRuns");
+    person.tries_to_press(&t(words::SERVICE_STOP));
+    pause(500);
+    assert!(place.said("acts-asked.txt").is_empty());
+
+    place.wish("reader");
+    person.waits_for(&t(words::SERVICES_ASKS), LONG);
+    let hex = |name: &str| -> String { name.encode_utf16().map(|u| format!("{u:04x}")).collect() };
+    let mut asked = Vec::new();
+    for (name, button, verb, done, not) in [
+        (
+            "FtMadeRuns",
+            words::SERVICE_STOP,
+            "stop-service",
+            words::SERVICE_IS_STOPPED,
+            words::SERVICE_NOT_STOPPED,
+        ),
+        (
+            "FtMadeRests",
+            words::SERVICE_START_IT,
+            "start-service",
+            words::SERVICE_IS_STARTED,
+            words::SERVICE_NOT_STARTED,
+        ),
+    ] {
+        person.presses_row(name);
+        let shown = format!("\u{2068}Shown {name}\u{2069}");
+        // Whoever says no to Windows is told that it is as it was.
+        person.presses_last(&t(button));
+        let refused = not.with(&[&shown, &words::HEAT_REFUSED.text()]);
+        person.waits_to_hear(&refused, LONG);
+        place.wish_with("acts-answer", "0");
+        person.presses_last(&t(button));
+        person.waits_to_hear(&done.with(&[&shown]), LONG);
+        place.unwish("acts-answer");
+        asked.extend([(); 2].map(|()| format!("{verb} {}", hex(name))));
+    }
+    person.closes();
+    assert_eq!(place.said("acts-asked.txt"), asked);
+}
+
 fn is_unsure(person: &Person, port: u16) {
     let own = format!("127.0.0.1:{port}");
     person.searches(&t(words::LINKS_SEARCH), &port.to_string());
@@ -1366,7 +1420,7 @@ fn ten_thousand_do_not_hold_the_person_up() {
                 &|| chosen(&person).is_some_and(|(at, _)| at == 1),
             );
             let title = match page == words::LINKS {
-                true => words::LINK_LOCAL,
+                true => words::LINK_REMOTE,
                 false => words::SERVICE_NAME,
             };
             let name = t(title);

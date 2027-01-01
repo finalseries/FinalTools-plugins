@@ -208,6 +208,13 @@ impl Hub {
         self.asks.send(what).is_ok()
     }
 
+    /// Another program has switched that one just now: what is shown of it is from before.
+    pub fn was_switched(&mut self, key: &Key) {
+        self.switched.retain(|(of, _)| of != key);
+        self.switched.push((key.clone(), Instant::now()));
+        self.hurry();
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy.is_some()
     }

@@ -1,5 +1,5 @@
 //! Puts the driver and the service into place, and takes them away again. It runs as an administrator, once for each time
-//! the person has agreed, and does one of these two and nothing else. In which order is [`plan`]'s.
+//! the person has agreed, and does one of these and nothing else. In which order is [`plan`]'s.
 //!
 //! All it needs is in this program itself, so nothing is taken from the folder of the plug-in, which any program of the
 //! person's can write to; and what stays is in a folder only administrators can write to. A driver that somebody else has
@@ -38,7 +38,7 @@ use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_
 
 use super::ask::Outcome;
 use super::plan::{self, Failed, Hands, PAWNIO_NAME};
-use super::{sys, PROGRAM, SERVICE};
+use super::{sys, EDITION, PROGRAM, SERVICE};
 use crate::words;
 
 /// Version 2.2.0, as its maker has published and signed it. It may be given on unchanged (pawnio/README.md).
@@ -71,15 +71,40 @@ fn folder() -> Option<PathBuf> {
     }
 }
 
-pub fn install() -> Outcome {
-    go(plan::install)
+/// Where the program of the service is, if it is.
+pub fn program() -> Option<PathBuf> {
+    folder().map(|folder| folder.join(super::PROGRAM))
+}
+
+pub fn install(with_driver: bool) -> Outcome {
+    go(|hands, folder, own| plan::install(hands, folder, own, with_driver))
 }
 
 pub fn remove() -> Outcome {
     go(plan::remove)
 }
 
-fn go(does: fn(&Windows, &Path, &Path) -> Outcome) -> Outcome {
+pub fn remove_driver() -> Outcome {
+    go(|hands, folder, _| plan::remove_driver(hands, folder))
+}
+
+/// Whether the driver is there, and whether it came with the service. Anybody may see that. None when it cannot be told.
+pub fn driver() -> Option<(bool, bool)> {
+    let is = is_there(PAWNIO_KEY).ok()?;
+    Some((is, number(PAWNIO_KEY, OURS).ok()? == Some(1)))
+}
+
+/// Whether the service was put there by a program before this one. Anybody may see that. One that cannot be told is taken for
+/// older: nothing is said to be read that may not be, and putting it there anew does no harm.
+pub fn is_older() -> bool {
+    is_before(number(OWN_KEY, w!("Edition")))
+}
+
+fn is_before(edition: windows::core::Result<Option<u32>>) -> bool {
+    !edition.is_ok_and(|of| of.is_some_and(|of| of >= EDITION))
+}
+
+fn go(does: impl FnOnce(&Windows, &Path, &Path) -> Outcome) -> Outcome {
     if !crate::system::is_elevated() {
         return Outcome::NotAdministrator;
     }
@@ -102,6 +127,8 @@ impl Hands for Windows {
     }
 
     fn delete(&self) -> Result<(), Failed> {
+        // Should the service have been ended by force once.
+        crate::flows::trace::end_left(crate::flows::SESSION);
         Ok(delete()?)
     }
 
@@ -290,7 +317,9 @@ fn list(program: &Path) -> windows::core::Result<()> {
     set_text(w!("DisplayIcon"), &format!("{program}"))?;
     set_text(w!("UninstallString"), &format!("\"{program}\" uninstall"))?;
     set_number(w!("NoModify"), 1)?;
-    set_number(w!("NoRepair"), 1)
+    set_number(w!("NoRepair"), 1)?;
+    // Last, as it says that all of it is this one.
+    set_number(w!("Edition"), EDITION)
 }
 
 struct Handle(SC_HANDLE);
@@ -338,10 +367,7 @@ fn stop() -> windows::core::Result<()> {
         }
         if number != 0 && all.last().is_none_or(|(of, _)| *of != number) {
             if let Some(process) = Process::open(number)? {
-                // Opened after that was asked, its number may be another program's by then. It is its own if the service still
-                // has it, and may be if it has just stopped or begun anew: then it is told by its name.
-                let (is, of) = sys::state(own.0)?;
-                if (is != SERVICE_STOPPED && of == number) || process.is(PROGRAM)? {
+                if is_of_service(number, sys::state(own.0)?, || process.is(PROGRAM))? {
                     all.push((number, process));
                 }
             }
@@ -363,6 +389,21 @@ fn stop() -> windows::core::Result<()> {
     match all.iter().all(|(_, process)| process.ends(end)) {
         true => Ok(()),
         false => Err(late()),
+    }
+}
+
+/// Whether the process that was opened by `number` is to be waited for. Opened after that was asked, the number may be another
+/// program's by then. It is the service's own if that still has it, as `now` says, and may be if the service has just stopped or
+/// begun anew: then it is told by its name. One of anybody else is let go of.
+fn is_of_service(
+    number: u32,
+    now: (SERVICE_STATUS_CURRENT_STATE, u32),
+    is_named: impl FnOnce() -> windows::core::Result<bool>,
+) -> windows::core::Result<bool> {
+    let (state, of) = now;
+    match state != SERVICE_STOPPED && of == number {
+        true => Ok(true),
+        false => is_named(),
     }
 }
 
@@ -535,6 +576,36 @@ mod tests {
 
     /// They are given on unchanged: the driver's setup as its maker published it, and the modules as they were signed.
     #[test]
+    fn what_has_no_number_or_a_lower_one_is_older() {
+        assert!(is_before(Ok(None)), "0.2.0");
+        assert!(is_before(Ok(Some(EDITION - 1))));
+        assert!(!is_before(Ok(Some(EDITION))));
+        assert!(!is_before(Ok(Some(EDITION + 1))), "of a later program");
+        assert!(
+            is_before(Err(ERROR_SERVICE_REQUEST_TIMEOUT.into())),
+            "not told"
+        );
+    }
+
+    #[test]
+    fn whoever_got_the_number_of_the_service_is_not_waited_for() {
+        let is = |now, is_named| is_of_service(7, now, || Ok(is_named)).unwrap();
+        // The service still has it: nobody needs to look at its name.
+        let asked = is_of_service(7, (SERVICE_RUNNING, 7), || panic!("asked"));
+        assert_eq!(asked, Ok(true));
+        // It runs in another one by now, or in none: what has the number may be anybody, and is only kept by its name.
+        for now in [
+            (SERVICE_RUNNING, 8),
+            (SERVICE_START_PENDING, 0),
+            (SERVICE_STOPPED, 0),
+            (SERVICE_STOPPED, 7),
+        ] {
+            assert!(!is(now, false), "{now:?}");
+            assert!(is(now, true), "{now:?}");
+        }
+    }
+
+    #[test]
     fn what_is_brought_is_what_was_published() {
         use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
         let sum = |of: &[u8]| {
@@ -674,7 +745,7 @@ mod tests {
     #[test]
     fn without_the_rights_nothing_is_begun() {
         if !crate::system::is_elevated() {
-            assert_eq!(install(), Outcome::NotAdministrator);
+            assert_eq!(install(true), Outcome::NotAdministrator);
             assert_eq!(remove(), Outcome::NotAdministrator);
         }
     }

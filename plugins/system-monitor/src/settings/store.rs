@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::file::{Document, Unreadable, MOST};
-use super::{Changes, Item, Values, HEAT_ASKED_KEY};
+use super::{Changes, Item, Values, READER_ASKED_KEY};
 use crate::disk::{Content, Folder};
 use crate::originals::Originals;
 pub use crate::originals::{Failure, NotCleared, KEPT};
@@ -277,7 +277,7 @@ impl Store {
 
     fn all_defaults(&self) -> Changes {
         let settings = self.items.iter().enumerate();
-        let settings = settings.filter(|(_, item)| item.key != HEAT_ASKED_KEY);
+        let settings = settings.filter(|(_, item)| item.key != READER_ASKED_KEY);
         settings.map(|(n, item)| (n, item.default)).collect()
     }
 

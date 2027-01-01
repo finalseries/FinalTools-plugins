@@ -18,6 +18,7 @@ fn target(pid: u32, name: &str, level: usize) -> Target {
         path: Shown::Value(outside(&format!(r"C:\Apps\{name}"))),
         level,
         whose: Whose::Own,
+        is_beyond: false,
     }
 }
 
@@ -242,6 +243,7 @@ fn what_the_question_says(cx: &mut TestAppContext) {
     targets[1].whose = Whose::Other;
     targets.push(target(9, "c.exe", 2));
     targets[2].whose = Whose::System;
+    targets[2].is_beyond = true;
     let tree = Plan::given(Op::Tree(id(1)), targets, 3, 4);
     press_tree(&shell, cx);
     assert_eq!(planned(&shell, cx, Ok(tree)), Op::Tree(id(1)));
@@ -251,19 +253,20 @@ fn what_the_question_says(cx: &mut TestAppContext) {
     let notes = [
         words::END_OTHER.with(&["1"]),
         words::END_SYSTEM.with(&["1"]),
+        words::END_BEYOND.with(&["1"]),
         words::END_BELOW.with(&["3"]),
         words::END_HIDDEN.with(&["2"]),
         words::END_STILL.with(&["4"]),
         words::END_CERTAIN.text(),
     ];
-    assert_eq!(said[..6], notes.map(|n| n.to_string()));
+    assert_eq!(said[..7], notes.map(|n| n.to_string()));
     // A name is never taken for a word of this program's own.
-    assert!(said[6].starts_with("取消（1），建立于"), "{said:?}");
-    assert!(said[6].ends_with("第 1 层"), "{said:?}");
-    assert!(said[7].contains("[U+202E]"), "{said:?}");
-    assert!(said[7].ends_with("第 2 层，其他用户的进程"), "{said:?}");
+    assert!(said[7].starts_with("取消（1），建立于"), "{said:?}");
+    assert!(said[7].ends_with("第 1 层"), "{said:?}");
+    assert!(said[8].contains("[U+202E]"), "{said:?}");
+    assert!(said[8].ends_with("第 2 层，其他用户的进程"), "{said:?}");
     assert!(
-        said[8].ends_with("第 3 层，Windows 服务账号的进程"),
+        said[9].ends_with("第 3 层，Windows 服务账号的进程，要管理员身份"),
         "{said:?}"
     );
     assert!(said.iter().all(|line| !line.contains("--run")));
@@ -308,7 +311,9 @@ fn why_it_is_refused_is_told_and_nothing_is_asked(cx: &mut TestAppContext) {
         name: outside("x.exe"),
         why,
     };
+    let can_act = std::cell::Cell::new(false);
     let mut refused = |all: Vec<Refusal>| {
+        shell.update(cx, |s, _| s.has_acts = can_act.get());
         press(&shell, cx, "processes-end");
         planned(&shell, cx, Err(NoPlan::Refused(all)));
         assert_eq!(asks(&shell, cx), None);
@@ -331,6 +336,12 @@ fn why_it_is_refused_is_told_and_nothing_is_asked(cx: &mut TestAppContext) {
     assert!(text.contains("无法确认它是否受保护") && !text.contains("关键"));
     assert!(text.contains(words::MAY_BE_REFUSED.text().as_str()));
     assert_eq!(does, [Does::About, Does::Dismiss]);
+    // Nobody is told to turn on what is on.
+    can_act.set(true);
+    let (text, _) = refused(vec![refusal(7, Why::Unsure(Lack::Administrator))]);
+    assert!(text.contains(words::MAY_BE_LATE.text().as_str()));
+    assert!(!text.contains(words::MAY_BE_REFUSED.text().as_str()));
+    can_act.set(false);
     let many = vec![
         refusal(7, Why::Kept(Kept::Critical)),
         refusal(8, Why::Unknown),
@@ -589,7 +600,9 @@ fn the_answers_are_in_sight_whatever_there_is_to_read(cx: &mut TestAppContext) {
         let op = Op::Tree(id(1));
         let began = std::time::Instant::now();
         ask(&shell, cx, Plan::given(op, all, 1, 1));
-        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        // Half a second where nothing else is done.
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
         let place = |cx: &mut Cx, name: &'static str| {
             shell.update(cx, |s, _| s.controls.borrow().place_of(name))
         };

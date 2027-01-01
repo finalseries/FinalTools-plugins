@@ -15,6 +15,7 @@ use super::sys::device;
 use super::sys::file::{self, NotRead, Place, Unread};
 use super::sys::plug::{self, Volume};
 use super::sys::process::{Account, NotOpen, Process, Rights};
+use crate::facts::{self, Facts};
 use crate::source::{Lack, Shown, LIMIT};
 
 /// Answers questions one after the other, and keeps the answers.
@@ -331,7 +332,34 @@ pub struct DetailReader {
 
 impl DetailReader {
     pub fn read(&mut self, id: &Identity) -> Details {
-        super::read("details", "", || self.ask(id)).unwrap_or_else(Details::lacking)
+        let own = super::read("details", "", || self.ask(id)).unwrap_or_else(Details::lacking);
+        match facts::client::of(id) {
+            Some(told) if own.is_due() => self.filled(own, told),
+            _ => own,
+        }
+    }
+
+    /// With what the service was told and this program was not.
+    fn filled(&mut self, own: Details, told: Facts) -> Details {
+        fn or<T>(own: Shown<T>, told: impl FnOnce() -> Result<T, Lack>) -> Shown<T> {
+            match own {
+                Shown::Unavailable(Lack::Administrator) => told().into(),
+                own => own,
+            }
+        }
+        let mut all = own;
+        if let (Shown::Unavailable(Lack::Administrator), Ok(path)) = (&all.path, &told.path) {
+            let shown = self.letters.path(path);
+            all.program = Some(program(&shown));
+            all.native = Some(path.clone());
+            all.path = Shown::Value(shown);
+        }
+        all.path = or(all.path, || Err(told.path.err().unwrap_or(Lack::Unknown)));
+        all.account = or(all.account, || told.account.and_then(|a| self.name(a)));
+        all.integrity = or(all.integrity, || told.integrity.map(Integrity::of));
+        all.critical = or(all.critical, || told.critical);
+        all.command = or(all.command, || Err(Lack::Withheld));
+        all
     }
 
     fn ask(&mut self, id: &Identity) -> Result<Details, Lack> {
@@ -450,6 +478,49 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::metrics::sys::process::tests::account;
+
+    fn told() -> Facts {
+        Facts {
+            path: Ok(r"\Device\HarddiskVolumeX\a.exe".encode_utf16().collect()),
+            account: Ok(account(5, &[18])),
+            integrity: Ok(0x4000),
+            critical: Ok(true),
+        }
+    }
+
+    #[test]
+    fn what_was_refused_is_what_the_service_was_told() {
+        let mut reader = DetailReader::default();
+        let all = reader.filled(Details::lacking(Lack::Administrator), told());
+        let path = all.path.value().unwrap();
+        assert!(path.shown().ends_with("a.exe"));
+        assert!(all.native.is_some() && all.program.is_some());
+        assert!(matches!(all.account, Shown::Value(_)));
+        assert_eq!(all.integrity, Shown::Value(Integrity::System));
+        assert_eq!(all.critical, Shown::Value(true));
+        // That is never asked for, and not said to take an administrator.
+        assert_eq!(all.command, Shown::Unavailable(Lack::Withheld));
+    }
+
+    #[test]
+    fn what_is_known_or_lacking_for_another_reason_stays() {
+        let mut reader = DetailReader::default();
+        let mut own = Details::lacking(Lack::Unreasonable);
+        own.critical = Shown::Value(false);
+        own.command = Shown::Value(Outside::of("a", LONG));
+        assert_eq!(reader.filled(own.clone(), told()), own);
+        // Refused to the service, too: then that is why.
+        let refused = Facts {
+            path: Err(Lack::Denied),
+            integrity: Err(Lack::Denied),
+            ..told()
+        };
+        let all = reader.filled(Details::lacking(Lack::Administrator), refused);
+        assert_eq!(all.path, Shown::Unavailable(Lack::Denied));
+        assert_eq!(all.integrity, Shown::Unavailable(Lack::Denied));
+        assert!(all.native.is_none());
+    }
 
     #[test]
     fn a_worker_asks_once_and_forgets_what_is_gone() {

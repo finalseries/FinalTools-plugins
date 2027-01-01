@@ -26,7 +26,7 @@ const NOBODY: u32 = 0;
 enum Now {
     /// It is not known yet.
     Begins,
-    /// There is no such service.
+    /// There is no such service, or only one from before this program, which cannot do what is asked of it.
     Missing,
     /// And when it was measured, in [`ticks`].
     Heard(Said, u64),
@@ -39,13 +39,24 @@ struct State {
     looks: bool,
     /// Nobody is to listen: it is being taken away.
     pauses: bool,
+    /// The person does not want it read, or it is not known yet whether they do.
+    is_off: bool,
     /// Nor now: nobody can see it.
     rests: bool,
 }
 
 impl State {
     fn is_held(&self) -> bool {
-        self.pauses || self.rests
+        self.pauses || self.rests || self.is_off
+    }
+
+    fn begins_again(&mut self) {
+        self.looks = true;
+        // What was heard before that is not said to be so now.
+        if self.now != Now::Missing {
+            self.now = Now::Begins;
+        }
+        NEWS.notify_all();
     }
 
     /// Whether it is time to look again. What was to be done at once is still to be done when it was held until now.
@@ -58,6 +69,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     now: Now::Begins,
     looks: false,
     pauses: false,
+    is_off: true,
     rests: false,
 });
 static NEWS: Condvar = Condvar::new();
@@ -94,8 +106,48 @@ fn made_up() -> Option<Now> {
     }
     Some(match crate::trial::number::<i16>("heat-tenths") {
         Some(tenths) => Now::Heard(Said::Degrees(tenths), ticks()),
+        None if crate::trial::wants("reader") => Now::Heard(Said::NoDriver, ticks()),
         None => Now::Missing,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Missing,
+    /// It came with the service and goes with it.
+    Own,
+    OfOthers,
+}
+
+/// None when it cannot be told.
+pub fn driver() -> Option<Driver> {
+    #[cfg(feature = "trial")]
+    if let Some(now) = made_up() {
+        return Some(match now {
+            Now::Heard(Said::Degrees(_), _) => Driver::Own,
+            _ => Driver::Missing,
+        });
+    }
+    Some(match super::setup::driver()? {
+        (false, _) => Driver::Missing,
+        (true, true) => Driver::Own,
+        (true, false) => Driver::OfOthers,
+    })
+}
+
+/// Whether the person wants it read. Without that the service is not begun.
+pub fn set_off(is: bool) {
+    let mut state = state();
+    if state.is_off != is {
+        state.is_off = is;
+        if !is {
+            state.begins_again();
+        }
+    }
+}
+
+pub fn is_off() -> bool {
+    state().is_off
 }
 
 fn is_now() -> Now {
@@ -115,18 +167,35 @@ pub fn is_there() -> Option<bool> {
     }
 }
 
-/// The same, asked just now.
+/// Whether there is one just now, be it an older one.
 pub fn is_in_place() -> bool {
     #[cfg(feature = "trial")]
     if let Some(now) = made_up() {
-        return now != Now::Missing;
+        return now != Now::Missing || crate::trial::wants("reader-older");
     }
     matches!(Service::find(), Ok(Some(_)))
 }
 
+/// Whether there is one just now that does what this program asks of it.
+pub fn is_of_now() -> bool {
+    #[cfg(feature = "trial")]
+    if let Some(now) = made_up() {
+        return now != Now::Missing;
+    }
+    is_in_place() && !super::setup::is_older()
+}
+
 /// In degrees.
 pub fn now() -> Shown<f64> {
-    shown(is_now(), ticks())
+    #[cfg(not(feature = "trial"))]
+    if is_off() {
+        return Shown::Unavailable(Lack::Administrator);
+    }
+    let now = is_now();
+    if matches!(now, Now::Heard(Said::NoDriver, _)) && driver() == Some(Driver::Missing) {
+        return Shown::Unavailable(Lack::NotInstalled);
+    }
+    shown(now, ticks())
 }
 
 fn shown(now: Now, at: u64) -> Shown<f64> {
@@ -155,28 +224,41 @@ pub fn start(tell: impl Fn() + Send + 'static) {
             return tell();
         }
         std::thread::spawn(move || {
-            let mut told = None;
+            let mut told = Told(None);
             loop {
                 wait(Duration::ZERO);
-                let (now, after) = match listen() {
+                let (now, after) = match listen(&mut || told.say(true, &tell)) {
                     // Whoever puts it into place by another way is found within a minute.
                     None => (Now::Missing, Duration::from_secs(60)),
                     Some(()) => (Now::Silent, AGAIN),
                 };
                 state().now = now;
-                let is = now == Now::Silent;
-                if told.replace(is) != Some(is) {
-                    tell();
-                }
+                told.say(now == Now::Silent, &tell);
                 wait(after);
             }
         });
     });
 }
 
+/// Whether it was there when that was told last.
+struct Told(Option<bool>);
+
+impl Told {
+    fn say(&mut self, is: bool, tell: &dyn Fn()) {
+        if self.0.replace(is) != Some(is) {
+            tell();
+        }
+    }
+}
+
 /// It is let go of, so that it can be taken away.
 pub fn pause() {
     state().pauses = true;
+}
+
+/// Whether it is being put into place or taken away: then nobody is to begin it.
+pub fn is_paused() -> bool {
+    state().pauses
 }
 
 /// Whether anybody can see it. The service ends by itself soon after nobody listens.
@@ -187,12 +269,7 @@ pub fn listens(is: bool) {
     }
     state.rests = !is;
     if is {
-        state.looks = true;
-        // What was heard before that is not said to be so now.
-        if state.now != Now::Missing {
-            state.now = Now::Begins;
-        }
-        NEWS.notify_all();
+        state.begins_again();
     }
 }
 
@@ -222,13 +299,16 @@ fn wait(limit: Duration) {
     }
 }
 
-/// Until it says nothing more. None when there is no such service.
-fn listen() -> Option<()> {
+/// Until it says nothing more. None when there is no such service, or an older one, which is not begun. `found` is called with each thing it says.
+fn listen(found: &mut dyn FnMut()) -> Option<()> {
     let service = match Service::find() {
         Ok(Some(service)) => service,
         Ok(None) => return None,
         Err(_) => return Some(()),
     };
+    if super::setup::is_older() {
+        return None;
+    }
     let Some(process) = service.runs(BEGINS) else {
         return Some(());
     };
@@ -238,18 +318,29 @@ fn listen() -> Option<()> {
         .security_qos_flags(NOBODY)
         .open(PIPE);
     // Only the service itself is believed, and not whoever has taken its name.
-    let Some(mut pipe) = pipe.ok().filter(|p| server_of(p) == Some(process)) else {
+    let Some(pipe) = pipe.ok().filter(|p| server_of(p) == Some(process)) else {
         return Some(());
     };
-    let mut said = [0; LONG];
-    while pipe.read_exact(&mut said).is_ok() {
-        // One of another version is as good as none: it is put into place anew.
-        let (said, at) = Said::read(said)?;
+    hear(pipe, &mut |said, at| {
         let mut state = state();
         if state.is_held() {
-            break;
+            return false;
         }
         state.now = Now::Heard(said, at);
+        drop(state);
+        found();
+        true
+    })
+}
+
+/// As long as `keep` wants more. None when it is of another version, which is as good as none: it is put into place anew.
+fn hear(mut pipe: impl Read, keep: &mut dyn FnMut(Said, u64) -> bool) -> Option<()> {
+    let mut said = [0; LONG];
+    while pipe.read_exact(&mut said).is_ok() {
+        let (said, at) = Said::read(said)?;
+        if !keep(said, at) {
+            break;
+        }
     }
     Some(())
 }
@@ -272,6 +363,29 @@ mod tests {
         assert_eq!(shown(Now::Missing, at), missing);
     }
 
+    #[test]
+    fn it_is_told_as_soon_as_it_says_something_and_once() {
+        let said = Said::Degrees(456).written(7);
+        let (count, mut told) = (std::cell::Cell::new(0), Told(None));
+        let tell = || count.set(count.get() + 1);
+        let mut heard = 0;
+        // The third is cut short.
+        let pipe = [&said[..], &said, &said[..3]].concat();
+        let of = hear(&pipe[..], &mut |_, _| {
+            heard += 1;
+            told.say(true, &tell);
+            assert_eq!(count.get(), 1, "before the pipe ends");
+            true
+        });
+        assert_eq!((of, heard), (Some(()), 2));
+        told.say(true, &tell);
+        assert_eq!(count.get(), 1);
+        told.say(false, &tell);
+        assert_eq!(count.get(), 2);
+        // What is of another version is nothing at all.
+        assert_eq!(hear(&[0xff; LONG][..], &mut |_, _| panic!()), None);
+    }
+
     /// Not by being asked for either, as when the window is seen again while it is being taken away.
     #[test]
     fn nobody_listens_while_it_is_held() {
@@ -281,6 +395,7 @@ mod tests {
                 looks: true,
                 pauses,
                 rests,
+                is_off: false,
             };
             assert!(!state.goes_on(true));
             (state.pauses, state.rests) = (false, false);

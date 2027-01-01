@@ -160,7 +160,7 @@ impl Pane for OfStartup {
         let key = row.item.key.name.iter().map(|u| format!("{u:x}"));
         let key = key.collect::<Vec<_>>().join("-");
         let id = format!("startup-end-{}-{key}", row.item.key.origin.key());
-        if let Some(locked) = row.item.locked() {
+        if let Some(locked) = shell.locked(row) {
             let why = why_locked(locked);
             let tip = shell.tip(move || div().child(why.clone()).into_any_element());
             let lock = icon(icons::lock, 1., color(colors.faint));
@@ -218,8 +218,11 @@ impl Pane for OfStartup {
         word.with(&[&count.to_string()])
     }
 
-    fn remark() -> Word {
-        words::STARTUP_REMARK
+    fn remark(shell: &Shell) -> SharedString {
+        match shell.can_act() {
+            true => words::STARTUP_REMARK_ALL.text(),
+            false => words::STARTUP_REMARK.text(),
+        }
     }
 
     fn beside_headline(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
@@ -242,7 +245,7 @@ impl Pane for OfStartup {
         let (reading, wrong) = shell.startup_places();
         let mut lines: Vec<(String, SharedString)> = Vec::new();
         let chosen = shell.startup.page.table.chosen_row();
-        if let Some(locked) = chosen.and_then(|row| row.item.locked()) {
+        if let Some(locked) = chosen.and_then(|row| shell.locked(row)) {
             lines.push(("startup-locked".into(), why_locked(locked)));
         }
         if !reading.is_empty() {
@@ -281,7 +284,7 @@ impl Pane for OfStartup {
         if let Fate::Unknown(why) = fate {
             return vec![why.whole()];
         }
-        let locked = row.item.locked().map(why_locked);
+        let locked = shell.locked(row).map(why_locked);
         let locked = locked.or_else(|| {
             // What stands in the way for now, but not that another is being switched.
             (!shell.startup.is_busy()).then(|| shell.why_not_switched(row))?

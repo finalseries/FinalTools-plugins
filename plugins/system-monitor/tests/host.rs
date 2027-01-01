@@ -117,7 +117,7 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     assert!(old >= 2, "one of each process");
     // Nobody has answered yet on this account. It is never agreed to here: that would change this computer.
     if client::is_possible() && !client::is_in_place() {
-        person.answers(words::HEAT_ASK, words::HEAT_LATER);
+        person.answers(words::READER_ASK, words::READER_LATER);
     }
     person.presses(&words::ABOUT.text());
     let rights = if system::is_elevated() {
@@ -204,7 +204,7 @@ fn loads_nothing_from_beside_it(exe: &Path, names: &[String]) {
     pause(1000);
     let found = marks();
     // It was answered the first time, and is not asked again.
-    assert!(!person.finds(&words::HEAT_ASK.text()));
+    assert!(!person.finds(&words::READER_ASK.text()));
     person.quits();
     std::env::set_current_dir(was).unwrap();
     assert!(found.is_empty(), "{found:?}");

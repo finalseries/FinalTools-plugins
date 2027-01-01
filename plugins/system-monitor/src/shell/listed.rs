@@ -146,6 +146,16 @@ pub trait Pane: Sized + 'static {
     const ROW: f32;
     /// The room for what is at the end of a row.
     const END: f32 = 0.;
+    fn end_room(_: &Shell) -> f32 {
+        Self::END
+    }
+    /// The same where that is not always so.
+    fn shown(_: &Shell) -> &'static [Self::Field] {
+        Self::SHOWN
+    }
+    fn lines(_: &Shell) -> [&'static [Self::Field]; 2] {
+        Self::LINES
+    }
     /// Of one that is looked at closer.
     const ALL: &'static [Self::Field];
     /// Where there is little room each row has two lines. The last of each takes what is left.
@@ -166,6 +176,18 @@ pub trait Pane: Sized + 'static {
     /// The same as short as it is in a list.
     fn short(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Cell {
         Self::cell(shell, row, field, fate)
+    }
+    /// The same where each row has two lines, and no title says what it is.
+    fn in_lines(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Cell {
+        Self::short(shell, row, field, fate)
+    }
+    /// Whether it is worth reading out with each row.
+    fn is_said(_: &Self::Row, _: Self::Field) -> bool {
+        true
+    }
+    /// Whether it is nothing much, so that it does not stand out among the others.
+    fn is_faint(_: &Self::Row, _: Self::Field) -> bool {
+        false
     }
     fn beside(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Vec<Beside>;
     /// A picture before a value, and what is at the end of a row. Neither says anything that is not said in words, too.
@@ -188,8 +210,8 @@ pub trait Pane: Sized + 'static {
     fn is_joined(_: &Self::Row, _: &Self::Row) -> bool {
         false
     }
-    /// How many belong together, where that is said.
-    fn joined(_: usize) -> Option<SharedString> {
+    /// How many belong together, and what they come to, where that is said.
+    fn joined(_: &[&Self::Row]) -> Option<SharedString> {
         None
     }
     fn wide(of: Div, field: Self::Field) -> Div;
@@ -212,7 +234,7 @@ pub trait Pane: Sized + 'static {
 
     /// What all of it comes to, and what there is to know first.
     fn headline(shell: &Shell) -> SharedString;
-    fn remark() -> Word;
+    fn remark(shell: &Shell) -> SharedString;
     /// What is beside that.
     fn beside_headline(_: &Shell, _: &mut Context<Shell>) -> Vec<AnyElement> {
         Vec::new()

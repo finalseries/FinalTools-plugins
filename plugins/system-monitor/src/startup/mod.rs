@@ -62,6 +62,11 @@ impl Origin {
         matches!(self, Origin::UserFolder | Origin::MachineFolder)
     }
 
+    /// The place of that name.
+    pub fn of(key: &str) -> Option<Origin> {
+        Origin::ALL.into_iter().find(|of| of.key() == key)
+    }
+
     /// Its name in files, in the log and among the controls.
     pub fn key(self) -> &'static str {
         match self {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, BOOL, HSTRING, PWSTR};
+use windows::core::{BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_PIPE_CONNECTED, HANDLE};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -23,14 +23,15 @@ use windows::Win32::System::Services::*;
 
 use super::driver::Driver;
 use super::{sensor, sys, Said, LONG, PIPE, SERVICE};
+use crate::{facts, flows};
 
 /// How many can listen at once: each person who is signed in has one window.
-const LISTENERS: u32 = 4;
+pub(crate) const LISTENERS: u32 = 4;
 const EVERY: Duration = Duration::from_secs(1);
 /// How long it stays with nobody there.
 const ALONE: Duration = Duration::from_secs(10);
 /// The system may do all with the pipe, and people who are signed in at this computer may only read.
-const WHO: windows::core::PCWSTR = w!("D:P(A;;GA;;;SY)(A;;GR;;;IU)");
+const WHO: &str = "D:P(A;;GA;;;SY)(A;;GR;;;IU)";
 
 static STATUS: AtomicIsize = AtomicIsize::new(0);
 static ENDS: AtomicBool = AtomicBool::new(false);
@@ -98,7 +99,7 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
 }
 
 /// One end of the pipe, for one listener after the other.
-struct End(OwnedHandle);
+pub(crate) struct End(OwnedHandle);
 
 impl End {
     fn handle(&self) -> HANDLE {
@@ -106,12 +107,12 @@ impl End {
     }
 
     /// All of them, before anybody is told that there are any. If somebody else has one of this name already, none.
-    fn all() -> windows::core::Result<Vec<End>> {
+    pub(crate) fn all(name: &str, who: &str) -> windows::core::Result<Vec<End>> {
         let mut rights = PSECURITY_DESCRIPTOR::default();
         // SAFETY: a text and a place that outlive the call. What it makes is kept as long as the process, once.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                WHO,
+                &HSTRING::from(who),
                 SDDL_REVISION_1,
                 &mut rights,
                 None,
@@ -131,7 +132,7 @@ impl End {
             // SAFETY: the name and the rights outlive the call.
             let handle = unsafe {
                 CreateNamedPipeW(
-                    &HSTRING::from(PIPE),
+                    &HSTRING::from(name),
                     first,
                     kind,
                     LISTENERS,
@@ -150,7 +151,7 @@ impl End {
         (0..LISTENERS).map(one).collect()
     }
 
-    fn waits(&self) -> bool {
+    pub(crate) fn waits(&self) -> bool {
         // SAFETY: the pipe is open.
         match unsafe { ConnectNamedPipe(self.handle(), None) } {
             Ok(()) => true,
@@ -158,14 +159,14 @@ impl End {
         }
     }
 
-    fn says(&self, what: [u8; LONG]) -> bool {
+    pub(crate) fn says(&self, what: &[u8]) -> bool {
         let mut long = 0;
         // SAFETY: the pipe is open, and the text and the place outlive the call.
-        unsafe { WriteFile(self.handle(), Some(&what), Some(&mut long), None) }.is_ok()
-            && long as usize == LONG
+        unsafe { WriteFile(self.handle(), Some(what), Some(&mut long), None) }.is_ok()
+            && long as usize == what.len()
     }
 
-    fn leaves(&self) {
+    pub(crate) fn leaves(&self) {
         // SAFETY: the pipe is open.
         let _ = unsafe { DisconnectNamedPipe(self.handle()) };
     }
@@ -205,7 +206,7 @@ impl Measured {
 }
 
 fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
-    let ends = End::all()?;
+    let ends = End::all(PIPE, WHO)?;
     let measured = Arc::new(Mutex::new(Measured {
         driver: None,
         last: None,
@@ -221,7 +222,7 @@ fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .now();
-                    if !end.says(said) {
+                    if !end.says(&said) {
                         break;
                     }
                     std::thread::sleep(EVERY);
@@ -233,6 +234,8 @@ fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
             end.leaves();
         });
     }
+    let traffic = flows::service::listen(flows::PIPE, WHO, flows::SESSION, listeners.clone())?;
+    facts::service::listen(facts::PIPE, WHO, listeners.clone())?;
     is_there();
     let mut last = Instant::now();
     while !ENDS.load(Ordering::Acquire) && last.elapsed() < ALONE {
@@ -241,6 +244,7 @@ fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
             last = Instant::now();
         }
     }
+    traffic.end();
     // Free before it is said to be over, and not opened again: the threads end only with the process.
     let mut measured = measured.lock().unwrap_or_else(PoisonError::into_inner);
     measured.driver = None;
