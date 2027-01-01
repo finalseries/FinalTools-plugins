@@ -486,7 +486,8 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
     }
     // Each that was looked at, with whether that was for tests alone.
     let mut seen: BTreeMap<PathBuf, (bool, Read)> = BTreeMap::new();
-    let is_root = |f: &Path| f.ends_with("lib.rs") || f.ends_with("main.rs");
+    // Deeper, a file with such a name is a module as any other.
+    let is_root = |f: &Path| f.ends_with("src/lib.rs") || f.ends_with("src/main.rs");
     let roots = files.keys().filter(|f| is_root(f));
     let mut next: Vec<_> = roots.map(|f| (f.clone(), false, false)).collect();
     loop {
@@ -674,6 +675,15 @@ fn the_files_of_tests_are_the_ones_of_the_module_they_are_in() {
         let named = &[named][..usize::from(root != named.0)];
         assert_eq!(found(&[&files[..], named].concat()), "丙", "{root}");
     }
+    // One that only has the name of a root.
+    let files = [
+        ("src/lib.rs", "#[cfg(test)] mod tests { mod main; } mod a;"),
+        ("src/tests/main.rs", &a),
+        ("src/a.rs", "mod lib;"),
+        ("src/a/lib.rs", "mod b;"),
+        ("src/a/lib/b.rs", &b),
+    ];
+    assert_eq!(found(&files), "乙");
     // Of a module that is no `mod.rs`, and one that nothing names.
     let files = [
         ("src/lib.rs", "mod a;"),
