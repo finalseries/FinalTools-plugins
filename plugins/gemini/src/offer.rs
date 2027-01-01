@@ -40,8 +40,11 @@ fn code(text: &str) -> bool {
 
 /// Where in `word` the address begins, if there is one.
 fn address(word: &str) -> Option<usize> {
-    let small = word.to_ascii_lowercase();
-    ["://", "www."].iter().filter_map(|a| small.find(a)).min()
+    let is_one = |at: usize| {
+        let start = word.as_bytes()[at..].get(..4).unwrap_or_default();
+        start.eq_ignore_ascii_case(b"www.") || word[at..].starts_with("://")
+    };
+    word.char_indices().map(|(at, _)| at).find(|at| is_one(*at))
 }
 
 /// The words, without the addresses among them. What is written right at an address, as in Chinese, goes with it: where one
@@ -52,41 +55,66 @@ fn words(text: &str) -> Vec<&str> {
     words.filter(|w| address(w).is_none()).collect()
 }
 
+/// What is before, between and behind the addresses, each for itself: what opens before one may end in it, and its own signs say
+/// nothing of the text. It has neither `"` nor the `](` of a link in it, and what ends a sentence, a bracket or the quote right
+/// before it is not taken for its end. Where that quote goes on behind it, both are one.
+fn pieces(text: &str) -> Vec<String> {
+    let (mut all, mut piece) = (Vec::new(), String::new());
+    for mut word in text.split_inclusive(char::is_whitespace) {
+        while let Some(at) = address(word) {
+            piece += word[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+            let quote = piece.chars().last().filter(|c| "\"'`".contains(*c));
+            let ends = |c: char| c.is_whitespace() || ")]>.,:;".contains(c) || Some(c) == quote;
+            word = &word[at..];
+            // The first of both, and nothing is looked at twice: a text may be long.
+            let signs = word.char_indices();
+            let mut end = signs.filter(|(at, c)| *c == '"' || word[*at..].starts_with("]("));
+            let end = end.next().map(|(at, _)| at);
+            word = &word[end.unwrap_or_else(|| word.trim_end_matches(ends).len())..];
+            if quote.is_none_or(|quote| word.starts_with(quote)) {
+                all.push(std::mem::take(&mut piece));
+            }
+        }
+        piece += word;
+    }
+    all.push(piece);
+    all
+}
+
 /// Something is given a value or a name, or there is a text in quotes among what is in brackets, as in any language of code. In
 /// a sentence these signs are hardly ever there, and where they are, nothing is offered, which takes nothing from anybody.
 fn gives(text: &str) -> bool {
-    // An address has none of `"` in it, but may have the others.
-    let before = |word| address(word).map_or(word, |at| &word[..at]);
-    let outside: Vec<&str> = text.split_whitespace().map(before).collect();
-    let outside = outside.join(" ");
     let name = |after: &str| after.trim_start().starts_with(':');
-    let named = |text: &str, sign: char| text.split(sign).skip(1).any(name);
-    let given = text.lines().any(given);
-    outside.contains('=')
-        || named(text, '"')
-        || named(&outside, '\'')
-        || given
-        || quotes(text, &['"'])
-        || quotes(&outside, &['\'', '`'])
+    let named = |text: &str, sign| text.split(sign).skip(1).any(name);
+    let gives = |piece: &String| {
+        piece.contains('=') || named(piece, '"') || named(piece, '\'') || quotes(piece)
+    };
+    let all = pieces(text);
+    all.iter().any(gives) || all.iter().flat_map(|p| p.lines()).any(given)
 }
 
-/// A word of a command, and then a text in quotes that has another script in it, as in `echo "早"` and `title: "To do: 早"`.
+/// A word of a command, and then a text in quotes that has another script in it, as in `echo "早"` and `title: "To do: 早"`. In
+/// one that has none it is the only word before it, and nothing comes after.
 fn given(line: &str) -> bool {
-    // The signs of an address are not among them, but for `"`, which it cannot have in it: that one ends it.
-    let bare = |word: &str| match address(word) {
-        Some(at) => {
-            word[..at].to_owned() + word[at..].find('"').map_or("", |end| &word[at + end..])
-        }
-        None => word.to_owned(),
-    };
-    let line: Vec<String> = line.split_whitespace().map(bare).collect();
-    let line = line.join(" ");
+    let name = |c: char| c.is_ascii_lowercase() || "-_.:".contains(c);
+    let alone = line.split_once(' ').is_some_and(|(word, text)| {
+        let in_quotes = |sign| text.len() > 1 && text.starts_with(sign) && text.ends_with(sign);
+        word.starts_with(|c: char| c.is_ascii_lowercase())
+            && word.chars().all(name)
+            && (in_quotes('"') || in_quotes('\''))
+    });
+    if alone {
+        return true;
+    }
     let Some(other) = line.find(|c| c >= '\u{250}') else {
         return false;
     };
     let mut open = None;
-    for (at, c) in line[..other].char_indices() {
+    let mut signs = line[..other].char_indices();
+    while let Some((at, c)) = signs.next() {
         match open {
+            // `\"` ends nothing, and in PowerShell a backtick is before it.
+            Some(('"', _)) if c == '\\' || c == '`' => _ = signs.next(),
             Some((sign, _)) if sign == c => open = None,
             None if c == '"' || c == '`' || c == '\'' && begins(&line[..at]) => {
                 open = Some((c, at))
@@ -97,9 +125,9 @@ fn given(line: &str) -> bool {
     open.is_some_and(|(_, at)| line[..at].contains(|c: char| c.is_ascii_alphabetic()))
 }
 
-/// One of `signs` is within brackets, however deep and after whatever else. A `'` may be an apostrophe, as in `(l'autre)`:
+/// A text in quotes is within brackets, however deep and after whatever else. A `'` may be an apostrophe, as in `(l'autre)`:
 /// that comes right after a letter, and what is before it is no kind of text that Python has, as in `f'`.
-fn quotes(text: &str, signs: &[char]) -> bool {
+fn quotes(text: &str) -> bool {
     let mut open = 0;
     text.char_indices().any(|(at, c)| {
         match c {
@@ -107,7 +135,7 @@ fn quotes(text: &str, signs: &[char]) -> bool {
             ')' | ']' if open > 0 => open -= 1,
             _ => {}
         }
-        open > 0 && signs.contains(&c) && (c != '\'' || begins(&text[..at]))
+        open > 0 && (matches!(c, '"' | '`') || c == '\'' && begins(&text[..at]))
     })
 }
 
@@ -233,6 +261,32 @@ mod tests {
         let first = "https://example.com/Products('123') 明天下午三点开会";
         assert!(not_english(first));
         assert!(not_english("See \"https://example.com\" 明天下午三点开会"));
+        assert!(not_english("https://example.com \"明天下午三点开会\""));
+        let link = "[参考](https://example.com) 请先运行 `git pull`，然后再重新启动电脑";
+        assert!(not_english(link));
+        let link = "[说明](https://example.com/wiki/Foo_(bar)?v=1) 明天下午三点开会";
+        assert!(not_english(link));
+        let open = "https://example.com/?q=( \"明天下午三点开会\"";
+        assert!(not_english(open));
+        let within = "(参考 https://example.com) \"明天下午三点开会\"";
+        assert!(not_english(within));
+        let more = "https://example.com/foo)?v=1 明天下午三点开会";
+        assert!(not_english(more));
+        assert!(not_english("- \"明天下午三点开会\""));
+        let link = "参考 [https://example.com](https://example.com) \"明天下午三点开会\"";
+        assert!(not_english(link));
+        assert!(not_english(&"甲 https://a.b ".repeat(100_000)));
+        assert!(not_english("https://[::1]/?v=1 明天下午三点开会"));
+        assert!(not_english("https://me@[::1]/?v=1 明天下午三点开会"));
+        assert!(not_english("[https://a.b] \"明天下午三点开会\""));
+        let name = "See https://example.com/rockin' 明天下午三点开会";
+        assert!(not_english(name));
+        let name = "See https://example.com/rockin': 明天下午三点开会";
+        assert!(not_english(name));
+        let name = "See https://example.com/it's 明天下午三点开会";
+        assert!(not_english(name));
+        assert!(not_english("Er sagte \"das ist nicht mein Hund\""));
+        assert!(!not_english("echo \"Das ist nicht mein Hund\""));
         assert!(not_english("他说:\"明天下午三点开会\""));
         assert!(not_english("请先运行 `git pull`，然后再重新启动电脑"));
         assert!(not_english(
@@ -305,6 +359,10 @@ mod tests {
             "git commit -m \"明天下午三点开会\"",
             "echo \"Reminder: 明天下午三点开会\"",
             "echo 'first' '明天下午三点开会'",
+            "'https://example.com': '明天下午三点开会'",
+            "echo \"https://example.com 明天下午三点开会\"",
+            "echo \"Say \\\"明天下午三点开会\\\"\"",
+            "Write-Output \"He said `\"明天下午三点开会`\"\"",
             "echo \"Café: 明天下午三点开会\"",
             "echo 'Reminder: 明天下午三点开会'",
         ] {

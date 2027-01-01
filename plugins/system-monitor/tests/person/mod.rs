@@ -1280,8 +1280,8 @@ impl Person {
         }
     }
 
-    /// Whether the process is there, and what it said as it ended.
-    /// Where the keyboard is and what is chosen, for a test that has failed: it says only what did not come. Nothing here fails.
+    /// Where the keyboard is, what is chosen and what there is, for a test that has failed: it says only what did not come.
+    /// Nothing here fails.
     fn tells(&self) -> String {
         let since = Instant::now();
         // SAFETY: it only waits for Windows to draw.
@@ -1289,8 +1289,19 @@ impl Person {
         let frame = since.elapsed() / 4;
         let (end, at) = (self.end(), self.is_at_the_keyboard());
         let mut all = format!("{end}, {at}, Windows draws every {frame:?}");
+        let since = Instant::now();
         let things = self.elements().unwrap_or_default();
-        for (n, thing) in things.iter().flat_map(Self::thing).enumerate() {
+        let things: Vec<Thing> = things.iter().flat_map(Self::thing).collect();
+        all += &format!(", {} things read in {:?}", things.len(), since.elapsed());
+        // The rows of a list are many, and say nothing of what went wrong.
+        let names = things.iter().filter(|t| !Self::is_row(t.kind));
+        let names: Vec<&str> = names
+            .map(|t| &*t.name)
+            .filter(|n| !n.is_empty())
+            .take(80)
+            .collect();
+        all += &format!("\n  {names:?}");
+        for (n, thing) in things.iter().enumerate() {
             let is_chosen = thing.chosen == Some(true);
             if thing.focused || is_chosen {
                 let (focused, name) = (thing.focused, &thing.name);
@@ -1300,6 +1311,7 @@ impl Person {
         all
     }
 
+    /// Whether the process is there, and what it said as it ended.
     fn end(&self) -> String {
         let mut code = 0;
         // SAFETY: the handle lives, and has the right for it.

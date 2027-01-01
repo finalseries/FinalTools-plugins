@@ -81,7 +81,7 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 | `news` | 商店首页的大图，见下一节。可省 |
 | `needs`、`network`、`running`、`cost`、`note` | 需要什么、会连到哪里、关掉面板之后、费用、其他要说的。可省，每条至多 100 字 |
 | `shots` | 至多 5 张，`{ "file", "title" }`：`store/` 里完整的 PNG（至多 2 MiB，每边至多 4096 像素）和至多 24 字的标题 |
-| `en` | 以上各栏（`version`、`released` 除外）的英文，每个插件都要有。中文有几条，英文就有几条。`summary` 至多 80 个字符，标题至多 48 个，其余每条至多 200 个。`shots` 放英文界面的截图；还没有时写同一个文件，配英文标题 |
+| `en` | `summary`、`features`、`changes`、`needs`、`network`、`running`、`cost`、`note`、`shots` 的英文（`news` 的英文写在它自己的 `en` 里），每个插件都要有。中文有几条，英文就有几条。`summary` 至多 80 个字符，标题至多 48 个，其余每条至多 200 个。`shots` 放英文界面的截图；还没有时写同一个文件，配英文标题 |
 
 `plugin.json` 的 `en` 是英文的 `name`、`description` 和（中文有时才有的）`removal`。怎么写英文见 [`languages.md`](languages.md)。
 

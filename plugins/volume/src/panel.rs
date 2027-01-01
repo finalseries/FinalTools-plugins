@@ -2048,10 +2048,13 @@ mod tests {
         let (ask, asked) = channel();
         let mut p = Panel::new(Host::default().remote(), channel().0, ask, HashMap::new());
         let all = [
-            ("music", program(3, "音乐", 65, true)),
-            ("game", program(4, "游戏", 40, true)),
-            ("talk", program(5, "语音通话", 90, true)),
-            ("web", program(6, "浏览器", 30, false)),
+            ("music", program(3, lang::tr!("音乐", "Music"), 65, true)),
+            ("game", program(4, lang::tr!("游戏", "Game"), 40, true)),
+            (
+                "talk",
+                program(5, lang::tr!("语音通话", "Voice Call"), 90, true),
+            ),
+            ("web", program(6, lang::tr!("浏览器", "Browser"), 30, false)),
         ];
         let icon = |name: &str| Icon::Shell(format!("app-{name}.png"));
         let programs = all.map(|(name, program)| Program {
@@ -2059,8 +2062,8 @@ mod tests {
             ..program
         });
         let mut devices = vec![
-            device(1, "扬声器", true, programs.into()),
-            device(2, "耳机", false, vec![]),
+            device(1, lang::tr!("扬声器", "Speakers"), true, programs.into()),
+            device(2, lang::tr!("耳机", "Headphones"), false, vec![]),
         ];
         for device in &mut devices {
             device.icon = icon("speaker");
@@ -2078,7 +2081,7 @@ mod tests {
         found(&mut p, Some(devices.clone()), 0);
         p.sounds(vec![(1, 81), (3, 74), (5, 52)]);
         shoot(&mut p, "programs", "");
-        p.typed("音乐 80");
-        shoot(&mut p, "typed", "音乐 80");
+        p.typed(lang::tr!("音乐 80", "music 80"));
+        shoot(&mut p, "typed", lang::tr!("音乐 80", "music 80"));
     }
 }
