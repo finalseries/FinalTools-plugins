@@ -203,7 +203,7 @@ pub fn tree(desk: &Desk) -> Tree {
     let now = desk.now().wall;
     let mut children = troubles(desk);
     match &desk.page {
-        Page::Edit(edit) => edit_page(desk, edit, now, &mut children),
+        Page::Edit(edit) => edit_page(desk, edit, &mut children),
         Page::Done => done_page(desk, &mut children),
         Page::List => {
             let draft = desk.draft.as_ref().filter(|_| desk.added.is_none());
@@ -322,7 +322,7 @@ fn done_page(desk: &Desk, to: &mut Vec<Node>) {
     to.push(press(BACK, "返回"));
 }
 
-fn edit_page(desk: &Desk, edit: &Edit, now: Moment, to: &mut Vec<Node>) {
+fn edit_page(desk: &Desk, edit: &Edit, to: &mut Vec<Node>) {
     let field = |id: &str, value: &str, placeholder: &str| {
         let (value, placeholder) = (value.into(), placeholder.into());
         let masked = false;
@@ -349,7 +349,7 @@ fn edit_page(desk: &Desk, edit: &Edit, now: Moment, to: &mut Vec<Node>) {
     ));
     let days = QUICK.map(|(id, label)| press(id, label)).into();
     to.push(node("days", Kind::Row { children: days }));
-    let due = edit.due(now);
+    let due = edit.due;
     let means = match due.as_ref().zip(desk.book.find(&edit.id)) {
         Some((due, task)) => says(desk, task, due),
         None => "没认出这个时间。可以写：周五 15:00、1月19日、半小时后".into(),

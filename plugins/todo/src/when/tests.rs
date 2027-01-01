@@ -320,3 +320,51 @@ fn every_day_at_a_time_repeats() {
         (day("2026-12-09"), Some(540), true)
     );
 }
+
+#[test]
+fn a_time_ends_where_another_word_begins() {
+    for (text, minute, left) in [
+        ("明天早上8点一起出发", 480, "一起出发"),
+        ("明天早上8点三个人开会", 480, "三个人开会"),
+        ("明天3:30pm开会", 930, "开会"),
+        ("明天3pm开会", 900, "开会"),
+        ("明天8点3个人开会", 480, "3个人开会"),
+        ("明天8点一刻开会", 495, "开会"),
+    ] {
+        let w = find_at(text, "10:00").unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            (w.day, w.minute),
+            (day("2026-12-09"), Some(minute)),
+            "{text}"
+        );
+        assert_eq!(without(text, &w), left, "{text}");
+    }
+    for text in ["明天8点三", "明天3:30pmx"] {
+        assert_ne!(find_at(text, "10:00").unwrap().minute, Some(480), "{text}");
+    }
+}
+
+#[test]
+fn what_repeats_has_its_day_and_time() {
+    for (text, date, minute) in [
+        ("每天八点吃药", "2026-12-09", 480),
+        ("每天十一点吃药", "2026-12-08", 660),
+        ("Exercise every Sat 9am", "2026-12-12", 540),
+        ("Exercise every sun at 9am", "2026-12-13", 540),
+    ] {
+        let w = find_at(text, "10:00").unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            (w.day, w.minute, w.repeats),
+            (day(date), Some(minute), true),
+            "{text}"
+        );
+    }
+    for text in [
+        "每天一点进步",
+        "每天十个俯卧撑",
+        "We sat there",
+        "Sun cream",
+    ] {
+        assert_eq!(find_at(text, "10:00"), None, "{text}");
+    }
+}

@@ -213,6 +213,9 @@ rules! {
     FROM_OTHER = r"([从自]\s*)[^\s\d点:：，,]{1,8}?(?:开始|起(?![床身来飞草名]))";
     SINCE_LEAD = r"(?i)(?:[从自]|(?<!\S)(?:starting|beginning|from)\s+(?:on\s+)?)$";
     /// Ours: that what follows comes again and again, before a day of the week or a time.
+    EN_SHORT_DAY = "(?i)(sat|sun)(?![a-z])";
+    /// What a number after 8点 is of, if not of its minutes.
+    NO_MINUTES = r"一(?:起|直|定|般|共|同|边|些|块|并|旦|切|家)|(?:\d{1,3}|[", ZH_DIGITS, "]+)(?:个|位|人|名|家|场|次|份|件)";
     EVERY = r"(?i)每\s*(?:(?:(?:\d{1,3}|", ZH_NUM, r")\s*)?天都?|日(?![", NOT_DAY, r"])|(?=[早晚])|(?:(?:\d{1,3}|", ZH_NUM, r")\s*)?个?(?:", ZH_W, r"\s*(?:的\s*)?)?(?=", ZH_W, "(?:末|", ZH_WD, NO_WEEKDAY, r")))\s*|(?<![a-z0-9])every\s+(?:day(?![a-z])\s*|(?=(?:", EN_WEEK_NAMES, ")(?![a-z])))";
 }
 

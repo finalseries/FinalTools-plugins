@@ -831,7 +831,10 @@ fn time_at(
     {
         return None;
     }
-    if let Some(en) = at(&EN_TIME, text, j).filter(|m| apart(after(text, m.to))) {
+    if let Some(en) = at(&EN_TIME, text, j).filter(|m| {
+        let next = after(text, m.to);
+        apart(next) || next.is_some_and(|c| is(&HAN, c))
+    }) {
         let h = num(en.text(1));
         if !(1..=12).contains(&h) {
             return None;
@@ -855,7 +858,9 @@ fn time_at(
     let zh =
         at(&ZH_TIME, text, j).or_else(|| spanning.then(|| at(&ZH_SHORT, text, j)).flatten())?;
     let next = after(text, zh.to);
-    if is_digit(next) || matches!(next, Some(':' | '：')) || is_zh_digit(next) {
+    // 8点一起出发 and 八点三个人 go on with another word, and 8点三 with a part of the hour that is none.
+    let counts = zh.get(4).is_none() && at(&NO_MINUTES, text, zh.to).is_some();
+    if matches!(next, Some(':' | '：')) || ((is_digit(next) || is_zh_digit(next)) && !counts) {
         return None;
     }
     let h = zh.text(1);
@@ -940,6 +945,13 @@ fn times_at(text: &str, i: usize, dated: bool, implied: Option<Period>) -> Times
     })
 }
 
+/// Sat and Sun after every: by themselves they are words of their own.
+fn repeated_day(text: &str, i: usize, today: Date) -> Option<Found> {
+    let m = at(&EN_SHORT_DAY, text, i)?;
+    let date = weekday(today, en_week(m.text(1)), false);
+    Some(weekday_or(text, m.to, today, date))
+}
+
 /// A time written at `i` that goes on to another day's, as 22:00到次日6:00 does: of no one day.
 fn overnight(text: &str, i: usize, today: Date) -> Option<Found> {
     let time = time_at(text, i, false, None, false)?;
@@ -980,6 +992,11 @@ fn read_at(text: &str, i: usize, now: Moment, today: Date) -> Read {
     let start = every.as_ref().map_or(i, |m| m.to);
     let d = later_at(text, start, now)
         .or_else(|| day_at(text, start, today))
+        .or_else(|| {
+            every
+                .as_ref()
+                .and_then(|_| repeated_day(text, start, today))
+        })
         .or_else(|| overnight(text, start, today));
     let j = match (d, &every) {
         (Some(d), _) => past(&JOIN, text, d.to),
@@ -990,7 +1007,12 @@ fn read_at(text: &str, i: usize, now: Moment, today: Date) -> Read {
     // None follows one to the minute.
     let read = match d {
         Some(d) if d.minute.is_some() => Times::None,
-        d => times_at(text, j, d.is_some(), d.and_then(|d| d.period)),
+        // 每天八点 is as well of a day as 今天八点 is, but 每天一点进步 is no time.
+        d => {
+            let whole = every.is_some() && is_zh_digit(after(text, j));
+            let dated = d.is_some() || (whole && !text[j..].starts_with("一点"));
+            times_at(text, j, dated, d.and_then(|d| d.period))
+        }
     };
     let on = match (d, read) {
         (None, Times::At(read)) => at(&ON, text, read.to)

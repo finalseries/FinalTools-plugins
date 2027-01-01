@@ -393,9 +393,15 @@ impl Store {
         if head.is_ok_and(|h| h.version > VERSION) {
             return Err(Trouble::Newer);
         }
-        if let Ok(mut book) = serde_json::from_slice::<Book>(&kept) {
+        // Two of one number cannot be told apart: what is meant for one would be done to the other.
+        let apart = |book: &Book| {
+            let mut seen = std::collections::HashSet::new();
+            book.tasks.iter().all(|t| seen.insert(t.id.clone()))
+        };
+        if let Some(mut book) = serde_json::from_slice::<Book>(&kept).ok().filter(apart) {
             for task in &mut book.tasks {
                 task.due = task.due.sound();
+                task.again = task.again.filter(|m| m.minute < crate::day::DAY);
             }
             return Ok((book, false));
         }
@@ -646,5 +652,18 @@ pub(crate) mod tests {
             [of(0), of(1), of(2)],
             [(None, None), (None, None), (Some(60), None)]
         );
+        // Told again at a time that is none: it is told when it is due.
+        let again = r#"{"version":1,"tasks":[{"id":"a","title":"x","due":{"day":"2026-12-08","minute":60},
+            "again":{"day":"2026-12-08","minute":1440},"made":1,"changed":1}]}"#;
+        std::fs::write(&file, again).unwrap();
+        let (b, _) = store.load().unwrap();
+        assert_eq!(b.tasks[0].rings().map(|m| m.minute), Some(60));
+        // Two that cannot be told apart.
+        let twice = r#"{"version":1,"tasks":[{"id":"a","title":"x","made":1,"changed":1},
+            {"id":"a","title":"y","done":2,"made":1,"changed":1}]}"#;
+        std::fs::write(&file, twice).unwrap();
+        assert_eq!(store.load(), Ok((Book::default(), true)));
+        let aside = folder.0.join("todo.broken-3.json");
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), twice);
     }
 }

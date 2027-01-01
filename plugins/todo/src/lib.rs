@@ -94,9 +94,9 @@ fn clock(shared: &Arc<Shared>, remote: &Remote) {
                 continue;
             }
             // To the minute, and no later than that.
-            let rest = match next {
-                Some(1) => win::to_next_minute().min(LOOK),
-                _ => LOOK,
+            let rest = match next == Some(1) || desk.is_open() {
+                true => win::to_next_minute().min(LOOK),
+                false => LOOK,
             };
             let woken = shared.changed.wait_timeout(desk, rest);
             desk = woken.unwrap_or_else(PoisonError::into_inner).0;

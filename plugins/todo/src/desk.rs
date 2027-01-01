@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{Answer, Level, ToPlugin};
 use ft_plugin_guest::core::settings::{Page as Settings, Value};
-use ft_plugin_guest::core::ui::Event;
+use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
 
@@ -68,7 +68,9 @@ pub(crate) struct Edit {
     pub title: String,
     pub when: String,
     /// What was put into the second one, and what it means.
-    pub was: (String, Due),
+    was: (String, Due),
+    /// What it says now, as it was understood when it was written; none where it was not.
+    pub due: Option<Due>,
     /// The person chose another day or time here.
     moved: bool,
 }
@@ -80,13 +82,13 @@ impl Edit {
             id: task.id.clone(),
             title: task.title.clone(),
             was: (when.clone(), task.due),
+            due: Some(task.due),
             when,
             moved: false,
         }
     }
 
-    /// The day and the time that are written there; none where that is not understood.
-    pub fn due(&self, now: Moment) -> Option<Due> {
+    fn read(&self, now: Moment) -> Option<Due> {
         let when = self.when.trim();
         if when == self.was.0 {
             return Some(self.was.1);
@@ -107,11 +109,12 @@ impl Edit {
             None => Due::default(),
             day => Due {
                 day,
-                ..self.due(now).unwrap_or_default()
+                ..self.due.unwrap_or_default()
             },
         };
         self.when = due.said(now.day);
         self.was = (self.when.clone(), due);
+        self.due = Some(due);
         self.moved = true;
     }
 }
@@ -142,8 +145,8 @@ pub struct Desk {
     pub(crate) undo: Option<Undo>,
     /// How often more was asked for of each long list.
     pub(crate) more: BTreeMap<String, usize>,
-    /// The day the panel was drawn for.
-    drawn: Option<Day>,
+    /// What the panel shows.
+    drawn: Option<Tree>,
     /// What the clock looks at again changed.
     pub changes: u64,
 }
@@ -194,8 +197,8 @@ impl Desk {
 
     fn draw(&mut self) {
         if self.open {
-            self.drawn = Some(self.now().wall.day);
             let tree = view::tree(self);
+            self.drawn = Some(tree.clone());
             self.pictures.show(&self.remote, tree);
         }
     }
@@ -381,11 +384,13 @@ impl Desk {
     }
 
     fn typed(&mut self, id: &str, value: String) {
+        let now = self.now().wall;
         if let Page::Edit(edit) = &mut self.page {
             match id {
                 view::TITLE => edit.title = value,
                 view::WHEN if edit.when != value => {
                     edit.when = value;
+                    edit.due = edit.read(now);
                     edit.moved = true;
                 }
                 _ => {}
@@ -397,7 +402,7 @@ impl Desk {
         let now = self.now();
         let Page::Edit(edit) = &self.page else { return };
         let (id, title) = (edit.id.clone(), line(&edit.title));
-        let Some(due) = edit.due(now.wall).filter(|_| !title.is_empty()) else {
+        let Some(due) = edit.due.filter(|_| !title.is_empty()) else {
             return;
         };
         self.page = Page::List;
@@ -561,14 +566,15 @@ impl Desk {
             false => {
                 edit.when = task.due.said(today);
                 edit.was = (edit.when.clone(), task.due);
+                edit.due = Some(task.due);
             }
             true => {}
         }
     }
 
-    /// The clock went on: a panel that is open over midnight is drawn for the new day.
+    /// The clock went on: what an open panel says of today, and of a time that is over by now, is another.
     pub fn tick(&mut self) {
-        if self.drawn != Some(self.now().wall.day) {
+        if self.open && self.drawn.as_ref() != Some(&view::tree(self)) {
             self.draw();
         }
     }

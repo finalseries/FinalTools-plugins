@@ -503,6 +503,36 @@ fn what_was_seen_is_what_is_put_down() {
     p.clock(10, 20);
     p.act(view::ADD);
     assert_eq!(p.list("today")[1], pair("喝水", "10:35"));
+    // And so is what is written where it is changed.
+    p.write("");
+    p.row("today", Some(view::EDIT));
+    p.event(Event::Changed {
+        id: "when".into(),
+        value: "半小时后".into(),
+    });
+    assert_eq!(p.reads("means"), "今天 10:50 提醒");
+    p.clock(10, 25);
+    p.act(view::SAVE);
+    assert!(p.list("today").contains(&pair("开会", "10:50")));
+}
+
+#[test]
+fn an_open_panel_says_when_a_time_is_over() {
+    let mut p = Person::new();
+    p.open(None);
+    p.write("10:01 开会");
+    assert_eq!(p.list("draft")[0].1, "今天 10:01 提醒");
+    p.desk.tick();
+    assert!(sent().is_empty(), "nothing is another");
+    p.clock(10, 1);
+    p.desk.tick();
+    assert!(!sent().is_empty());
+    p.event(Event::Clicked { id: "none".into() });
+    assert_eq!(p.list("draft")[0].1, "今天 10:01，时间已过，不会提醒");
+    p.tell(ToPlugin::Close);
+    p.clock(10, 2);
+    p.desk.tick();
+    assert!(sent().is_empty());
 }
 
 #[test]
