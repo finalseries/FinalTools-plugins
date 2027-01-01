@@ -259,6 +259,7 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
             while linked.told <= linked.at + linked.deal.delay {
                 linked.tell(held.buttons);
             }
+            // There are none either while the other one stands, whatever it gave before: see `Link::take`.
             let Some(others) = linked.link.take(linked.at, WAIT) else {
                 let waits = *since.get_or_insert_with(Instant::now);
                 let stands = linked.link.friend().stands;

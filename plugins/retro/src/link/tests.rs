@@ -680,3 +680,46 @@ fn a_clock_that_cannot_be_is_not_taken() {
         }
     }
 }
+
+#[test]
+fn buttons_are_only_told_by_who_is_ready() {
+    let game = tiny::gba();
+    let offers = [0, 1].map(|n| offer(&game, noise(3 * PART + n), &[(&game, "here")]));
+    let links = two(offers, narrow_way);
+    until(|| (links[1].phase() == Phase::Swaps(0)).then_some(()));
+    // The room is ready and stops at once, and this one was not told yet how late buttons are felt.
+    let mut state = links[1].0.lock();
+    let said = state.number;
+    let keys = Keys {
+        turn: 1,
+        ..Keys::default()
+    };
+    links[1].0.take_keys(&mut state, keys);
+    assert_eq!((state.number, state.flow.other_turn), (said, 1));
+}
+
+#[test]
+fn the_clock_goes_on_while_a_room_waits() {
+    let game = tiny::gba();
+    let long = Duration::from_millis(700);
+    let links = two(
+        [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")])),
+        |place| {
+            std::thread::sleep(long);
+            place
+        },
+    );
+    let clocks = [0, 1].map(|n| deal(&links[n]).clock);
+    assert_eq!(clocks[0], clocks[1]);
+    let waited = clocks[0] - offer(&game, Vec::new(), &[]).clock;
+    assert!(waited >= long.as_millis() as i64, "{waited}");
+}
+
+#[test]
+fn an_address_is_found_also_when_nothing_leads_out() {
+    // A computer without any network has none.
+    if here(WAYS[0].into()).is_some() {
+        let own = here(WAYS[1].into()).unwrap();
+        assert!(!own.is_loopback() && !own.is_multicast());
+    }
+}

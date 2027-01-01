@@ -30,6 +30,11 @@ const SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302
 const ASKS: Duration = Duration::from_millis(300);
 const ASKED: Duration = Duration::from_millis(2400);
 const AGAIN: Duration = Duration::from_secs(20);
+/// Ways that are only looked at, for this computer's own address: out of the network, and to those in it when nothing leads out.
+const WAYS: [SocketAddrV4; 2] = [
+    SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
+    SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353),
+];
 /// How often what has to be done is done.
 const TICK: Duration = Duration::from_millis(10);
 const MEETS: Duration = Duration::from_millis(100);
@@ -62,7 +67,7 @@ pub struct Offer {
     pub save: Vec<u8>,
     /// Every game that could be the other's.
     pub files: BTreeMap<String, PathBuf>,
-    /// What the clock on the wall says, in milliseconds, and how many seconds that of the cartridge is behind it.
+    /// What the clock on the wall says now, in milliseconds, and how many seconds that of the cartridge is behind it.
     pub clock: i64,
     pub late: i64,
 }
@@ -184,7 +189,9 @@ struct State {
     next: usize,
     /// When more of either save was there than before.
     moved: Instant,
+    /// Both are the room's, from when all was there: it may have waited for long.
     delay: u8,
+    clock: i64,
     flow: Flow,
     said: Instant,
     /// What the servers were asked, and where this computer is by them and by its own network.
@@ -243,7 +250,9 @@ fn here(place: SocketAddr) -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect(place).ok()?;
     match socket.local_addr().ok()? {
-        SocketAddr::V4(own) if !own.ip().is_unspecified() => Some(*own.ip()),
+        SocketAddr::V4(own) if !own.ip().is_unspecified() && !own.ip().is_loopback() => {
+            Some(*own.ip())
+        }
         _ => None,
     }
 }
@@ -301,6 +310,7 @@ impl Link {
             next: 0,
             moved: now,
             delay: 0,
+            clock: offer.clock,
             flow: Flow {
                 mine: VecDeque::new(),
                 mine_first: 0,
@@ -370,17 +380,13 @@ impl Link {
     pub fn deal(&self) -> Option<Deal> {
         let state = self.0.lock();
         let met = state.met.as_ref().filter(|_| state.phase == Phase::Ready)?;
-        let clock = match self.0.room {
-            true => self.0.offer.clock,
-            false => met.meet.clock,
-        };
         Some(Deal {
             seat: usize::from(!self.0.room),
             id: to_id(&met.meet.game),
             path: met.path.clone(),
             save: met.save.clone()?,
             late: met.meet.late,
-            clock,
+            clock: state.clock,
             delay: state.delay.into(),
         })
     }
@@ -602,7 +608,7 @@ impl Inside {
             size: self.packed.len() as u32,
             sum: self.sum,
             has: state.met.as_ref().map_or(0, |m| m.has as u16),
-            clock: self.offer.clock,
+            clock: state.clock,
             late: self.offer.late,
             delay: state.delay,
         };
@@ -610,7 +616,8 @@ impl Inside {
     }
 
     fn say_keys(&self, state: &mut State) {
-        if state.is_over() {
+        // The room takes them for a sign that the other one has all that it was told.
+        if state.phase != Phase::Ready {
             return;
         }
         let flow = &state.flow;
@@ -737,7 +744,7 @@ impl Inside {
             state.moved = Instant::now();
         }
         if !self.room && meet.delay != 0 {
-            state.delay = meet.delay;
+            (state.delay, state.clock) = (meet.delay, meet.clock);
         }
         if state.met.is_none() {
             let Some(path) = self.offer.files.get(&to_id(&meet.game)) else {
@@ -813,6 +820,7 @@ impl Inside {
         let all = met.save.is_some() && own == parts;
         if self.room && all && state.trips.len() >= MEASURES {
             state.delay = state.delay();
+            state.clock = self.offer.clock + self.began.elapsed().as_millis() as i64;
         }
         if all && state.delay != 0 {
             state.phase = Phase::Ready;
@@ -862,11 +870,10 @@ impl Inside {
     fn goes(&self, servers: Servers) {
         let servers = servers.find();
         if let Ok(own) = self.socket.local_addr() {
-            let way = servers.first().copied();
-            let way = way.unwrap_or(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53));
+            let mut ways = servers.iter().take(1).chain(&WAYS);
             let ip = match own {
                 SocketAddr::V4(own) if !own.ip().is_unspecified() => Some(*own.ip()),
-                _ => here(way.into()),
+                _ => ways.find_map(|way| here((*way).into())),
             };
             self.lock().here = ip.map(|ip| SocketAddrV4::new(ip, own.port()));
         }
