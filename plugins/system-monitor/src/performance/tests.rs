@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::metrics::computer::{Network, Processors};
-use crate::metrics::sys::card::{About, Engine, Kind as Of};
+use crate::metrics::sys::card::{About, Engine, Kind as Of, Sensors};
+use crate::metrics::sys::computer::Running;
 use crate::metrics::sys::plug::{By, Card, Disk as There};
 use crate::processes::copy::{self, Names};
 use crate::source::LIMIT;
@@ -33,6 +34,8 @@ pub struct Computer {
     pub names: Vec<String>,
     pub networks: Vec<(u64, String, bool)>,
     pub cards: Vec<Card>,
+    /// What each of them measures.
+    pub sensors: Shown<Sensors>,
     /// How many logical processors each group has, and None for one that cannot be read.
     pub groups: Vec<Option<usize>>,
     /// The first disk and the first card do not answer.
@@ -84,6 +87,7 @@ impl Computer {
             names: vec!["Alpha".into(), "Beta".into()],
             networks: vec![network(1, "Ethernet", true), network(2, "vEthernet", false)],
             cards: vec![card(1, "Card One")],
+            sensors: Shown::Unavailable(Lack::Unused),
             groups: vec![Some(2)],
             is_first_silent: false,
         }
@@ -138,6 +142,11 @@ impl Computer {
                     available: total - used,
                     committed: used,
                     limit: total,
+                    running: Running {
+                        processes: 168,
+                        threads: 2431,
+                        up: SECOND * 22_320,
+                    },
                 };
                 hub.memory.give(Ok(memory), at, gap);
             }
@@ -233,13 +242,16 @@ impl Computer {
                         is_software: false,
                         about: Arc::new(About {
                             kind: Of::Unsaid,
-                            engines: vec![Engine::Draw],
-                            dedicated: None,
+                            engines: vec![Engine::Draw, Engine::Decode],
+                            dedicated: Some(8 << 30),
                             shared: None,
                         }),
                         usage: Shown::Value(n),
-                        engines: vec![(Engine::Draw, Shown::Value(n))],
-                        sensors: Shown::Unavailable(Lack::Unused),
+                        engines: vec![
+                            (Engine::Draw, Shown::Value(n)),
+                            (Engine::Decode, Shown::Value(n / 2.)),
+                        ],
+                        sensors: self.sensors,
                         dedicated: (n * 1e9) as u64,
                         shared: (n * 1e8) as u64,
                         processes: Default::default(),
@@ -492,7 +504,7 @@ fn a_gap_is_a_gap_in_every_curve_and_nothing_is_nothing() {
     let mut curves = 0;
     for id in ids {
         let item = computer.model.get(id).unwrap();
-        for chart in computer.model.charts(item, true) {
+        for chart in computer.model.charts(item, View::Each) {
             for (line, name) in &chart.lines {
                 curves += 1;
                 let all = told(&computer, item, *line);
@@ -527,7 +539,7 @@ fn a_gap_is_a_gap_in_every_curve_and_nothing_is_nothing() {
             }
         }
     }
-    assert_eq!(curves, 2 + 2 + 2 * 3 + 3 * 2 + 3);
+    assert_eq!(curves, 2 + 2 + 2 * 3 + 3 * 2 + 4);
 }
 
 #[test]
@@ -539,7 +551,7 @@ fn a_curve_that_is_all_gap_says_so_and_never_0() {
     let summary = computer.model.summary(item, &stretches, SECOND * 60);
     assert_eq!(summary_text(&summary, Axis::Share), "没有数值");
     assert_eq!(text(&item.main), "无法取得");
-    let copied = computer.model.copied(item, SECOND * 60, false);
+    let copied = computer.model.copied(item, SECOND * 60, View::Whole);
     let copied: Vec<_> = copied.iter().map(text).collect();
     assert_eq!(copied[0], "Card One");
     let range = "曲线范围：最近 1 分钟";
@@ -559,7 +571,7 @@ fn the_values_are_all_of_one_reading_and_written_as_they_should_be() {
     computer.read(0, Now::Is(0.004));
     computer.read(1, Now::Is(0.004));
     assert_eq!(text(&computer.find("处理器").main), "小于 1%");
-    assert_eq!(computer.fact("Alpha", "作用时间"), "小于 1%");
+    assert_eq!(computer.fact("Alpha", "活动时间"), "小于 1%");
     assert_eq!(computer.fact("Alpha", "读取"), "4.1 KB/s");
     assert_eq!(computer.fact("Ethernet", "接收"), "4.1 KB/s（33.6 Kbps）");
     assert_eq!(
@@ -570,7 +582,7 @@ fn the_values_are_all_of_one_reading_and_written_as_they_should_be() {
         computer.fact("Alpha", "磁盘区 C:"),
         "总容量 1.0 TB  剩余 512 GB"
     );
-    assert_eq!(computer.fact("Beta", "磁盘区"), "没有磁盘机代号");
+    assert_eq!(computer.fact("Beta", "磁盘区"), "没有盘符");
     assert_eq!(computer.fact("内存", "总量"), "16.0 GB");
     computer.read(2, Now::Is(0.));
     assert_eq!(text(&computer.find("处理器").main), "0%");
@@ -593,6 +605,63 @@ fn the_values_are_all_of_one_reading_and_written_as_they_should_be() {
             assert_eq!(last.to, computer.at(3), "{name}");
         }
     }
+}
+
+#[test]
+fn a_card_has_a_curve_for_each_engine_and_says_what_it_does_not_measure() {
+    let mut computer = Computer::usual();
+    computer.sensors = Shown::Value(Sensors {
+        temperature: Some(52.),
+        clock: Some(1_863_000_000),
+        ..Sensors::default()
+    });
+    computer.read(0, Now::Is(0.5));
+    computer.read(1, Now::Is(0.5));
+    let item = computer.find("Card One");
+    let face = (text(&item.face.title), item.face.side.clone());
+    assert_eq!(face, ("GPU 0".to_owned(), Some("独显".into())));
+    assert_eq!(text(&item.face.model), "Card One");
+    assert_eq!(text(&item.main), "50% · 52 °C");
+    for (fact, said) in [
+        ("专用显存", "477 MB / 8.0 GB"),
+        ("温度", "52 °C"),
+        ("核心频率", "1,863 MHz"),
+        ("视频解码", "25%"),
+        ("功耗", "无法取得"),
+    ] {
+        assert_eq!(computer.fact("Card One", fact), said, "{fact}");
+    }
+    let names = |view| -> Vec<String> {
+        let charts = computer.model.charts(item, view);
+        charts.iter().map(|c| c.name.to_string()).collect()
+    };
+    let memory = ["专用显存", "共享显存"];
+    assert_eq!(names(View::Whole), [&["使用率"], &memory[..]].concat());
+    assert_eq!(
+        names(View::Each),
+        [&["3D", "视频解码"], &memory[..]].concat()
+    );
+    let decode = View::Engine(Engine::Decode);
+    assert_eq!(names(decode), [&["视频解码"], &memory[..]].concat());
+    let of_decode = &computer.model.charts(item, decode)[0];
+    let line = of_decode.lines[0].0;
+    assert_eq!(told(&computer, item, line).pop(), Some((0, 1, Some(0.25))));
+    let copied = computer.model.copied(item, SECOND * 60, decode);
+    assert!(copied.iter().any(|l| text(l) == "3D：50%"), "{copied:?}");
+
+    // What is kept of the engines can be seen although the card does not answer now.
+    computer.read(2, Now::None(Lack::NoAnswer));
+    let item = computer.find("Card One");
+    let charts = computer.model.charts(item, View::Each);
+    let names: Vec<_> = charts.iter().map(|c| c.name.to_string()).collect();
+    assert_eq!(names, [&["3D", "视频解码"], &memory[..]].concat());
+    assert_eq!(computer.fact("Card One", "视频解码"), "无法取得");
+
+    // And none of what it measures is left out when that cannot be asked.
+    computer.sensors = Shown::Unavailable(Lack::NoAnswer);
+    computer.read(3, Now::Is(0.5));
+    let all = "温度、核心频率、功耗";
+    assert_eq!(computer.fact("Card One", all), "无法取得");
 }
 
 #[test]
@@ -700,7 +769,7 @@ fn processors_have_their_groups_and_one_that_cannot_be_read_leaves_a_gap_in_all(
     computer.groups = vec![Some(2), Some(2)];
     computer.read(0, Now::Is(0.5));
     let names = |computer: &Computer| -> Vec<String> {
-        let charts = computer.model.charts(computer.find("处理器"), true);
+        let charts = computer.model.charts(computer.find("处理器"), View::Each);
         charts.iter().map(|c| c.name.to_string()).collect()
     };
     let all = [
@@ -740,20 +809,24 @@ fn what_is_copied_is_without_what_is_the_persons_own() {
         ..Names::default()
     };
     let item = computer.find("Disk of PC-7 at 10.0.0.7");
-    let copied = copy::lines(&computer.model.copied(item, SECOND * 60, false), &names);
+    let copied = copy::lines(
+        &computer.model.copied(item, SECOND * 60, View::Whole),
+        &names,
+    );
     let lines: Vec<&str> = copied.text.split("\r\n").collect();
     assert_eq!(
         lines,
         [
             "Disk of <电脑名称> at <IP 地址>",
-            "作用时间：无法取得",
+            "活动时间：无法取得",
             "读取：无法取得",
             "写入：无法取得",
+            "温度：无法取得",
             "类型：固态硬盘",
             "容量：1.0 TB",
             "磁盘区 D:：总容量 1.0 TB  剩余 512 GB，同一个磁盘区也在：<电脑名称> too",
             "曲线范围：最近 1 分钟",
-            "作用时间：最低 50%，最高 50%，缺口共 1 秒，已记录 1 秒",
+            "活动时间：最低 50%，最高 50%，缺口共 1 秒，已记录 1 秒",
             "读取：最低 512 KB/s，最高 512 KB/s，缺口共 1 秒，已记录 1 秒",
             "写入：最低 256 KB/s，最高 256 KB/s，缺口共 1 秒，已记录 1 秒",
         ]
@@ -795,7 +868,7 @@ fn many_devices_are_quickly_there() {
     assert_eq!(count, 2 + 32 + 1 + 64 + 1 + 1);
     let item = computer.find("处理器");
     let began = Instant::now();
-    let charts = computer.model.charts(item, true);
+    let charts = computer.model.charts(item, View::Each);
     assert_eq!(charts.len(), 256);
     for chart in charts {
         let stretches = computer.model.stretches(item, chart.lines[0].0, KEPT);

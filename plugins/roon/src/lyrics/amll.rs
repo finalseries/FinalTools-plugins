@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::sheet::{plain, roman, under, with_rests, By, Pieces, Sheet, Site, Verse};
-use super::{shorn, Get, Song, NEAR};
+use super::{shorn, Get, Silent, Song, NEAR};
 use crate::chinese;
 
 const AT: &str = "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/";
@@ -21,10 +21,10 @@ const TRIES: usize = 3;
 /// The most seconds a song goes on after its last word.
 const OUTRO: f64 = 60.0;
 /// What is added to a title that leaves the song the same, and what makes another of it.
-const SAME: &[&str] = &[
+pub(super) const SAME: &[&str] = &[
     "remaster", "feat", "ft.", "explicit", "mono", "stereo", "bonus",
 ];
-const OTHER: &[&str] = &["live", "remix", "acoustic", "demo", "instrumental", "cover"];
+pub(super) const OTHER: &[&str] = &["live", "remix", "acoustic", "demo", "instrumental", "cover"];
 
 /// A song of the list, by the letters of its names alone.
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -42,11 +42,11 @@ struct Listed {
     raw_lyric_file: String,
 }
 
-fn title(text: &str) -> String {
+pub(super) fn title(text: &str) -> String {
     plain(shorn(text, SAME, OTHER))
 }
 
-fn artists(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn artists(text: &str) -> impl Iterator<Item = String> + '_ {
     let several = text.split([',', '/', '&', ';', '、', '，']);
     several.map(plain).filter(|a| !a.is_empty())
 }
@@ -72,10 +72,6 @@ fn entries(list: &str) -> Vec<Entry> {
     };
     list.lines().filter_map(entry).collect()
 }
-
-/// It did not answer, or not as it does.
-#[derive(Debug, PartialEq)]
-pub struct Silent;
 
 pub struct Amll {
     /// Where the list is kept.
@@ -193,7 +189,7 @@ impl Amll {
             let Some(text) = self.ask(&format!("raw-lyrics/{file}"), get)? else {
                 continue;
             };
-            let Some(sheet) = read(&text, crate::win::is_traditional()) else {
+            let Some(sheet) = read(&text, crate::win::is_traditional(), Site::Amll) else {
                 continue;
             };
             let last = sheet.verses.last().map_or(0., |v| f64::from(v.at) / 1000.);
@@ -402,8 +398,8 @@ fn is_chorus(all: &str) -> bool {
     part.is_some_and(|part| again.iter().any(|a| part.eq_ignore_ascii_case(a)))
 }
 
-/// The lines of a file. None when it has none.
-fn read(text: &str, traditional: bool) -> Option<Sheet> {
+/// The lines of a file, which is `from` there. None when it has none.
+pub(super) fn read(text: &str, traditional: bool, from: Site) -> Option<Sheet> {
     let parts = parts(text);
     // What lines mean may be told before them, by their keys.
     let mut told: Vec<(&str, Meanings)> = Vec::new();
@@ -588,7 +584,7 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
         verses.iter_mut().for_each(|v| v.0.right = false);
     }
     verses.sort_by_key(|v| v.0.at);
-    let sheet = Sheet::new(with_rests(verses), Site::Amll);
+    let sheet = Sheet::new(with_rests(verses), from);
     (!sheet.verses.is_empty()).then_some(sheet)
 }
 
@@ -604,7 +600,7 @@ pub fn read_all(folder: &Path) {
             continue;
         }
         files += 1;
-        let Some(sheet) = read(&std::fs::read_to_string(&path).unwrap(), false) else {
+        let Some(sheet) = read(&std::fs::read_to_string(&path).unwrap(), false, Site::Amll) else {
             println!("none: {}", path.display());
             none += 1;
             continue;
@@ -671,7 +667,7 @@ mod tests {
 
     #[test]
     fn a_file_is_read_with_its_words_and_what_they_mean() {
-        let sheet = read(FILE, false).unwrap();
+        let sheet = read(FILE, false, Site::Amll).unwrap();
         assert_eq!((sheet.from, sheet.is_by_word()), (Site::Amll, true));
         let lines: Vec<_> = sheet
             .verses
@@ -696,7 +692,10 @@ mod tests {
         assert_eq!(romans, ["wi a hia oo", "", "", "ka zoe", ""]);
         let right: Vec<_> = sheet.verses.iter().map(|v| v.right).collect();
         assert_eq!(right, [false, false, true, false, false]);
-        assert_eq!(read(FILE, true).unwrap().verses[3].under, "我們數著燈");
+        assert_eq!(
+            read(FILE, true, Site::Amll).unwrap().verses[3].under,
+            "我們數著燈"
+        );
         let by: Vec<_> = sheet.verses.iter().map(|v| v.by).collect();
         let first = By::default();
         assert_eq!(by, [first, first, By::One(1), By::All, first]);
@@ -716,7 +715,7 @@ mod tests {
             "<tt><p begin='1' end='2'></p></tt>",
             "<p begin='x' end='2'>a</p>",
         ] {
-            assert_eq!(read(none, false), None, "{none}");
+            assert_eq!(read(none, false, Site::Amll), None, "{none}");
         }
     }
 
@@ -727,7 +726,7 @@ mod tests {
             r#"<ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/>
             <p begin="1" end="2" ttm:agent="v2">の{pair}<span ttm:role="x-bg" begin="1" end="2">({pair})</span></p>"#
         );
-        let verse = read(&file, false).unwrap().verses.remove(0);
+        let verse = read(&file, false, Site::Amll).unwrap().verses.remove(0);
         assert_eq!((verse.text.as_str(), verse.right), ("の海 (海)", false));
         let ruby = [(1, 2, "うみ".to_string()), (4, 5, "うみ".into())];
         assert_eq!(verse.ruby, ruby);
@@ -746,7 +745,7 @@ mod tests {
             part("itunes:songPart", "Hook"),
             part("itunes:songPart", "refrain"),
         ];
-        let sheet = read(&file.concat(), false).unwrap();
+        let sheet = read(&file.concat(), false, Site::Amll).unwrap();
         let chorus: Vec<_> = sheet.verses.iter().map(|v| v.chorus).collect();
         // The last one is the rest after them.
         assert_eq!(chorus, [false, false, true, false, true, true, false]);

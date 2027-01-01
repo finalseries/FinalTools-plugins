@@ -166,6 +166,13 @@ pub fn key(cx: &mut VisualTestContext, name: &'static str) {
 }
 
 pub fn press(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    // Those two are reached from the settings.
+    let is_there = shell.update(cx, |s, _| {
+        s.controls.borrow().names().iter().any(|n| *n == name)
+    });
+    if !is_there && ["page-about", "page-privacy"].contains(&name) {
+        press(shell, cx, "page-settings");
+    }
     tab_to(shell, cx, name);
     key(cx, "enter");
 }

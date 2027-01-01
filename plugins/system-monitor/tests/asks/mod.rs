@@ -9,6 +9,7 @@ use system_monitor::words::{self, Word};
 use crate::person::{pause, until, Person, Place, LONG};
 
 pub const ESCAPE: u16 = 0x1b;
+pub const MENU: u16 = 0x5d;
 
 /// The right to end a process, and all that this program ever asks for.
 pub const TO_END: u32 = 1;
@@ -84,10 +85,18 @@ pub fn chooses_row(person: &Person, words: &str) {
     });
 }
 
+/// Has that done with the chosen one: what is below it goes with it only from the menu of its row.
+pub fn does(person: &Person, what: Word) {
+    if what.text() == words::END_TREE.text() {
+        person.key(MENU);
+    }
+    person.presses(&t(what));
+}
+
 /// Chooses it and what is to be done, and waits for the question.
 pub fn asks(person: &Person, pid: u32, what: Word) {
     chooses(person, pid);
-    person.presses(&t(what));
+    does(person, what);
     person.waits_for(&words::END_WHAT.text(), LONG);
 }
 

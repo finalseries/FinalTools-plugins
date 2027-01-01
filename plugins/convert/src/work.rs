@@ -18,7 +18,7 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The numbers of what can be done, on the ring, in the menu and in the panel, and what it is called there and after "已转成", or
 /// after "已" if it stays of its kind.
-const ALL: [(To, &str, &str); 35] = [
+const ALL: [(To, &str, &str); 38] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
@@ -54,6 +54,9 @@ const ALL: [(To, &str, &str); 35] = [
     (To::GifPicture, "GIF", "GIF"),
     (To::Bmp, "BMP", "BMP"),
     (To::Svg, "SVG", "SVG"),
+    (To::Read, "文字识别", "识别文字"),
+    (To::Cut(false), "只去掉外围", "去除背景"),
+    (To::Cut(true), "中间的也去掉", "去除背景"),
 ];
 
 pub fn number(to: To) -> u8 {
@@ -76,7 +79,7 @@ fn result(to: To) -> &'static str {
 pub fn is_other(to: To) -> bool {
     !matches!(
         to,
-        To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare
+        To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare | To::Read | To::Cut(_)
     )
 }
 
@@ -124,6 +127,7 @@ pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str,
         To::Pdf => ("PDF", "", 270),
         To::Pages => ("PDF", "拆成单页", 270),
         To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => return None,
+        To::Read | To::Cut(_) => return None,
         To::Webp | To::Avif | To::Heic | To::Ico => return None,
         To::GifPicture | To::Bmp | To::Svg => return None,
     })
@@ -320,6 +324,13 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
         Failed::NoHeif => {
             "这台电脑还不能做 HEIC：在微软商店安装「HEIF 图像扩展」和「HEVC 视频扩展」后再试".into()
         }
+        Failed::NoReader => {
+            "这台电脑还不能识别文字：在「设置 › 时间和语言 › 语言和区域」里加上要识别的语言后再试"
+                .into()
+        }
+        Failed::NoWords => "没有找到文字".into(),
+        Failed::NotPlain => "没有纯色背景，四周不是一种颜色".into(),
+        Failed::NoBackground => "背景已经是透明的".into(),
         Failed::TooLarge => "太大了，处理不了".into(),
         Failed::Unfit => "这种文件不能这样处理".into(),
         Failed::Moves => "是动图，压缩后会不动".into(),

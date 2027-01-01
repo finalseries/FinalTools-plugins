@@ -56,8 +56,10 @@ type Measured = (words::Word, Vec<Busier>, u16);
 struct Busier {
     name: Said,
     used: SharedString,
+    amount: f32,
     /// Which one it is: its number, when it was made, and in which start of Windows.
     which: SharedString,
+    short: SharedString,
 }
 
 impl Busier {
@@ -522,6 +524,16 @@ impl Shell {
         }
     }
 
+    /// To the minute with the most in what is shown, by the first line of the item.
+    fn go_to_peak(&mut self, cx: &mut Context<Self>) {
+        let seen = self.history.seen.as_ref();
+        let most = seen.and_then(|s| s.lines.first()?.1.range);
+        if let Some((_, _, place)) = most {
+            self.choose_spot(Spot::Minute(place), cx);
+            self.read_spot();
+        }
+    }
+
     fn choose_spot(&mut self, spot: Spot, cx: &mut Context<Self>) {
         let history = &mut self.history;
         if history.chosen == Some(spot) {
@@ -703,7 +715,7 @@ impl Shell {
         let all = tops.iter().zip(measures).map(|(top, (name, line))| {
             let row = |busy: &crate::history::Busy| {
                 let program = busiest.programs.get(usize::from(busy.program))?;
-                let (name, which) = said::program(program, &history.index);
+                let (name, which, short) = said::program(program, &history.index);
                 let mut value = line.text(busy.average.into());
                 if busy.seconds < 60 {
                     let few = words::HISTORY_SECONDS.with(&[&busy.seconds.to_string()]);
@@ -712,7 +724,9 @@ impl Shell {
                 Some(Busier {
                     name: vec![name],
                     used: value,
+                    amount: busy.average,
                     which,
+                    short,
                 })
             };
             (

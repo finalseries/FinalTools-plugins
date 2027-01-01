@@ -27,7 +27,7 @@ use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::rate::sum;
 use crate::metrics::sys::card::{About, Engine, Kind as Of, Sensors};
 use crate::metrics::sys::chip::{Chip, Cores};
-use crate::metrics::sys::computer::Memory;
+use crate::metrics::sys::computer::{Memory, Running};
 use crate::metrics::sys::device::Temperature;
 use crate::metrics::sys::plug::{By, Card, Disk as There, Plugged, Volume};
 use crate::performance::plot::Plot;
@@ -206,6 +206,11 @@ pub fn memory() -> Option<Result<Memory, Lack>> {
             available: TOTAL - used,
             committed: used,
             limit: TOTAL,
+            running: Running {
+                processes: 168,
+                threads: 2431,
+                up: Duration::from_secs(22_320),
+            },
         }
     }))
 }

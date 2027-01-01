@@ -526,6 +526,7 @@ impl Board {
             self.read(picture, window, cx);
         }
         self.begin_tab();
+        self.sing();
         self.follow_lists(cx);
         self.follow_guess();
         self.follow_save();
@@ -634,6 +635,10 @@ impl Board {
         // The button that was pressed shows it.
         if told.text == QUEUED && !self.added.is_empty() {
             return;
+        }
+        if let Some(panel) = self.panel.as_mut().filter(|_| told.wrong) {
+            // What comes later is not what was chosen.
+            panel.sings = false;
         }
         self.toasts += 1;
         let number = self.toasts;
@@ -820,8 +825,7 @@ impl Board {
             Rows::Empty => {}
             Rows::Queued(items) => {
                 let (ask, item) = items[n];
-                self.played = None;
-                self.player().play_from(ask, item);
+                self.play_queued(ask, item, cx);
             }
             Rows::Entries(entries) => {
                 let entries = entries.clone();
@@ -934,6 +938,14 @@ impl Board {
         cx.notify();
     }
 
+    /// It plays now, and what is after it stays.
+    fn play_queued(&mut self, ask: u64, item: u64, cx: &mut Context<Self>) {
+        self.played = None;
+        self.player().play_from(ask, item);
+        self.turn_to_words(cx);
+        cx.notify();
+    }
+
     fn act(&mut self, entry: &Entry, act: Act, cx: &mut Context<Self>) {
         self.over = None;
         let output = self.player().output().map(String::from);
@@ -943,6 +955,11 @@ impl Board {
             }
             self.saves = act == Act::Save;
             self.finds().act(entry, act, &output);
+            // Not for what plays later or goes into a list.
+            let plays = matches!(act, Act::Now | Act::Shuffle | Act::Radio);
+            if plays && self.is_guessing() {
+                self.turn_to_words(cx);
+            }
         }
         cx.notify();
     }
