@@ -223,6 +223,15 @@ pub fn stamp(program: &Path) -> u64 {
     };
     let settings = data.join("settings/es_settings.xml");
     let games = read(&settings).and_then(|s| setting(&s, "ROMDirectory"));
+    // With home by its short name, and where ES-DE itself is, as it reads them.
+    let long = |games: String| {
+        let games = games.replace("%ESPATH%", &program.parent()?.to_string_lossy());
+        let games = match games.strip_prefix('~') {
+            Some(rest) => data.parent()?.join(rest.trim_start_matches(['/', '\\'])),
+            None => PathBuf::from(games),
+        };
+        Some(games).filter(|g| g.is_absolute())
+    };
     add(&settings);
     for file in [SYSTEMS, "es_find_rules.xml", "es_systems_sorting.xml"] {
         add(&data.join(CUSTOM).join(file));
@@ -235,7 +244,7 @@ pub fn stamp(program: &Path) -> u64 {
         add(&console.join("gamelist.xml"));
     }
     let usual = || Some(data.parent()?.join("ROMs"));
-    if let Some(games) = games.map(PathBuf::from).or_else(usual) {
+    if let Some(games) = games.and_then(long).or_else(usual) {
         add(&games);
         for console in folders(&games) {
             add(&console);
@@ -421,6 +430,23 @@ mod tests {
             let now = stamp(&program);
             assert_ne!(now, last);
             last = now;
+        }
+    }
+
+    #[test]
+    fn new_games_are_seen_however_their_folder_is_written() {
+        let own = Temporary::new();
+        let program = es_de(&own.0);
+        let beside = program.parent().unwrap();
+        for (n, written) in ["~/ROMs", "~\\ROMs", "%ESPATH%/ROMs", ""]
+            .into_iter()
+            .enumerate()
+        {
+            let set = format!("<string name=\"ROMDirectory\" value=\"{written}\" />");
+            put(beside.join("ES-DE/settings/es_settings.xml"), &set);
+            let last = stamp(&program);
+            put(beside.join(format!("ROMs/new-{n}/a.iso")), "x");
+            assert_ne!(stamp(&program), last, "{written}");
         }
     }
 
