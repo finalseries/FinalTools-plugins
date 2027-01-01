@@ -2,6 +2,7 @@
 //! and how large it is, and what lies on it. Marks are kept in the dots of the picture, so they stay where they are whatever
 //! is cut off, and can still be moved afterwards.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use tiny_skia::Transform;
@@ -281,6 +282,31 @@ impl Look {
     /// How many dots of the picture one dot of what comes of it is.
     pub fn per_dot(&self) -> f32 {
         (1. / self.scale) as f32
+    }
+
+    /// All that `mark` draws on, in the picture's dots. What hides something hides whole dots, and those beside them too in
+    /// which something of them would be seen once the picture is given another size.
+    pub fn drawn(&self, mark: &Mark) -> Rect {
+        let at = mark.bounds();
+        if mark.has_color() {
+            return at;
+        }
+        let ((w, h), (wide, high)) = (self.size(), self.part());
+        let beside = |from: u32, to: u32| match from.cmp(&to) {
+            // A dot between others is made of two on each side of it.
+            Ordering::Less => 2.,
+            Ordering::Equal => 0.,
+            // What is touched by a hair is not drawn on, see `whole` in `paint`.
+            Ordering::Greater => 0.02 * from as f32 / to as f32,
+        };
+        let (x, y) = (beside(wide, w), beside(high, h));
+        let (x, y) = if self.turns % 2 == 1 { (y, x) } else { (x, y) };
+        Rect {
+            left: (at.left + 0.01).floor() - x,
+            top: (at.top + 0.01).floor() - y,
+            right: (at.right - 0.01).ceil() + x,
+            bottom: (at.bottom - 0.01).ceil() + y,
+        }
     }
 
     /// How many dots a line is to have for each that is chosen: on a large picture it would hardly be seen.

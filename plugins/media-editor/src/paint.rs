@@ -327,18 +327,19 @@ pub fn marks<'a>(
 ) {
     let to = part.of_picture(look);
     for mark in marks {
-        draw(dots, (part.wide, part.high), to, mark);
+        draw(dots, (part.wide, part.high), to, mark, look.drawn(mark));
     }
 }
 
-fn draw(dots: &mut [u8], (wide, high): (u32, u32), to: Transform, mark: &Mark) {
+/// `drawn` is all that it draws on, in the picture's dots.
+fn draw(dots: &mut [u8], (wide, high): (u32, u32), to: Transform, mark: &Mark, drawn: Rect) {
     let all = Rect::of((0., 0.), (wide as f32, high as f32));
-    let at = mark.bounds().through(to);
+    let at = drawn.through(to);
     if at.right < all.left || at.bottom < all.top || at.left > all.right || at.top > all.bottom {
         return;
     }
     match mark.shape {
-        Shape::Mosaic(..) => return mosaic(dots, wide, high, to, mark),
+        Shape::Mosaic(..) => return mosaic(dots, wide, high, to, mark.block(), at),
         Shape::Cover(..) => return cover(dots, wide, high, at),
         _ => {}
     }
@@ -438,13 +439,8 @@ fn cover(dots: &mut [u8], wide: u32, high: u32, at: Rect) {
     }
 }
 
-fn mosaic(dots: &mut [u8], wide: u32, high: u32, to: Transform, mark: &Mark) {
-    let (Shape::Mosaic(a, b) | Shape::Cover(a, b)) = mark.shape else {
-        return;
-    };
-    let all = Rect::of(a, b);
-    let block = mark.block();
-    let [left, top, right, bottom] = whole(all.through(to), wide, high);
+fn mosaic(dots: &mut [u8], wide: u32, high: u32, to: Transform, block: f32, at: Rect) {
+    let [left, top, right, bottom] = whole(at, wide, high);
     if left >= right || top >= bottom {
         return;
     }
@@ -654,6 +650,49 @@ mod tests {
                 }
             }
             assert_eq!(dot(&dots, w, 0, 0)[2], 99);
+        }
+    }
+
+    #[test]
+    fn what_is_hidden_changes_nothing_beside_it() {
+        // The same but for what is hidden, the dots that are only half hidden too.
+        let other = |change: bool| {
+            let dot = |n: u32| {
+                let (x, y) = (n % 90, n / 90);
+                let hidden = (20..41).contains(&x) && (15..31).contains(&y);
+                match hidden && change {
+                    true => [255 - (x * 97 + y * 31) as u8, 0, 255, 255],
+                    false => [(x * 7) as u8, (y * 9) as u8, 99, 255],
+                }
+            };
+            Source::new((90, 60), (0..90 * 60).flat_map(dot).collect(), false)
+        };
+        let (one, two) = (other(false), other(true));
+        for shape in [Shape::Cover, Shape::Mosaic] {
+            let hides = mark(shape((20.5, 15.), (40.3, 30.7)));
+            let solid = matches!(hides.shape, Shape::Cover(..));
+            let mut look = Look::new((90, 60));
+            look.marks.push(Arc::new(hides));
+            look.cut(Rect::of((3., 2.), (85., 57.)));
+            for turns in 0..4 {
+                look.turns = turns;
+                for to in [7, 23, 41, 54, 55, 56, 81, 82, 83, 100, 163, 331, 700] {
+                    look.widen(to);
+                    let (wide, high) = look.size();
+                    let (a, b) = (whole_picture(&one, &look), whole_picture(&two, &look));
+                    let at = look.drawn(&look.marks[0]).through(look.transform());
+                    let [left, top, right, bottom] = whole(at, wide, high);
+                    for (n, (a, b)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks().0).enumerate()
+                    {
+                        let (x, y) = (n % wide as usize, n / wide as usize);
+                        let on = (left..right).contains(&x) && (top..bottom).contains(&y);
+                        assert!(
+                            a == b || (on && !solid),
+                            "{x}, {y} of {wide}, {turns} turns"
+                        );
+                    }
+                }
+            }
         }
     }
 

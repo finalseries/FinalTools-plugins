@@ -152,6 +152,9 @@ impl Desk {
         window.on_window_should_close(cx, move |_, cx| {
             me.update(cx, |d, cx| d.may_close(cx)).unwrap_or(true)
         });
+        // The keys go to the picture again when what they were for is gone, such as words that were typed.
+        cx.on_focus_lost(window, |desk, window, cx| window.focus(&desk.focus, cx))
+            .detach();
         let colors = || Colors {
             text: theme::text(),
             hint: theme::pale(),
@@ -398,7 +401,9 @@ impl Desk {
     }
 
     fn back_or_on(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.typing.take().is_some() {
+        if on {
+            self.settle(cx);
+        } else if self.typing.take().is_some() {
             // The words that are typed are the last thing that was done.
             window.focus(&self.focus, cx);
             return cx.notify();

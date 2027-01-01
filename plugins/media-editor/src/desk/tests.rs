@@ -389,6 +389,38 @@ fn words_that_are_being_changed_are_not_lost(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn words_that_are_typed_stay_when_something_is_to_be_done_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("again");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Words, cx);
+    for keys in ["ctrl-y", "ctrl-shift-z"] {
+        click(&desk, (60., 100.), cx);
+        cx.simulate_input("字");
+        cx.simulate_keystrokes(keys);
+        assert!(desk.update(cx, |d, _| d.typing.is_none()));
+        assert_eq!(look(&desk, cx).marks.len(), 1);
+        // The next keys are for the picture.
+        cx.simulate_keystrokes("ctrl-z");
+        assert!(look(&desk, cx).marks.is_empty());
+    }
+}
+
+#[gpui::test]
+fn the_keys_work_after_a_question_in_the_middle_of_words(cx: &mut TestAppContext) {
+    let folder = Folder::new("keys");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Words, cx);
+    click(&desk, (60., 100.), cx);
+    cx.simulate_input("字");
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert!(desk.update(cx, |d, _| d.card.is_none()));
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(look(&desk, cx).marks.is_empty());
+}
+
+#[gpui::test]
 fn the_window_stays_until_the_file_is_whole(cx: &mut TestAppContext) {
     let folder = Folder::new("whole");
     let (desk, cx) = with(&folder, cx);

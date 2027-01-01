@@ -166,7 +166,7 @@ impl Shown {
             drop_(image);
         }
         self.live = live.and_then(|mark| {
-            let at = mark.bounds().through(part.of_picture(look)).grown(2.);
+            let at = look.drawn(mark).through(part.of_picture(look)).grown(2.);
             let side = |n: f32, most: u32| n.clamp(0., most as f32) as u32;
             let (left, top) = (side(at.left, part.wide), side(at.top, part.high));
             let (right, bottom) = (
