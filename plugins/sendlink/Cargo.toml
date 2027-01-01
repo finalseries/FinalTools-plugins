@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+lang = { path = "../../crates/lang", version = "0.1.0" }
 # What the site says, and the upload that is kept until it is through.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

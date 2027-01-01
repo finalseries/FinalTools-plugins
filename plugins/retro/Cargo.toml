@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+lang = { path = "../../crates/lang", version = "0.1.0" }
 mgba-core = { path = "../../crates/mgba-core", version = "0.0.0" }
 own-window = { path = "../../crates/own-window", version = "0.0.0" }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }

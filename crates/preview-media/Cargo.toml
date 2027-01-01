@@ -17,6 +17,7 @@ path = "test-worker/main.rs"
 test = false
 
 [dependencies]
+lang = { path = "../lang", version = "0.1.0" }
 preview-image = { path = "../preview-image", version = "0.1.0" }
 preview-window = { path = "../preview-window", version = "0.1.0" }
 safe-read = { path = "../safe-read", version = "0.1.0" }

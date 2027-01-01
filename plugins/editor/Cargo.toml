@@ -36,6 +36,7 @@ gpdoc-plugin-task-list = "0.3"
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
 hayro = "0.10"
+lang = { path = "../../crates/lang", version = "0.1.0" }
 lopdf = { version = "0.48", default-features = false }
 skrifa = "0.50"
 subsetter = { version = "0.2", default-features = false }

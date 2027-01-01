@@ -83,6 +83,7 @@ version = "0.7.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "serde",
  "serde_json",
@@ -726,6 +727,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "line-field",
  "own-window",
  "program-about",
@@ -746,6 +748,7 @@ dependencies = [
  "image",
  "image-webp",
  "jpeg-encoder",
+ "lang",
  "lopdf",
  "png 0.18.1",
  "serde",
@@ -908,6 +911,7 @@ dependencies = [
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "lang",
  "own-window",
  "png 0.18.1",
  "program-about",
@@ -989,6 +993,7 @@ version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "miniz_oxide 0.8.9",
  "program-about",
  "serde",
@@ -1016,6 +1021,7 @@ dependencies = [
  "disk-smart",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "windows 0.101.0",
 ]
@@ -1046,6 +1052,7 @@ dependencies = [
  "disk-scan",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "windows 0.101.0",
  "windows-core 0.101.0",
@@ -1057,6 +1064,7 @@ version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "shown-pictures",
  "windows 0.101.0",
@@ -1079,6 +1087,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "image",
+ "lang",
  "pulldown-cmark",
  "saphyr-parser",
  "windows 0.101.0",
@@ -1146,6 +1155,7 @@ dependencies = [
  "gpui_platform_windows",
  "hayro",
  "image",
+ "lang",
  "lopdf",
  "own-window",
  "program-about",
@@ -1664,6 +1674,7 @@ version = "0.6.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "serde",
  "serde_json",
@@ -2468,6 +2479,7 @@ version = "0.3.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "serde_json",
  "shown-pictures",
@@ -2483,6 +2495,7 @@ dependencies = [
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "lang",
  "own-window",
  "program-about",
  "ring",
@@ -2756,6 +2769,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "own-window",
  "png 0.18.1",
  "program-about",
@@ -2814,6 +2828,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "own-window",
  "program-about",
  "raw-window-handle",
@@ -2958,6 +2973,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lang"
+version = "0.1.0"
+
+[[package]]
 name = "latex-rust"
 version = "3.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3043,6 +3062,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "own-window",
  "program-about",
  "raw-window-handle",
@@ -3197,6 +3217,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "line-field",
  "own-window",
  "program-about",
@@ -3306,6 +3327,7 @@ version = "0.1.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "serde",
  "serde_json",
@@ -3493,6 +3515,7 @@ version = "0.0.0"
 dependencies = [
  "ft-plugin-guest",
  "gpui",
+ "lang",
  "line-field",
  "raw-window-handle",
  "windows 0.101.0",
@@ -3838,6 +3861,7 @@ dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "preview-archive",
  "preview-image",
  "preview-markdown",
@@ -3859,6 +3883,7 @@ dependencies = [
  "crc32fast",
  "encoding_rs",
  "flate2",
+ "lang",
  "lzma-rust2",
  "preview-text",
  "preview-window",
@@ -3873,6 +3898,7 @@ dependencies = [
  "gif",
  "image-webp",
  "jpeg-encoder",
+ "lang",
  "moxcms",
  "png 0.18.1",
  "preview-window",
@@ -3888,6 +3914,7 @@ dependencies = [
  "gif",
  "image-webp",
  "jpeg-encoder",
+ "lang",
  "memchr",
  "png 0.18.1",
  "preview-image",
@@ -3904,6 +3931,7 @@ dependencies = [
 name = "preview-media"
 version = "0.1.0"
 dependencies = [
+ "lang",
  "preview-image",
  "preview-window",
  "safe-read",
@@ -3916,6 +3944,7 @@ name = "preview-pdf"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "lang",
  "memchr",
  "preview-window",
  "safe-read",
@@ -3930,6 +3959,7 @@ name = "preview-text"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "lang",
  "memchr",
  "preview-window",
  "safe-read",
@@ -3941,6 +3971,7 @@ dependencies = [
 name = "preview-window"
 version = "0.1.0"
 dependencies = [
+ "lang",
  "safe-read",
  "windows 0.101.0",
  "windows-core 0.101.0",
@@ -4071,6 +4102,7 @@ dependencies = [
  "ft-common",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "png 0.18.1",
  "program-about",
  "ring-link",
@@ -4449,6 +4481,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "mgba-core",
  "own-window",
  "png 0.18.1",
@@ -4504,6 +4537,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "line-field",
  "own-window",
  "program-about",
@@ -4650,6 +4684,7 @@ name = "safe-read"
 version = "0.1.0"
 dependencies = [
  "ft-plugin-core",
+ "lang",
  "serde",
  "windows 0.101.0",
 ]
@@ -4739,6 +4774,7 @@ version = "0.1.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "serde",
  "serde_json",
@@ -5011,6 +5047,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "own-window",
  "program-about",
  "raw-window-handle",
@@ -5171,6 +5208,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "lang",
  "line-field",
  "own-window",
  "program-about",
@@ -5365,6 +5403,7 @@ version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "png 0.18.1",
  "program-about",
  "serde",
@@ -5726,6 +5765,7 @@ version = "0.3.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "lang",
  "program-about",
  "shown-pictures",
  "windows 0.101.0",

@@ -10,6 +10,9 @@ description = "Makes a file into another kind: pictures and PDFs into each other
 [lib]
 doctest = false
 
+[dependencies]
+lang = { path = "../lang", version = "0.1.0" }
+
 [target.'cfg(windows)'.dependencies]
 documents = { path = "../documents", version = "0.1.0" }
 # FFmpeg comes packed. The one lopdf has.

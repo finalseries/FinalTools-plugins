@@ -19,6 +19,7 @@ test = false
 [dependencies]
 gif = "0.14"
 image-webp = "0.2"
+lang = { path = "../lang", version = "0.1.0" }
 # Colour profiles, to sRGB.
 moxcms = "0.8"
 png = "0.18"

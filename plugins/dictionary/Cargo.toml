@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+lang = { path = "../../crates/lang", version = "0.1.0" }
 # The words that come with the plug-in are deflated in pieces.
 miniz_oxide = "0.8"
 # Youdao's answers and the kept record are JSON.

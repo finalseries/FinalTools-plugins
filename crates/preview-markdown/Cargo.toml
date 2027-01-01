@@ -17,6 +17,7 @@ path = "test-worker/main.rs"
 test = false
 
 [dependencies]
+lang = { path = "../lang", version = "0.1.0" }
 memchr = "2"
 # Without its writer of HTML, which nothing here needs, and with nothing unsafe in it.
 pulldown-cmark = { version = "0.13", default-features = false }
