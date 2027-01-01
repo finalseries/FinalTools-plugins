@@ -98,8 +98,8 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         words::EACH_ALL,
         words::SERVICE_DISPLAY,
         words::RISING,
-        words::OF_HOST,
-        words::RISING,
+        words::LINK_SPEED,
+        words::FALLING,
         words::HISTORY_OFF,
         words::KEEP_30,
     ];
