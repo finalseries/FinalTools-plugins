@@ -2,6 +2,7 @@ use super::*;
 use crate::disk::tests::Temp;
 use crate::performance::tests::{Computer, Now};
 use crate::shell::tests::{in_english, press, until, Stage};
+use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -756,22 +757,42 @@ fn write_this_computer() {
 
 #[test]
 fn what_guards_the_computer_is_told_by_the_best_of_each_kind() {
-    let guard = |states: &[u32]| programs::guard(states.iter().copied());
+    let (good, poor, rests) = (
+        Some(words::SYS_HEALTH_GOOD),
+        Some(words::SYS_HEALTH_POOR),
+        Some(words::SYS_HEALTH_RESTS),
+    );
+    let guard = |states: &[Option<u32>]| programs::guard(Some(true), states);
     // On, off, out of date and put off, as Windows writes them.
-    let (on, off, old, rests) = (0x61100, 0x60100, 0x61110, 0x62100);
+    let (on, off) = (Some(0x61100), Some(0x60100));
     assert_eq!(guard(&[]), None);
-    assert_eq!(guard(&[on]), Some(words::SYS_HEALTH_GOOD));
-    assert_eq!(guard(&[off]), Some(words::SYS_HEALTH_POOR));
-    assert_eq!(guard(&[old]), Some(words::SYS_HEALTH_POOR));
-    assert_eq!(guard(&[off, rests]), Some(words::SYS_HEALTH_RESTS));
+    assert_eq!(guard(&[on]), good);
+    assert_eq!(guard(&[off]), poor);
+    assert_eq!(guard(&[Some(0x61110)]), poor);
+    assert_eq!(guard(&[off, Some(0x62100)]), rests);
     // Windows' own is off while there is another.
-    assert_eq!(guard(&[off, on]), Some(words::SYS_HEALTH_GOOD));
+    assert_eq!(guard(&[off, on]), good);
+    // The one that cannot be read may be the one that is on.
+    assert_eq!(guard(&[off, None]), None);
+    assert_eq!(guard(&[on, None]), good);
+    // What is left there from when the Security Center ran is not how it is now.
+    assert_eq!(programs::guard(Some(false), &[on]), None);
+    assert_eq!(programs::guard(None, &[on]), None);
+}
 
+#[test]
+fn a_firewall_is_well_only_when_all_of_it_is_known_to_be_on() {
+    let (good, poor) = (Some(words::SYS_HEALTH_GOOD), Some(words::SYS_HEALTH_POOR));
     let firewall = programs::own_firewall;
-    assert_eq!(firewall([None; 3]), None);
-    assert_eq!(firewall([Some(1); 3]), Some(words::SYS_HEALTH_GOOD));
-    let one_off = [Some(1), Some(0), Some(1)];
-    assert_eq!(firewall(one_off), Some(words::SYS_HEALTH_POOR));
+    let (on, off) = (Some(1), Some(0));
+    assert_eq!(firewall(Some(true), [on; 3]), good);
+    assert_eq!(firewall(Some(true), [on, off, on]), poor);
+    assert_eq!(firewall(Some(true), [None, off, on]), poor);
+    assert_eq!(firewall(Some(true), [on, None, None]), None);
+    assert_eq!(firewall(Some(true), [None; 3]), None);
+    // It is set to be on, and does not run.
+    assert_eq!(firewall(Some(false), [on; 3]), poor);
+    assert_eq!(firewall(None, [on; 3]), None);
 }
 
 #[test]
@@ -780,4 +801,14 @@ fn the_servers_of_names_are_read_from_both_ways_of_writing_them() {
     assert_eq!(all("192.0.2.1,2001:db8::1"), ["192.0.2.1", "2001:db8::1"]);
     assert_eq!(all("192.0.2.1 192.0.2.2"), ["192.0.2.1", "192.0.2.2"]);
     assert!(all("").is_empty() && all("name.example").is_empty());
+
+    // By DHCPv6 they come as they are.
+    let (one, two): (Ipv6Addr, Ipv6Addr) = (
+        "2001:db8::1".parse().unwrap(),
+        "2001:db8::2".parse().unwrap(),
+    );
+    let both = [one.octets(), two.octets()].concat();
+    assert_eq!(personal::servers_of(&both), ["2001:db8::1", "2001:db8::2"]);
+    assert!(personal::servers_of(&both[..31]).is_empty());
+    assert!(personal::servers_of(&[]).is_empty());
 }

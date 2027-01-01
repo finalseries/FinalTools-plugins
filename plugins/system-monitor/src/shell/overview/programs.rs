@@ -7,6 +7,7 @@ use gpui::SharedString;
 use super::registry::{is_there, number, string, subkeys, CU, LM};
 use super::{is_day, public, Inventory, Rows};
 use crate::processes::copy::Names;
+use crate::services;
 use crate::words::{self, Word};
 
 const UNINSTALL: [&str; 2] = [
@@ -319,68 +320,72 @@ fn updates() -> Vec<SharedString> {
 }
 
 const CENTRE: &str = r"SOFTWARE\Microsoft\Security Center\Provider";
-const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
 /// What the programs of one kind have told Windows' Security Center: whether each is on, and then whether it is up to date.
-/// The best of them counts. None when there is none.
-pub fn guard(states: impl Iterator<Item = u32>) -> Option<Word> {
+/// The best of them counts. None when there is none, when what one says cannot be read and might be better, and when the
+/// Security Center does not run: then it is what it last knew.
+pub fn guard(runs: Option<bool>, states: &[Option<u32>]) -> Option<Word> {
     let one = |state: u32| match (state >> 12 & 0xf, state >> 4 & 0xf) {
-        (1, 0) => (0, words::SYS_HEALTH_GOOD),
-        (2, _) => (1, words::SYS_HEALTH_RESTS),
-        _ => (2, words::SYS_HEALTH_POOR),
+        (1, 0) => words::SYS_HEALTH_GOOD,
+        (2, _) => words::SYS_HEALTH_RESTS,
+        _ => words::SYS_HEALTH_POOR,
     };
-    states
-        .map(one)
-        .min_by_key(|(n, _)| *n)
-        .map(|(_, word)| word)
+    let all: Vec<_> = states.iter().map(|state| state.map(one)).collect();
+    let order = [
+        Some(words::SYS_HEALTH_GOOD),
+        None,
+        Some(words::SYS_HEALTH_RESTS),
+        Some(words::SYS_HEALTH_POOR),
+    ];
+    let best = order.into_iter().find(|word| all.contains(word)).flatten();
+    best.filter(|_| runs == Some(true))
 }
 
-/// Windows' own firewall: it is to be on for each kind of network. None when that is not said of any.
-pub fn own_firewall(kinds: [Option<u32>; 3]) -> Option<Word> {
-    let mut all = kinds.iter().flatten().peekable();
-    all.peek()?;
-    Some(match all.all(|on| *on == 1) {
-        true => words::SYS_HEALTH_GOOD,
-        false => words::SYS_HEALTH_POOR,
-    })
+/// Windows' own firewall: it is to run, and to be on for each kind of network. None when one of that is not known, and none
+/// is known to be off.
+pub fn own_firewall(runs: Option<bool>, kinds: [Option<u32>; 3]) -> Option<Word> {
+    let all = kinds.map(|on| on.map(|on| on == 1));
+    match runs {
+        Some(false) => Some(words::SYS_HEALTH_POOR),
+        _ if all.contains(&Some(false)) => Some(words::SYS_HEALTH_POOR),
+        Some(true) if all == [Some(true); 3] => Some(words::SYS_HEALTH_GOOD),
+        _ => None,
+    }
 }
 
 /// Whether what guards this computer is on. Windows' own library for it (wscapi) loads one for the network (urlmon), so it is
 /// read where the Security Center keeps it.
 fn guards(rows: &mut Rows) {
-    // A service that may not start leaves what it last knew.
-    let may_run =
-        |name| number(LM, &format!(r"{SERVICES}\{name}"), "Start").is_some_and(|start| start != 4);
+    let running = services::running();
+    let runs = |name: &str| {
+        let name: Vec<u16> = name.encode_utf16().collect();
+        Some(running.as_ref()?.contains(&services::key(&name)))
+    };
     let told = |kind| {
         let path = format!(r"{CENTRE}\{kind}");
         let ids = subkeys(LM, &path, 64).into_iter();
-        let states = ids.filter_map(|id| number(LM, &format!(r"{path}\{id}"), "STATE"));
-        may_run("wscsvc").then(|| guard(states)).flatten()
+        let states = ids.map(|id| number(LM, &format!(r"{path}\{id}"), "STATE"));
+        guard(runs("wscsvc"), &states.collect::<Vec<_>>())
     };
-    let firewall = || {
-        if !may_run("mpssvc") {
-            return Some(words::SYS_HEALTH_POOR);
-        }
-        // What an organisation has set counts before what was set here, which has another name for one.
-        own_firewall(
-            [
-                ("Domain", "Domain"),
-                ("Private", "Standard"),
-                ("Public", "Public"),
-            ]
-            .map(|(rule, own)| {
-                let rule = format!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\{rule}Profile");
-                let own =
-                    format!(r"{SERVICES}\SharedAccess\Parameters\FirewallPolicy\{own}Profile");
-                let on = |path: &str| number(LM, path, "EnableFirewall");
-                on(&rule).or_else(|| on(&own))
-            }),
-        )
-    };
+    // What an organisation has set counts before what was set here, which has another name for one.
+    let kinds = [
+        ("Domain", "Domain"),
+        ("Private", "Standard"),
+        ("Public", "Public"),
+    ];
+    let kinds = kinds.map(|(rule, own)| {
+        let rule = format!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\{rule}Profile");
+        let own = format!(
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\{own}Profile"
+        );
+        let on = |path: &str| number(LM, path, "EnableFirewall");
+        on(&rule).or_else(|| on(&own))
+    });
     let other = told("Fw").filter(|word| *word == words::SYS_HEALTH_GOOD);
+    let firewall = other.or_else(|| own_firewall(runs("mpssvc"), kinds));
     for (label, word) in [
         (words::SYS_ANTIVIRUS, told("Av")),
-        (words::SYS_FIREWALL, other.or_else(firewall)),
+        (words::SYS_FIREWALL, firewall),
     ] {
         rows.push((label.text(), word.unwrap_or(words::UNAVAILABLE).text()));
     }

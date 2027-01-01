@@ -112,7 +112,13 @@ pub fn number(root: HKEY, path: &str, field: &str) -> Option<u32> {
 
 /// Exactly so many of them.
 pub fn bytes<const N: usize>(root: HKEY, path: &str, field: &str) -> Option<[u8; N]> {
-    let (mut data, mut len) = ([0; N], N as u32);
+    blob(root, path, field)?.try_into().ok()
+}
+
+/// As many as there are, up to 4 KB.
+pub fn blob(root: HKEY, path: &str, field: &str) -> Option<Vec<u8>> {
+    let mut data = vec![0u8; 4096];
+    let mut len = data.len() as u32;
     let (path, field) = (HSTRING::from(path), HSTRING::from(field));
     let to = Some(data.as_mut_ptr().cast());
     // SAFETY: the buffer is as long as said.
@@ -127,5 +133,6 @@ pub fn bytes<const N: usize>(root: HKEY, path: &str, field: &str) -> Option<[u8;
             Some(&mut len),
         )
     };
-    (read == ERROR_SUCCESS && len as usize == N).then_some(data)
+    data.truncate(len as usize);
+    (read == ERROR_SUCCESS).then_some(data)
 }

@@ -103,17 +103,29 @@ fn kept_number(family: &str, id: &str, field: &str) -> Option<u32> {
     registry::number(HKEY_LOCAL_MACHINE, &place(family, id), field)
 }
 
+/// The servers a router gave by DHCPv6, one after the other. None of them when that is not what it is.
+pub(super) fn servers_of(data: &[u8]) -> Vec<String> {
+    let (all, rest) = data.as_chunks::<16>();
+    let all = all.iter().filter(|_| rest.is_empty());
+    all.map(|ip| Ipv6Addr::from(*ip).to_string()).collect()
+}
+
 /// Where an adapter asks for names. What was set by hand counts before what a router gave.
 fn name_servers(id: &str) -> Vec<String> {
-    let of = |family: &str| {
-        let fields = ["NameServer", "DhcpNameServer"].into_iter();
-        let mut lists = fields
-            .filter_map(|field| kept(family, id, field))
-            .map(|list| servers_in(&list));
-        lists.find(|servers| !servers.is_empty())
+    let list = |family, field| servers_in(&kept(family, id, field).unwrap_or_default());
+    let given = || {
+        let data = registry::blob(HKEY_LOCAL_MACHINE, &place("Tcpip6", id), "Dhcpv6DNSServers");
+        servers_of(&data.unwrap_or_default())
     };
-    let all = ["Tcpip", "Tcpip6"].into_iter().filter_map(of);
-    all.flatten().collect()
+    let or = |one: Vec<String>, other: &dyn Fn() -> Vec<String>| match one.is_empty() {
+        true => other(),
+        false => one,
+    };
+    let mut all = or(list("Tcpip", "NameServer"), &|| {
+        list("Tcpip", "DhcpNameServer")
+    });
+    all.extend(or(list("Tcpip6", "NameServer"), &given));
+    all
 }
 
 /// A table of Windows', which is given back.

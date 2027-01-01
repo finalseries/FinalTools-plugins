@@ -270,6 +270,13 @@ pub fn host_now(key: &Key) -> Host {
     of.map_or(Host::Unsure(0, Doubt::Unread), |of| of.host.clone())
 }
 
+/// Those that run now. None when Windows does not say.
+pub fn running() -> Option<HashSet<Key>> {
+    let all = list(&sys::Manager::open().ok()?).ok()?;
+    let all = all.iter().filter(|of| Is::of(of.state) == Is::Running);
+    Some(all.map(|of| key(&of.name)).collect())
+}
+
 /// One of them, with how it is set where that is known.
 pub type Known = (Arc<Service>, Option<Arc<Config>>);
 
