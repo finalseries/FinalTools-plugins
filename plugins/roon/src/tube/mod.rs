@@ -1987,8 +1987,19 @@ impl<W: Way> Tube<W> {
         let Some((ask, told)) = &mut self.queue else {
             return;
         };
-        let items = self.deck.left().iter().take(queue::MOST).enumerate();
+        let items = self.deck.left().iter().take(queue::MOST);
+        // Each deck id keeps the same track. A NaN length still compares unequal to itself.
+        if !anew
+            && items.len() == told.len()
+            && items
+                .clone()
+                .zip(told.iter())
+                .all(|(item, old)| item.id == old.id && !old.length.is_some_and(f64::is_nan))
+        {
+            return;
+        }
         let items: Vec<Queued> = items
+            .enumerate()
             .map(|(n, item)| Queued {
                 id: item.id,
                 length: item.track.length,

@@ -355,6 +355,47 @@ fn what_plays_is_liked_until_the_person_says_otherwise() {
 }
 
 #[test]
+fn the_queue_follows_items_even_when_the_song_is_the_same() {
+    let folder = Folder::new();
+    let mut tube = made(&folder);
+    let (send, news) = channel();
+    tube.desk.way.0 = send;
+    let queue = || match news.try_recv().unwrap() {
+        News::Queue {
+            ask: 4,
+            items: Some(items),
+        } => items,
+        other => panic!("{other:?}"),
+    };
+    tube.order(Order::Queue {
+        zone: OUTPUT.into(),
+        ask: 4,
+    });
+    assert!(queue().is_empty());
+    tube.deck.play_all(vec![track("a"); queue::MOST], false);
+    tube.tell_queue(false);
+    let first = queue();
+    tube.deck.add_last(vec![track("a")]);
+    tube.tell_queue(false);
+    assert!(news.try_recv().is_err());
+    tube.deck.add_next(vec![track("a")]);
+    tube.tell_queue(false);
+    let next = queue();
+    assert_eq!(next.len(), queue::MOST);
+    assert_eq!(first[0], next[0]);
+    assert_ne!(first[1].id, next[1].id);
+    assert_eq!(first[1], next[2]);
+
+    let mut song = track("a");
+    song.length = Some(f64::NAN);
+    tube.deck.play_all(vec![song], false);
+    for _ in 0..2 {
+        tube.tell_queue(false);
+        assert!(queue()[0].length.unwrap().is_nan());
+    }
+}
+
+#[test]
 fn songs_are_played_one_after_the_other() {
     let mut run = Run::plain();
     let empty = run.zone(|_| true);
