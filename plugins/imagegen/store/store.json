@@ -1,6 +1,6 @@
 {
-  "version": "0.5.0",
-  "released": "2026-12-31",
+  "version": "0.6.0",
+  "released": "2027-01-01",
   "summary": "打一句话就画一张，点图接着改",
   "category": "media",
   "online": true,
@@ -15,8 +15,7 @@
     "一张图最多用 4 张参考图，同时最多画 8 张"
   ],
   "changes": [
-    "登录和密钥搬到「管理中心 › 我的扩展 › AI 生图」，不开窗口也能改；要用比 0.17.0 新的 FinalTools，旧版仍在窗口里",
-    "还没登录就按下画，窗口里照样可以当场登录或填密钥，弄好就接着画"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "feature",
@@ -103,5 +102,30 @@
     { "file": "canvas.png", "title": "点图接着改，每一步都留着" },
     { "file": "library.png", "title": "画过的图都在图库里" },
     { "file": "paint.png", "title": "涂出一处，只改那里" }
-  ]
+  ],
+  "en": {
+    "summary": "Describe an image to create it, then click it to keep changing it",
+    "features": [
+      "Its own window: describe an image, press Enter, and it’s created and saved to Downloads",
+      "Click an image to keep changing it. Lines connect each step, and they all stay on the canvas",
+      "If Codex on this PC is signed in with ChatGPT, you can start right away. No need to sign in again",
+      "Or sign in with a code, or add an OpenAI or Gemini (Nano Banana) key",
+      "Library: every image you’ve created is there to search, add to favorites, or drag onto the canvas",
+      "Improved prompts: your description is made clearer before the image is created. Your own words are kept, and you can turn this off anytime",
+      "Paint over an area to change only that. You can also create images with a transparent background",
+      "Use up to 4 reference images for each image, and create up to 8 at once"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "A ChatGPT subscription, an OpenAI key, or a Gemini key with billing set up",
+    "network": "Prompts and reference images go to the company you choose",
+    "running": "Stops when you close the window",
+    "cost": "A subscription counts toward your plan’s usage. A key is charged at that company’s prices",
+    "shots": [
+      { "file": "canvas-en.png", "title": "Click to keep changing it. Every step is kept" },
+      { "file": "library-en.png", "title": "Every image you’ve created is in the library" },
+      { "file": "paint-en.png", "title": "Paint over an area to change only that" }
+    ]
+  }
 }

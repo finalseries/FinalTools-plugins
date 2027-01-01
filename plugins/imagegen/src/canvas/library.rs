@@ -8,6 +8,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use lang::{tr, trf};
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 
 use super::recycle;
@@ -116,15 +117,19 @@ pub fn offset() -> i64 {
 pub fn day(time: u64, now: u64) -> String {
     const DAY: u64 = 86_400;
     match (now / DAY).checked_sub(time / DAY) {
-        Some(0) => return "今天".into(),
-        Some(1) => return "昨天".into(),
+        Some(0) => return tr!("今天", "Today").into(),
+        Some(1) => return tr!("昨天", "Yesterday").into(),
         _ => {}
     }
     let (year, month, day) = crate::name::date(time);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let named = MONTHS[month as usize - 1];
     if year == crate::name::date(now).0 {
-        format!("{month}月{day}日")
+        trf!("{month}月{day}日", "{named} {day}")
     } else {
-        format!("{year}年{month}月{day}日")
+        trf!("{year}年{month}月{day}日", "{named} {day}, {year}")
     }
 }
 
@@ -211,11 +216,21 @@ pub mod tests {
     fn days_are_said_as_people_do() {
         // 2026-12-30 01:00.
         let now = 1_798_592_400;
-        assert_eq!(day(now, now), "今天");
-        assert_eq!(day(now - 7_200, now), "昨天");
-        assert_eq!(day(now - 8 * 86_400, now), "12月22日");
-        assert_eq!(day(now - 370 * 86_400, now), "2025年12月25日");
-        assert_eq!(day(now + 90_000, now), "12月31日", "a clock that is wrong");
+        lang::with(lang::Lang::Zh, || {
+            assert_eq!(day(now, now), "今天");
+            assert_eq!(day(now - 7_200, now), "昨天");
+            assert_eq!(day(now - 8 * 86_400, now), "12月22日");
+            assert_eq!(day(now - 370 * 86_400, now), "2025年12月25日");
+            assert_eq!(day(now + 90_000, now), "12月31日", "a clock that is wrong");
+        });
+        lang::with(lang::Lang::En, || {
+            assert_eq!(
+                [day(now, now), day(now - 7_200, now)],
+                ["Today", "Yesterday"]
+            );
+            assert_eq!(day(now - 8 * 86_400, now), "Dec 22");
+            assert_eq!(day(now - 370 * 86_400, now), "Dec 25, 2025");
+        });
         assert!(offset().abs() <= 15 * 3_600);
     }
 }

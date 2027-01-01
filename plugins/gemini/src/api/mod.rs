@@ -7,11 +7,13 @@ mod google;
 mod responses;
 
 use ft_plugin_guest::core::protocol::Header;
+use lang::{tr, trf};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::who::Who;
+use lang::Spoken;
 
 /// A question that was answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -173,11 +175,11 @@ pub fn answer(
     question: &str,
     status: u16,
     body: &[u8],
-) -> Result<Turn, String> {
+) -> Result<Turn, Spoken> {
     let name = who.name();
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if status != 200 {
-        return Err(refused(who, status, &value));
+        return Err(Spoken::of(|| refused(who, status, &value)));
     }
     let said = match who {
         Who::Gemini => google::said(&value),
@@ -185,13 +187,24 @@ pub fn answer(
         Who::ChatGpt | Who::Grok => responses::said(&value),
     };
     match said {
-        None => Err(format!("看不懂 {name} 的回答：接口可能改了，等插件更新")),
-        Some(Said::TooLong) => Err(format!(
-            "{name} 想得太久，没写出回答就到了长度上限；把问题问得小一点"
-        )),
-        Some(Said::Declined) => Err(format!(
-            "{name} 没有回答：可能被它的内容审查拦下，换个说法再试"
-        )),
+        None => Err(Spoken::of(|| {
+            trf!(
+            "看不懂 {name} 的回答：接口可能改了，等插件更新",
+            "Couldn’t read the answer from {name}. Its API may have changed. Look for an update to this extension."
+        )
+        })),
+        Some(Said::TooLong) => Err(Spoken::of(|| {
+            trf!(
+            "{name} 想得太久，没写出回答就到了长度上限；把问题问得小一点",
+            "{name} reached its length limit before it wrote an answer. Try a smaller question."
+        )
+        })),
+        Some(Said::Declined) => Err(Spoken::of(|| {
+            trf!(
+            "{name} 没有回答：可能被它的内容审查拦下，换个说法再试",
+            "{name} didn’t answer. Its content filter may have blocked the question. Try different wording."
+        )
+        })),
         Some(Said::Answer { text, cut, steps }) => Ok(Turn {
             question: question.into(),
             answer: text,
@@ -230,29 +243,59 @@ fn refused(who: Who, status: u16, value: &Value) -> String {
         .unwrap_or_default();
     match why {
         Refusal::Key => {
-            format!("{name} 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就到设置里更换")
+            trf!(
+                "{name} 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就到设置里更换",
+                "{name} says this key isn’t valid. A new key takes about a minute to work. If it still doesn’t, replace it in Settings."
+            )
         }
         Refusal::Unpaid => {
-            format!("这个密钥的项目没开通付费，用不了这个模型：换一个模型，或到 {site} 开通")
+            trf!(
+                "这个密钥的项目没开通付费，用不了这个模型：换一个模型，或到 {site} 开通",
+                "This model requires billing, which isn’t set up for your key’s project. Choose another model, or set up billing at {site}."
+            )
         }
         Refusal::Empty => {
-            format!("{name} 的 API 余额用完了，到 {site} 充值后再问；它和网页版的订阅是分开的")
+            trf!(
+                "{name} 的 API 余额用完了，到 {site} 充值后再问；它和网页版的订阅是分开的",
+                "You’ve used up your {name} API credits. Add more at {site}, then ask again. A subscription to the {name} app doesn’t include them."
+            )
         }
-        Refusal::Spent => format!("额度用完了：过一阵再问，换一个模型，或到 {site} 提高额度"),
-        Refusal::Fast => "问得太快或额度用完了，过一分钟再问".into(),
-        Refusal::Denied => format!("{name} 拒绝了这个密钥：权限不够，或所在地区不支持"),
-        Refusal::NoModel => "这个密钥用不了选的模型，到设置里换一个再问".into(),
-        Refusal::Talk => "对话太长，超过了模型能读的长度：开新对话再问".into(),
-        Refusal::Busy => format!("{name} 暂时出错或太忙，稍后再问"),
+        Refusal::Spent => trf!(
+            "额度用完了：过一阵再问，换一个模型，或到 {site} 提高额度",
+            "You’ve reached your usage limit. Ask again later, choose another model, or raise the limit at {site}."
+        ),
+        Refusal::Fast => tr!(
+            "问得太快或额度用完了，过一分钟再问",
+            "You’re asking too quickly or have reached your usage limit. Ask again in a minute."
+        ).into(),
+        Refusal::Denied => trf!(
+            "{name} 拒绝了这个密钥：权限不够，或所在地区不支持",
+            "{name} refused this key. It may not have permission, or your region may not be supported."
+        ),
+        Refusal::NoModel => tr!(
+            "这个密钥用不了选的模型，到设置里换一个再问",
+            "This key can’t use the chosen model. Choose another one in Settings, then ask again."
+        ).into(),
+        Refusal::Talk => tr!(
+            "对话太长，超过了模型能读的长度：开新对话再问",
+            "This chat is too long for the model to read. Start a new chat, then ask again."
+        ).into(),
+        Refusal::Busy => trf!(
+            "{name} 暂时出错或太忙，稍后再问",
+            "{name} is busy or having a problem. Ask again later."
+        ),
         Refusal::Other => {
             let plain = |c: char| c.is_ascii_lowercase() || c == '_' || c == '-';
             let shown = !word.is_empty() && word.len() <= 40 && word.chars().all(plain);
             let word = if shown {
-                format!("，{word}")
+                trf!("，{word}", ", {word}")
             } else {
                 String::new()
             };
-            format!("{name} 不接受这个请求（{status}{word}）")
+            trf!(
+                "{name} 不接受这个请求（{status}{word}）",
+                "{name} didn’t accept this request ({status}{word})."
+            )
         }
     }
 }

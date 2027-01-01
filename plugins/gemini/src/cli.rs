@@ -68,6 +68,8 @@ pub enum Lost {
     Silent,
     /// In its own words.
     Said(String),
+    /// It wanted to use a tool of a server the person has for their work.
+    Tools,
 }
 
 /// What goes to a program and what it comes to, of one line it said.

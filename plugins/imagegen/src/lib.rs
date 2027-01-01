@@ -26,7 +26,10 @@ const MAX_AT_ONCE: usize = 8;
 const MAX_REFERENCES: usize = 4;
 /// One reference picture; as a data URL it stays under OpenAI's 20 MiB.
 const MAX_REFERENCE_BYTES: u64 = 15_000_000;
-const TOO_LARGE: &str = "太大了，一张参考图最多 15 MB";
+const TOO_LARGE: lang::Text = lang::Text::new(
+    "太大了，一张参考图最多 15 MB",
+    "Too large. A reference image can be up to 15 MB.",
+);
 /// All of them together.
 const MAX_REFERENCES_BYTES: usize = 20_000_000;
 /// And for Gemini, whose whole request is 20 MB at most, with the pictures in base64.

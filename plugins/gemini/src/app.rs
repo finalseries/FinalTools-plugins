@@ -121,6 +121,7 @@ pub enum Why {
 
 /// The send button's whole name, as the page may have it in each language. Nothing else tells it apart: its class is that
 /// of most others, and one that merely speaks of sending, such as "Send feedback", is not it.
+// One language: the names that the page of Gemini gives its button.
 const SEND: &[&str] = &[
     "Send message",
     "Send",
@@ -185,6 +186,7 @@ fn send_button<'a>(before: &[Button], now: &'a [Button]) -> Option<&'a Button> {
 /// The plan, as the button of the account says it: `Google Account: Name (address) Pro`, in the page's language. Empty for
 /// none, and nothing when it says something else.
 pub fn plan(button: &str) -> Option<String> {
+    // One language: the page's own bracket.
     let (_, plan) = button.rsplit_once([')', '）'])?;
     Some(plan.trim().into())
 }

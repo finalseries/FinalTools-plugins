@@ -97,8 +97,7 @@ impl Tongue for Grok {
                     // A tool of a server the person has for their work. It asks for leave first, which is refused, unless
                     // the person gave it for always.
                     Some("tool_call") if update["_meta"]["x.ai/tool"]["name"] == "use_tool" => {
-                        let words = "它想用你接的其他工具，已经停止；换个说法再问";
-                        heard.told.push(Told::Lost(Lost::Said(words.into())));
+                        heard.told.push(Told::Lost(Lost::Tools));
                     }
                     Some("tool_call") => {
                         self.words.pause();

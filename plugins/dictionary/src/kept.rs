@@ -215,6 +215,7 @@ pub fn csv(notes: &[Note], east: i64, lang: Lang) -> Vec<u8> {
 
 /// Always in quotes: Anki takes a line that begins with a bare `#` for a remark.
 fn cell(text: &str) -> String {
+    // One language: signs, whatever the words are in.
     // Excel would work out what looks like a formula, quoted or not, and in East Asia also with the wide signs.
     let formula = text
         .trim_start()

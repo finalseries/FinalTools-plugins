@@ -2,12 +2,16 @@
   "api": 2,
   "id": "dictionary",
   "name": "查词",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "FinalTools",
   "description": "复制一个英文或日语词再打开 FinalTools，第一行就是读音和意思。打「fy ubiquitous」或「fy 食べる」看意思和例句，按 Enter 听发音；打「fy 无处不在」找英文怎么说，按 Ctrl+J 换成日语。常用词在本机查，断网也能用；例句、新词和中文找外文会连到有道词典，发送你查的那个词。FinalTools 是英文界面时，可以反过来查中文：看拼音和英文意思。不是有道的产品。",
-  "keywords": ["fy", "查词", "词典", "dict"],
+  "keywords": ["fy", "查词", "词典", "dict", "dictionary"],
   "settings": true,
   "answers": { "attached": 120, "typed": "latin", "scripts": ["kana", "han"] },
   "entry": "dictionary.exe",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "Dictionary",
+    "description": "Copy a Chinese or Japanese word, open FinalTools, and see how it’s said and what it means. Type “fy 无处不在” or “fy 食べる” for meanings and examples, and press Enter to hear it. Type “fy ubiquitous” to find the Chinese, with pinyin, and press Enter to paste it. Common words work offline. For examples, audio, and words that aren’t on this PC, the word you look up is sent to Youdao Dictionary. You can turn this off. Not a Youdao product."
+  }
 }

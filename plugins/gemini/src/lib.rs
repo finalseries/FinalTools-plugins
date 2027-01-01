@@ -181,6 +181,17 @@ mod plugin {
     }
 
     impl Plugin for Ask {
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
+        fn language(&mut self, language: &str, _: &mut Host) {
+            lang::told(language);
+            if let Some(mut panel) = self.there() {
+                panel.say_again();
+            }
+        }
+
         fn ask(&mut self, ask: u32, text: &str, from: AskFrom, host: &mut Host) {
             host.answer(ask, offer(text, from));
         }

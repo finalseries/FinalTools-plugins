@@ -2,14 +2,17 @@
 //! ([`crate::canvas::page`]) it is only there for who cannot pay yet, and what is there is changed on that page.
 
 use gpui::{div, px, AnyElement, CursorStyle, FontWeight, MouseButton, Stateful};
+use lang::{tr, trf, Text};
 
 use super::parts::{colored, panel, tip};
 use super::*;
+use crate::canvas::graph::SUBSCRIPTION;
 use crate::canvas::icons;
-use crate::canvas::page::AT;
+use crate::canvas::page::{AT, UNKEPT};
 use crate::{chatgpt, wallet};
 
 const WIDE: f32 = 460.;
+const PASTE: Text = Text::new("把密钥贴在这里", "Paste your key here");
 /// So much at once is pasted, not typed.
 const PASTED: usize = 20;
 
@@ -19,11 +22,18 @@ pub(super) struct Sheet {
     field: Entity<Field>,
     /// How long the text in it was.
     was: usize,
-    wrong: Option<&'static str>,
+    wrong: Option<Text>,
     /// Taking this one away was pressed once.
     sure: Option<Lane>,
     /// What was to be drawn when it turned out that nobody pays for it, on which canvas, and who was to.
     then: Option<(PathBuf, Vec<Id>, Lane)>,
+}
+
+impl Sheet {
+    /// As the language is now.
+    pub(super) fn hint(&self, cx: &mut Context<Desk>) {
+        self.field.update(cx, |f, _| f.hint(PASTE.s()));
+    }
 }
 
 fn button(id: &'static str, name: &'static str) -> Stateful<gpui::Div> {
@@ -61,7 +71,7 @@ impl Desk {
     pub(super) fn open_sheet(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         if self.sheet.is_none() && !self.lanes().is_empty() {
-            let field = cx.new(|cx| Field::new("把密钥贴在这里", 13., None, cx));
+            let field = cx.new(|cx| Field::new(PASTE.s(), 13., None, cx));
             cx.subscribe(&field, |desk, _, said, cx| desk.key_typed(said, cx))
                 .detach();
             self.moves.forget(|k| *k == Key::Sheet);
@@ -143,7 +153,12 @@ impl Desk {
                     self.take_key(lane, cx);
                 }
             }
-            Said::Full => sheet.wrong = Some("太长了，这不像密钥"),
+            Said::Full => {
+                sheet.wrong = Some(Text::new(
+                    "太长了，这不像密钥",
+                    "This is too long to be an API key",
+                ))
+            }
             Said::Changed | Said::Files(_) => {}
         }
     }
@@ -177,7 +192,7 @@ impl Desk {
         let kept = self.ways.safe.change(how).is_ok();
         self.wallet = self.ways.safe.load();
         if !kept {
-            self.say("没存下来：看看磁盘是不是满了", cx);
+            self.say(UNKEPT, cx);
         }
         cx.notify();
         kept
@@ -220,7 +235,14 @@ impl Desk {
     /// A picture found the sign-in over, which the wallet may have told before. Another may have been made since.
     pub(super) fn signed_out(&mut self, cx: &mut Context<Self>) {
         if !self.can_pay(Lane::Account) {
-            self.say_with("ChatGPT 登录已失效", Some(After::Account), cx);
+            self.say_with(
+                Text::new(
+                    "ChatGPT 登录已失效",
+                    "You’re no longer signed in to ChatGPT",
+                ),
+                Some(After::Account),
+                cx,
+            );
         }
     }
 
@@ -279,12 +301,7 @@ impl Desk {
         cx.notify();
     }
 
-    pub(super) fn signed(
-        &mut self,
-        of: u64,
-        done: Result<(), &'static str>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn signed(&mut self, of: u64, done: Result<(), Text>, cx: &mut Context<Self>) {
         // Whoever pressed too late to stop it is signed in, and sees that.
         self.wallet = self.ways.safe.load();
         if !self.sign_in.over(of, done) {
@@ -292,7 +309,7 @@ impl Desk {
         }
         match done {
             Ok(()) => {
-                self.say("已登录 ChatGPT", cx);
+                self.say(Text::new("已登录 ChatGPT", "Signed in to ChatGPT"), cx);
                 self.can_pay_now(Lane::Account, cx);
             }
             Err(why) if self.sheet.is_none() => {
@@ -317,9 +334,9 @@ impl Desk {
                     .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if self.apart {
-                        "登录或填密钥"
+                        tr!("登录或填密钥", "Sign In or Add a Key")
                     } else {
-                        "登录和密钥"
+                        tr!("登录和密钥", "Sign-In and Keys")
                     }),
             )
             .child(
@@ -327,7 +344,7 @@ impl Desk {
                     "sheet_close",
                     icons::CLOSE,
                     30.,
-                    "关上（Esc）",
+                    tr!("关上（Esc）", "Close (Esc)"),
                     theme::faint(),
                 )
                 .mr(px(-6.))
@@ -346,7 +363,13 @@ impl Desk {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(head)
-            .child(small("有一个就能画。用哪个画，在输入框的设置里换。").mb(px(8.)))
+            .child(
+                small(tr!(
+                    "有一个就能画。用哪个画，在输入框的设置里换。",
+                    "Any one is enough. Choose which to use in the text box settings."
+                ))
+                .mb(px(8.)),
+            )
             .children(self.lanes().into_iter().flat_map(|lane| {
                 let row = match lane {
                     Lane::Account => self.account_row(cx),
@@ -354,9 +377,18 @@ impl Desk {
                 };
                 [row, split()]
             }))
-            .child(small("加密存在这台电脑里，只发给它自己那一家。").mt(px(12.)))
+            .child(
+                small(tr!(
+                    "加密存在这台电脑里，只发给它自己那一家。",
+                    "Encrypted on this PC and sent only to the company each belongs to."
+                ))
+                .mt(px(12.)),
+            )
             .when(self.apart, |card| {
-                card.child(small(format!("以后要更换、删掉或退出：{AT}")))
+                card.child(small(trf!(
+                    "以后要更换、删掉或退出：{AT}",
+                    "To change or remove these later, go to {AT}."
+                )))
             });
         let all = div()
             .id("sheet_behind")
@@ -422,15 +454,22 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let sure = self.sheet.as_ref().is_some_and(|s| s.sure == Some(lane));
-        button(id, if sure { "再点一次" } else { name })
-            .when(sure, |s| s.text_color(theme::danger()))
-            .on_click(cx.listener(move |d, _, _, cx| d.take_away(lane, cx)))
-            .into_any_element()
+        button(
+            id,
+            if sure {
+                tr!("再点一次", "Click Again")
+            } else {
+                name
+            },
+        )
+        .when(sure, |s| s.text_color(theme::danger()))
+        .on_click(cx.listener(move |d, _, _, cx| d.take_away(lane, cx)))
+        .into_any_element()
     }
 
     fn account_row(&self, cx: &mut Context<Self>) -> gpui::Div {
-        const NAME: &str = "ChatGPT 订阅";
-        let stop = button("sign_in_stop", "取消")
+        let name = SUBSCRIPTION.s();
+        let stop = button("sign_in_stop", tr!("取消", "Cancel"))
             .on_click(cx.listener(|d, _, _, cx| d.stop_sign_in(cx)))
             .into_any_element();
         match &self.sign_in {
@@ -452,39 +491,55 @@ impl Desk {
                     .text_size(px(26.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor(CursorStyle::PointingHand)
-                    .tooltip(tip("点一下复制"))
+                    .tooltip(tip(tr!("点一下复制", "Click to copy")))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         copy(&copied, cx);
-                        d.say("已复制登录码", cx);
+                        d.say(Text::new("已复制登录码", "Sign-in code copied"), cx);
                     }))
                     .child(code.clone());
-                let open = strong("code_open", "复制并打开网页").on_click(cx.listener(
-                    move |_, _, _, cx| {
+                let open = strong("code_open", tr!("复制并打开网页", "Copy and Open Website"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
                         copy(&opened, cx);
                         cx.open_url(chatgpt::PAGE);
-                    },
-                ));
+                    }));
                 let line = div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(
                         small(
-                            "在网页里登录，贴上这个码，这里会自动接上。\n15 分钟内有效，别给别人。",
+                            tr!(
+                                "在网页里登录，贴上这个码，这里会自动接上。\n15 分钟内有效，别给别人。",
+                                "Sign in on the website and paste this code. This updates by itself.\nGood for 15 minutes. Don’t share it with anyone."
+                            ),
                         )
                         .flex_1()
                         .min_w_0(),
                     )
                     .child(open);
-                self.row_of(NAME, "等你在浏览器里登录…", vec![stop])
-                    .child(shown)
-                    .child(line)
+                self.row_of(
+                    name,
+                    tr!(
+                        "等你在浏览器里登录…",
+                        "Waiting for you to sign in in your browser…"
+                    ),
+                    vec![stop],
+                )
+                .child(shown)
+                .child(line)
             }
-            SignIn::Goes { .. } => self.row_of(NAME, "正在向 OpenAI 要登录码…", vec![stop]),
+            SignIn::Goes { .. } => self.row_of(
+                name,
+                tr!(
+                    "正在向 OpenAI 要登录码…",
+                    "Getting a sign-in code from OpenAI…"
+                ),
+                vec![stop],
+            ),
             other => {
-                let row = self.row_of(NAME, self.account_note(), self.account_does(cx));
+                let row = self.row_of(name, self.account_note(), self.account_does(cx));
                 match other {
-                    SignIn::Failed(why) => row.child(small(*why).text_color(theme::danger())),
+                    SignIn::Failed(why) => row.child(small(why.s()).text_color(theme::danger())),
                     _ => row,
                 }
             }
@@ -493,13 +548,16 @@ impl Desk {
 
     fn account_note(&self) -> String {
         let Some(session) = self.wallet.account() else {
-            return "用订阅额度，不另收费；在 Codex 登录过就直接用它的".into();
+            return tr!(
+                "用订阅额度，不另收费；在 Codex 登录过就直接用它的",
+                "Uses your plan, at no extra cost. If you’re signed in to Codex, that sign-in is used."
+            ).into();
         };
         let plan = session.plan_name().map(|p| format!(" · {p}"));
         let who = if self.wallet.by_codex() {
-            "正在用 Codex 的登录"
+            tr!("正在用 Codex 的登录", "Using the Codex sign-in")
         } else {
-            "已登录"
+            tr!("已登录", "Signed in")
         };
         format!("{who}{}", plan.unwrap_or_default())
     }
@@ -521,36 +579,46 @@ impl Desk {
         if wallet.by_codex() {
             // One made here before is there to be chosen, and only then to be taken away.
             return vec![match wallet.session {
-                Some(_) => choose("use_own", "改用登录码登的", true, cx),
-                None => begin(button("sign_in", "换账号"), cx),
+                Some(_) => choose(
+                    "use_own",
+                    tr!("改用登录码登的", "Use Code Sign-In"),
+                    true,
+                    cx,
+                ),
+                None => begin(button("sign_in", tr!("换账号", "Change Account")), cx),
             }];
         }
         if wallet.session.is_none() {
-            return vec![begin(strong("sign_in", "登录"), cx)];
+            return vec![begin(strong("sign_in", tr!("登录", "Sign In")), cx)];
         }
-        let out = self.away_button(Lane::Account, "sign_out", "退出", cx);
+        let out = self.away_button(Lane::Account, "sign_out", tr!("退出", "Sign Out"), cx);
         let codex = wallet.codex.is_some();
-        let codex = codex.then(|| choose("use_codex", "改用 Codex 的", false, cx));
+        let codex =
+            codex.then(|| choose("use_codex", tr!("改用 Codex 的", "Use Codex"), false, cx));
         [out].into_iter().chain(codex).collect()
     }
 
     fn key_row(&self, lane: Lane, cx: &mut Context<Self>) -> gpui::Div {
         let (name, ids) = match lane {
             Lane::Gemini => (
-                "Gemini 密钥",
+                tr!("Gemini 密钥", "Gemini API key"),
                 ["gemini", "gemini_off", "gemini_page", "gemini_take"],
             ),
-            Lane::Account | Lane::Key => {
-                ("OpenAI 密钥", ["key", "key_off", "key_page", "key_take"])
-            }
+            Lane::Account | Lane::Key => (
+                tr!("OpenAI 密钥", "OpenAI API key"),
+                ["key", "key_off", "key_page", "key_take"],
+            ),
         };
         let has = self.can_pay(lane);
         let sheet = self.sheet.as_ref();
         let typing = sheet.filter(|s| s.typing == Some(lane));
         let note = if has {
-            "已填入 · 按张收费"
+            tr!("已填入 · 按张收费", "Added · Charged for each image")
         } else {
-            "按张收费，从你的密钥扣"
+            tr!(
+                "按张收费，从你的密钥扣",
+                "Each image is charged to your key"
+            )
         };
         let change = |lane, id, name, cx: &mut Context<Self>| {
             button(id, name)
@@ -560,9 +628,13 @@ impl Desk {
         let Some(sheet) = typing else {
             let mut does = Vec::new();
             if has {
-                does.push(self.away_button(lane, ids[1], "删掉", cx));
+                does.push(self.away_button(lane, ids[1], tr!("删掉", "Delete"), cx));
             }
-            let name_ = if has { "更换" } else { "填写" };
+            let name_ = if has {
+                tr!("更换", "Change")
+            } else {
+                tr!("填写", "Add")
+            };
             does.push(change(Some(lane), ids[0], name_, cx));
             return self.row_of(name, note, does);
         };
@@ -574,7 +646,7 @@ impl Desk {
             .rounded(px(10.))
             .bg(theme::fill())
             .child(sheet.field.clone());
-        let take = strong(ids[3], "好")
+        let take = strong(ids[3], tr!("好", "Save"))
             .h(px(34.))
             .rounded(px(17.))
             .on_click(cx.listener(move |d, _, _, cx| d.take_key(lane, cx)));
@@ -585,13 +657,17 @@ impl Desk {
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.opacity(0.8))
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(lane.keys())))
-            .child("去建立一个密钥");
+            .child(tr!("去建立一个密钥", "Get a key"));
         let wrong = sheet
             .wrong
-            .map(|why| small(why).text_color(theme::danger()));
-        self.row_of(name, note, vec![change(None, ids[0], "取消", cx)])
-            .child(div().flex().gap(px(8.)).child(field).child(take))
-            .children(wrong)
-            .child(div().flex().child(get))
+            .map(|why| small(why.s()).text_color(theme::danger()));
+        self.row_of(
+            name,
+            note,
+            vec![change(None, ids[0], tr!("取消", "Cancel"), cx)],
+        )
+        .child(div().flex().gap(px(8.)).child(field).child(take))
+        .children(wrong)
+        .child(div().flex().child(get))
     }
 }

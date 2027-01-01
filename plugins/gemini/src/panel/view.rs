@@ -11,8 +11,10 @@ use ft_plugin_guest::core::ui::{
 };
 use ft_plugin_guest::core::wire::MAX_JSON;
 
+use lang::{tr, trf, Lang};
+
 use super::kept::Way;
-use super::{looks, Asking, By, Panel, Past, Talk, AUTO};
+use super::{looks, Asking, By, Panel, Past, Talk, AUTO, STOPPED};
 use crate::answer;
 use crate::api::Turn;
 use crate::app::{Step, Why};
@@ -132,20 +134,30 @@ impl Panel {
         let answers = begun && !talk.turns.is_empty();
         let asked = talk.asking.is_some() || talk.failed.is_some();
         if answers {
-            actions.push(action("copy", "复制最新的回答", "ctrl+shift+c", true));
+            actions.push(action(
+                "copy",
+                tr!("复制最新的回答", "Copy Latest Answer"),
+                "ctrl+shift+c",
+                true,
+            ));
         }
         if begun {
             // Where none is kept this one is gone.
             let (label, danger) = if self.kept.forgets {
-                ("清空，开始新对话", true)
+                (tr!("清空，开始新对话", "Clear and Start New Chat"), true)
             } else {
-                ("开始新对话", false)
+                (tr!("开始新对话", "New Chat"), false)
             };
             let mut new = action("new", label, "ctrl+n", true);
             new.danger = danger;
             actions.push(new);
             if talk.id.is_some() {
-                let mut forget = action("forget", "删除这段对话", "ctrl+shift+d", true);
+                let mut forget = action(
+                    "forget",
+                    tr!("删除这段对话", "Delete Chat"),
+                    "ctrl+shift+d",
+                    true,
+                );
                 forget.danger = true;
                 actions.push(forget);
             }
@@ -154,19 +166,24 @@ impl Panel {
         // What is always there comes after what is there for now, in the same order.
         if !self.setting && !app {
             let some = !self.text.trim().is_empty() || asked || answers;
-            let out = format!("拿到 {} 里问", self.place(self.who()));
+            let out = trf!("拿到 {} 里问", "Ask in the {}", self.place(self.who()));
             actions.push(action("out", &out, "ctrl+e", some));
         }
         if models.len() > 1 {
-            actions.push(action("next", "换下一个模型", "ctrl+j", free));
+            actions.push(action(
+                "next",
+                tr!("换下一个模型", "Next Model"),
+                "ctrl+j",
+                free,
+            ));
         }
         for (i, who) in Who::ALL.into_iter().enumerate() {
             let (id, keys) = (format!("who.{}", who.id()), format!("ctrl+{}", i + 1));
-            let label = format!("问 {}", who.name());
+            let label = trf!("问 {}", "Ask {}", who.name());
             actions.push(action(&id, &label, &keys, !busy && who != self.who()));
         }
         if !self.setting {
-            actions.push(action("settings", "设置", "ctrl+s", !busy));
+            actions.push(action("settings", tr!("设置", "Settings"), "ctrl+s", !busy));
         }
         children.push(node("do", Kind::Actions { actions }));
         let Sidebar {
@@ -237,14 +254,19 @@ impl Panel {
             buttons: Vec::new(),
         };
         let keys = if begun { "Ctrl+N" } else { "" };
-        let mut rows = vec![row("new".into(), "新对话", String::new(), keys)];
+        let mut rows = vec![row(
+            "new".into(),
+            tr!("新对话", "New Chat"),
+            String::new(),
+            keys,
+        )];
         let ([yesterday, today], mut groups) = (self.desktop.days(), Vec::<ChatGroup>::new());
         let mut add = |mut row: ListRow, who: Who, at: u64| {
             row.icon = Some(looks::picture(who));
             let label = match at {
-                _ if at >= today => "今天",
-                _ if at >= yesterday => "昨天",
-                _ => "更早",
+                _ if at >= today => tr!("今天", "Today"),
+                _ if at >= yesterday => tr!("昨天", "Yesterday"),
+                _ => tr!("更早", "Earlier"),
             };
             // They come the latest first, unless the clock was set back.
             if groups.iter().all(|g| g.label != label) {
@@ -263,7 +285,12 @@ impl Panel {
             };
             if !self.kept.talks.iter().any(|t| t.id == id) {
                 let first = talk.turns.first().map_or(&asking.question, |t| &t.question);
-                let row = row(id.to_string(), first, who.name().into(), "正在回答");
+                let row = row(
+                    id.to_string(),
+                    first,
+                    who.name().into(),
+                    tr!("正在回答", "Answering…"),
+                );
                 add(row, *who, now.max(today));
             }
         }
@@ -272,11 +299,11 @@ impl Panel {
         for past in self.kept.talks.iter().filter(shown) {
             let busy = |(_, talk): &(Who, &Talk)| talk.id == Some(past.id) && talk.asking.is_some();
             let right = if live.iter().any(busy) {
-                "正在回答"
+                tr!("正在回答", "Answering…")
             } else if open == Some(past.id) {
-                "当前"
+                tr!("当前", "Current")
             } else if past.open.is_some() {
-                "没有回答"
+                tr!("没有回答", "No answer")
             } else {
                 ""
             };
@@ -294,32 +321,35 @@ impl Panel {
 
     /// Where `who` is asked when it is not here.
     pub(super) fn place(&self, who: Who) -> String {
-        let kind = if self.apps[who as usize] {
-            "桌面版"
+        if self.apps[who as usize] {
+            trf!("{} 桌面版", "{} app", who.name())
         } else {
-            "网页"
-        };
-        format!("{} {kind}", who.name())
+            trf!("{} 网页", "{} website", who.name())
+        }
     }
 
     fn app_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
         if let Some((_, step)) = self.sending {
             let at = match step {
-                Step::Opening => "正在打开 Gemini…",
-                Step::Starting => "正在开新对话…",
-                Step::Choosing => "正在换模型…",
-                Step::Writing => "正在写进问题…",
-                Step::Sent => "已按下发送…",
+                Step::Opening => tr!("正在打开 Gemini…", "Opening Gemini…"),
+                Step::Starting => tr!("正在开新对话…", "Starting a new chat…"),
+                Step::Choosing => tr!("正在换模型…", "Switching the model…"),
+                Step::Writing => tr!("正在写进问题…", "Entering your question…"),
+                Step::Sent => tr!("已按下发送…", "Clicked Send…"),
             };
             children.push(text("state", at, TextStyle::Body));
             children.push(node("busy", Kind::Progress { value: None }));
             if step != Step::Sent {
-                children.push(text("how", "停止按 Ctrl+D。", TextStyle::Hint));
+                children.push(text(
+                    "how",
+                    tr!("停止按 Ctrl+D。", "Press Ctrl+D to stop"),
+                    TextStyle::Hint,
+                ));
             }
             // Enter pressed once too often is not to stop it.
             return vec![
-                action("ask", "正在发送…", "", false),
-                action("stop", "停止", "ctrl+d", step != Step::Sent),
+                action("ask", tr!("正在发送…", "Sending…"), "", false),
+                action("stop", tr!("停止", "Stop"), "ctrl+d", step != Step::Sent),
             ];
         }
         let some = !self.text.trim().is_empty();
@@ -328,46 +358,76 @@ impl Panel {
         message(children, "trouble", &self.talk().trouble);
         if let Some(why) = self.failed {
             children.push(text("failed", reason(why), TextStyle::Body));
-            children.push(text("how", "改用网页按 Ctrl+B。", TextStyle::Hint));
+            children.push(text(
+                "how",
+                tr!(
+                    "改用网页按 Ctrl+B。",
+                    "Press Ctrl+B to use the website instead"
+                ),
+                TextStyle::Hint,
+            ));
             let again = if why == Why::Unsure {
-                "再发一次"
+                tr!("再发一次", "Send Again")
             } else {
-                "再试一次"
+                tr!("再试一次", "Try Again")
             };
             let here = self.here();
             let mut actions = vec![
                 action("ask", again, "", some || here),
-                action("web", "复制问题并打开网页", "ctrl+b", some),
+                action(
+                    "web",
+                    tr!("复制问题并打开网页", "Copy Question and Open Website"),
+                    "ctrl+b",
+                    some,
+                ),
             ];
             if here {
-                actions.push(action("back", "回到面板里的对话", "ctrl+d", true));
+                actions.push(action(
+                    "back",
+                    tr!("回到面板里的对话", "Back to Chat in Panel"),
+                    "ctrl+d",
+                    true,
+                ));
             }
             return actions;
         }
         let (label, does) = match self.route() {
             Route::Drive => (
-                format!("发送到 {who}"),
-                format!("按 Enter 在 {place}开新对话并发送，用你在那里登录的账号。"),
+                trf!("发送到 {who}", "Send to {who}"),
+                trf!(
+                    "按 Enter 在 {place}开新对话并发送，用你在那里登录的账号。",
+                    "Press Enter to send this in a new chat in the {place}, with the account you’re signed in to there"
+                ),
             ),
             Route::Link(_) if self.apps[self.who() as usize] => (
-                format!("在 {who} 打开"),
-                format!("按 Enter 在 {place}开新对话并填好问题，到那里再按一次 Enter 才会发送。"),
+                trf!("在 {who} 打开", "Open in {who}"),
+                trf!(
+                    "按 Enter 在 {place}开新对话并填好问题，到那里再按一次 Enter 才会发送。",
+                    "Press Enter to start a new chat in the {place} with your question filled in. Press Enter again there to send it."
+                ),
             ),
             Route::Link(_) => (
-                format!("在 {who} 打开"),
-                format!(
-                    "按 Enter 打开 {place}并填好问题；没有自动发送的话，在那里再按一次 Enter。"
+                trf!("在 {who} 打开", "Open in {who}"),
+                trf!(
+                    "按 Enter 打开 {place}并填好问题；没有自动发送的话，在那里再按一次 Enter。",
+                    "Press Enter to open the {place} with your question filled in. If it isn’t sent automatically, press Enter again there."
                 ),
             ),
             Route::Paste(_) => {
                 let why = if self.who() == Who::Gemini {
-                    "没找到 Gemini 桌面版，网页又不能预先填好问题。"
+                    tr!(
+                        "没找到 Gemini 桌面版，网页又不能预先填好问题。",
+                        "The Gemini app isn’t on this PC, and the website can’t have your question filled in."
+                    )
                 } else {
-                    "问题太长，不能预先填好。"
+                    tr!("问题太长，不能预先填好。", "Your question is too long to be filled in for you.")
                 };
                 (
-                    format!("复制并打开 {who}"),
-                    format!("{why}按 Enter 会复制问题并打开 {place}，在那里按 Ctrl+V 再按 Enter。"),
+                    trf!("复制并打开 {who}", "Copy and Open {who}"),
+                    trf!(
+                        "{why}按 Enter 会复制问题并打开 {place}，在那里按 Ctrl+V 再按 Enter。",
+                        "{why} Press Enter to copy it and open the {place}, then press Ctrl+V and Enter there."
+                    ),
                 )
             }
         };
@@ -376,7 +436,10 @@ impl Panel {
         if self.kept.of(self.who()).way.is_none() {
             if let Some(command) = cli::command(self.who()) {
                 let name = cli::name(self.who());
-                let other = format!("装好 {name}（命令 {command}）并登录，就能直接在这里看回答。");
+                let other = trf!(
+                    "装好 {name}（命令 {command}）并登录，就能直接在这里看回答。",
+                    "To see answers here, install {name} (the {command} command) and sign in"
+                );
                 children.push(text("other", &other, TextStyle::Hint));
             }
         }
@@ -392,7 +455,7 @@ impl Panel {
         // Why the last question has no answer, shown only where the answer would be.
         message(children, "lost", &self.talk().lost);
         let model = who.model(&self.kept.of(who).model);
-        let price = format!("{}：{}。", model.label(), model.price);
+        let price = trf!("{}：{}。", "{}: {}.", model.label(), model.price);
         children.push(text("price", &price, TextStyle::Hint));
         children.push(text("data", who.data_use(), TextStyle::Hint));
         let typed = self
@@ -400,25 +463,36 @@ impl Panel {
             .draft
             .as_ref()
             .is_some_and(|d| !d.trim().is_empty());
-        vec![action("save_key", "保存密钥", "", typed)]
+        vec![action("save_key", tr!("保存密钥", "Save Key"), "", typed)]
     }
 
     fn key_part(&self, children: &mut Vec<Node>) {
         let who = self.who();
-        let mut key = Vec::new();
+        let (mut key, mut below) = (Vec::new(), "");
         if let Some(draft) = &self.talk().draft {
             let none = self.kept.of(who).key.is_empty();
             let name = who.key_name();
-            let placeholder = if none {
-                let where_to = if self.keeps {
-                    "加密存在这台电脑"
-                } else {
-                    "这次不会保存"
-                };
-                format!("点这里填 {name}，再按 Enter；{where_to}")
-            } else {
-                format!("点这里填新的 {name}，再按 Enter；填好之前原来的还在")
+            // In English the field has no room for more than the name, and the rest is said below it.
+            let (placeholder, rest) = match (none, self.keeps) {
+                (true, true) => (
+                    trf!("点这里填 {name}，再按 Enter；加密存在这台电脑", "{name}"),
+                    "Press Enter to save your key, encrypted on this PC.",
+                ),
+                (true, false) => (
+                    trf!("点这里填 {name}，再按 Enter；这次不会保存", "{name}"),
+                    "Press Enter to use your key. It won’t be saved this time.",
+                ),
+                (false, _) => (
+                    trf!(
+                        "点这里填新的 {name}，再按 Enter；填好之前原来的还在",
+                        "New {name}"
+                    ),
+                    "Press Enter to replace your key. The current one stays until then.",
+                ),
             };
+            if lang::current() == Lang::En {
+                below = rest;
+            }
             key.push(node(
                 "key",
                 Kind::TextField {
@@ -428,42 +502,54 @@ impl Panel {
                 },
             ));
             if none {
-                key.push(button("get_key", "去建立密钥"));
+                key.push(button("get_key", tr!("去建立密钥", "Get a Key")));
             } else {
-                key.push(button("keep_key", "不换了"));
-                key.push(button("forget_key", "删掉原来的"));
+                key.push(button("keep_key", tr!("不换了", "Keep Current Key")));
+                key.push(button(
+                    "forget_key",
+                    tr!("删掉原来的", "Delete Current Key"),
+                ));
             }
         } else {
             // Only what the host said it has.
             let there = if self.stored.of(who).key == self.kept.of(who).key {
-                "已保存"
+                tr!("已保存", "Saved")
             } else if self.keeps {
-                "已填入"
+                tr!("已填入", "Entered")
             } else {
-                "已填入，但没有保存"
+                tr!("已填入，但没有保存", "Entered, but not saved")
             };
-            let there = format!("{}：{there}", who.key_name());
+            let there = trf!("{}：{there}", "{}: {there}", who.key_name());
             key.push(text("key_there", &there, TextStyle::Body));
-            key.push(button("change_key", "更换"));
+            key.push(button("change_key", tr!("更换", "Change")));
         }
         children.push(node("key_row", Kind::Row { children: key }));
+        if !below.is_empty() {
+            children.push(text("key_kept", below, TextStyle::Hint));
+        }
     }
 
     /// Those of the one that is chosen above, and then those of all.
     fn settings_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
         if self.apart {
-            let at = "先问哪一家、回答在哪里、API 密钥和对话记录，都在「管理中心 › 我的扩展 › 问 AI」里设置。";
+            let at = tr!(
+                "先问哪一家、回答在哪里、API 密钥和对话记录，都在「管理中心 › 我的扩展 › 问 AI」里设置。",
+                "Choose which AI to ask first, where answers appear, your API keys, and chat history in Management Center › My Extensions › Ask AI."
+            );
             children.push(text("apart", at, TextStyle::Body));
-            return vec![action("back", "返回提问", "", true)];
+            return vec![action("back", tr!("返回提问", "Back to Asking"), "", true)];
         }
         let who = self.who();
         let own = self.kept.of(who);
         let way = self.way(who);
         let mut ways = Vec::new();
         if self.programs[who as usize] {
-            ways.push(option("program", &format!("这里（{}）", cli::name(who))));
+            ways.push(option(
+                "program",
+                &trf!("这里（{}）", "Here ({})", cli::name(who)),
+            ));
         }
-        ways.push(option("here", "这里（API 密钥）"));
+        ways.push(option("here", tr!("这里（API 密钥）", "Here (API key)")));
         ways.push(option("app", &self.place(who)));
         let chosen = match way {
             Way::App => "app",
@@ -473,7 +559,7 @@ impl Panel {
         children.push(node(
             "way",
             Kind::Choice {
-                label: "回答在".into(),
+                label: tr!("回答在", "Answer").into(),
                 options: ways,
                 chosen: chosen.into(),
                 enabled: true,
@@ -485,30 +571,42 @@ impl Panel {
             let model = who.model(&own.model);
             self.key_part(children);
             message(children, "trouble", &self.talk().trouble);
-            let price = format!("{}：{}。", model.label(), model.price);
+            let price = trf!("{}：{}。", "{}: {}.", model.label(), model.price);
             children.push(text("price", &price, TextStyle::Hint));
             children.push(text("data", who.data_use(), TextStyle::Hint));
         }
         if way == Way::Program {
             children.push(toggle(
                 "deep",
-                "多想一会儿再回答（更慢，更费额度）",
+                tr!(
+                    "多想一会儿再回答（更慢，更费额度）",
+                    "Think longer before answering (slower, and uses more of your plan)"
+                ),
                 own.deep,
             ));
         }
         children.push(node("line", Kind::Divider));
         self.first_part(children);
-        let at_once = "带着问题打开时马上提问，不等再按一次 Enter";
+        let at_once = tr!(
+            "带着问题打开时马上提问，不等再按一次 Enter",
+            "Send a question as soon as the panel opens with it, without pressing Enter again"
+        );
         children.push(toggle("at_once", at_once, self.kept.at_once));
-        let history = "记住最近的对话（加密存在这台电脑；关掉就全部删除）";
+        let history = tr!(
+            "记住最近的对话（加密存在这台电脑；关掉就全部删除）",
+            "Remember recent chats (encrypted on this PC; turning this off deletes them all)"
+        );
         children.push(toggle("history", history, !self.kept.forgets));
-        vec![action("back", "返回提问", "", true)]
+        vec![action("back", tr!("返回提问", "Back to Asking"), "", true)]
     }
 
     /// Whom the panel opens with, and what is known of the plans that decide it.
     fn first_part(&self, children: &mut Vec<Node>) {
-        let suits = format!("自动（{}）", self.suits().name());
-        let mut options = vec![option(AUTO, &suits), option("last", "上次用的那一家")];
+        let suits = trf!("自动（{}）", "Automatic ({})", self.suits().name());
+        let mut options = vec![
+            option(AUTO, &suits),
+            option("last", tr!("上次用的那一家", "Last used")),
+        ];
         options.extend(Who::ALL.map(|who| option(who.id(), who.name())));
         let chosen = match self.kept.first {
             _ if self.kept.last => "last",
@@ -522,12 +620,18 @@ impl Panel {
             placeholder: String::new(),
             enabled: true,
         };
-        children.push(node("first", select("打开时先问", options, chosen)));
+        children.push(node(
+            "first",
+            select(tr!("打开时先问", "Ask first"), options, chosen),
+        ));
         let who = self.first();
         let offers = self.offers(who);
         if !self.kept.last && offers.len() > 1 {
             let suits = self.label(who, &self.model_that_suits(who));
-            let mut options = vec![option(AUTO, &format!("自动（{suits}）"))];
+            let mut options = vec![option(
+                AUTO,
+                &trf!("自动（{suits}）", "Automatic ({suits})"),
+            )];
             let set = self.first_model(who);
             let chosen = set.as_deref().unwrap_or(AUTO);
             let models = some_of(offers, chosen, MAX_SELECT - 1);
@@ -536,7 +640,7 @@ impl Panel {
                     .iter()
                     .map(|m| option(&m.id, &self.label(who, &m.id))),
             );
-            let label = format!("{} 的模型", who.name());
+            let label = trf!("{} 的模型", "{} model", who.name());
             children.push(node("first_model", select(&label, options, chosen)));
         }
         let plans = self.plans();
@@ -550,18 +654,28 @@ impl Panel {
         let mut plans = Vec::new();
         for who in Who::ALL {
             match self.kept.of(who).plan.as_deref() {
-                Some("") => plans.push(format!("{} 没有", who.name())),
+                Some("") => plans.push(trf!("{} 没有", "{}: none", who.name())),
                 Some(plan) if plan.contains(who.name()) => plans.push(plan.into()),
-                Some(plan) => plans.push(format!("{} {plan}", who.name())),
+                Some(plan) => plans.push(trf!("{} {plan}", "{}: {plan}", who.name())),
                 None if who == Who::Gemini && self.apps[who as usize] => {
-                    plans.push("Gemini 要开着桌面版才看得到".into());
+                    plans.push(
+                        tr!(
+                            "Gemini 要开着桌面版才看得到",
+                            "Gemini: shown only while its app is open"
+                        )
+                        .into(),
+                    );
                 }
                 None => {}
             }
         }
         match plans.is_empty() {
             true => String::new(),
-            false => format!("自动会先问有订阅的。你的订阅：{}。", plans.join("，")),
+            false => trf!(
+                "自动会先问有订阅的。你的订阅：{}。",
+                "Automatic asks one you subscribe to first. Your subscriptions: {}.",
+                plans.join(tr!("，", "; "))
+            ),
         }
     }
 
@@ -576,29 +690,34 @@ impl Panel {
         if talk.asking.is_some() {
             // Enter pressed once too often is not to throw away what is paid for.
             return vec![
-                action("ask", "正在回答…", "", false),
-                action("stop", "停止", "ctrl+d", true),
+                action("ask", tr!("正在回答…", "Answering…"), "", false),
+                action("stop", tr!("停止", "Stop"), "ctrl+d", true),
             ];
         }
         let again = self.again().is_some();
         let some = again || !self.text.trim().is_empty();
         let new = talk.turns.is_empty() && talk.failed.is_none();
-        let verb = match (again, talk.turns.is_empty()) {
-            (true, _) => "重新问",
-            (_, true) => "问",
-            _ => "追问",
+        let name = who.name();
+        let ask = match (again, talk.turns.is_empty()) {
+            (true, _) => trf!("重新问 {name}", "Ask {name} Again"),
+            (_, true) => trf!("问 {name}", "Ask {name}"),
+            _ => trf!("追问 {name}", "Follow Up with {name}"),
         };
         if new {
             let does = match self.way(who) {
-                Way::Program => format!(
+                Way::Program => trf!(
                     "按 Enter 提问。用 {} 登录的账号回答，需要时会上网搜索。",
+                    "Press Enter to ask. The answer comes from the account signed in to {}, with a web search when needed.",
                     cli::name(who)
                 ),
-                _ => "按 Enter 提问。用你的 API 密钥回答，不会上网搜索。".into(),
+                _ => tr!(
+                    "按 Enter 提问。用你的 API 密钥回答，不会上网搜索。",
+                    "Press Enter to ask. The answer comes through your API key, without a web search."
+                ).into(),
             };
             children.push(text("does", &does, TextStyle::Hint));
         }
-        vec![action("ask", &format!("{verb} {}", who.name()), "", some)]
+        vec![action("ask", &ask, "", some)]
     }
 
     /// What goes on with those the person does not see: closing the panel would lose it.
@@ -609,22 +728,29 @@ impl Panel {
                 .filter(|(who, talk)| !self.sees(*who) && has(talk))
                 .map(|(who, _)| who.name())
                 .collect();
-            names.join("、")
+            names.join(lang::comma())
         };
         let mut waiting = names(&|t| t.asking.is_some());
         for (who, _) in &self.parked {
             if !waiting.contains(who.name()) {
-                let and = if waiting.is_empty() { "" } else { "、" };
+                let and = if waiting.is_empty() {
+                    ""
+                } else {
+                    lang::comma()
+                };
                 waiting = format!("{waiting}{and}{}", who.name());
             }
         }
         if !waiting.is_empty() {
-            let line = format!("{waiting} 还在回答；关掉面板就收不到了。");
+            let line = trf!(
+                "{waiting} 还在回答；关掉面板就收不到了。",
+                "Still answering: {waiting}. If you close the panel, you won’t get the answer."
+            );
             children.push(text("others", &line, TextStyle::Hint));
         }
         let news = names(&|t| t.news && t.asking.is_none());
         if !news.is_empty() {
-            let line = format!("{news} 有结果了，换过去看。");
+            let line = trf!("{news} 有结果了，换过去看。", "Ready to read: {news}");
             children.push(text("news", &line, TextStyle::Hint));
         }
     }
@@ -675,11 +801,17 @@ impl Panel {
             if turn.cut || shown.cut {
                 let again = self.again().is_some() || turn.question == self.text.trim();
                 let note = if turn.cut && i == last && again {
-                    "没有写完就停了；再按一次 Enter 重新问。"
+                    tr!(
+                        "没有写完就停了；再按一次 Enter 重新问。",
+                        "This answer was cut short. Press Enter again to ask once more."
+                    )
                 } else if turn.cut {
-                    "没有写完就停了。"
+                    tr!("没有写完就停了。", "This answer was cut short")
                 } else {
-                    "太长了，只显示前面这些；「复制最新的回答」里是全部。"
+                    tr!(
+                        "太长了，只显示前面这些；「复制最新的回答」里是全部。",
+                        "This answer is too long to show in full. Copy Latest Answer copies all of it."
+                    )
                 };
                 children.push(text(&id("cut"), note, TextStyle::Hint));
             }
@@ -697,7 +829,10 @@ impl Panel {
             bytes += serde_json::to_vec(turns.last().unwrap()).unwrap().len() + 1;
             if nodes > MAX_NODES || bytes > MAX_JSON {
                 children.truncate(start);
-                let more = format!("更早的 {} 条不显示了，但追问时仍然算在内。", i + 1);
+                let more = trf!(
+                    zh: ("更早的 {} 条不显示了，但追问时仍然算在内。", i + 1),
+                    en: ("{} not shown, but still part of this chat when you follow up", lang::count(i + 1, "earlier question", "earlier questions"))
+                );
                 children.push(text("older", &more, TextStyle::Hint));
                 turns.pop();
                 turns.push(ChatTurn {
@@ -717,29 +852,53 @@ impl Panel {
             children.push(node("busy", Kind::Progress { value: None }));
         }
         let does = match &asking.by {
-            _ if asking.looking => "正在上网搜索…",
-            By::Key { .. } => "正在回答，写完一次显示…",
-            By::Program if asking.text.is_empty() => "正在想…",
-            By::Program => "正在写…",
+            _ if asking.looking => tr!("正在上网搜索…", "Searching the web…"),
+            By::Key { .. } => tr!(
+                "正在回答，写完一次显示…",
+                "Answering. The whole answer appears when it’s done."
+            ),
+            By::Program if asking.text.is_empty() => tr!("正在想…", "Thinking…"),
+            By::Program => tr!("正在写…", "Writing…"),
         };
-        let state = format!("{does} 停止按 Ctrl+D。");
+        let state = trf!("{does} 停止按 Ctrl+D。", "{does} Press Ctrl+D to stop.");
         children.push(text("waiting", &state, TextStyle::Hint));
     }
 }
 
 fn reason(why: Why) -> &'static str {
     match why {
-        Why::Stopped => "已停止。",
-        Why::NotInstalled => "没找到 Gemini 桌面版。",
-        Why::NoPage => "Gemini 没有显示对话页面：看一下它是不是还没登录、没联网，或停在别的窗口。",
-        Why::Draft => "Gemini 的输入框里有你没发出去的字，所以没有动它：发掉或删掉后再试。",
-        Why::NoNewChat => "没能在 Gemini 里开新对话。没有发送。",
-        Why::NoModel => "没能在 Gemini 里换成你选的模型，没有发送：选「沿用上次的」再试。",
-        Why::NotWritten => "没能把问题写进 Gemini 的输入框。没有发送。",
+        Why::Stopped => STOPPED.s(),
+        Why::NotInstalled => tr!("没找到 Gemini 桌面版。", "The Gemini app isn’t on this PC."),
+        Why::NoPage => tr!(
+            "Gemini 没有显示对话页面：看一下它是不是还没登录、没联网，或停在别的窗口。",
+            "Gemini isn’t showing its chat page. Check that you’re signed in and online, and that no other window is open in it."
+        ),
+        Why::Draft => tr!(
+            "Gemini 的输入框里有你没发出去的字，所以没有动它：发掉或删掉后再试。",
+            "Gemini has an unsent draft in its text box, so nothing was changed. Send or delete it, then try again."
+        ),
+        Why::NoNewChat => tr!(
+            "没能在 Gemini 里开新对话。没有发送。",
+            "Couldn’t start a new chat in Gemini. Your question wasn’t sent."
+        ),
+        Why::NoModel => tr!(
+            "没能在 Gemini 里换成你选的模型，没有发送：选「沿用上次的」再试。",
+            "Couldn’t switch to your chosen model in Gemini, so your question wasn’t sent. Choose “Same as last time”, then try again."
+        ),
+        Why::NotWritten => tr!(
+            "没能把问题写进 Gemini 的输入框。没有发送。",
+            "Couldn’t enter your question in Gemini. It wasn’t sent."
+        ),
         Why::NoButton => {
-            "问题已经写进 Gemini 的输入框，但没认出发送按钮：到 Gemini 里按 Enter 就会发送。"
+            tr!(
+                "问题已经写进 Gemini 的输入框，但没认出发送按钮：到 Gemini 里按 Enter 就会发送。",
+                "Your question is in Gemini, but the Send button couldn’t be found. Press Enter in Gemini to send it."
+            )
         }
-        Why::Unsure => "按了发送，但看不出有没有发出去：先看一下 Gemini，免得发两次。",
+        Why::Unsure => tr!(
+            "按了发送，但看不出有没有发出去：先看一下 Gemini，免得发两次。",
+            "Send was clicked, but it isn’t clear whether your question went through. Check Gemini first so you don’t send it twice."
+        ),
     }
 }
 
@@ -766,10 +925,13 @@ pub(super) fn cut(question: &str, most: usize) -> String {
 /// How long ago something was, in a word or two.
 fn ago(seconds: u64) -> String {
     match seconds {
-        0..60 => "刚刚".into(),
-        60..3_600 => format!("{} 分钟前", seconds / 60),
-        3_600..86_400 => format!("{} 小时前", seconds / 3_600),
-        _ => format!("{} 天前", seconds / 86_400),
+        0..60 => tr!("刚刚", "Just now").into(),
+        60..3_600 => trf!("{} 分钟前", "{} min ago", seconds / 60),
+        3_600..86_400 => trf!("{} 小时前", "{} hr ago", seconds / 3_600),
+        _ => trf!(
+            zh: ("{} 天前", seconds / 86_400),
+            en: ("{} ago", lang::count(seconds / 86_400, "day", "days"))
+        ),
     }
 }
 

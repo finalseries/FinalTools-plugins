@@ -3,6 +3,8 @@
 //! What is among the words is no secret. Of the rest, only [`Asked::Unknown`] and [`Asked::Chinese`] may be sent. A key, a password
 //! or an address that was copied must not be one of those, so whatever is in doubt is [`Asked::Other`]. No rule tells every short
 //! sentence from an expression: one that could be either is sent only when the person says so ([`at_once`]).
+//!
+//! One language: the letters and words a text is told apart by, in the languages that are looked up.
 
 use crate::chinese;
 use crate::japanese::{self, kana};

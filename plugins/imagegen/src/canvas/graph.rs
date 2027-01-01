@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use lang::Text;
 use serde::{Deserialize, Serialize};
 
 use super::paint::Paint;
@@ -95,18 +96,28 @@ impl Default for Draw {
     }
 }
 
+pub const SUBSCRIPTION: Text = Text::new("ChatGPT 订阅", "ChatGPT subscription");
+
 /// Every model with who is paid for it and what the canvas calls it.
-pub const OFFERED: [(Lane, &str, &str); 5] = [
-    (Lane::Account, ACCOUNT_MODEL, "ChatGPT 订阅"),
-    (Lane::Key, MODELS[0].0, "OpenAI 快速"),
-    (Lane::Key, MODELS[1].0, "OpenAI 精细"),
+pub const OFFERED: [(Lane, &str, Text); 5] = [
+    (Lane::Account, ACCOUNT_MODEL, SUBSCRIPTION),
+    (
+        Lane::Key,
+        MODELS[0].0,
+        Text::new("OpenAI 快速", "OpenAI Fast"),
+    ),
+    (
+        Lane::Key,
+        MODELS[1].0,
+        Text::new("OpenAI 精细", "OpenAI Detailed"),
+    ),
     (Lane::Gemini, GEMINI_MODELS[0].0, GEMINI_MODELS[0].1),
     (Lane::Gemini, GEMINI_MODELS[1].0, GEMINI_MODELS[1].1),
 ];
 
 impl Draw {
     /// The qualities the service has, each with what it is called.
-    pub fn qualities(&self) -> &'static [(&'static str, &'static str)] {
+    pub fn qualities(&self) -> &'static [(&'static str, Text)] {
         match self.lane {
             Lane::Gemini => &RESOLUTIONS,
             Lane::Account | Lane::Key => &QUALITIES,
@@ -115,7 +126,7 @@ impl Draw {
 
     pub fn model_name(&self) -> &str {
         let of = OFFERED.iter().find(|o| o.1 == self.model);
-        of.map_or(&self.model, |o| o.2)
+        of.map_or(&self.model, |o| o.2.s())
     }
 
     /// Another model. The quality stays where that has it, too.
@@ -328,30 +339,39 @@ impl Graph {
     }
 
     /// Why the one cannot go into the other.
-    pub fn refuses(&self, from: Id, to: Id) -> Option<&'static str> {
+    pub fn refuses(&self, from: Id, to: Id) -> Option<Text> {
         self.check_link(Link { from, to }, true)
     }
 
-    fn check_link(&self, link: Link, check_cycle: bool) -> Option<&'static str> {
+    fn check_link(&self, link: Link, check_cycle: bool) -> Option<Text> {
         let Link { from, to } = link;
         if self.node(from).is_none() || self.draw(to).is_none() {
-            Some("只能接到「生成」节点")
+            Some(Text::new(
+                "只能接到「生成」节点",
+                "Only a node that creates an image can use this",
+            ))
         } else if self.links.contains(&link) {
-            Some("已经连着了")
+            Some(Text::new("已经连着了", "Already connected"))
         } else if check_cycle && self.leads(to, from) {
-            Some("这样会绕成一圈，永远画不完")
+            Some(Text::new(
+                "这样会绕成一圈，永远画不完",
+                "This would make a loop that never finishes",
+            ))
         } else if !self.is_words(from) && self.references(to).len() >= MAX_REFERENCES {
-            Some("一张图最多用 4 张参考图")
+            Some(Text::new(
+                "一张图最多用 4 张参考图",
+                "An image can use up to 4 reference images",
+            ))
         } else {
             None
         }
     }
 
-    pub fn link(&mut self, from: Id, to: Id) -> Result<(), &'static str> {
+    pub fn link(&mut self, from: Id, to: Id) -> Result<(), Text> {
         self.try_link(Link { from, to }, true)
     }
 
-    fn try_link(&mut self, link: Link, check_cycle: bool) -> Result<(), &'static str> {
+    fn try_link(&mut self, link: Link, check_cycle: bool) -> Result<(), Text> {
         match self.check_link(link, check_cycle) {
             Some(why) => Err(why),
             None => {
@@ -375,20 +395,29 @@ impl Graph {
     }
 
     /// Why nothing can be drawn there, whatever the others do.
-    pub fn lacks(&self, id: Id) -> Option<&'static str> {
+    pub fn lacks(&self, id: Id) -> Option<Text> {
         let prompt = self.prompt(id);
         let empty = |r: &Id| matches!(self.node(*r).map(|n| &n.kind), Some(Kind::Picture(g)) if g.file.is_none());
         if prompt.is_empty() {
-            Some("先写下想画什么")
+            Some(Text::new("先写下想画什么", "Describe what you want first"))
         } else if prompt.chars().count() > MAX_PROMPT {
-            Some("提示词太长，最多 32000 个字符")
+            Some(Text::new(
+                "提示词太长，最多 32000 个字符",
+                "This prompt is too long. It can have up to 32,000 characters.",
+            ))
         } else if self.references(id).iter().any(empty) {
-            Some("接着的图片节点还没选图")
+            Some(Text::new(
+                "接着的图片节点还没选图",
+                "A connected image node doesn’t have an image yet",
+            ))
         } else if self
             .draw(id)
             .is_some_and(|d| d.paint.is_some() && !d.params().can())
         {
-            Some("Nano Banana Pro 不能只改涂过的地方，换个模型")
+            Some(Text::new(
+                "Nano Banana Pro 不能只改涂过的地方，换个模型",
+                "Nano Banana Pro can’t change just the painted area. Choose another model.",
+            ))
         } else {
             None
         }
@@ -497,7 +526,13 @@ impl Graph {
         let mut texts = all.iter().filter_map(|n| self.text(n.id)).map(str::trim);
         let text = texts.find(|t| !t.is_empty())?;
         let line = text.lines().next().unwrap_or_default();
-        let mut short: String = line.chars().take(14).collect();
+        // As wide as 14 Chinese characters.
+        let mut room = 28;
+        let fits = |c: &char| {
+            room -= if *c < '\u{1100}' { 1 } else { 2 };
+            room >= 0
+        };
+        let mut short: String = line.chars().take_while(fits).collect();
         if short.len() < line.len() {
             short.push('…');
         }
@@ -589,6 +624,30 @@ pub mod tests {
         g.link(more[1], d).unwrap();
         assert!(g.link(more[2], d).is_err(), "four pictures at most");
         g.link(w, d).expect("words do not count");
+    }
+
+    #[test]
+    fn what_cannot_be_is_said_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let (mut g, [w, a, _, _, d]) = diamond();
+            let new = g.add(0., 0., Kind::Draw(Draw::default()));
+            let lost = g.add(0., 0., Kind::Picture(Given::default()));
+            g.link(lost, a).unwrap();
+            let said = [
+                g.refuses(a, w),
+                g.refuses(w, a),
+                g.refuses(d, a),
+                g.lacks(new),
+                g.lacks(a),
+            ];
+            for said in said {
+                let said = said.unwrap();
+                assert!(!lang::has_chinese(&said), "{said}");
+            }
+            for (_, _, name) in OFFERED {
+                assert!(!lang::has_chinese(&name), "{name}");
+            }
+        });
     }
 
     #[test]
@@ -728,7 +787,7 @@ pub mod tests {
             draw.take_model(lane, model);
             assert_eq!(
                 (draw.params().model.as_str(), draw.model_name()),
-                (model, name)
+                (model, name.s())
             );
         }
     }

@@ -3,6 +3,7 @@
 
 use gpui::{div, img, px, AnyElement, FontWeight, MouseButton, MouseDownEvent};
 use image::{Rgba, RgbaImage};
+use lang::{tr, trf};
 
 use super::parts::tip;
 use super::shown::{Look, Shown};
@@ -114,7 +115,10 @@ impl Desk {
                     .top(px(y + edge))
                     .size(px(SIDE))
                     .cursor(gpui::CursorStyle::OpenHand)
-                    .tooltip(tip("拖到下面接着改，或点开看"))
+                    .tooltip(tip(tr!(
+                        "拖到下面接着改，或点开看",
+                        "Drag down to change it, or click to view"
+                    )))
                     .on_hover(cx.listener(|d, on: &bool, _, cx| {
                         d.shelf.fan = *on;
                         cx.notify();
@@ -131,22 +135,41 @@ impl Desk {
         let draw = self.usual();
         let pays = self.can_pay(draw.lane);
         let line = match (pays, draw.lane, count) {
-            (false, Lane::Account, _) => "先登录 ChatGPT，或填一个密钥，就能画了".to_string(),
-            (false, ..) => "先填好密钥，或登录 ChatGPT，就能画了".to_string(),
+            (false, Lane::Account, _) => tr!(
+                "先登录 ChatGPT，或填一个密钥，就能画了",
+                "To start creating, sign in to ChatGPT or add an API key"
+            )
+            .to_string(),
+            (false, ..) => tr!(
+                "先填好密钥，或登录 ChatGPT，就能画了",
+                "To start creating, add your API key or sign in to ChatGPT"
+            )
+            .to_string(),
             (true, Lane::Account, _) => {
                 let who = if self.wallet.by_codex() {
-                    "用 Codex 登录的 ChatGPT 订阅画，不另收费。"
+                    tr!(
+                        "用 Codex 登录的 ChatGPT 订阅画，不另收费。",
+                        "Uses the ChatGPT subscription you’re signed in to in Codex, at no extra cost."
+                    )
                 } else {
-                    "用 ChatGPT 订阅画，不另收费。"
+                    tr!(
+                        "用 ChatGPT 订阅画，不另收费。",
+                        "Uses your ChatGPT subscription, at no extra cost."
+                    )
                 };
-                let more = if count > 0 {
-                    "也可以把上面的图拖下来接着改。"
-                } else {
-                    ""
-                };
-                format!("{who}{more}")
+                match count {
+                    0 => who.to_string(),
+                    _ => trf!(
+                        "{who}也可以把上面的图拖下来接着改。",
+                        "{who} You can also drag an image down from above to change it."
+                    ),
+                }
             }
-            (true, ..) => format!("用 {} 画，从你的密钥扣。", draw.model_name()),
+            (true, ..) => trf!(
+                "用 {} 画，从你的密钥扣。",
+                "Creates with {}, charged to your key.",
+                draw.model_name()
+            ),
         };
         let button = (!pays).then(|| {
             div()
@@ -162,7 +185,7 @@ impl Desk {
                 .cursor(gpui::CursorStyle::PointingHand)
                 .hover(|s| s.opacity(0.8))
                 .on_click(cx.listener(|d, _, _, cx| d.open_sheet(cx)))
-                .child("登录或填密钥")
+                .child(tr!("登录或填密钥", "Sign In or Add a Key"))
         });
         let title = div()
             .absolute()
@@ -173,7 +196,7 @@ impl Desk {
             .text_size(px(30.))
             .line_height(px(44.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child("想画什么？");
+            .child(WHAT.s());
         let below = div()
             .absolute()
             .left(px(left))

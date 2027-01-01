@@ -39,6 +39,8 @@ pub enum Ask {
     /// What was typed behind the plug-in's name.
     Typed(String),
     Theme(bool),
+    /// FinalTools is in another language now.
+    Language,
     /// True only if the canvas is saved.
     Keep(mpsc::Sender<bool>),
     /// What there is to pay with was changed.
@@ -84,6 +86,18 @@ impl Guest {
 }
 
 impl Plugin for Guest {
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        if let Some(own) = &self.0 {
+            own.show();
+        }
+        Guest::send(Ask::Language);
+    }
+
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         match message {
             // A `close` comes before another `open`: the window stays.
@@ -255,6 +269,9 @@ async fn answer(ask: Ask, own: &mut Option<WindowHandle<Desk>>, cx: &mut AsyncAp
                 })
             });
         }
+        Ask::Language => {
+            let _ = there.map(|w| w.update(cx, |desk, window, cx| desk.say_again(window, cx)));
+        }
         Ask::Keep(done) => {
             // Without a window there is nothing to save.
             let kept = there.and_then(|w| w.update(cx, |desk, _, cx| desk.keep_latest(cx)).ok());
@@ -305,6 +322,11 @@ fn ways(folder: &Path) -> Ways {
     }
 }
 
+/// The name of the window.
+pub fn title() -> &'static str {
+    lang::tr!("AI 生图", "AI Images")
+}
+
 pub fn options(cx: &mut App) -> WindowOptions {
     let screen = cx.primary_display().map(|d| d.bounds().size);
     let within = |want: f32, has: Option<gpui::Pixels>| {
@@ -318,7 +340,7 @@ pub fn options(cx: &mut App) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size_, cx))),
         window_min_size: Some(size(px(820.), px(560.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("AI 生图".into()),
+            title: Some(title().into()),
             ..Default::default()
         }),
         ..Default::default()

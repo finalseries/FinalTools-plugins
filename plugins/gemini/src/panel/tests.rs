@@ -1983,16 +1983,30 @@ fn what_was_not_sent_is_still_to_be_translated() {
     assert_eq!(act(&mut panel, "ask").unwrap().text, "And this?");
 }
 
-const TYPED: &str = "天空为什么是蓝的";
-const ANSWER: &str = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
+const TYPED: Text = Text::new("天空为什么是蓝的", "Why is the sky blue?");
+const ANSWER: Text = Text::new(
+    "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
     - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
-    傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。";
+    傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。",
+    "Air **scatters** sunlight, and it scatters blue light much more than red.\n\n\
+    - Sunlight has every color in it\n- The shorter the wavelength, the more easily air scatters it\n- So most of the light that reaches your eyes from all over the sky is blue\n\n\
+    At sunset, light passes through more air. The blue is scattered along the way, and the red that’s left colors the sky.",
+);
 
-const CAFE: &str = "几个方向，看哪个像你的店：\n\n\
+const CAFE: Text = Text::new(
+    "几个方向，看哪个像你的店：\n\n\
     - **打盹时间**：安静、慢下来\n- **猫在二楼**：好记，也顺便告诉人怎么走\n\
-    - **九条命咖啡**：俏皮一点\n\n先查一下当地有没有同名的店。";
-const SHORTER: &str = "两三个字的：\n\n- **半日猫**\n- **小憩**\n- **喵呜**\n\n\
-    我最喜欢「半日猫」：像在说坐一个下午，也不会和别家撞名。";
+    - **九条命咖啡**：俏皮一点\n\n先查一下当地有没有同名的店。",
+    "A few directions, depending on your café:\n\n\
+    - **Nap Time**: quiet and slow\n- **The Cat Upstairs**: easy to remember, and it tells people where to go\n\
+    - **Nine Lives Coffee**: a little playful\n\nCheck first whether a place nearby already has the name.",
+);
+const SHORTER: Text = Text::new(
+    "两三个字的：\n\n- **半日猫**\n- **小憩**\n- **喵呜**\n\n\
+    我最喜欢「半日猫」：像在说坐一个下午，也不会和别家撞名。",
+    "One or two words:\n\n- **Catnap**\n- **Purr**\n- **Slow Paws**\n\n\
+    My favorite is “Catnap”. It sounds like an afternoon well spent, and it’s easy to say.",
+);
 
 /// What is behind the page of the settings while there is no panel.
 fn behind(desk: &Desk, kept: &Kept) -> Panel {
@@ -2131,6 +2145,182 @@ fn the_next_one_goes_on_with_what_was_not_saved_yet() {
     assert!(panel.number() > request.0, "no number is given twice");
 }
 
+/// Everything the panel and its page show, none of which is Chinese.
+fn in_english(panel: &Panel) {
+    let shown = format!("{:?} {:?}", panel.tree(), panel.page());
+    assert!(!lang::has_chinese(&shown), "{shown}");
+    assert_eq!(panel.tree().check(), Ok(()));
+    assert_eq!(panel.page().check(0), Ok(()));
+}
+
+#[test]
+fn all_of_it_is_in_english_too() {
+    let label = |panel: &Panel, id: &str| {
+        let all = actions(panel).into_iter();
+        let found = all.filter(|a| a.id == id).map(|a| a.label).next();
+        found.unwrap_or_default()
+    };
+    lang::with(lang::Lang::En, || {
+        // In the panel, by a program.
+        let desk = programs();
+        let mut panel = open(&desk, None);
+        in_english(&panel);
+        assert_eq!(label(&panel, "ask"), "Ask Claude");
+        assert_eq!(label(&panel, "out"), "Ask in the Claude app");
+        enter(&mut panel, "a");
+        in_english(&panel);
+        assert_eq!(reads(&panel, "waiting"), "Thinking… Press Ctrl+D to stop.");
+        act(&mut panel, "stop");
+        in_english(&panel);
+        assert_eq!(reads(&panel, "lost"), "Stopped.");
+        assert_eq!(label(&panel, "ask"), "Ask Claude");
+        told(&desk, &mut panel, "b", "c");
+        write(&mut panel, "d");
+        in_english(&panel);
+        assert_eq!(label(&panel, "ask"), "Follow Up with Claude");
+        enter(&mut panel, "d");
+        act(&mut panel, "who.chatgpt");
+        in_english(&panel);
+        let others = "Still answering: Claude. If you close the panel, you won’t get the answer.";
+        assert_eq!(reads(&panel, "others"), others);
+        *desk.clock.lock().unwrap() += 2 * 86_400;
+        panel.learn(Who::Claude, Some("Max".into()));
+        panel.learn(Who::Grok, Some(String::new()));
+        act(&mut panel, "settings");
+        in_english(&panel);
+        let plans = "Automatic asks one you subscribe to first. Your subscriptions: \
+            Gemini: shown only while its app is open; Claude: Max; Grok: none.";
+        assert_eq!(reads(&panel, "plans"), plans);
+        let about: Vec<_> = listed(&panel).into_iter().map(|r| r.subtitle).collect();
+        assert_eq!(about, ["", "Claude · 2 days ago"]);
+        let page = format!("{:?}", panel.page());
+        assert!(page.contains("1 saved chat will be deleted from this PC. You can’t undo this."));
+
+        // The field is too narrow for more than what goes into it.
+        let mut panel = open(&super::tests::desk(), None);
+        panel.choose(Who::Claude);
+        go(&mut panel, "here");
+        let shown = format!("{:?}", panel.tree());
+        assert!(shown.contains("placeholder: \"Claude API key\""), "{shown}");
+        let line = "Press Enter to save your key, encrypted on this PC.";
+        assert_eq!(reads(&panel, "key_kept"), line);
+
+        // With a key, and without one.
+        let mut panel = open(&desk, Some(&here(Who::Gemini)));
+        for who in Who::ALL {
+            panel.choose(who);
+            in_english(&panel);
+            act(&mut panel, "settings");
+            in_english(&panel);
+            panel.talk_mut().draft = Some(String::new());
+            in_english(&panel);
+            act(&mut panel, "back");
+            panel.set_key(who, String::new());
+            in_english(&panel);
+            let others = Who::ALL.into_iter().filter(|other| *other != who);
+            for wrong in others.map(key).chain(["a b"]) {
+                assert!(!lang::has_chinese(&key_fault(who, wrong).unwrap()));
+            }
+            for why in [
+                Lost::SignedOut,
+                Lost::Spent,
+                Lost::Ended,
+                Lost::Silent,
+                Lost::Tools,
+            ] {
+                assert!(!lang::has_chinese(&lost(who, &why)));
+            }
+            go(&mut panel, "app");
+            in_english(&panel);
+        }
+
+        // To the app.
+        panel.choose(Who::Gemini);
+        let question = enter(&mut panel, "a").unwrap();
+        for step in [
+            Step::Opening,
+            Step::Starting,
+            Step::Choosing,
+            Step::Writing,
+            Step::Sent,
+        ] {
+            panel.step(question.number, step);
+            in_english(&panel);
+        }
+        panel.sent(question.number, Err(Why::Unsure));
+        in_english(&panel);
+        for why in [
+            Why::Stopped,
+            Why::NotInstalled,
+            Why::NoPage,
+            Why::Draft,
+            Why::NoNewChat,
+            Why::NoModel,
+            Why::NotWritten,
+            Why::NoButton,
+            Why::Unsure,
+        ] {
+            panel.failed = Some(why);
+            in_english(&panel);
+        }
+    });
+}
+
+/// As [`kept::Open`] had it while there was one language.
+fn opened_before(why: &str) -> Open {
+    serde_json::from_value(json!({"question": "a", "why": why})).unwrap()
+}
+
+#[test]
+fn a_talk_kept_in_chinese_says_in_english_why_it_has_no_answer() {
+    let why = |left: Open| {
+        let mut kept = here(Who::Claude);
+        kept.remember(Past {
+            id: 1,
+            who: Who::Claude,
+            at: 1,
+            turns: Vec::new(),
+            open: Some(left),
+        });
+        let kept = Kept::read(&kept.record()).unwrap();
+        let mut panel = open(&desk(), Some(&kept));
+        panel.take_up(1);
+        [lang::Lang::Zh, lang::Lang::En].map(|l| lang::with(l, || reads(&panel, "lost")))
+    };
+    assert_eq!(why(opened_before(LEFT.both()[0])), LEFT.both());
+    let none = "There’s no answer to this question.";
+    assert_eq!(why(opened_before("额度用完了")), ["额度用完了", none]);
+    assert_eq!(why(opened_before("Busy.")), ["Busy."; 2]);
+    // And what is kept now says it in both, with a program's own words as they were.
+    let said = || lost(Who::Claude, &Lost::Said("额度不足".into()));
+    let open = Open::new("a".into(), Spoken::of(said));
+    assert_eq!(
+        why(open),
+        ["Claude Code：额度不足", "Claude Code: 额度不足"]
+    );
+}
+
+#[test]
+fn what_went_wrong_is_read_in_the_language_of_now() {
+    let english = |panel: &Panel, id: &str| lang::with(lang::Lang::En, || reads(panel, id));
+    let chinese = |panel: &Panel, id: &str| lang::with(lang::Lang::Zh, || reads(panel, id));
+    // A key in the input box.
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    let pasted = format!("sk-ant-{}", "a".repeat(30));
+    enter(&mut panel, &pasted);
+    assert!(chinese(&panel, "trouble").contains("没有发送"));
+    let said = english(&panel, "trouble");
+    assert!(said.contains("it wasn’t sent"), "{said}");
+    // A program's own words while it is asked, which an English panel has too.
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "a");
+    let number = desk.runs().number;
+    panel.told(number, Told::Lost(Lost::Said("额度不足".into())));
+    assert!(chinese(&panel, "lost").contains("额度不足"));
+    assert_eq!(english(&panel, "lost"), "Claude Code: 额度不足");
+}
+
 #[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
 fn store_shots() {
@@ -2146,23 +2336,71 @@ fn store_shots() {
     let mut kept = open(&bench, None).kept.clone();
     let hour = 3_600;
     for (id, who, ago, question) in [
-        (1, Who::Grok, 190 * hour, "这周有哪些值得看的火箭发射"),
+        (
+            1,
+            Who::Grok,
+            190 * hour,
+            lang::tr!(
+                "这周有哪些值得看的火箭发射",
+                "Which rocket launches are worth watching this week?"
+            ),
+        ),
         (
             2,
             Who::ChatGpt,
             96 * hour,
-            "把这句话翻得自然一点：We are on the same page",
+            lang::tr!(
+                "把这句话翻得自然一点：We are on the same page",
+                "Make this sound natural in French: We are on the same page"
+            ),
         ),
-        (3, Who::Claude, 71 * hour, "租房合同里要特别留意哪几条"),
-        (4, Who::ChatGpt, 49 * hour, "Excel 怎么把两张表按姓名合起来"),
-        (5, Who::Claude, 26 * hour, "三天两夜去京都怎么排比较不赶"),
-        (6, Who::Grok, 5 * hour, "今天大家在讨论什么"),
-        (7, Who::Claude, 2 * hour, "帮我想一个猫咖的名字"),
+        (
+            3,
+            Who::Claude,
+            71 * hour,
+            lang::tr!(
+                "租房合同里要特别留意哪几条",
+                "What should I look for in a rental agreement?"
+            ),
+        ),
+        (
+            4,
+            Who::ChatGpt,
+            49 * hour,
+            lang::tr!(
+                "Excel 怎么把两张表按姓名合起来",
+                "How do I join two Excel sheets by name?"
+            ),
+        ),
+        (
+            5,
+            Who::Claude,
+            26 * hour,
+            lang::tr!(
+                "三天两夜去京都怎么排比较不赶",
+                "A relaxed plan for three days in Kyoto"
+            ),
+        ),
+        (
+            6,
+            Who::Grok,
+            5 * hour,
+            lang::tr!(
+                "今天大家在讨论什么",
+                "What is everyone talking about today?"
+            ),
+        ),
+        (
+            7,
+            Who::Claude,
+            2 * hour,
+            lang::tr!("帮我想一个猫咖的名字", "Think of a name for a cat café"),
+        ),
     ] {
         let mut turns = vec![Turn::plain(question.into(), CAFE.into(), String::new())];
         if id == 7 {
             turns.push(Turn::plain(
-                "要短一点的".into(),
+                lang::tr!("要短一点的", "A shorter one").into(),
                 SHORTER.into(),
                 String::new(),
             ));
@@ -2184,14 +2422,14 @@ fn store_shots() {
     let mut panel = open(&bench, Some(&kept));
     let first = bench.runs().number;
     panel.told(first, Told::Ready(claudes()));
-    write(&mut panel, TYPED);
-    save("ask", TYPED);
+    write(&mut panel, TYPED.s());
+    save("ask", TYPED.s());
     act(&mut panel, "ask");
     write(&mut panel, "");
     save("thinking", "");
     panel.told(first, Told::Looking);
     save("looking", "");
-    let part = ANSWER.split("\n\n").next().unwrap();
+    let part = ANSWER.s().split("\n\n").next().unwrap();
     panel.told(first, words(part));
     save("writing", "");
     panel.told(first, words(ANSWER.trim_start_matches(part)));
@@ -2211,13 +2449,23 @@ fn store_shots() {
     save("card", &long);
     save(
         "lines",
-        "帮我改一下这段话：\n\n尊敬的客户，您好\n您的订单已经发出，请注意查收",
+        lang::tr!(
+            "帮我改一下这段话：\n\n尊敬的客户，您好\n您的订单已经发出，请注意查收",
+            "Improve this text:\n\nDear customer,\nYour order is on its way. Please look out for it"
+        ),
     );
-    take_up(&mut panel, "帮我想一个猫咖的名字");
+    take_up(
+        &mut panel,
+        lang::tr!("帮我想一个猫咖的名字", "Think of a name for a cat café"),
+    );
     save("before", "");
     enter(
         &mut panel,
-        &format!("这段代码为什么会报错？\n\n{}", long.trim_end()),
+        &trf!(
+            "这段代码为什么会报错？\n\n{}",
+            "Why does this code fail?\n\n{}",
+            long.trim_end()
+        ),
     );
     write(&mut panel, "");
     save("long", "");
@@ -2230,8 +2478,8 @@ fn store_shots() {
     save("grok", "");
     act(&mut panel, "who.gemini");
     choose(&mut panel, "model", "Neon");
-    write(&mut panel, TYPED);
-    save("gemini", TYPED);
+    write(&mut panel, TYPED.s());
+    save("gemini", TYPED.s());
 
     let mut panel = open(&desk(), None);
     choose(&mut panel, "who", "claude");
@@ -2239,7 +2487,7 @@ fn store_shots() {
     save("key", "");
 
     let mut panel = open(&desk(), Some(&here(Who::Gemini)));
-    enter(&mut panel, TYPED);
+    enter(&mut panel, TYPED.s());
     let (gemini, ..) = asked().remove(0);
     write(&mut panel, "");
     panel.draw();
@@ -2250,7 +2498,7 @@ fn store_shots() {
     save("api-settings", "");
 
     let mut panel = open(&desk(), None);
-    let question = enter(&mut panel, TYPED).unwrap();
+    let question = enter(&mut panel, TYPED.s()).unwrap();
     panel.sent(question.number, Err(Why::Draft));
-    save("failed", TYPED);
+    save("failed", TYPED.s());
 }

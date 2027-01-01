@@ -11,13 +11,17 @@ use gpui::{
     MouseDownEvent, ScrollHandle,
 };
 
+use lang::{tr, trf, Text};
+
 use super::parts::{colored, filled, icon, panel, round, tip};
 use super::shown::Look;
 use super::*;
 use crate::canvas::icons;
 use crate::canvas::library::{day, offset, Item, Library};
+use lang::Spoken;
 
 const WIDE: f32 = 284.;
+pub(super) const FIND: Text = Text::new("搜索提示词", "Search prompts");
 /// How far it is from the window's edges.
 const OFF: f32 = 10.;
 const HEAD: f32 = 50.;
@@ -82,7 +86,7 @@ fn name(path: &Path) -> String {
 
 impl Shelf {
     pub fn new(window: &mut Window, cx: &mut Context<Desk>) -> Shelf {
-        let find = cx.new(|cx| Field::new("搜索提示词", 13., None, cx));
+        let find = cx.new(|cx| Field::new(FIND.s(), 13., None, cx));
         cx.subscribe_in(&find, window, |desk, _, said, window, cx| {
             if *said == Said::Enter {
                 window.focus(&desk.field.focus_handle(cx), cx);
@@ -185,7 +189,13 @@ impl Desk {
             }
         }
         if self.book().keep(&self.kept).is_err() {
-            self.say("收藏没存下来：看看磁盘是不是满了", cx);
+            self.say(
+                Text::new(
+                    "收藏没存下来：看看磁盘是不是满了",
+                    "Couldn’t save your favorites. Check whether your disk is full.",
+                ),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -204,9 +214,18 @@ impl Desk {
             let _ = desk.update(cx, |d, cx| {
                 d.read_shelf(cx);
                 let said = match (gone.len(), left) {
-                    (0, _) => return d.say("没删掉：文件可能正在被别的程序使用", cx),
-                    (n, 0) => format!("{n} 张已移到回收站"),
-                    (n, left) => format!("{n} 张已移到回收站，{left} 张没删掉"),
+                    (0, _) => return d.say(Text::new(
+                        "没删掉：文件可能正在被别的程序使用",
+                        "Couldn’t delete. Another app may be using the files."
+                    ), cx),
+                    (n, 0) => Spoken::of(|| trf!(
+                        zh: ("{n} 张已移到回收站"),
+                        en: ("{} moved to the Recycle Bin", lang::count(n, "image", "images"))
+                    )),
+                    (n, left) => Spoken::of(|| trf!(
+                        zh: ("{n} 张已移到回收站，{left} 张没删掉"),
+                        en: ("{} moved to the Recycle Bin. {left} couldn’t be deleted.", lang::count(n, "image", "images"))
+                    )),
                 };
                 d.say_with(said, Some(After::PutBack(gone)), cx);
             });
@@ -227,7 +246,10 @@ impl Desk {
                 }
                 d.read_shelf(cx);
                 if left > 0 {
-                    d.say(format!("{left} 张没放回来，在回收站里可以自己还原"), cx);
+                    d.say(Spoken::of(|| trf!(
+                            zh: ("{left} 张没放回来，在回收站里可以自己还原"),
+                            en: ("Couldn’t put back {}. Open the Recycle Bin to restore what’s left.", lang::count(left, "image", "images"))
+                        )), cx);
                 }
             });
         })
@@ -327,9 +349,9 @@ impl Desk {
         let none = listed.is_empty().then(|| {
             let why = match (shelf.all.is_empty(), shelf.liked) {
                 (true, _) if shelf.reading => "",
-                (true, _) => "画好的图都会在这里",
-                (_, true) => "还没有收藏",
-                _ => "没有找到",
+                (true, _) => tr!("画好的图都会在这里", "Images you create appear here"),
+                (_, true) => tr!("还没有收藏", "No favorites yet"),
+                _ => tr!("没有找到", "No results"),
             };
             div()
                 .absolute()
@@ -356,10 +378,12 @@ impl Desk {
         let color = theme::panel();
         let (picking, adds) = (shelf.picking, shelf.adds);
         let title = match (adds, shelf.liked) {
-            (true, _) if self.takes_pictures().is_some() => "点一张，给这张图参考",
-            (true, _) => "点一张，放到画布上",
-            (_, true) => "收藏",
-            _ => "图库",
+            (true, _) if self.takes_pictures().is_some() => {
+                tr!("点一张，给这张图参考", "Choose a Reference")
+            }
+            (true, _) => tr!("点一张，放到画布上", "Choose an Image"),
+            (_, true) => tr!("收藏", "Favorites"),
+            _ => tr!("图库", "Library"),
         };
         let head = div()
             .absolute()
@@ -399,7 +423,11 @@ impl Desk {
                         d.shelf.adds = false;
                         cx.notify();
                     }))
-                    .child(if picking { "完成" } else { "选择" })
+                    .child(if picking {
+                        tr!("完成", "Done")
+                    } else {
+                        tr!("选择", "Select")
+                    })
             }));
         let all = panel(20.)
             .absolute()
@@ -500,28 +528,39 @@ impl Desk {
         if shelf.picking {
             let count = shelf.picks.len();
             let said = match count {
-                0 => "点选要整理的图".to_string(),
-                n => format!("已选 {n} 张"),
+                0 => tr!("点选要整理的图", "Select images").to_string(),
+                n => trf!("已选 {n} 张", "{n} selected"),
             };
             let files = || -> Vec<PathBuf> { shelf.picks.iter().cloned().collect() };
             let (likes, goes) = (files(), files());
-            let buttons =
-                (count > 0).then(|| {
-                    div()
-                        .flex()
-                        .child(round("shelf_like", icons::HEART, 36., "收藏").on_click(
-                            cx.listener(move |d, _, _, cx| {
+            // As `like` does.
+            let like = if likes.iter().all(|f| self.likes(f)) {
+                tr!("取消收藏", "Remove from favorites")
+            } else {
+                tr!("收藏", "Add to favorites")
+            };
+            let buttons = (count > 0).then(|| {
+                div()
+                    .flex()
+                    .child(
+                        round("shelf_like", icons::HEART, 36., like).on_click(cx.listener(
+                            move |d, _, _, cx| {
                                 d.like(&likes, cx);
                                 d.shelf.picks.clear();
                                 d.shelf.picking = false;
-                            }),
-                        ))
-                        .child(
-                            round("shelf_away", icons::TRASH, 36., "移到回收站").on_click(
-                                cx.listener(move |d, _, _, cx| d.throw_away(goes.clone(), cx)),
-                            ),
+                            },
+                        )),
+                    )
+                    .child(
+                        round(
+                            "shelf_away",
+                            icons::TRASH,
+                            36.,
+                            tr!("移到回收站", "Move to Recycle Bin"),
                         )
-                });
+                        .on_click(cx.listener(move |d, _, _, cx| d.throw_away(goes.clone(), cx))),
+                    )
+            });
             return bar
                 .child(
                     div()
@@ -545,13 +584,18 @@ impl Desk {
         )
         .child(div().flex_1().h_full().px(px(6.)).child(shelf.find.clone()))
         .child(
-            colored("shelf_liked", data, 36., "只看收藏", color).on_click(cx.listener(
-                |d, _, _, cx| {
-                    d.shelf.liked = !d.shelf.liked;
-                    d.shelf.scroll.set_offset(Point::default());
-                    cx.notify();
-                },
-            )),
+            colored(
+                "shelf_liked",
+                data,
+                36.,
+                tr!("只看收藏", "Show favorites only"),
+                color,
+            )
+            .on_click(cx.listener(|d, _, _, cx| {
+                d.shelf.liked = !d.shelf.liked;
+                d.shelf.scroll.set_offset(Point::default());
+                cx.notify();
+            })),
         )
         .into_any_element()
     }

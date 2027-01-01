@@ -2,6 +2,8 @@
 //!
 //! The interface is not a public one, so its form is only what its answers have shown: every part of one may be
 //! missing or of another type, and what cannot be read is passed over.
+//!
+//! One language: what the site answers with, in its own Chinese, and how it is read.
 
 use std::collections::HashMap;
 

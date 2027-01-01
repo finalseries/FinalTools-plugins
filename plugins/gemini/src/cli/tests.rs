@@ -215,7 +215,7 @@ fn the_grok_cli_is_understood() {
     other["params"]["update"]["_meta"] = json!({"x.ai/tool": {"name": "use_tool"}});
     assert!(matches!(
         hear(&mut grok, &[other]).told[..],
-        [Told::Lost(Lost::Said(_))]
+        [Told::Lost(Lost::Tools)]
     ));
     let error = json!({"id": 2, "error": {"code": -32000, "message": "Authentication required"}});
     assert_eq!(

@@ -1,6 +1,7 @@
 //! What opens above the box, and the list of canvases.
 
 use gpui::{div, px, AnyElement, CursorStyle, FontWeight, Hsla, Stateful};
+use lang::{tr, trf, Text};
 
 use super::parts::{icon, panel};
 use super::talk::{dollars, Box_};
@@ -98,7 +99,7 @@ fn switch(on: bool) -> gpui::Div {
 /// A small picture of a shape.
 fn shape(shape: &Shape, now: bool) -> AnyElement {
     let Some((w, h)) = shape.ratio.split_once(':') else {
-        return div().child("自动").into_any_element();
+        return div().child(tr!("自动", "Auto")).into_any_element();
     };
     let of = |v: &str| v.parse::<f32>().unwrap_or(1.);
     let (w, h) = (of(w), of(h));
@@ -174,13 +175,25 @@ impl Desk {
     fn add_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let draws = self.takes_pictures();
         let rows = vec![
-            row(icons::PICTURE, "从图库拿一张图", |d, cx| {
-                d.open_shelf(true, true, cx);
-            }),
-            row(icons::FOLDER, "从电脑选图片", Desk::choose_files),
-            row(icons::WORDS, "一句共用的描述", move |d, cx| {
-                d.add_words(draws, cx);
-            }),
+            row(
+                icons::PICTURE,
+                tr!("从图库拿一张图", "Choose from Library"),
+                |d, cx| {
+                    d.open_shelf(true, true, cx);
+                },
+            ),
+            row(
+                icons::FOLDER,
+                tr!("从电脑选图片", "Choose from PC…"),
+                Desk::choose_files,
+            ),
+            row(
+                icons::WORDS,
+                tr!("一句共用的描述", "Shared Description"),
+                move |d, cx| {
+                    d.add_words(draws, cx);
+                },
+            ),
         ];
         self.rows(rows, cx)
     }
@@ -211,46 +224,73 @@ impl Desk {
         };
         let mut rows = Vec::new();
         if self.board.picture(id).is_some() {
-            rows.push(row(icons::FULL, "看大图", move |d, cx| {
-                d.enlarge(id, cx)
-            }));
-            rows.push(row(icons::BRUSH, "只改一处…", move |d, cx| {
-                d.enlarge(id, cx);
-                d.begin_paint(cx);
-            }));
+            rows.push(row(
+                icons::FULL,
+                tr!("看大图", "View Full Size"),
+                move |d, cx| d.enlarge(id, cx),
+            ));
+            rows.push(row(
+                icons::BRUSH,
+                tr!("只改一处…", "Change One Area…"),
+                move |d, cx| {
+                    d.enlarge(id, cx);
+                    d.begin_paint(cx);
+                },
+            ));
             if let Some(file) = self.file_of(id) {
                 let liked = self.likes(&file);
                 let (data, name) = if liked {
-                    (icons::LIKED, "取消收藏")
+                    (icons::LIKED, tr!("取消收藏", "Remove from Favorites"))
                 } else {
-                    (icons::HEART, "收藏")
+                    (icons::HEART, tr!("收藏", "Add to Favorites"))
                 };
                 let files = [file.clone()];
                 rows.push(row(data, name, move |d, cx| d.like(&files, cx)));
-                rows.push(row(icons::FOLDER, "在文件夹里看", move |d, cx| {
-                    d.show_file(Some(file.clone()), cx);
-                }));
+                rows.push(row(
+                    icons::FOLDER,
+                    tr!("在文件夹里看", "Show in Folder"),
+                    move |d, cx| {
+                        d.show_file(Some(file.clone()), cx);
+                    },
+                ));
             } else if self.made(id).is_some() {
-                rows.push(row(icons::FOLDER, "存到下载", move |d, cx| {
-                    d.save_again(id, cx);
-                }));
+                rows.push(row(
+                    icons::FOLDER,
+                    tr!("存到下载", "Save to Downloads"),
+                    move |d, cx| {
+                        d.save_again(id, cx);
+                    },
+                ));
             }
-            rows.push(row(icons::COPY, "复制图片", move |d, cx| {
-                d.copy_picture(d.own_file(id), cx);
-            }));
+            rows.push(row(
+                icons::COPY,
+                tr!("复制图片", "Copy Image"),
+                move |d, cx| {
+                    d.copy_picture(d.own_file(id), cx);
+                },
+            ));
         }
         if self.made(id).is_some_and(|m| m.said.is_some()) {
-            rows.push(row(icons::WORDS, "看改写后的提示词", |d, cx| {
-                d.toggle(Menu::Better, cx);
-            }));
+            rows.push(row(
+                icons::WORDS,
+                tr!("看改写后的提示词", "View Improved Prompt"),
+                |d, cx| {
+                    d.toggle(Menu::Better, cx);
+                },
+            ));
         }
         let mut all = self.rows(rows, cx);
         if !all.is_empty() {
             all.push(split());
         }
-        let last = div()
-            .id("last")
-            .children(self.rows(vec![row(icons::TRASH, "从画布拿掉", Desk::remove)], cx));
+        let last = div().id("last").children(self.rows(
+            vec![row(
+                icons::TRASH,
+                tr!("从画布拿掉", "Remove from Canvas"),
+                Desk::remove,
+            )],
+            cx,
+        ));
         all.push(last.into_any_element());
         all
     }
@@ -265,12 +305,15 @@ impl Desk {
                 .child(n.to_string())
         });
         let now = draw.shape();
+        let english = lang::current() == lang::Lang::En;
         let shapes = crate::api::shapes(draw.lane).iter().enumerate();
         let shapes = shapes.map(|(n, s)| {
             let ratio = s.ratio;
             choice(("shape", n), now.ratio == ratio)
                 .min_w(px(26.))
                 .px(px(3.))
+                // The word takes more room than the shapes do.
+                .when(english && n == 0, |s| s.flex_none().w(px(46.)))
                 .on_click(cx.listener(move |d, _, _, cx| {
                     d.set(|own| own.shape = ratio.into(), cx);
                 }))
@@ -282,7 +325,7 @@ impl Desk {
                 .on_click(cx.listener(move |d, _, _, cx| {
                     d.set(|own| own.quality = (*id).into(), cx);
                 }))
-                .child(*name)
+                .child(name.s())
         });
         let model = div()
             .id("model")
@@ -308,14 +351,17 @@ impl Desk {
                 .id("rewrite")
                 .cursor(CursorStyle::PointingHand)
                 .on_click(cx.listener(move |d, _, _, cx| d.set(|own| own.rewrite = !on, cx)))
-                .child(line("自动改写提示词").child(switch(on)))
+                .child(line(tr!("自动改写提示词", "Improve prompt automatically")).child(switch(on)))
                 .child(
                     div()
                         .mt(px(-7.))
                         .pb(px(6.))
                         .text_size(px(12.))
                         .text_color(faint)
-                        .child("先替你把话说清楚再画，原话留着"),
+                        .child(tr!(
+                            "先替你把话说清楚再画，原话留着",
+                            "Makes your description clearer before creating. Your own words are kept."
+                        )),
                 )
         };
         let clear = draw.params().can().then(|| {
@@ -324,36 +370,52 @@ impl Desk {
                 .id("clear")
                 .cursor(CursorStyle::PointingHand)
                 .on_click(cx.listener(move |d, _, _, cx| d.set(|own| own.clear = !on, cx)))
-                .child(line("透明背景").child(switch(on)))
+                .child(line(tr!("透明背景", "Transparent background")).child(switch(on)))
         });
         let cost = match (draw.lane, draw.price()) {
-            (Lane::Account, _) if draw.rewrite => {
-                "用订阅额度，不另收费；改写也算一点用量".to_string()
+            (Lane::Account, _) if draw.rewrite => tr!(
+                "用订阅额度，不另收费；改写也算一点用量",
+                "Uses your plan, at no extra cost. Improving the prompt uses a little, too."
+            )
+            .to_string(),
+            (Lane::Account, _) => {
+                tr!("用订阅额度，不另收费", "Uses your plan, at no extra cost").into()
             }
-            (Lane::Account, _) => "用订阅额度，不另收费".into(),
             (_, Some(price)) => {
-                let with = if draw.rewrite { "（含改写）" } else { "" };
-                format!("约 {}{with}，从你的密钥扣", dollars(price))
+                let with = if draw.rewrite {
+                    tr!("（含改写）", " with the improved prompt")
+                } else {
+                    ""
+                };
+                trf!(
+                    "约 {}{with}，从你的密钥扣",
+                    "About {}{with}, charged to your key",
+                    dollars(price)
+                )
             }
-            (_, None) => "从你的密钥扣，价格看画质和尺寸".into(),
+            (_, None) => tr!(
+                "从你的密钥扣，价格看画质和尺寸",
+                "Charged to your key. The price depends on quality and size."
+            )
+            .into(),
         };
-        let name = now.label;
+        let name = now.label.s();
         let all = div()
             .px(px(9.))
             .pt(px(4.))
             .pb(px(6.))
-            .child(line("张数").child(choices().children(counts)))
-            .child(line("比例").child(div().text_color(faint).child(name)))
+            .child(line(tr!("张数", "Images")).child(choices().children(counts)))
+            .child(line(tr!("比例", "Shape")).child(div().text_color(faint).child(name)))
             .child(choices().mb(px(6.)).children(shapes))
             .child(
                 line(if draw.lane == Lane::Gemini {
-                    "清晰度"
+                    tr!("清晰度", "Resolution")
                 } else {
-                    "画质"
+                    tr!("画质", "Quality")
                 })
                 .child(choices().children(qualities)),
             )
-            .child(line("用什么画").child(model))
+            .child(line(tr!("用什么画", "Create with")).child(model))
             .child(div().h(px(1.)).my(px(5.)).bg(theme::edge()))
             .child(better)
             .children(clear)
@@ -376,8 +438,8 @@ impl Desk {
             let pays = self.can_pay(lane);
             let note = match (pays, lane) {
                 (true, _) => "",
-                (false, Lane::Account) => "要先登录",
-                (false, _) => "要先填密钥",
+                (false, Lane::Account) => tr!("要先登录", "Sign in first"),
+                (false, _) => tr!("要先填密钥", "Add a key first"),
             };
             let mut one = row(
                 if now {
@@ -385,7 +447,7 @@ impl Desk {
                 } else {
                     "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"/>"
                 },
-                *name,
+                name.s(),
                 move |d, cx| {
                     if !d.can_pay(lane) {
                         return d.open_sheet_to(lane, cx);
@@ -413,11 +475,15 @@ impl Desk {
                 .text_size(px(12.))
                 .line_height(px(18.))
                 .text_color(theme::faint())
-                .child("登录和密钥：")
-                .child(AT);
+                .child(tr!("登录和密钥：", "Sign-in and keys:"))
+                .child(AT.s());
             return said.into_any_element();
         }
-        let way = vec![row(icons::KEY, "登录和密钥…", Desk::open_sheet)];
+        let way = vec![row(
+            icons::KEY,
+            tr!("登录和密钥…", "Sign-In and Keys…"),
+            Desk::open_sheet,
+        )];
         let way = div().id(id).children(self.rows(way, cx));
         way.into_any_element()
     }
@@ -446,11 +512,10 @@ impl Desk {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("这张是照这段画的"),
-            )
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(tr!(
+                "这张是照这段画的",
+                "This image was created from this prompt"
+            )))
             .child(
                 div()
                     .id("better_text")
@@ -465,21 +530,25 @@ impl Desk {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("better_copy", "复制").on_click(cx.listener(
-                        move |d, _, _, cx| {
-                            let text = ClipboardItem::new_string(copied.clone());
-                            cx.write_to_clipboard(text);
-                            d.menu = None;
-                            d.say("已复制", cx);
-                        },
-                    )))
-                    .child(button("better_not", "用我的原话重画").on_click(cx.listener(
-                        move |d, _, _, cx| {
-                            d.menu = None;
-                            d.set(|own| own.rewrite = false, cx);
-                            d.draw(id, cx);
-                        },
-                    ))),
+                    .child(
+                        button("better_copy", tr!("复制", "Copy")).on_click(cx.listener(
+                            move |d, _, _, cx| {
+                                let text = ClipboardItem::new_string(copied.clone());
+                                cx.write_to_clipboard(text);
+                                d.menu = None;
+                                d.say(Text::new("已复制", "Copied"), cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        button("better_not", tr!("用我的原话重画", "Redo with My Words")).on_click(
+                            cx.listener(move |d, _, _, cx| {
+                                d.menu = None;
+                                d.set(|own| own.rewrite = false, cx);
+                                d.draw(id, cx);
+                            }),
+                        ),
+                    ),
             );
         Some(vec![all.into_any_element()])
     }
@@ -509,9 +578,14 @@ impl Desk {
             .max_h(px(300.))
             .overflow_y_scroll()
             .children(self.rows(rows, cx));
-        let rest = div()
-            .id("boards_rest")
-            .children(self.rows(vec![row(icons::ADD, "新画布", Desk::new_board)], cx));
+        let rest = div().id("boards_rest").children(self.rows(
+            vec![row(
+                icons::ADD,
+                tr!("新画布", "New Canvas"),
+                Desk::new_board,
+            )],
+            cx,
+        ));
         // An empty canvas has no models to choose from, where this is otherwise.
         let sign_in = self.to_account("boards_account", cx);
         let away = div()
@@ -543,9 +617,12 @@ impl Desk {
                 },
             ))
             .child(if sure {
-                "再点一次就删掉，图还在「下载」里"
+                tr!(
+                    "再点一次就删掉，图还在「下载」里",
+                    "Click again to delete. Images are kept."
+                )
             } else {
-                "删掉这张画布"
+                tr!("删掉这张画布", "Delete This Canvas")
             });
         let menu = panel(16.)
             .absolute()

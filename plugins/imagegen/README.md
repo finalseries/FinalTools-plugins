@@ -98,3 +98,5 @@ FT_LOOK=<文件夹> cargo test -p imagegen --lib -- --ignored desk::look  # 窗�
 ```
 
 测试都不连 OpenAI 和 Google，回应是测试里造的。
+
+`desk::look` 要的文件夹里先放好画布用的 `given.png`、`one.png`、`two.png`、`three.png`，和图库用的 `lib/`，画出来的图也写在这里。商店的三张截图是其中的 `canvas-light.png`、`shelf-light.png`（图库）和 `paint-light.png`。前面加上 `FT_PLUGIN_LANGUAGE=en` 就是英文界面和英文的示范内容，存成 `store/<名字>-en.png`。

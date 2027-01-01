@@ -96,8 +96,10 @@ impl Dictionary {
         let panel = self.panel.get_or_insert_with(|| {
             let remote = host.remote();
             let silent = move || {
-                let text = Lang::of(&remote.language())
-                    .say("放不出发音，请检查扬声器", "No sound. Check your speakers");
+                let text = Lang::of(&remote.language()).say(
+                    "放不出发音，请检查扬声器",
+                    "Couldn’t play the pronunciation. Check your speakers",
+                );
                 remote.notify(text, Level::Warning);
             };
             let windows = Windows {

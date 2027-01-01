@@ -1,6 +1,6 @@
 {
-  "version": "0.6.0",
-  "released": "2026-12-31",
+  "version": "0.7.0",
+  "released": "2027-01-01",
   "summary": "打一句话，直接在面板里看 AI 边写边答",
   "category": "ask",
   "online": true,
@@ -15,10 +15,7 @@
     "没成功时会写明原因和怎么办，问题还在输入框里"
   ],
   "changes": [
-    "翻译刚复制的外文：复制一句外文再打开 FinalTools，第一行就是「用 问 AI 翻译」",
-    "在这一行按 Enter 才会发出去，发给「打开时先问」的那一家；不按就什么都不发",
-    "英文单词、中文和看起来像代码的不会出现这一行",
-    "需要比 0.18.0 更新的 FinalTools；旧版没有这一行，其他照旧"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "feature",
@@ -101,5 +98,33 @@
     { "file": "before.png", "title": "之前的对话都在左边" },
     { "file": "app.png", "title": "也可以发到 Gemini 桌面版" },
     { "file": "settings.png", "title": "每一家分别记住" }
-  ]
+  ],
+  "en": {
+    "summary": "Ask in a few words and watch AI write the answer right in the panel",
+    "features": [
+      "Type “? your question” and press Enter. Claude, ChatGPT, or Grok writes the answer in the panel, and searches the web when needed",
+      "Uses the accounts already signed in to Claude Code, Codex, or Grok CLI on your PC. No API key needed",
+      "The window takes the color of the AI you’re asking. Press ← → to switch and the new color sweeps in. Click a model to change it",
+      "Earlier chats are listed by date on the left. Click one to continue it. Each AI’s chats are kept apart and never shared with the others",
+      "Ask long questions: the text box grows as you type, and long text you paste folds into a small card",
+      "Or send your question to the Gemini, Claude, ChatGPT, or Grok app or website, or use your own API key",
+      "Copy text in another language, open FinalTools, and press Enter to translate it",
+      "If something goes wrong, it tells you why and what to do. Your question stays in the text box"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "Claude Code, Codex, or Grok CLI, installed and signed in. Otherwise, an account signed in to one of the apps or websites, or an API key",
+    "network": "Questions go to the company you choose. Its own program handles sign-in and the connection. The extension itself connects to the company only when you use an API key",
+    "running": "Stops when you close the panel",
+    "cost": "The extension is free. Command-line programs use your subscription. With an API key, you pay that company’s prices",
+    "note": "Not a product of Google, Anthropic, OpenAI, or xAI. Anthropic limits how other programs can use a subscription. Read the README before you use it",
+    "shots": [
+      { "file": "ask-en.png", "title": "The window takes the color of the AI you choose" },
+      { "file": "answer-en.png", "title": "Answers in the panel, ready for a follow-up" },
+      { "file": "before-en.png", "title": "Earlier chats are on the left" },
+      { "file": "app-en.png", "title": "Or send it to the Gemini app" },
+      { "file": "settings-en.png", "title": "Settings are kept for each AI" }
+    ]
+  }
 }

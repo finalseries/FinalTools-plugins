@@ -2,6 +2,7 @@
 //! decides which of these it is.
 
 use gpui::{div, font, px, AnyElement, CursorStyle, FontWeight, TextRun};
+use lang::{tr, trf, Text};
 
 use super::parts::{colored, filled, icon, panel, round, tip, FONT};
 use super::shown::Look;
@@ -20,6 +21,8 @@ const SECOND: f32 = 42.;
 /// How far it is from the window's edge, and from what opens above it.
 const OFF: f32 = 16.;
 const MENU: f32 = 10.;
+
+pub(super) const WHAT: Text = Text::new("想画什么？", "What do you want to create?");
 
 /// What the text in it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,16 +53,35 @@ pub(super) struct Box_ {
 /// "2 张 · 约 $0.07", or what it is paid with where the price is not known.
 pub(super) fn fee(draw: &Draw) -> String {
     let count = draw.count;
+    let images = lang::count(count, "image", "images");
     match (draw.lane, draw.price()) {
-        (Lane::Account, _) => format!("订阅 · {count} 张"),
-        (_, Some(price)) => format!("{count} 张 · 约 {}", dollars(price)),
-        (_, None) => format!("密钥 · {count} 张"),
+        (Lane::Account, _) => trf!("订阅 · {count} 张", "Plan · {images}"),
+        (_, Some(price)) => trf!("{count} 张 · 约 {}", "{images} · ~{}", dollars(price)),
+        (_, None) => trf!("密钥 · {count} 张", "Key · {images}"),
     }
 }
 
 pub(super) fn dollars(price: f64) -> String {
     let places = if price < 0.1 { 3 } else { 2 };
     format!("${price:.places$}")
+}
+
+fn plain(text: &str) -> TextRun {
+    TextRun {
+        len: text.len(),
+        font: font(FONT),
+        color: theme::text(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+/// How long that is on the button.
+fn fee_long(fee: &str, window: &Window) -> f32 {
+    let (fee, run) = (SharedString::from(fee.to_string()), plain(fee));
+    let line = window.text_system().shape_line(fee, px(13.), &[run], None);
+    f32::from(line.width).ceil()
 }
 
 impl Desk {
@@ -87,28 +109,45 @@ impl Desk {
         all.take(crate::MAX_REFERENCES).collect()
     }
 
+    /// What the box asks for while nothing is in it.
+    pub(super) fn hint(&self) -> &'static str {
+        let graph = &self.board.graph;
+        match self.edits {
+            Edits::First => tr!("写一句，按回车就画", "Describe an image, then press Enter"),
+            Edits::New => WHAT.s(),
+            Edits::Several => tr!(
+                "想怎么改？选中的图都会用上",
+                "Describe the change. All selected images are used."
+            ),
+            Edits::Change(_) => tr!(
+                "想怎么改？会另画一张",
+                "Describe the change for a new image"
+            ),
+            Edits::Own(id) => match graph.draw(id) {
+                None => tr!(
+                    "写一句，连着的图都会用上",
+                    "Describe something all linked images use"
+                ),
+                Some(_) if graph.references(id).is_empty() => WHAT.s(),
+                Some(_) => tr!("想怎么改？", "What do you want to change?"),
+            },
+            Edits::Paint => tr!(
+                "涂过的地方要变成什么？",
+                "What should the painted area become?"
+            ),
+        }
+    }
+
     /// The box has the text that it is for now.
     pub(super) fn refill(&mut self, cx: &mut Context<Self>) {
         self.edits = self.edits_now();
-        let graph = &self.board.graph;
-        let (text, hint) = match self.edits {
-            Edits::First => (&self.draft[..], "写一句，按回车就画"),
-            Edits::New => (&self.draft[..], "想画什么？"),
-            Edits::Several => (&self.draft[..], "想怎么改？选中的图都会用上"),
-            Edits::Change(id) => (self.says.get(&id).map_or("", |s| s), "想怎么改？会另画一张"),
-            Edits::Own(id) => {
-                let hint = match graph.draw(id) {
-                    None => "写一句，连着的图都会用上",
-                    Some(_) if graph.references(id).is_empty() => "想画什么？",
-                    Some(_) => "想怎么改？",
-                };
-                (graph.text(id).unwrap_or_default(), hint)
-            }
-            Edits::Paint => (
-                self.large.as_ref().map_or("", |l| &l.text),
-                "涂过的地方要变成什么？",
-            ),
+        let text = match self.edits {
+            Edits::First | Edits::New | Edits::Several => &self.draft[..],
+            Edits::Change(id) => self.says.get(&id).map_or("", |s| s),
+            Edits::Own(id) => self.board.graph.text(id).unwrap_or_default(),
+            Edits::Paint => self.large.as_ref().map_or("", |l| &l.text),
         };
+        let hint = self.hint();
         let text = text.to_string();
         self.fresh = true;
         self.field.update(cx, |f, cx| {
@@ -153,7 +192,7 @@ impl Desk {
                 let to = self.takes_pictures();
                 self.add_files(paths.clone(), to, None, cx);
             }
-            Said::Full => self.say("太长了，放不下", cx),
+            Said::Full => self.say(Text::new("太长了，放不下", "This is too long to fit"), cx),
             Said::Enter => self.send(window, cx),
         }
     }
@@ -166,7 +205,13 @@ impl Desk {
             Edits::Paint => return self.send_paint(text, window, cx),
             Edits::Own(id) if self.board.graph.draw(id).is_some() => {
                 if self.busy(id).is_some() {
-                    return self.say("这张还在画，画好了再改", cx);
+                    return self.say(
+                        Text::new(
+                            "这张还在画，画好了再改",
+                            "This image is still being created. Change it when it’s done.",
+                        ),
+                        cx,
+                    );
                 }
                 return self.draw(id, cx);
             }
@@ -228,14 +273,37 @@ impl Desk {
         let white = gpui::white();
         let done = own.is_some_and(|(id, _)| self.board.right(id));
         let (back, color, says) = match (busy, self.ready(cx)) {
-            (Some(_), _) if stops => (dark, light, "停下还没送出的".to_string()),
-            (Some(_), _) => (theme::fill(), theme::pale(), "正在画，已经送出".to_string()),
-            (None, false) => (theme::fill(), theme::pale(), "先写下想画什么".to_string()),
+            (Some(_), _) if stops => (
+                dark,
+                light,
+                tr!("停下还没送出的", "Stop what hasn’t been sent").to_string(),
+            ),
+            (Some(_), _) => (
+                theme::fill(),
+                theme::pale(),
+                tr!("正在画，已经送出", "Creating. It’s already been sent.").to_string(),
+            ),
+            (None, false) => (
+                theme::fill(),
+                theme::pale(),
+                tr!("先写下想画什么", "Describe what you want first").to_string(),
+            ),
             (None, true) if done => {
                 let count = own.map_or(1, |o| o.1);
-                (dark, light, format!("再画 {count} 张，加在后面"))
+                (
+                    dark,
+                    light,
+                    trf!(
+                        zh: ("再画 {count} 张，加在后面"),
+                        en: ("Create {} and keep the ones here", lang::count(count, "more image", "more images"))
+                    ),
+                )
             }
-            (None, true) => (theme::accent(), white, "画（回车）".to_string()),
+            (None, true) => (
+                theme::accent(),
+                white,
+                tr!("画（回车）", "Create (Enter)").to_string(),
+            ),
         };
         let button = div()
             .id("send")
@@ -284,19 +352,22 @@ impl Desk {
         draw.unwrap_or_else(|| self.usual())
     }
 
-    fn fee_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What the next one costs, with the shape it gets if that is set.
+    fn fee_text(&self) -> String {
         let draw = self.next();
+        let (fee, shape) = (fee(&draw), draw.shape().ratio);
+        if self.edits == Edits::Paint || shape == "auto" {
+            return fee;
+        }
+        format!("{shape} · {fee}")
+    }
+
+    fn fee_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.edits == Edits::Paint {
             let row = div().px(px(6.)).flex_none().whitespace_nowrap();
-            let row = row.text_color(theme::faint()).child(fee(&draw));
+            let row = row.text_color(theme::faint()).child(self.fee_text());
             return row.into_any_element();
         }
-        let shape = draw.shape();
-        let shape = if shape.ratio == "auto" {
-            String::new()
-        } else {
-            format!("{} · ", shape.ratio)
-        };
         let open = matches!(self.menu, Some(Menu::Set | Menu::Model));
         div()
             .id("fee")
@@ -311,9 +382,12 @@ impl Desk {
             .cursor(CursorStyle::PointingHand)
             .when(open, |s| s.bg(theme::fill()))
             .hover(|s| s.bg(theme::fill()))
-            .tooltip(tip("张数、比例、画质、改写"))
+            .tooltip(tip(tr!(
+                "张数、比例、画质、改写",
+                "Images, shape, quality, and prompt"
+            )))
             .on_click(cx.listener(|d, _, _, cx| d.toggle(Menu::Set, cx)))
-            .child(format!("{shape}{}", fee(&draw)))
+            .child(self.fee_text())
             .into_any_element()
     }
 
@@ -358,7 +432,7 @@ impl Desk {
         for (n, from) in self.board.graph.words(id).into_iter().enumerate() {
             let text = self.board.graph.text(from).unwrap_or_default().trim();
             let text = if text.is_empty() {
-                "空的描述"
+                tr!("空的描述", "Empty description")
             } else {
                 text
             }
@@ -444,9 +518,18 @@ impl Desk {
                 .draw(link.to)
                 .is_some_and(|d| d.paint.is_some());
         let says = match (name.0, painted) {
-            ("words", _) => "一句共用的描述，点一下去改",
-            (_, true) => "只改涂过的地方，点一下重新涂",
-            _ => "参考图，点一下找到它",
+            ("words", _) => tr!(
+                "一句共用的描述，点一下去改",
+                "Shared description. Click to edit."
+            ),
+            (_, true) => tr!(
+                "只改涂过的地方，点一下重新涂",
+                "Changes only the painted area. Click to paint again."
+            ),
+            _ => tr!(
+                "参考图，点一下找到它",
+                "Reference image. Click to go to it."
+            ),
         };
         div()
             .id(name)
@@ -486,14 +569,7 @@ impl Desk {
         if text.is_empty() {
             return 1;
         }
-        let run = TextRun {
-            len: text.len(),
-            font: font(FONT),
-            color: theme::text(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let run = plain(&text);
         let system = window.text_system();
         let laid = system.shape_text(text, px(LETTER), &[run], Some(px(wide)), None);
         let rows = laid.unwrap_or_default();
@@ -527,7 +603,11 @@ impl Desk {
         let x = middle - wide / 2.;
         // A new one can be set before it is made, once something is said.
         let sets = draws.is_none() && !self.field.read(cx).text().trim().is_empty();
-        let fee_wide = if sets { 128. } else { 0. };
+        // The text, what is around it in the button, and the space on both sides of that.
+        let fee_wide = match sets {
+            true => (fee_long(&self.fee_text(), window) + 20. + 2. * GAP).max(128.),
+            false => 0.,
+        };
         let inside = wide - 2. * PAD - 2.;
         let beside = match (draws, self.edits) {
             (Some(_), _) => ROW + GAP,
@@ -563,7 +643,7 @@ impl Desk {
             .gap(px(GAP))
             .when(lines == 1, |s| s.items_center());
         let more = matches!(self.menu, Some(Menu::More));
-        let more = round("more", icons::MORE, 36., "更多")
+        let more = round("more", icons::MORE, 36., tr!("更多", "More"))
             .when(more, |s| s.bg(theme::fill()))
             .on_click(cx.listener(|d, _, _, cx| d.toggle(Menu::More, cx)));
         let second = match draws {
@@ -574,7 +654,10 @@ impl Desk {
                     "add_to",
                     icons::ADD,
                     30.,
-                    "加一张参考图或一句描述",
+                    tr!(
+                        "加一张参考图或一句描述",
+                        "Add a reference image or description"
+                    ),
                     theme::faint(),
                 )
                 .on_click(cx.listener(|d, _, _, cx| d.toggle(Menu::Add, cx)));
@@ -605,8 +688,16 @@ impl Desk {
             }
             None => {
                 let add = matches!(self.edits, Edits::First | Edits::New).then(|| {
-                    round("add", icons::ADD, 36., "加一张图，或一句共用的描述")
-                        .on_click(cx.listener(|d, _, _, cx| d.toggle(Menu::Add, cx)))
+                    round(
+                        "add",
+                        icons::ADD,
+                        36.,
+                        tr!(
+                            "加一张图，或一句共用的描述",
+                            "Add an image or a shared description"
+                        ),
+                    )
+                    .on_click(cx.listener(|d, _, _, cx| d.toggle(Menu::Add, cx)))
                 });
                 let has = me.is_some();
                 row = row

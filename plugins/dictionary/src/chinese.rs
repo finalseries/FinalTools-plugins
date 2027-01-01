@@ -4,6 +4,8 @@
 //! `data/chinese.bin` is a file like the one of [`words`]. What is said of a word is one item for each way to read it, divided by
 //! `\x1d`: how it is written in traditional characters (`=` where that is the same), its pinyin, and what it means; or, after `>`,
 //! the simplified word that it is the traditional form of.
+//!
+//! One language: the data of Chinese words.
 
 use crate::japanese;
 use crate::kinds::{Entry, Lang, Sense, Tongue};

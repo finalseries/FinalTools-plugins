@@ -15,10 +15,12 @@
 use std::borrow::Cow;
 
 use ft_plugin_guest::core::protocol::Header;
+use lang::{tr, trf, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::base64;
+use lang::Spoken;
 
 const GENERATIONS: &str = "https://api.openai.com/v1/images/generations";
 const EDITS: &str = "https://api.openai.com/v1/images/edits";
@@ -81,37 +83,44 @@ impl Auth {
 }
 
 /// Said of what the subscription's undocumented side does when it no longer works as this plug-in knows it.
-pub const MOVED: &str = "OpenAI 改了订阅生图的接口。等插件更新，或改用 API 密钥";
+pub const MOVED: Text = Text::new(
+    "OpenAI 改了订阅生图的接口。等插件更新，或改用 API 密钥",
+    "OpenAI may have changed how subscriptions create images. Wait for an update to this extension, or use an API key.",
+);
 
 /// Characters in a prompt, by OpenAI's reference.
 pub const MAX_PROMPT: usize = 32_000;
 
 /// The models a key draws with, by the service's name and by what they are called here. The first is the default.
-pub const MODELS: [(&str, &str); 2] = [
-    ("gpt-image-2.6-flare", "快速"),
-    ("gpt-image-2.6-sunburst", "精细"),
+pub const MODELS: [(&str, Text); 2] = [
+    ("gpt-image-2.6-flare", Text::new("快速", "Fast")),
+    ("gpt-image-2.6-sunburst", Text::new("精细", "Detailed")),
 ];
-pub const GEMINI_MODELS: [(&str, &str); 2] = [
-    ("gemini-nano-banana-3", "Nano Banana 3"),
-    ("gemini-3-pro-image", "Nano Banana Pro"),
+pub const GEMINI_MODELS: [(&str, Text); 2] = [
+    ("gemini-nano-banana-3", Text::same("Nano Banana 3")),
+    ("gemini-3-pro-image", Text::same("Nano Banana Pro")),
 ];
-pub const QUALITIES: [(&str, &str); 4] = [
-    ("auto", "自动"),
-    ("low", "低"),
-    ("medium", "中"),
-    ("high", "高"),
+pub const QUALITIES: [(&str, Text); 4] = [
+    ("auto", Text::new("自动", "Auto")),
+    ("low", Text::new("低", "Low")),
+    ("medium", Text::new("中", "Medium")),
+    ("high", Text::new("高", "High")),
 ];
 /// Gemini's quality is how many pixels it draws.
-pub const RESOLUTIONS: [(&str, &str); 3] = [("1K", "1K"), ("2K", "2K"), ("4K", "4K")];
+pub const RESOLUTIONS: [(&str, Text); 3] = [
+    ("1K", Text::same("1K")),
+    ("2K", Text::same("2K")),
+    ("4K", Text::same("4K")),
+];
 
 /// A picture's shape: Gemini's name for it, what it is called here, and the size OpenAI is asked for.
 pub struct Shape {
     pub ratio: &'static str,
-    pub label: &'static str,
+    pub label: Text,
     pub pixels: &'static str,
 }
 
-const fn shape(ratio: &'static str, label: &'static str, pixels: &'static str) -> Shape {
+const fn shape(ratio: &'static str, label: Text, pixels: &'static str) -> Shape {
     Shape {
         ratio,
         label,
@@ -121,15 +130,19 @@ const fn shape(ratio: &'static str, label: &'static str, pixels: &'static str) -
 
 /// Every shape. The last three are Gemini's alone; OpenAI gets the nearest one it has in their place.
 const SHAPES: [Shape; 9] = [
-    shape("auto", "自动", "auto"),
-    shape("1:1", "方 1:1", "1024x1024"),
-    shape("3:2", "横 3:2", "1536x1024"),
-    shape("2:3", "竖 2:3", "1024x1536"),
-    shape("16:9", "宽 16:9", "2048x1152"),
-    shape("9:16", "长 9:16", "1152x2048"),
-    shape("4:3", "横 4:3", "1536x1024"),
-    shape("3:4", "竖 3:4", "1024x1536"),
-    shape("21:9", "超宽 21:9", "2048x1152"),
+    shape("auto", Text::new("自动", "Auto"), "auto"),
+    shape("1:1", Text::new("方 1:1", "Square 1:1"), "1024x1024"),
+    shape("3:2", Text::new("横 3:2", "Landscape 3:2"), "1536x1024"),
+    shape("2:3", Text::new("竖 2:3", "Portrait 2:3"), "1024x1536"),
+    shape("16:9", Text::new("宽 16:9", "Wide 16:9"), "2048x1152"),
+    shape("9:16", Text::new("长 9:16", "Tall 9:16"), "1152x2048"),
+    shape("4:3", Text::new("横 4:3", "Landscape 4:3"), "1536x1024"),
+    shape("3:4", Text::new("竖 3:4", "Portrait 3:4"), "1024x1536"),
+    shape(
+        "21:9",
+        Text::new("超宽 21:9", "Ultrawide 21:9"),
+        "2048x1152",
+    ),
 ];
 
 pub fn shapes(lane: Lane) -> &'static [Shape] {
@@ -499,15 +512,21 @@ struct Datum<'a> {
 }
 
 /// The picture of a 200 answer, which was sent at `sent`; or why there is none, and whether to ask again.
-pub fn made(lane: Lane, body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
+pub fn made(lane: Lane, body: &[u8], sent: Option<u64>) -> Result<Made, (Spoken, bool)> {
     match lane {
         Lane::Gemini => drawn(body, sent),
         Lane::Key => {
-            first(body).ok_or_else(|| ("OpenAI 的回应里没有图片，这一张可能已经计费".into(), true))
+            first(body).ok_or_else(|| (Text::new(
+                "OpenAI 的回应里没有图片，这一张可能已经计费",
+                "OpenAI’s reply had no image, though you may still be charged for it."
+            ).into(), true))
         }
         Lane::Account => first(body).ok_or_else(|| {
             (
-                format!("ChatGPT 的回应里没有图片，这一张可能已经算进用量：可能是 {MOVED}"),
+                Spoken::of(|| trf!(
+                    "ChatGPT 的回应里没有图片，这一张可能已经算进用量：可能是 {MOVED}",
+                    "ChatGPT’s reply had no image, though it may still count toward your usage. {MOVED}"
+                )),
                 true,
             )
         }),
@@ -515,7 +534,7 @@ pub fn made(lane: Lane, body: &[u8], sent: Option<u64>) -> Result<Made, (String,
 }
 
 /// The picture of Google's answer: the last one, since what comes before it are the model's drafts.
-fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
+fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (Spoken, bool)> {
     let answer: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let steps = answer["steps"].as_array().map_or(&[][..], Vec::as_slice);
     let blocks = || {
@@ -541,7 +560,14 @@ fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
                 bytes,
                 created: sent,
             }),
-            None => Err(("Gemini 送来的图片读不出来，这一张可能已经计费".into(), true)),
+            None => Err((
+                Text::new(
+                    "Gemini 送来的图片读不出来，这一张可能已经计费",
+                    "Couldn’t read the image from Gemini, though you may still be charged for it.",
+                )
+                .into(),
+                true,
+            )),
         };
     }
     let words = blocks()
@@ -553,16 +579,31 @@ fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
         // The model's own words, not the service's: why it did not draw.
         Some(words) => {
             let short: String = words.chars().take(120).collect();
-            (format!("Gemini 没有画，只回了一句：「{short}」"), true)
+            (
+                Spoken::of(|| {
+                    trf!(
+                        "Gemini 没有画，只回了一句：「{short}」",
+                        "Gemini didn’t create an image and only replied “{short}”"
+                    )
+                }),
+                true,
+            )
         }
         None => (
-            "Gemini 的回应里没有图片；把想画的说得更清楚，再试一次".into(),
+            Text::new(
+                "Gemini 的回应里没有图片；把想画的说得更清楚，再试一次",
+                "Gemini’s reply had no image. Describe what you want more clearly, then try again.",
+            )
+            .into(),
             true,
         ),
     })
 }
 
-const BLOCKED: &str = "被 Google 的内容审查拦下，改一改提示词或参考图";
+const BLOCKED: Text = Text::new(
+    "被 Google 的内容审查拦下，改一改提示词或参考图",
+    "Google’s content filter blocked this. Change the prompt or the reference images.",
+);
 
 /// Google's codes for a prompt or a picture it does not draw.
 fn blocked(code: &str) -> bool {
@@ -596,7 +637,7 @@ pub enum Refusal {
     /// Nothing was made and nothing is charged.
     Busy { hint: Option<u64> },
     /// `again` when the same request may do better later or with another key.
-    Failed { why: String, again: bool },
+    Failed { why: Spoken, again: bool },
 }
 
 #[derive(Default)]
@@ -631,12 +672,21 @@ fn upstream(body: &[u8]) -> Upstream {
     }
 }
 
-/// "约 3 小时后恢复".
+/// "约 3 小时后恢复", which is a sentence of its own in English.
 fn resets(seconds: u64) -> String {
     match seconds {
-        0..3_600 => format!("约 {} 分钟后恢复", seconds.div_ceil(60).max(1)),
-        3_600..172_800 => format!("约 {} 小时后恢复", seconds.div_ceil(3_600)),
-        _ => format!("约 {} 天后恢复", seconds.div_ceil(86_400)),
+        0..3_600 => trf!(
+            zh: ("约 {} 分钟后恢复", seconds.div_ceil(60).max(1)),
+            en: ("It resets in about {}.", lang::count(seconds.div_ceil(60).max(1), "minute", "minutes"))
+        ),
+        3_600..172_800 => trf!(
+            zh: ("约 {} 小时后恢复", seconds.div_ceil(3_600)),
+            en: ("It resets in about {}.", lang::count(seconds.div_ceil(3_600), "hour", "hours"))
+        ),
+        _ => trf!(
+            zh: ("约 {} 天后恢复", seconds.div_ceil(86_400)),
+            en: ("It resets in about {}.", lang::count(seconds.div_ceil(86_400), "day", "days"))
+        ),
     }
 }
 
@@ -651,32 +701,47 @@ fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     }
     .to_ascii_lowercase();
     let text = e.message.to_ascii_lowercase();
-    let failed = |why: &str, again: bool| Refusal::Failed {
-        why: why.into(),
-        again,
-    };
-    const UNPAID: &str = "这个密钥的 Google 项目还没开通付费，而 Nano Banana 没有免费额度：到 aistudio.google.com 开通结算后再重试";
+    let failed = |why: Spoken, again: bool| Refusal::Failed { why, again };
+    const UNPAID: Text = Text::new(
+        "这个密钥的 Google 项目还没开通付费，而 Nano Banana 没有免费额度：到 aistudio.google.com 开通结算后再重试",
+        "Nano Banana has no free tier, and billing isn’t set up for your key’s Google project. Set it up at aistudio.google.com, then try again.",
+    );
     if blocked(&code) {
-        return failed(BLOCKED, false);
+        return failed(BLOCKED.into(), false);
     }
     if status == 401 || (status == 400 && text.contains("api key")) {
         return failed(
-            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
+            Text::new(
+                "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
+                "Gemini says this key isn’t valid. A new key takes about a minute to work. If it still doesn’t, use another key."
+            ).into(),
             true,
         );
     }
     match (status, code.as_str()) {
-        (400, "failed_precondition") => failed(UNPAID, true),
+        (400, "failed_precondition") => failed(UNPAID.into(), true),
         (402, _) => failed(
-            "Gemini 账户预付的余额用完了，到 aistudio.google.com 充值后再重试",
+            Text::new(
+                "Gemini 账户预付的余额用完了，到 aistudio.google.com 充值后再重试",
+                "You’ve used up your prepaid Gemini credits. Add more at aistudio.google.com, then try again."
+            ).into(),
             true,
         ),
-        (403, _) => failed("Gemini 拒绝了这个密钥：权限不够，或所在地区不支持", true),
-        (404, _) => failed("这个密钥用不了选的模型，换一个模型再生成", false),
+        (403, _) => failed(Text::new(
+            "Gemini 拒绝了这个密钥：权限不够，或所在地区不支持",
+            "Gemini refused this key. It may not have permission, or your region may not be supported."
+        ).into(), true),
+        (404, _) => failed(Text::new(
+            "这个密钥用不了选的模型，换一个模型再生成",
+            "This key can’t use the chosen model. Choose another model, then try again."
+        ).into(), false),
         // Without billing the limit is nought, which no wait clears.
-        (429, _) if text.contains("limit: 0") => failed(UNPAID, true),
+        (429, _) if text.contains("limit: 0") => failed(UNPAID.into(), true),
         (429, "quota_exceeded") => failed(
-            "Gemini 今天的额度用完了，明天再试，或到 aistudio.google.com 提高额度",
+            Text::new(
+                "Gemini 今天的额度用完了，明天再试，或到 aistudio.google.com 提高额度",
+                "You’ve reached today’s Gemini limit. Try again tomorrow, or raise the limit at aistudio.google.com."
+            ).into(),
             true,
         ),
         (429, _) => {
@@ -690,22 +755,39 @@ fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
             if passing || limit(&e, headers, hint) == Limit::Passing {
                 Refusal::Busy { hint }
             } else {
-                failed("Gemini 说请求太多或额度用完了，过一会儿再重试", true)
+                failed(Text::new(
+                    "Gemini 说请求太多或额度用完了，过一会儿再重试",
+                    "Gemini says there were too many requests or your limit was reached. Try again later."
+                ).into(), true)
             }
         }
         (504, _) => failed(
-            "Gemini 画得太久，自己停了；换小一点的清晰度，或再试一次",
+            Text::new(
+                "Gemini 画得太久，自己停了；换小一点的清晰度，或再试一次",
+                "Gemini took too long and stopped. Choose a lower resolution, or try again."
+            ).into(),
             true,
         ),
-        (500..=599, _) => failed("Gemini 暂时出错或太忙，稍后再重试", true),
+        (500..=599, _) => failed(Text::new(
+            "Gemini 暂时出错或太忙，稍后再重试",
+            "Gemini is busy or having a problem. Try again later."
+        ).into(), true),
         _ => {
-            let name = if plain_name(&code) {
-                format!("，{code}")
-            } else {
-                String::new()
-            };
-            failed(&format!("Gemini 不接受这个请求（{status}{name}）"), false)
+            let name = Some(&*code).filter(|c| plain_name(c));
+            failed(Spoken::of(|| trf!(
+                "Gemini 不接受这个请求（{}）",
+                "Gemini didn’t accept this request ({}).",
+                called(status, name)
+            )), false)
         }
+    }
+}
+
+/// A status, and what the service calls it.
+fn called(status: u16, name: Option<&str>) -> String {
+    match name {
+        Some(name) => trf!("{status}，{name}", "{status}, {name}"),
+        None => status.to_string(),
     }
 }
 
@@ -716,7 +798,7 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
         return google_refusal(status, headers, body);
     }
     let e = upstream(body);
-    let failed = |why: String, again: bool| Refusal::Failed { why, again };
+    let failed = |why: Spoken, again: bool| Refusal::Failed { why, again };
     if status == 429 {
         let (named, header) = (retry_hint(&e.message), retry_after(headers));
         // Both are waited out. With no wait but one that is not understood, a guess of ours could be far too short.
@@ -730,16 +812,23 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
             Limit::Spent => failed(
                 match lane {
                     Lane::Key | Lane::Gemini => {
-                        "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看".into()
+                        Text::new(
+                            "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看",
+                            "You’ve used up your OpenAI credits or reached your usage limit. Check your account at OpenAI."
+                        ).into()
                     }
-                    Lane::Account => format!(
+                    Lane::Account => Spoken::of(|| trf!(
                         "ChatGPT 订阅的用量到上限了，{}",
-                        e.resets.map_or("过几小时再重试".into(), resets)
-                    ),
+                        "You’ve reached your ChatGPT usage limit. {}",
+                        e.resets.map_or(tr!("过几小时再重试", "Try again in a few hours.").into(), resets)
+                    )),
                 },
                 true,
             ),
-            _ => failed("OpenAI 说请求太多，过一会儿再重试".into(), true),
+            _ => failed(Text::new(
+                "OpenAI 说请求太多，过一会儿再重试",
+                "OpenAI says there were too many requests. Try again later."
+            ).into(), true),
         };
     }
     if matches!(
@@ -747,18 +836,28 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
         "moderation_blocked" | "content_policy_violation"
     ) {
         return failed(
-            "被 OpenAI 的内容审查拦下，改一改提示词或参考图".into(),
+            Text::new(
+                "被 OpenAI 的内容审查拦下，改一改提示词或参考图",
+                "OpenAI’s content filter blocked this. Change the prompt or the reference images.",
+            )
+            .into(),
             false,
         );
     }
     if status == 404 || e.code == "model_not_found" || gated(status, &e) {
         return match lane {
             Lane::Key | Lane::Gemini => failed(
-                "这个密钥用不了选的模型：组织可能还没验证或没开通，可以换一个模型".into(),
+                Text::new(
+                    "这个密钥用不了选的模型：组织可能还没验证或没开通，可以换一个模型",
+                    "This key can’t use the chosen model. Your organization may not be verified or have access yet. You can choose another model."
+                ).into(),
                 false,
             ),
             Lane::Account => failed(
-                format!("ChatGPT 不让这个账号生图：订阅方案可能不含，或 {MOVED}"),
+                Spoken::of(|| trf!(
+                    "ChatGPT 不让这个账号生图：订阅方案可能不含，或 {MOVED}",
+                    "ChatGPT doesn’t let this account create images. Your plan may not include it. {MOVED}"
+                )),
                 true,
             ),
         };
@@ -766,36 +865,56 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
     match status {
         401 => failed(
             match lane {
-                Lane::Key | Lane::Gemini => "OpenAI 说这个密钥无效，更换密钥后再重试",
-                Lane::Account => "ChatGPT 不认这次登录，退出后重新登录再重试",
+                Lane::Key | Lane::Gemini => Text::new(
+                    "OpenAI 说这个密钥无效，更换密钥后再重试",
+                    "OpenAI says this key isn’t valid. Use another key, then try again."
+                ),
+                Lane::Account => Text::new(
+                    "ChatGPT 不认这次登录，退出后重新登录再重试",
+                    "ChatGPT didn’t accept this sign-in. Sign out, sign in again, then try again."
+                ),
             }
             .into(),
             true,
         ),
         403 => failed(
             match lane {
-                Lane::Key | Lane::Gemini => "OpenAI 拒绝了这个密钥：权限不够，或所在地区不支持",
-                Lane::Account => "ChatGPT 拒绝了这个账号：订阅方案可能不含生图，或所在地区不支持",
+                Lane::Key | Lane::Gemini => Text::new(
+                    "OpenAI 拒绝了这个密钥：权限不够，或所在地区不支持",
+                    "OpenAI refused this key. It may not have permission, or your region may not be supported."
+                ),
+                Lane::Account => Text::new(
+                    "ChatGPT 拒绝了这个账号：订阅方案可能不含生图，或所在地区不支持",
+                    "ChatGPT refused this account. Your plan may not include creating images, or your region may not be supported."
+                ),
             }
             .into(),
             true,
         ),
-        500..=599 => failed("OpenAI 暂时出错，稍后再重试".into(), true),
+        500..=599 => failed(Text::new(
+            "OpenAI 暂时出错，稍后再重试",
+            "OpenAI is having a problem. Try again later."
+        ).into(), true),
         _ => {
             let name = [&e.param, &e.code, &e.kind]
                 .into_iter()
                 .find(|s| plain_name(s));
-            let what = format!(
-                "{status}{}",
-                name.map(|n| format!("，{n}")).unwrap_or_default()
-            );
+            let what = || called(status, name.map(|n| &**n));
             match lane {
                 Lane::Key | Lane::Gemini => {
-                    failed(format!("OpenAI 不接受这个请求（{what}）"), false)
+                    failed(Spoken::of(|| trf!(
+                        "OpenAI 不接受这个请求（{}）",
+                        "OpenAI didn’t accept this request ({}).",
+                        what()
+                    )), false)
                 }
                 // With a key it goes another way, which this says nothing about.
                 Lane::Account => failed(
-                    format!("ChatGPT 不接受这个请求（{what}）：可能是 {MOVED}"),
+                    Spoken::of(|| trf!(
+                        "ChatGPT 不接受这个请求（{}）：可能是 {MOVED}",
+                        "ChatGPT didn’t accept this request ({}). {MOVED}",
+                        what()
+                    )),
                     true,
                 ),
             }
@@ -1312,7 +1431,7 @@ mod tests {
             &[],
             body.as_bytes(),
         ) {
-            Refusal::Failed { why, .. } => why,
+            Refusal::Failed { why, .. } => why.to_string(),
             busy => format!("{busy:?}"),
         };
         for (left, said) in [
@@ -1507,7 +1626,7 @@ mod tests {
     #[test]
     fn a_refusal_says_what_to_do_and_never_repeats_openai_s_prose() {
         let said = |status, body: Vec<u8>| match refusal(status, &[], &body) {
-            Refusal::Failed { why, again } => (why, again),
+            Refusal::Failed { why, again } => (why.to_string(), again),
             r => panic!("{r:?}"),
         };
         let (why, again) = said(
@@ -1552,6 +1671,48 @@ mod tests {
             said(418, error("", "<b>", "", "")).0,
             "OpenAI 不接受这个请求（418）"
         );
+    }
+
+    #[test]
+    fn every_refusal_is_in_english_too() {
+        let codes = [
+            "",
+            "insufficient_quota",
+            "moderation_blocked",
+            "billing_hard_limit_reached",
+            "invalid_image_format",
+            "model_not_found",
+            "safety",
+            "image_safety",
+            "FAILED_PRECONDITION",
+            "usage_limit_reached",
+            "org_not_verified",
+        ];
+        lang::with(lang::Lang::En, || {
+            for lane in [Lane::Account, Lane::Key, Lane::Gemini] {
+                for status in [400, 401, 402, 403, 404, 413, 422, 429, 500, 503, 504] {
+                    for code in codes {
+                        let error = json!({"code": code, "message": "x", "type": code});
+                        let body = json!({ "error": error }).to_string();
+                        if let Refusal::Failed { why, .. } =
+                            super::refusal(lane, status, &[], body.as_bytes())
+                        {
+                            assert!(!lang::has_chinese(&why), "{why}");
+                            assert!(why.ends_with('.'), "{why}");
+                        }
+                    }
+                }
+                let (why, _) = made(lane, b"{}", None).unwrap_err();
+                assert!(!lang::has_chinese(&why) && why.ends_with('.'), "{why}");
+            }
+            let [minute, hours, days] = [60, 7_300, 400_000].map(resets);
+            assert_eq!(minute, "It resets in about 1 minute.");
+            for said in [&hours, &days] {
+                assert!(!lang::has_chinese(said), "{said}");
+            }
+            assert!(hours.contains(" hours"), "{hours}");
+            assert!(days.contains(" days"), "{days}");
+        });
     }
 
     #[test]

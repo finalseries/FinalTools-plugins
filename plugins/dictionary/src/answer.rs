@@ -50,10 +50,10 @@ pub fn answer(
             text: lang
                 .say(
                     "本机词库没有，按 Enter 联网查",
-                    "Not among the words on this PC. Press Enter to look it up online",
+                    "Not in the dictionary on this PC. Press Enter to look it up online",
                 )
                 .into(),
-            enter: lang.say("联网查", "Look it up").into(),
+            enter: lang.say("联网查", "Look Up").into(),
             offer: true,
             ..Answer::default()
         }),
@@ -156,7 +156,7 @@ mod tests {
             assert_eq!(said("苹果苹果"), None);
         }
         let new = said_in("doomscrolling", AskFrom::Keyword, Lang::English).unwrap();
-        assert!(new.offer && new.enter == "Look it up");
+        assert!(new.offer && new.enter == "Look Up");
         // FinalTools takes no more than these of an answer.
         for word in ["set", "run", "爱", "行", "発", "take", "する", "かける"] {
             let said = said_in(word, AskFrom::Keyword, Lang::English).unwrap();

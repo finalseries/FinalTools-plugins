@@ -277,16 +277,41 @@ impl Panel {
         if lang == self.lang {
             return;
         }
+        // In English what is typed may have been turned over to its other language.
+        let turned = self.page != self.read(&self.text);
+        let asked = self.query();
         self.lang = lang;
-        // What the words there mean was said in the other one.
-        self.found.clear();
+        let mut found = std::mem::take(&mut self.found);
+        for (query, found) in &mut found {
+            for word in &mut found.words {
+                word.meaning.clear();
+            }
+            self.explain(query, found);
+        }
+        self.found = found;
         if self.setting {
             self.remote.settings(self.settings());
         }
         if self.open {
-            (self.page, self.over) = (self.read(&self.text), Vec::new());
-            self.told = false;
-            self.turned();
+            let page = self.read(&self.text);
+            let page = std::mem::replace(&mut self.page, page);
+            let mut over = std::mem::take(&mut self.over);
+            if std::mem::take(&mut self.told) {
+                // It came by itself, and in English what is under it is that word.
+                over.remove(0);
+            } else if turned {
+                over.insert(0, page);
+            }
+            self.over = over.into_iter().map(|p| self.again_in(p)).collect();
+            // A word and all that is said of it are one page in Chinese.
+            self.over.dedup();
+            if self.over.first() == Some(&self.page) {
+                self.over.remove(0);
+            }
+            // What was heard of the same word, and why nothing was, stays.
+            if self.query() != asked {
+                self.turned();
+            }
             // One that waits for its first text goes on waiting.
             if self.first.is_none() {
                 self.draw();
@@ -350,7 +375,7 @@ impl Panel {
         self.take_record(record, payload);
         self.open = true;
         self.text.clear();
-        (self.page, self.over) = (Page::Empty, Vec::new());
+        (self.page, self.over, self.told) = (Page::Empty, Vec::new(), false);
         (self.drawn, self.wrote) = (None, None);
         self.turned();
         self.first = Some(self.desktop.millis() + FIRST);
@@ -359,15 +384,15 @@ impl Panel {
             Keeps::No if self.kept.online => return,
             Keeps::No => self.lang.say(
                 "没读到保存的设置，这次只查本机的词库，也不保存",
-                "Your settings could not be read. Only the words on this PC are used, and nothing is saved",
+                "Couldn’t read your saved settings. For now, only the dictionary on this PC is used, and nothing is saved",
             ),
             Keeps::Odd(kept::Odd::Newer) => self.lang.say(
                 "保存的设置来自更新版的查词，这次只查本机的词库，也不保存",
-                "Your settings are from a newer version. Only the words on this PC are used, and nothing is saved",
+                "Your settings are from a newer version of Dictionary. For now, only the dictionary on this PC is used, and nothing is saved",
             ),
             Keeps::Odd(kept::Odd::Broken) => self.lang.say(
                 "保存的设置已损坏，这次只查本机的词库，也不保存",
-                "Your settings are damaged. Only the words on this PC are used, and nothing is saved",
+                "Your settings are damaged. For now, only the dictionary on this PC is used, and nothing is saved",
             ),
         };
         self.remote.notify(text, Level::Warning);
@@ -488,6 +513,41 @@ impl Panel {
                 }
             }
             Asked::Other => Page::Other(text.into()),
+        }
+    }
+
+    /// A page over another one as it is in the language in use, which was the other one when it was opened.
+    fn again_in(&self, page: Page) -> Page {
+        match page {
+            // Chinese is explained in English only, and looked up in another language in Chinese only.
+            Page::Chinese { text, .. }
+            | Page::Word {
+                term:
+                    Term {
+                        text,
+                        tongue: Tongue::Chinese,
+                    },
+                ..
+            } => match self.read(&text) {
+                page @ (Page::Word { .. } | Page::Chinese { .. }) => page,
+                _ => Page::Chinese {
+                    text,
+                    japanese: None,
+                },
+            },
+            Page::Given { entry, .. } => Page::known(entry, self.lang),
+            Page::Word {
+                term,
+                offline,
+                inside,
+                ..
+            } => Page::Word {
+                offline: offline.map(|entry| japanese::again(entry, self.lang)),
+                term,
+                inside,
+                other: None,
+            },
+            page => page,
         }
     }
 
@@ -637,15 +697,7 @@ impl Panel {
         match found {
             Ok(mut found) => {
                 once(&mut found.words, |w| &w.word);
-                let unknown = found.words.iter_mut().filter(|w| w.meaning.is_empty());
-                for word in unknown {
-                    // What an English word means is only known in Chinese.
-                    if query.tongue != Tongue::Japanese && self.lang == Lang::English {
-                        break;
-                    }
-                    let entry = (self.books.look)(&Term::new(&word.word, query.tongue), self.lang);
-                    word.meaning = entry.map(|e| brief(&e, self.lang)).unwrap_or_default();
-                }
+                self.explain(&query, &mut found);
                 // What is on show is not the oldest, however long ago it was asked for.
                 let on_show = |(of, _): &(Term, Found)| on_show.as_ref() == Some(of);
                 if let Some(at) = self.found.iter().position(on_show) {
@@ -660,6 +712,19 @@ impl Panel {
         if shown {
             self.settle();
             self.draw();
+        }
+    }
+
+    /// What the words mean that Youdao has for `query`: it gives the words alone.
+    fn explain(&self, query: &Term, found: &mut Found) {
+        // What an English word means is only known in Chinese.
+        if query.tongue != Tongue::Japanese && self.lang != Lang::Chinese {
+            return;
+        }
+        for word in found.words.iter_mut().filter(|w| w.meaning.is_empty()) {
+            let term = Term::new(&word.word, query.tongue);
+            let entry = (self.books.look)(&term, self.lang);
+            word.meaning = entry.map(|e| brief(&e, self.lang)).unwrap_or_default();
         }
     }
 
@@ -742,9 +807,10 @@ impl Panel {
         if *outcome == SaveOutcome::Saved || away {
             return;
         }
-        let text = self
-            .lang
-            .say("没能保存，请再试一次", "It could not be saved. Try again");
+        let text = self.lang.say(
+            "没能保存，请再试一次",
+            "Couldn’t save your changes. Try again",
+        );
         let row = row.filter(|_| self.setting);
         let mut page = self.settings();
         if let Some(row) = row.filter(|row| page.row(row).is_some()) {
@@ -947,13 +1013,15 @@ impl Panel {
     fn copy(&self, text: &str, then: &str) {
         if self.desktop.copy(text) {
             let text = view::line(text, view::MOST_SAID);
-            let done = self.lang.say("已复制", "Copied");
-            self.remote
-                .notify(&format!("{done} {text}{then}"), Level::Info);
+            let text = self.lang.say(
+                format!("已复制 {text}{then}"),
+                format!("Copied “{text}”{then}"),
+            );
+            self.remote.notify(&text, Level::Info);
         } else {
             let text = self.lang.say(
                 "没复制成：剪贴板被别的程序占用，再试一次",
-                "Not copied: another program is using the clipboard. Try again",
+                "Couldn’t copy because another app is using the clipboard. Try again",
             );
             self.remote.notify(text, Level::Error);
         }
@@ -966,7 +1034,7 @@ impl Panel {
         } else {
             let text = self
                 .lang
-                .say("没能打开默认浏览器", "Your browser could not be opened");
+                .say("没能打开默认浏览器", "Couldn’t open your default browser");
             self.remote.notify(text, Level::Error);
         }
     }
@@ -982,7 +1050,7 @@ impl Panel {
         if self.keeps != Keeps::Yes {
             let text = self
                 .lang
-                .say("现在保存不了收藏", "Stars cannot be saved right now");
+                .say("现在保存不了收藏", "Words can’t be starred right now");
             self.remote.notify(text, Level::Warning);
             return;
         }
@@ -992,7 +1060,10 @@ impl Panel {
             let most = kept::MAX_STARRED;
             let text = self.lang.say(
                 format!("最多收藏 {most} 个，先取消一些"),
-                format!("You can star up to {most} words. Remove some first"),
+                format!(
+                    "You can star up to {}. Unstar some first",
+                    lang::count(most, "word", "words")
+                ),
             );
             self.remote.notify(&text, Level::Warning);
             return;
@@ -1019,7 +1090,7 @@ impl Panel {
         } else if !self.kept.online {
             let text = self.lang.say(
                 "发音要联网，「联网查词」现在关着",
-                "Sounds come from the net, and looking words up online is turned off",
+                "Pronunciations come from the internet, and looking up words online is turned off",
             );
             self.remote.notify(text, Level::Warning);
         } else {
@@ -1049,11 +1120,13 @@ impl Panel {
                 let text = if failed == Err(Trouble::Net) {
                     self.lang.say(
                         "没连上网，放不了发音",
-                        "No connection, so there is no sound",
+                        "Couldn’t play the pronunciation. There’s no internet connection",
                     )
                 } else {
-                    self.lang
-                        .say("有道没有给出发音", "Youdao has no sound for this")
+                    self.lang.say(
+                        "有道没有给出发音",
+                        "Youdao has no pronunciation for this word",
+                    )
                 };
                 self.remote.notify(text, Level::Warning);
             }
@@ -1068,7 +1141,7 @@ impl Panel {
         let request = self.begin(Job::Write);
         let message = FromPlugin::Write {
             request,
-            name: self.lang.say("查词收藏.csv", "Starred words.csv").into(),
+            name: self.lang.say("查词收藏.csv", "Starred Words.csv").into(),
             beside: None,
         };
         self.remote.send(&message, &csv);
@@ -1083,14 +1156,14 @@ impl Panel {
                 self.wrote = Some(file);
                 let text = self
                     .lang
-                    .say(format!("已导出 {name}"), format!("Exported {name}"));
+                    .say(format!("已导出 {name}"), format!("Exported “{name}”"));
                 self.remote.notify(&text, Level::Info);
             }
             WriteOutcome::Declined => {}
             _ => {
                 let text = self.lang.say(
                     "没能写出文件，请再试一次",
-                    "The file could not be written. Try again",
+                    "Couldn’t save the file. Try again",
                 );
                 self.remote.notify(text, Level::Error);
             }
@@ -1181,7 +1254,7 @@ impl Panel {
             also: self.also(),
             back: match self.over.len() {
                 0 => None,
-                1 if self.told => Some("当中文查"),
+                1 if self.told => Some(self.lang.say("当中文查", "Look Up as Chinese")),
                 _ => Some(self.lang.say("返回", "Back")),
             },
             wrote: self.wrote.is_some(),
@@ -1220,7 +1293,7 @@ impl Panel {
         } else if self.keeps != Keeps::Yes {
             let text = self.lang.say(
                 "现在保存不了设置，请重新打开再试一次",
-                "Settings cannot be saved right now. Open them again and retry",
+                "Settings can’t be saved right now. Open them again and try again",
             );
             return Err(text.into());
         } else {
