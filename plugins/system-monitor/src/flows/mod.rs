@@ -4,6 +4,8 @@
 
 pub mod client;
 pub mod groups;
+#[allow(unsafe_code)]
+pub mod here;
 pub mod service;
 pub mod speed;
 #[allow(unsafe_code)]
@@ -14,6 +16,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::links::{End, Key};
+use here::Here;
 
 /// What is asked for, by Windows' numbers: received and sent, of TCP and UDP, for IPv4 and IPv6. 18 and 34 are not: they
 /// say of what was received once more that it was handed on.
@@ -32,17 +35,18 @@ const MOST: usize = 8192;
 pub struct Flow {
     pub is_udp: bool,
     pub owner: u32,
-    /// Of what is received by UDP it is where it was sent to, which many may share.
+    /// Of what is received by UDP it is where it was sent to. If that was everybody near, it is no address at all.
     pub local: End,
     pub remote: End,
 }
 
 impl Flow {
     /// Whether it stays in this computer, where whatever one receives another has sent.
-    fn stays(&self) -> bool {
-        let here = self.local.address.to_canonical();
-        let there = self.remote.address.to_canonical();
-        here == there || here.is_loopback() || there.is_loopback()
+    fn stays(&self, here: &Here) -> bool {
+        let of = |end: &End| end.address.to_canonical();
+        of(&self.local) == of(&self.remote)
+            || of(&self.local).is_loopback()
+            || here.has(self.remote.address)
     }
 }
 
@@ -138,16 +142,22 @@ pub struct Tally {
     pub owners: HashMap<u32, Sums>,
     /// Of all together, but only what came into the computer or left it.
     pub outside: Sums,
+    /// Some had no room in `flows`, so that what is told of a connection may be too low.
+    pub is_full: bool,
 }
 
 impl Tally {
-    pub fn add(&mut self, event: Event) {
+    pub fn add(&mut self, mut event: Event, here: &Here) {
         self.owners
             .entry(event.flow.owner)
             .or_default()
             .add(event.sums);
-        if !event.flow.stays() {
+        if !event.flow.stays(here) {
             self.outside.add(event.sums);
+        }
+        let local = &mut event.flow.local.address;
+        if event.flow.is_udp && here.is_for_many(*local) {
+            *local = nobody(*local);
         }
         self.add_flow(event.flow, event.sums);
     }
@@ -157,6 +167,8 @@ impl Tally {
             own.add(sums);
         } else if self.flows.len() < MOST {
             self.flows.insert(flow, sums);
+        } else {
+            self.is_full = true;
         }
     }
 
@@ -169,23 +181,27 @@ impl Tally {
             self.owners.entry(*owner).or_default().add(*sums);
         }
         self.outside.add(other.outside);
+        self.is_full |= other.is_full;
     }
 
     pub fn by_row(&self) -> Rows<'_> {
-        let mut ports: HashMap<Port, Sums> = HashMap::new();
-        let mut others: HashMap<Port, HashMap<&End, Sums>> = HashMap::new();
+        let mut ports: HashMap<Port, Vec<(&Flow, Sums)>> = HashMap::new();
         for (flow, sums) in self.flows.iter().filter(|(flow, _)| flow.is_udp) {
             let port = Port::of(flow.owner, &flow.local);
-            ports.entry(port).or_default().add(*sums);
-            let others = others.entry(port).or_default();
-            // One may be reached at several addresses of this computer, which the table does not say.
-            others.entry(&flow.remote).or_default().add(*sums);
+            ports.entry(port).or_default().push((flow, *sums));
         }
         Rows {
             flows: &self.flows,
             ports,
-            others,
         }
+    }
+}
+
+/// What stands for no address, of the same kind.
+fn nobody(of: IpAddr) -> IpAddr {
+    match of {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     }
 }
 
@@ -210,35 +226,70 @@ impl Port {
 /// The same for the rows of the page.
 pub struct Rows<'a> {
     flows: &'a HashMap<Flow, Sums>,
-    ports: HashMap<Port, Sums>,
-    others: HashMap<Port, HashMap<&'a End, Sums>>,
+    ports: HashMap<Port, Vec<(&'a Flow, Sums)>>,
 }
 
-impl Rows<'_> {
-    /// With whom there was something at a port of UDP, of which Windows' table says nothing.
-    pub fn others(&self, port: &Port) -> impl Iterator<Item = (&&End, &Sums)> {
-        self.others.get(port).into_iter().flatten()
+/// Of a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    pub all: Sums,
+    /// What of it was for everybody near: each row of that port and that process has it.
+    pub near: Sums,
+}
+
+impl Part {
+    fn add(&mut self, flow: &Flow, sums: Sums) {
+        self.all.add(sums);
+        if flow.local.address.is_unspecified() {
+            self.near.add(sums);
+        }
+    }
+}
+
+impl<'a> Rows<'a> {
+    /// Of a row of UDP with one address only what is of that, and with none what is of any.
+    fn at(&self, key: &Key) -> impl Iterator<Item = &(&'a Flow, Sums)> {
+        let (port, own) = (Port::of(key.owner, &key.local), key.local.address);
+        let all = self.ports.get(&port).into_iter().flatten();
+        all.filter(move |(flow, _)| {
+            let of = flow.local.address;
+            own.is_unspecified() || of == own || of.is_unspecified()
+        })
     }
 
-    /// Windows has no other end for UDP there, and often no one address either, so that is known by its process and its
-    /// port, whoever is at the other end.
-    pub fn of(&self, key: &Key) -> Sums {
+    /// With whom there was something at a row of UDP, of which Windows' table says nothing.
+    pub fn others(&self, key: &Key) -> HashMap<&'a End, Part> {
+        let mut others: HashMap<&End, Part> = HashMap::new();
+        for (flow, sums) in self.at(key) {
+            others.entry(&flow.remote).or_default().add(flow, *sums);
+        }
+        others
+    }
+
+    /// Windows has no other end for UDP there, so that is of whoever is at the other end.
+    pub fn of(&self, key: &Key) -> Part {
+        if key.is_udp {
+            let mut own = Part::default();
+            self.at(key).for_each(|(flow, sums)| own.add(flow, *sums));
+            return own;
+        }
         // Which of its networks an address is of is not said with an event.
         let bare = |end: &End| End {
             zone: 0,
             ..end.clone()
         };
-        let sums = match (key.is_udp, &key.remote) {
-            (true, _) => self.ports.get(&Port::of(key.owner, &key.local)),
-            (false, Some(remote)) => self.flows.get(&Flow {
+        let sums = key.remote.as_ref().and_then(|remote| {
+            self.flows.get(&Flow {
                 is_udp: false,
                 owner: key.owner,
                 local: bare(&key.local),
                 remote: bare(remote),
-            }),
-            (false, None) => None,
-        };
-        sums.copied().unwrap_or_default()
+            })
+        });
+        Part {
+            all: sums.copied().unwrap_or_default(),
+            near: Sums::default(),
+        }
     }
 }
 
@@ -310,20 +361,21 @@ mod tests {
         let mut tally = Tally::default();
         for (from, long, times) in [(&one, 1000, 3), (&two, 10, 2)] {
             for _ in 0..times {
-                tally.add(Event::read(11, &written(7, long, &there, from)).unwrap());
+                tally.hear(11, &written(7, long, &there, from));
             }
         }
-        tally.add(Event::read(10, &written(7, 5, &there, &one)).unwrap());
+        tally.hear(10, &written(7, 5, &there, &one));
         let of = |local: &End, owner| {
             tally
                 .by_row()
                 .of(&key(false, owner, local.clone(), Some(there.clone())))
+                .all
         };
         assert_eq!((of(&one, 7).received, of(&one, 7).sent), (3000, 5));
         assert_eq!(of(&two, 7).received, 20);
         assert_eq!(of(&one, 8), Sums::default(), "of another process");
         let listens = key(false, 7, one.clone(), None);
-        assert_eq!(tally.by_row().of(&listens), Sums::default());
+        assert_eq!(tally.by_row().of(&listens), Part::default());
         assert_eq!(tally.owners[&7].received, 3020);
     }
 
@@ -333,12 +385,61 @@ mod tests {
         // To everybody near, which is no address of this computer; and to this one.
         for to in [end("ff02::fb", 5353), end("2001:db8::1", 5353)] {
             let from = end("fe80::7", 5353);
-            tally.add(Event::read(59, &written(7, 100, &to, &from)).unwrap());
+            tally.hear(59, &written(7, 100, &to, &from));
         }
         let row = key(true, 7, end("::", 5353), None);
-        assert_eq!(tally.by_row().of(&row).received, 200);
+        assert_eq!(tally.by_row().of(&row).all.received, 200);
         let four = key(true, 7, end("0.0.0.0", 5353), None);
-        assert_eq!(tally.by_row().of(&four), Sums::default());
+        assert_eq!(tally.by_row().of(&four), Part::default());
+    }
+
+    /// Two of one process and one port, each at another address of this computer.
+    #[test]
+    fn udp_of_one_address_is_not_of_another() {
+        let here = Here::of(["192.0.2.1", "192.0.2.2"].map(|a| a.parse().unwrap()));
+        let there = end("198.51.100.7", 443);
+        let mut tally = Tally::default();
+        let mut add = |id, long, first: &str, second: &End| {
+            let of = written(7, long, &end(first, 5353), second);
+            tally.add(Event::read(id, &of).unwrap(), &here);
+        };
+        add(43, 100, "192.0.2.1", &there);
+        add(43, 20, "192.0.2.2", &there);
+        // To everybody near, one way or the other.
+        add(43, 3, "224.0.0.251", &there);
+        add(43, 4, "192.0.2.255", &there);
+        let rows = tally.by_row();
+        for (own, all, near) in [
+            ("192.0.2.1", 107, 7),
+            ("192.0.2.2", 27, 7),
+            ("192.0.2.3", 7, 7),
+            ("0.0.0.0", 127, 7),
+        ] {
+            let row = key(true, 7, end(own, 5353), None);
+            for of in [rows.of(&row), rows.others(&row)[&there]] {
+                assert_eq!((of.all.received, of.near.received), (all, near), "{own}");
+            }
+        }
+    }
+
+    #[test]
+    fn between_two_addresses_of_this_computer_nothing_leaves_it() {
+        let (one, two) = (end("192.0.2.1", 1), end("192.0.2.2", 2));
+        let here = Here::of([one.address, two.address]);
+        let mut tally = Tally::default();
+        let mut add = |id, first: &End, second: &End| {
+            let event = Event::read(id, &written(7, 10, first, second)).unwrap();
+            tally.add(event, &here);
+            tally.outside
+        };
+        assert_eq!(add(10, &two, &one), Sums::default());
+        assert_eq!(add(11, &one, &two), Sums::default());
+        // What it says to everybody near it hears itself, too, which did not come from outside.
+        let many = end("224.0.0.251", 2);
+        assert_eq!(add(43, &many, &one), Sums::default());
+        assert_eq!(add(42, &many, &one).sent, 10);
+        assert_eq!(add(11, &end("198.51.100.7", 443), &one).received, 10);
+        assert_eq!(tally.owners[&7].received, 30);
     }
 
     #[test]
@@ -351,9 +452,36 @@ mod tests {
                 zone: 0,
                 port: 1,
             };
-            tally.add(Event::read(42, &written(7, 2, &there, &here)).unwrap());
+            assert!(!tally.is_full || n >= MOST as u32);
+            tally.hear(42, &written(7, 2, &there, &here));
         }
         assert_eq!(tally.flows.len(), MOST);
         assert_eq!(tally.owners[&7].sent, 2 * (MOST as u64 + 50));
+        assert!(tally.is_full);
+
+        // The same when there is room for each of two, but not for both.
+        let of = |from: u32, count: u32| {
+            let mut own = Tally::default();
+            for n in from..from + count {
+                let there = end(&Ipv4Addr::from(0x0a00_0000 + n).to_string(), 1);
+                own.hear(42, &written(7, 2, &there, &here));
+            }
+            own
+        };
+        let half = MOST as u32 / 2;
+        let mut all = of(0, half);
+        all.join(&of(half, half));
+        assert!(!all.is_full);
+        all.join(&of(0, 5));
+        assert!(!all.is_full);
+        all.join(&of(MOST as u32, 1));
+        assert!(all.is_full);
+    }
+
+    impl Tally {
+        /// Where the addresses of this computer are not known.
+        fn hear(&mut self, id: u16, of: &[u8]) {
+            self.add(Event::read(id, of).unwrap(), &Here::default());
+        }
     }
 }

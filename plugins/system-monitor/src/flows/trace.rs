@@ -2,13 +2,14 @@
 //! takes an administrator, or the system.
 
 use std::mem::{offset_of, size_of};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use windows::core::{GUID, HSTRING, PWSTR};
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::*;
 
+use super::here::Here;
 use super::{Event, Tally, ASKED};
 use crate::metrics::sys::lack;
 use crate::source::Lack;
@@ -49,13 +50,23 @@ impl Properties {
         all
     }
 
-    /// Of one that is there, by its name.
+    /// Of whichever is there by that name.
     fn control(name: &HSTRING, what: EVENT_TRACE_CONTROL) -> Result<Box<Properties>, WIN32_ERROR> {
+        Properties::ask(CONTROLTRACE_HANDLE::default(), Some(name), what)
+    }
+
+    /// By its handle, or its name if there is one.
+    fn ask(
+        handle: CONTROLTRACE_HANDLE,
+        name: Option<&HSTRING>,
+        what: EVENT_TRACE_CONTROL,
+    ) -> Result<Box<Properties>, WIN32_ERROR> {
         let mut all = Properties::new();
+        let name = name.map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
         // SAFETY: the name and the properties outlive the call, and the latter are as long as they say.
         let status = unsafe {
             let of = (&raw mut *all).cast();
-            ControlTraceW(CONTROLTRACE_HANDLE::default(), name, of, what)
+            ControlTraceW(handle, name, of, what)
         };
         match status {
             ERROR_SUCCESS => Ok(all),
@@ -74,11 +85,20 @@ pub fn is_there(name: &str) -> bool {
     Properties::control(&HSTRING::from(name), EVENT_TRACE_CONTROL_QUERY).is_ok()
 }
 
+/// What came, and which addresses are this computer's.
+#[derive(Default)]
+struct Hearing {
+    tally: Tally,
+    here: Here,
+}
+
 /// Ends when it is let go of.
 pub struct Trace {
-    name: HSTRING,
+    handle: CONTROLTRACE_HANDLE,
+    /// Which one it is. A later one may have its name, and its handle, too.
+    guid: GUID,
     /// Given to Windows for as long as the thread is there, which has a share of it.
-    heard: Arc<Mutex<Tally>>,
+    heard: Arc<Mutex<Hearing>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -86,9 +106,11 @@ impl Trace {
     /// One of a name there is once on the computer. Left by a process that was ended, it is ended first.
     pub fn begin(name: &str) -> Result<Trace, Lack> {
         let name = HSTRING::from(name);
+        let guid = GUID::new().map_err(|e| lack(e.code()))?;
         let start = || {
             let mut handle = CONTROLTRACE_HANDLE::default();
             let mut all = Properties::new();
+            all.of.Wnode.Guid = guid;
             // SAFETY: the name, the properties and the place for the handle outlive the call.
             let status = unsafe { StartTraceW(&mut handle, &name, (&raw mut *all).cast()) };
             (status, handle)
@@ -103,23 +125,43 @@ impl Trace {
         }
         // From here on it is ended whatever happens.
         let mut trace = Trace {
-            name,
+            handle,
+            guid,
             heard: Arc::default(),
             thread: None,
         };
+        trace.look_around();
         enable(handle)?;
-        trace.thread = Some(listen(&trace.name, trace.heard.clone())?);
+        trace.thread = Some(listen(&name, trace.heard.clone())?);
         Ok(trace)
     }
 
     /// What came since the last time.
     pub fn take(&self) -> Tally {
-        std::mem::take(&mut *self.heard.lock().unwrap_or_else(PoisonError::into_inner))
+        self.look_around();
+        std::mem::take(&mut self.hearing().tally)
+    }
+
+    fn hearing(&self) -> MutexGuard<'_, Hearing> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The addresses come and go. Those that were known stay so when Windows does not say.
+    fn look_around(&self) {
+        if let Some(here) = Here::read() {
+            self.hearing().here = here;
+        }
+    }
+
+    /// How it is, unless it has ended.
+    fn is(&self) -> Option<Box<Properties>> {
+        let all = Properties::ask(self.handle, None, EVENT_TRACE_CONTROL_QUERY).ok()?;
+        (all.of.Wnode.Guid == self.guid).then_some(all)
     }
 
     /// How many of Windows' events had no room since it began. With any, the sums are too low.
     pub fn lost(&self) -> Option<u64> {
-        let all = Properties::control(&self.name, EVENT_TRACE_CONTROL_QUERY).ok()?;
+        let all = self.is()?;
         Some(u64::from(all.of.EventsLost) + u64::from(all.of.RealTimeBuffersLost))
     }
 
@@ -131,8 +173,10 @@ impl Trace {
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        // The thread ends by itself when there is no more to hear.
-        let _ = Properties::control(&self.name, EVENT_TRACE_CONTROL_STOP);
+        // Never another one that has its name by now. The thread ends by itself when there is no more to hear.
+        if self.is().is_some() {
+            let _ = Properties::ask(self.handle, None, EVENT_TRACE_CONTROL_STOP);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -199,20 +243,19 @@ unsafe extern "system" fn hear(event: *mut EVENT_RECORD) {
             event.UserData.cast::<u8>(),
             usize::from(event.UserDataLength),
         );
-        let Some(heard) = event.UserContext.cast::<Mutex<Tally>>().as_ref() else {
+        let Some(heard) = event.UserContext.cast::<Mutex<Hearing>>().as_ref() else {
             return;
         };
         (event.EventHeader.EventDescriptor.Id, of, heard)
     };
     if let Some(event) = Event::read(id, of) {
-        heard
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .add(event);
+        let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let Hearing { tally, here } = &mut *heard;
+        tally.add(event, here);
     }
 }
 
-fn listen(name: &HSTRING, heard: Arc<Mutex<Tally>>) -> Result<JoinHandle<()>, Lack> {
+fn listen(name: &HSTRING, heard: Arc<Mutex<Hearing>>) -> Result<JoinHandle<()>, Lack> {
     let mut of = EVENT_TRACE_LOGFILEW {
         LoggerName: PWSTR(name.as_ptr().cast_mut()),
         Context: Arc::as_ptr(&heard).cast_mut().cast(),
@@ -319,7 +362,8 @@ mod tests {
         let (mut all, began) = (Tally::default(), Instant::now());
         let is_all = |all: &Tally| {
             sent.iter().all(|((from, to), long)| {
-                all.by_row().of(from).sent >= *long && all.by_row().of(to).received >= *long
+                let rows = all.by_row();
+                rows.of(from).all.sent >= *long && rows.of(to).all.received >= *long
             })
         };
         while !is_all(&all) && began.elapsed() < Duration::from_secs(15) {
@@ -337,7 +381,7 @@ mod tests {
                 sent: nothing,
             };
             assert_eq!(
-                (all.by_row().of(from), all.by_row().of(to)),
+                (all.by_row().of(from).all, all.by_row().of(to).all),
                 (first, second),
                 "{from:?}"
             );
@@ -348,8 +392,12 @@ mod tests {
         // One that was left behind is taken over, and nothing stays when it is let go of.
         let next = Trace::begin(&name).unwrap();
         assert!(next.goes_on());
-        drop((trace, next));
-        let name = HSTRING::from(name);
-        assert!(Properties::control(&name, EVENT_TRACE_CONTROL_QUERY).is_err());
+        assert_eq!(trace.lost(), None, "it is another one's");
+        // The older one leaves the newer one alone, though it has its name.
+        drop(trace);
+        assert_eq!(next.lost(), Some(0));
+        assert!(is_there(&name) && next.goes_on());
+        drop(next);
+        assert!(!is_there(&name));
     }
 }

@@ -99,7 +99,7 @@ pub fn have(verb: Verb, owner: Option<isize>) -> Outcome {
     match sys::run_as_administrator(program.as_os_str(), verb.word(), owner) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
-        Err(NotRun::Failed) => Outcome::Unknown,
+        Err(NotRun::Failed | NotRun::Unheard) => Outcome::Unknown,
     }
 }
 
@@ -118,7 +118,7 @@ pub fn have_own(verb: Verb) -> Outcome {
     match sys::run_as_administrator(own.as_os_str(), verb.word(), None) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
-        Err(NotRun::Failed) => Outcome::Unknown,
+        Err(NotRun::Failed | NotRun::Unheard) => Outcome::Unknown,
     }
 }
 

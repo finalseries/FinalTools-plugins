@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::metrics::identity::Identity;
 use crate::source::Lack;
-use act::{End, Report};
+use act::{End, NotDone, Report};
 use each::WHOLE;
 use guard::Ours;
 use plan::{NoPlan, Plan};
@@ -117,22 +117,28 @@ impl Stopper {
         asks: Option<Option<isize>>,
         tell: impl Fn(News) + Send + Sync + 'static,
     ) {
-        let (ours, go) = (self.ours.clone(), self.brake.go());
+        let (ours, go, goes_on) = (self.ours.clone(), self.brake.go(), self.brake.go());
         std::thread::spawn(move || {
             let is_beyond = plan.targets.iter().any(|t| t.is_beyond);
             let (ends, still) = match is_beyond {
-                true => (Vec::new(), Vec::new()),
+                // Until there is somebody who does it.
+                true => (beyond::undone(&plan, NotDone::NotRun), Vec::new()),
                 false => act::act(&plan, &ours, go),
             };
             // All is done or nothing, so nothing is when Windows refused the right to one of them before the first was ended.
             let is_refused = ends.contains(&End::Refused(Lack::Administrator));
             let is_begun = ends.iter().any(|e| matches!(e, End::Ended | End::NotYet));
-            let Some(owner) = asks.filter(|_| is_beyond || is_refused && !is_begun) else {
+            let may = is_beyond || is_refused && !is_begun && plan.targets.len() <= beyond::MOST;
+            let Some(owner) = asks.filter(|_| may) else {
                 let new = watch.finish();
                 tell(News::Done(Report { plan, ends, new }));
                 return act::wait(still, move |of| tell(News::Stopped(of)));
             };
-            let ends = beyond::act(&plan, owner);
+            // What Windows asks once the window is gone nobody expects.
+            let ends = match goes_on() {
+                true => beyond::act(&plan, owner),
+                false => beyond::undone(&plan, NotDone::Closing),
+            };
             let all = plan.targets.iter().zip(&ends);
             let still = all.filter(|(_, end)| **end == End::NotYet);
             let still = still.map(|(of, _)| of.id).collect();

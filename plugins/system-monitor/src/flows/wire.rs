@@ -63,7 +63,7 @@ pub fn written(heard: &Result<Heard, Lack>) -> Vec<u8> {
     let over = u32::try_from(heard.over.as_millis()).unwrap_or(u32::MAX);
     for number in [
         over,
-        u32::from(heard.is_short),
+        u32::from(heard.is_short || tally.is_full),
         tally.flows.len() as u32,
         owners as u32,
     ] {

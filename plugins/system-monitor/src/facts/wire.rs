@@ -15,10 +15,15 @@ const MOST_BYTES: usize = 16 << 20;
 /// Of a path, in units. There are none longer.
 const LONGEST: usize = 1 << 15;
 
-pub fn written(all: &[(Whose, Facts)]) -> Vec<u8> {
+/// And how many of them had room in it, from the first on.
+pub fn written(all: &[(Whose, Facts)]) -> (Vec<u8>, usize) {
+    within(all, MOST, MOST_BYTES)
+}
+
+fn within(all: &[(Whose, Facts)], most: usize, bytes: usize) -> (Vec<u8>, usize) {
     let mut of = Vec::new();
     let mut count = 0_u32;
-    for ((pid, created), facts) in all.iter().take(MOST) {
+    for ((pid, created), facts) in all.iter().take(most) {
         let before = of.len();
         of.extend(pid.to_le_bytes());
         of.extend(created.to_le_bytes());
@@ -38,7 +43,7 @@ pub fn written(all: &[(Whose, Facts)]) -> Vec<u8> {
             of.extend(level.to_le_bytes())
         });
         write(&mut of, facts.critical, |of, is| of.push(is.into()));
-        if of.len() > MOST_BYTES {
+        if of.len() > bytes {
             of.truncate(before);
             break;
         }
@@ -48,7 +53,7 @@ pub fn written(all: &[(Whose, Facts)]) -> Vec<u8> {
     out.extend(count.to_le_bytes());
     out.extend((of.len() as u32).to_le_bytes());
     out.extend(of);
-    out
+    (out, count as usize)
 }
 
 fn write<T>(to: &mut Vec<u8>, what: Result<T, Lack>, how: impl FnOnce(&mut Vec<u8>, T)) {
@@ -158,7 +163,8 @@ mod tests {
     #[test]
     fn what_was_written_is_read() {
         for all in [some(), Vec::new()] {
-            let of = written(&all);
+            let (of, count) = written(&all);
+            assert_eq!(count, all.len());
             let mut from = &of[..];
             assert_eq!(read(&mut from).unwrap(), all);
             assert!(from.is_empty());
@@ -166,8 +172,25 @@ mod tests {
     }
 
     #[test]
+    fn what_has_no_room_is_not_said_to_be_written() {
+        let all = some();
+        let long = |count: usize| within(&all[..count], 9, MOST_BYTES).0.len() - HEAD - 8;
+        for (most, bytes, count) in [
+            (2, MOST_BYTES, 2),
+            (0, MOST_BYTES, 0),
+            (9, long(2), 2),
+            (9, long(2) - 1, 1),
+            (9, 0, 0),
+        ] {
+            let (of, told) = within(&all, most, bytes);
+            assert_eq!(told, count);
+            assert_eq!(read(&mut &of[..]).unwrap(), all[..count]);
+        }
+    }
+
+    #[test]
     fn what_is_not_in_this_form_is_not_believed() {
-        let of = written(&some());
+        let (of, _) = written(&some());
         for long in 0..of.len() {
             assert!(read(&mut &of[..long]).is_err(), "{long}");
         }

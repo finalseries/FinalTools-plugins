@@ -45,19 +45,25 @@ const CODES: [(NoEnd, u32); 8] = [
 ];
 /// Before which one it was and why.
 const OF_ONE: u32 = 0x1000_0000;
+const BEGUN: u32 = 0x0800_0000;
 
-pub fn code(at: u16, why: NoEnd) -> u32 {
+pub fn code(at: u16, why: NoEnd, is_begun: bool) -> u32 {
     let of = CODES.iter().find(|(of, _)| *of == why);
-    OF_ONE | of.map_or(0, |(_, code)| *code) << 16 | u32::from(at)
+    let begun = if is_begun { BEGUN } else { 0 };
+    OF_ONE | begun | of.map_or(0, |(_, code)| *code) << 16 | u32::from(at)
 }
 
 pub fn of_code(code: u32) -> Option<Outcome> {
-    let why = (code & 0x0fff_0000) >> 16;
+    let why = (code & 0x07ff_0000) >> 16;
     let (why, _) = CODES
         .iter()
         .filter(|_| code & 0xf000_0000 == OF_ONE)
         .find(|(_, of)| *of == why)?;
-    Some(Outcome::Process((code & 0xffff) as u16, *why))
+    Some(Outcome::Process(
+        (code & 0xffff) as u16,
+        *why,
+        code & BEGUN != 0,
+    ))
 }
 
 pub fn written(all: &[Identity]) -> String {
@@ -124,21 +130,28 @@ fn may_reach_all() {
 
 /// The first that stood in the way, or how it went.
 fn outcome(ends: &[End]) -> Outcome {
-    let cause = ends.iter().enumerate().find_map(|(n, end)| {
-        let why = match end {
-            End::NotDone(NotDone::Kept(why)) => NoEnd::Kept(*why),
-            End::NotDone(NotDone::Unsure(_)) => NoEnd::Unsure,
-            End::NotDone(NotDone::Unknown(_)) => NoEnd::Unknown,
-            End::Refused(_) => NoEnd::Refused,
-            _ => return None,
-        };
-        Some(Outcome::Process(u16::try_from(n).ok()?, why))
+    let is_begun = ends.iter().any(|e| matches!(e, End::Ended | End::NotYet));
+    let first = |why_of: fn(&End) -> Option<NoEnd>| {
+        let mut all = ends.iter().enumerate();
+        let (n, why) = all.find_map(|(n, end)| Some((n, why_of(end)?)))?;
+        Some(Outcome::Process(u16::try_from(n).ok()?, why, is_begun))
+    };
+    // Because of these nobody after it was begun with. That Windows refused one stops nothing once others were ended.
+    let stops = first(|end| match end {
+        End::NotDone(NotDone::Kept(why)) => Some(NoEnd::Kept(*why)),
+        End::NotDone(NotDone::Unsure(_)) => Some(NoEnd::Unsure),
+        End::NotDone(NotDone::Unknown(_)) => Some(NoEnd::Unknown),
+        _ => None,
     });
-    match cause {
+    let refused = || first(|end| matches!(end, End::Refused(_)).then_some(NoEnd::Refused));
+    let all_are = |of: fn(&End) -> bool| ends.iter().all(of);
+    match stops.or_else(refused) {
         Some(cause) => cause,
-        None if ends.iter().all(|end| end.has_ended()) => Outcome::Done,
+        None if all_are(|end| *end == End::Ended) => Outcome::Done,
+        None if all_are(|end| *end == End::Before) => Outcome::Before,
+        None if all_are(|end| end.has_ended()) => Outcome::Mixed,
         None if ends.contains(&End::NotYet) => Outcome::StillAtIt,
-        None => Outcome::Unknown,
+        None => Outcome::NotDone,
     }
 }
 
@@ -183,7 +196,7 @@ mod tests {
         let most = vec![id(u32::MAX, Sequence::Known(u64::MAX)); MOST];
         let most = self::written(&most);
         // Of all Windows lets a program be given.
-        assert!(most.len() < 32_000, "{}", most.len());
+        assert!(most.len() <= crate::acts::LONGEST, "{}", most.len());
         assert!(read(&told(&most)).is_some());
         assert_eq!(read(&vec!["4-1-1".to_owned(); MOST + 1]), None);
     }
@@ -216,8 +229,9 @@ mod tests {
     #[test]
     fn what_stood_in_the_way_is_told() {
         for (why, _) in CODES {
-            for at in [0, 7, u16::MAX] {
-                assert_eq!(of_code(code(at, why)), Some(Outcome::Process(at, why)));
+            for (at, is_begun) in [(0, true), (7, false), (u16::MAX, true)] {
+                let of = Outcome::Process(at, why, is_begun);
+                assert_eq!(of_code(code(at, why, is_begun)), Some(of));
             }
         }
         for other in [0, 1, OF_ONE, 0x2000_0005, 0xc000_0005, 0x1009_0000] {
@@ -226,14 +240,23 @@ mod tests {
         let others = End::NotDone(NotDone::Others);
         let critical = End::NotDone(NotDone::Kept(Kept::Critical));
         let of = |ends: &[End]| outcome(ends);
-        let why = Outcome::Process(1, NoEnd::Kept(Kept::Critical));
-        assert_eq!(of(&[others, critical]), why);
+        let why = |at, is_begun| Outcome::Process(at, NoEnd::Kept(Kept::Critical), is_begun);
+        assert_eq!(of(&[others, critical]), why(1, false));
         let refused = End::Refused(Lack::Denied);
         assert_eq!(
             of(&[End::Ended, refused]),
-            Outcome::Process(1, NoEnd::Refused)
+            Outcome::Process(1, NoEnd::Refused, true)
         );
-        assert_eq!(of(&[End::Ended, End::Before]), Outcome::Done);
+        assert_eq!(
+            of(&[refused, others]),
+            Outcome::Process(0, NoEnd::Refused, false)
+        );
+        // The one after which nobody was asked any more, and not the one before.
+        assert_eq!(of(&[refused, End::NotYet, critical, others]), why(2, true));
+        // Whether it was ended by this or by itself is told apart.
+        assert_eq!(of(&[End::Ended, End::Ended]), Outcome::Done);
+        assert_eq!(of(&[End::Before, End::Before]), Outcome::Before);
+        assert_eq!(of(&[End::Ended, End::Before]), Outcome::Mixed);
         assert_eq!(of(&[End::Ended, End::NotYet]), Outcome::StillAtIt);
     }
 }

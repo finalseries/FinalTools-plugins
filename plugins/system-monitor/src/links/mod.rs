@@ -156,6 +156,8 @@ pub struct Link {
     pub times: usize,
     pub by: By,
     pub speed: Shown<Speed>,
+    /// What of it was for everybody near, which several rows of UDP may have.
+    pub near: Speed,
 }
 
 impl Link {
@@ -399,6 +401,7 @@ fn together(is_udp: bool, all: Vec<Raw>, numbers: &mut Numbers) -> Vec<Link> {
                 times: *times,
                 by: By::default(),
                 speed: Shown::Unavailable(Lack::Administrator),
+                near: Speed::default(),
             });
         }
         numbers.insert(key.clone(), numbered);

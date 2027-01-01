@@ -338,6 +338,7 @@ impl Shell {
             }
             How::Did(outcome) => match (why_not_done(outcome), stops) {
                 (None, _) if outcome == Outcome::Unsure => words::SERVICE_AT_IT.with(&[&name]),
+                (None, _) if outcome == Outcome::Unknown => words::SERVICE_UNSAID.with(&[&name]),
                 (Some(why), true) => words::SERVICE_NOT_STOPPED.with(&[&name, &why]),
                 (Some(why), false) => words::SERVICE_NOT_STARTED.with(&[&name, &why]),
                 (None, _) if outcome == Outcome::StillAtIt => words::SERVICE_AT_IT.with(&[&name]),

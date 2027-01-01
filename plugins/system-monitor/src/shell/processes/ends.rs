@@ -217,18 +217,21 @@ fn result(of: End) -> Word {
     match of {
         End::Ended => words::END_ENDED,
         End::Before => words::END_BEFORE,
+        End::Gone => words::END_GONE,
         End::Refused(_) => words::END_REFUSED,
         End::NotYet => words::END_NOT_YET,
+        End::Unsaid => words::END_UNSAID,
         End::NotDone(_) => words::END_NOT_DONE,
     }
 }
 
 fn why_so(of: End) -> Option<SharedString> {
     Some(match of {
-        End::Ended | End::Before => return None,
+        End::Ended | End::Before | End::Gone => return None,
         End::Refused(Lack::Denied) => clause(&words::REFUSED_ALWAYS.text()),
         End::Refused(lack) => why(lack).text(),
         End::NotYet => words::END_NOT_YET_WHY.text(),
+        End::Unsaid => words::END_UNSAID_WHY.text(),
         End::NotDone(NotDone::Kept(of)) => kept(of),
         End::NotDone(NotDone::Unsure(lack)) => words::KEPT_UNSURE.with(&[&why(lack).text()]),
         End::NotDone(NotDone::Unknown(lack)) => words::KEPT_UNKNOWN_WHY.with(&[&why(lack).text()]),
@@ -310,8 +313,10 @@ fn text_of(report: &Report) -> String {
         let kinds = [
             End::Ended,
             End::Before,
+            End::Gone,
             End::Refused(Lack::Unknown),
             End::NotYet,
+            End::Unsaid,
             End::NotDone(NotDone::Others),
         ];
         let counts = kinds.into_iter().filter_map(|kind| {
@@ -335,7 +340,7 @@ fn text_of(report: &Report) -> String {
         let causes = (0..ends.len()).filter(|n| own(&ends[*n]));
         causes.take(NAMED).for_each(|n| text.push_str(&one(n)));
     }
-    let has_ended = ends.contains(&End::Ended);
+    let has_ended = ends.iter().any(|e| matches!(e, End::Ended | End::Gone));
     if has_ended && ends.iter().any(|e| matches!(e, End::NotDone(_))) {
         text.push_str(&words::END_LASTS.text());
     }

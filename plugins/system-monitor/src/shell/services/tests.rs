@@ -200,10 +200,15 @@ fn to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
     tab_to(shell, cx, LIST);
     key(cx, "home");
     settle(cx);
-    while chosen(shell, cx).as_deref() != Some(name) {
+    let count = shell.update(cx, |s, _| s.services.page.table.all().len());
+    for _ in 0..count {
+        if chosen(shell, cx).as_deref() == Some(name) {
+            return;
+        }
         key(cx, "down");
         settle(cx);
     }
+    panic!("{name} is not in the list");
 }
 
 #[gpui::test]
@@ -258,7 +263,8 @@ fn one_is_started_or_stopped_only_when_it_can_be(cx: &mut TestAppContext) {
         let refused = word_of.with(&[&name, &words::HEAT_REFUSED.text()]);
         assert_eq!(word(&shell, cx), refused.to_string());
     }
-    // The same with a right click or the key for the menu.
+    // The same with a right click or the key for the menu. What was said before is not taken for it.
+    shell.update(cx, |s, _| s.services.page.word = "".into());
     key(cx, "shift-f10");
     key(cx, "enter");
     until(&shell, cx, |s| !s.services.acting);

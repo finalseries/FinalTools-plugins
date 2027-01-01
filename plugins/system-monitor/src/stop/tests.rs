@@ -239,13 +239,13 @@ fn whoever_is_told_to_end_some_ends_these_and_no_others() {
     let mut wrong = ids.clone();
     wrong[1].created = Some(1);
     wrong.push(id(std::process::id()));
-    let own = Outcome::Process(2, NoEnd::Kept(Kept::Own));
+    let own = Outcome::Process(2, NoEnd::Kept(Kept::Own), false);
     assert_eq!(end_all(wrong), own);
     assert!(runs(&mut one) && runs(&mut two));
 
     assert_eq!(end_all(ids.clone()), Outcome::Done);
     assert!(!runs(&mut one) && !runs(&mut two) && runs(&mut other));
-    assert_eq!(end_all(ids), Outcome::Done, "they have ended");
+    assert_eq!(end_all(ids), Outcome::Before, "they have ended");
 }
 
 /// What this process may not look at is judged by what the service said of it, and then Windows is to ask.

@@ -8,6 +8,8 @@ use super::wire::Heard;
 use super::{Sums, Tally};
 
 const TIMES: usize = 3;
+/// What Windows hands over may have happened so much before: in milliseconds.
+const LATE: u64 = 2000;
 
 /// In bytes a second.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -20,6 +22,14 @@ impl Speed {
     pub fn add(&mut self, more: Speed) {
         self.received += more.received;
         self.sent += more.sent;
+    }
+
+    /// What is left of it without a part of it.
+    pub fn without(&self, part: Speed) -> Speed {
+        Speed {
+            received: (self.received - part.received).max(0.),
+            sent: (self.sent - part.sent).max(0.),
+        }
     }
 
     pub fn both(&self) -> f64 {
@@ -52,9 +62,11 @@ impl Recent {
         let mut tally = Tally::default();
         self.0.iter().for_each(|heard| tally.join(&heard.tally));
         Some(Now {
+            // Each may have had room, and all together not.
+            is_short: tally.is_full || self.0.iter().any(|heard| heard.is_short),
             tally,
             over,
-            is_short: self.0.iter().any(|heard| heard.is_short),
+            at: self.0.back().map_or(0, |heard| heard.at),
         })
     }
 }
@@ -64,6 +76,8 @@ impl Recent {
 pub struct Now {
     pub tally: Tally,
     pub over: Duration,
+    /// When it ended, as [`crate::heat::sys::ticks`] says.
+    pub at: u64,
     /// Less than there was: to be said beside it.
     pub is_short: bool,
 }
@@ -80,6 +94,13 @@ impl Now {
     /// Of everything that came into the computer or left it.
     pub fn outside(&self) -> Speed {
         self.of(self.tally.outside)
+    }
+
+    /// Whether all of it with the number of a process that began then is of that one, and nothing of another that had its
+    /// number before. `created` is as Windows writes it, and `now` and `ticks` are the same moment by both clocks.
+    pub fn is_all_of(&self, created: u64, now: u64, ticks: u64) -> bool {
+        let began = ticks.saturating_sub(self.at) + self.over.as_millis() as u64 + LATE;
+        created <= now.saturating_sub(began.saturating_mul(10_000))
     }
 
     /// Of a process, by its number.
@@ -127,6 +148,22 @@ mod tests {
             recent.add(heard(1, 1000));
             assert_eq!(recent.now().unwrap().is_short, is_short);
         }
+    }
+
+    #[test]
+    fn of_one_that_has_just_begun_it_is_not_known_whose_it_was() {
+        let now = Now {
+            tally: Tally::default(),
+            over: Duration::from_secs(3),
+            at: 50_000,
+            is_short: false,
+        };
+        // It was heard a second ago, over three, and may have been two late.
+        let clock = 1_000_000_000_u64;
+        let at = |before: u64| clock - before * 10_000;
+        assert!(now.is_all_of(at(6000), clock, 51_000));
+        assert!(!now.is_all_of(at(5999), clock, 51_000));
+        assert!(!now.is_all_of(clock, clock, 51_000));
     }
 
     #[test]

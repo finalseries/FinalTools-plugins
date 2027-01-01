@@ -238,6 +238,10 @@ impl<R: Listable> Table<R> {
             row: row.clone(),
             is_gone: false,
         };
+        // Where there are no groups they are in order already.
+        if all.iter().all(|(_, row)| row.group().is_none()) {
+            return all.into_iter().map(|(_, row)| listed(row)).collect();
+        }
         let mut groups: Vec<Vec<&R>> = Vec::with_capacity(all.len());
         let mut places: HashMap<R::Group, usize> = HashMap::new();
         for (_, row) in all {
@@ -249,15 +253,12 @@ impl<R: Listable> Table<R> {
                 None => groups.push(vec![row]),
             }
         }
-        // Where there are no groups they are in order already.
-        if !places.is_empty() {
-            let orders = groups.iter().map(|group| R::order_of(group, self.by));
-            let orders: Vec<_> = orders.collect();
-            let mut all: Vec<_> = orders.into_iter().zip(groups).collect();
-            all.sort_by(|(a, _), (b, _)| first(a, b));
-            groups = all.into_iter().map(|(_, group)| group).collect();
-        }
-        groups.into_iter().flatten().map(listed).collect()
+        let orders = groups.iter().map(|group| R::order_of(group, self.by));
+        let orders: Vec<_> = orders.collect();
+        let mut all: Vec<_> = orders.into_iter().zip(groups).collect();
+        all.sort_by(|(a, _), (b, _)| first(a, b));
+        let all = all.into_iter().flat_map(|(_, group)| group);
+        all.map(listed).collect()
     }
 
     fn arrange(&mut self, now: Instant) {

@@ -1,11 +1,11 @@
 //! The connections with how fast each is, put together by whose they are or by who is at the other end.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use super::speed::{Now, Speed};
-use super::{Port, Rows};
+use super::{Part, Port, Rows};
 use crate::hosts::Host;
 use crate::links::{By, End, Link};
 use crate::source::Shown;
@@ -33,31 +33,51 @@ impl Name {
     }
 }
 
-/// What a speed is of. Several rows may have the same one: each shows it, but all together have it once.
-#[derive(PartialEq, Eq, Hash)]
-enum Share<'a> {
-    Port(Port, Option<&'a End>),
-    Ends(u32, &'a End, Option<&'a End>),
-}
-
-impl Share<'_> {
-    fn of(link: &Link) -> Share<'_> {
-        let key = &link.key;
-        match key.is_udp {
-            true => Share::Port(Port::of(key.owner, &key.local), key.heard.as_ref()),
-            false => Share::Ends(key.owner, &key.local, key.remote.as_ref()),
-        }
-    }
+/// Of a port of UDP, whose rows may have the same: each shows it, but all together have it once.
+#[derive(Default)]
+struct Shared {
+    /// Of a row without one address, which has all there is.
+    whole: Option<Speed>,
+    /// Of each address what it alone has.
+    apart: HashMap<IpAddr, Speed>,
+    near: Speed,
 }
 
 /// What they come to. None when nothing is known of any of them.
 pub fn total<'a>(of: impl IntoIterator<Item = &'a Link>) -> Option<Speed> {
-    let (mut all, mut shares) = (None, HashSet::new());
+    let (mut all, mut ends) = (None, HashSet::new());
+    let mut ports: HashMap<(Port, Option<&End>), Shared> = HashMap::new();
     for link in of {
-        if let Shown::Value(speed) = &link.speed {
-            let all = all.get_or_insert_with(Speed::default);
-            if speed.both() > 0. && shares.insert(Share::of(link)) {
+        let Shown::Value(speed) = &link.speed else {
+            continue;
+        };
+        let (key, all) = (&link.key, all.get_or_insert_with(Speed::default));
+        if speed.both() <= 0. {
+            continue;
+        }
+        if !key.is_udp {
+            if ends.insert((key.owner, &key.local, key.remote.as_ref())) {
                 all.add(*speed);
+            }
+            continue;
+        }
+        let port = (Port::of(key.owner, &key.local), key.heard.as_ref());
+        let shared = ports.entry(port).or_default();
+        shared.near = link.near;
+        if key.local.address.is_unspecified() {
+            shared.whole = Some(*speed);
+        } else {
+            let apart = speed.without(link.near);
+            shared.apart.insert(key.local.address, apart);
+        }
+    }
+    for shared in ports.into_values() {
+        let all = all.get_or_insert_with(Speed::default);
+        match shared.whole {
+            Some(whole) => all.add(whole),
+            None => {
+                all.add(shared.near);
+                shared.apart.into_values().for_each(|own| all.add(own));
             }
         }
     }
@@ -77,7 +97,7 @@ pub fn with_speeds(links: &[Arc<Link>], by: By, now: &Shown<Arc<Now>>) -> Vec<Ar
             (Some((now, rows)), _, _) => {
                 let mut own = Link::clone(link);
                 own.by = by;
-                own.speed = Shown::Value(now.of(rows.of(&link.key)));
+                own.goes(now, rows.of(&link.key));
                 all.push(Arc::new(own));
             }
             (None, _, _) => {
@@ -96,17 +116,23 @@ pub fn with_speeds(links: &[Arc<Link>], by: By, now: &Shown<Arc<Now>>) -> Vec<Ar
     all
 }
 
+impl Link {
+    fn goes(&mut self, now: &Now, part: Part) {
+        self.speed = Shown::Value(now.of(part.all));
+        self.near = now.of(part.near);
+    }
+}
+
 fn by_others<'a>(
     link: &'a Arc<Link>,
     now: &'a Now,
     rows: &'a Rows,
 ) -> impl Iterator<Item = Arc<Link>> + 'a {
-    let port = Port::of(link.key.owner, &link.key.local);
-    rows.others(&port).map(|(end, sums)| {
+    rows.others(&link.key).into_iter().map(|(end, part)| {
         let mut own = Link::clone(link);
         own.by = By::Address;
         own.key.heard = Some(End::clone(end));
-        own.speed = Shown::Value(now.of(*sums));
+        own.goes(now, part);
         Arc::new(own)
     })
 }
@@ -146,6 +172,7 @@ pub mod tests {
             times: 1,
             by: By::default(),
             speed: Shown::Unavailable(Lack::Administrator),
+            near: Speed::default(),
         })
     }
 
@@ -166,6 +193,7 @@ pub mod tests {
         Shown::Value(Arc::new(Now {
             tally,
             over: Duration::from_secs(1),
+            at: 0,
             is_short: false,
         }))
     }
@@ -211,6 +239,29 @@ pub mod tests {
             let each = all.iter().map(|link| link.speed.value().unwrap().received);
             assert_eq!(each.collect::<Vec<_>>(), [100., 100.]);
             assert_eq!(total(all.iter().map(|l| &**l)).unwrap().received, 100.);
+        }
+    }
+
+    #[test]
+    fn what_each_address_has_for_itself_counts_for_each() {
+        let row = |local| link(key(true, 7, end(local, 5353), None), Some("a"));
+        let there = end("192.0.2.9", 5353);
+        // The last was for everybody near.
+        let now = now(&[
+            (true, 7, end("192.0.2.1", 5353), there.clone(), 100),
+            (true, 7, end("192.0.2.2", 5353), there.clone(), 20),
+            (true, 7, end("0.0.0.0", 5353), there, 3),
+        ]);
+        let two = ["192.0.2.1", "192.0.2.2"].map(row);
+        let three = ["192.0.2.1", "192.0.2.2", "0.0.0.0"].map(row);
+        for (links, each) in [(&two[..], &[103., 23.][..]), (&three, &[103., 23., 123.])] {
+            for by in [By::Program, By::Address] {
+                let all = with_speeds(links, by, &now);
+                let speeds = all.iter().map(|link| link.speed.value().unwrap().received);
+                assert_eq!(speeds.collect::<Vec<_>>(), each);
+                let all = total(all.iter().map(|l| &**l)).unwrap();
+                assert_eq!(all.received, 123.);
+            }
         }
     }
 

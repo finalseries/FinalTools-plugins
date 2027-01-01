@@ -1,7 +1,7 @@
 //! Switches one of those that Windows starts for every account. What was shown of it goes with it as a seal, and it is only
 //! switched when it is still that.
 
-use super::{hex, is_name, of_hex, Outcome};
+use super::{hex, is_name, of_hex, Outcome, LONGEST};
 use crate::startup::change::{switch_for_all, Outcome as Came, Seen, Why};
 use crate::startup::digest::seal;
 use crate::startup::switch::{Saved, BINARY, LONG};
@@ -19,6 +19,15 @@ pub struct Switch {
     to_off: bool,
     saved: Saved,
     seal: [u8; 32],
+}
+
+/// Why it cannot be given to a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSwitch {
+    /// It is none of those, or what it is was not read.
+    Unread,
+    /// Its name is longer than what a program can be given.
+    TooLong,
 }
 
 /// Nothing is kept of it, so it need not be another one each time.
@@ -43,19 +52,24 @@ fn of_bytes<const N: usize>(of: &str) -> Option<[u8; N]> {
 }
 
 impl Switch {
-    /// None when it is none of those, or what it is was not read.
-    pub fn new(seen: &Seen, to_off: bool) -> Option<Switch> {
+    pub fn new(seen: &Seen, to_off: bool) -> Result<Switch, NoSwitch> {
         let is_known = match &seen.saved {
             Saved::None => true,
             Saved::Value(kind, of) => *kind == BINARY && of.len() == LONG,
         };
-        (is_known && seen.key.origin.is_machine()).then_some(())?;
-        Some(Switch {
+        let is_its = is_known && seen.key.origin.is_machine();
+        let own = Switch {
             key: seen.key.clone(),
             to_off,
             saved: seen.saved.clone(),
-            seal: sealed(&seen.what)?,
-        })
+            seal: sealed(&seen.what)
+                .filter(|_| is_its)
+                .ok_or(NoSwitch::Unread)?,
+        };
+        match own.written().len() <= LONGEST {
+            true => Ok(own),
+            false => Err(NoSwitch::TooLong),
+        }
     }
 
     pub fn written(&self) -> String {
@@ -103,7 +117,7 @@ impl Switch {
                 Why::Gone | Why::Other | Why::Switched => Outcome::Changed,
                 Why::Busy => Outcome::Busy,
                 Why::Refused(code) if is_refusal(code) => Outcome::Failed(5),
-                _ => Outcome::Unknown,
+                _ => Outcome::NotDone,
             },
         }
     }
@@ -171,12 +185,30 @@ mod tests {
         }
         // One of the person's own needs nobody else, and one that was not read cannot be told from another.
         let own = self::key(Origin::UserRun, "a");
-        assert_eq!(Switch::new(&seen(&own, "x", Saved::None), true), None);
-        let mut unread = seen(&key, "x", Saved::None);
-        unread.what = What::Unknown;
-        assert_eq!(Switch::new(&unread, true), None);
+        let unread = Err(NoSwitch::Unread);
+        assert_eq!(Switch::new(&seen(&own, "x", Saved::None), true), unread);
+        let mut none = seen(&key, "x", Saved::None);
+        none.what = What::Unknown;
+        assert_eq!(Switch::new(&none, true), unread);
         let odd = seen(&key, "x", Saved::of(&[2, 0]));
-        assert_eq!(Switch::new(&odd, true), None);
+        assert_eq!(Switch::new(&odd, true), unread);
+    }
+
+    #[test]
+    fn one_whose_name_is_too_long_is_known_before_windows_asks() {
+        let long = |count: usize| {
+            let key = key(Origin::MachineRun32, &"n".repeat(count));
+            Switch::new(&seen(&key, "x", Saved::of(&ON)), true)
+        };
+        // Four letters for each of its own.
+        let most = (1..NAME).rev().find(|n| long(*n).is_ok()).unwrap();
+        assert!((7900..8000).contains(&most), "{most}");
+        let of = long(most).unwrap();
+        assert!(of.written().len() <= LONGEST);
+        assert_eq!(Switch::read(&told(&of)), Some(of));
+        for count in [most + 1, 8192, NAME] {
+            assert_eq!(long(count), Err(NoSwitch::TooLong));
+        }
     }
 
     #[test]

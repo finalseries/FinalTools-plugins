@@ -19,6 +19,19 @@ struct Waiting {
     tally: Tally,
     since: Instant,
     is_short: bool,
+    /// For that there is one at all.
+    is_waiting: bool,
+}
+
+impl Waiting {
+    fn new(now: Instant) -> Waiting {
+        Waiting {
+            tally: Tally::default(),
+            since: now,
+            is_short: false,
+            is_waiting: true,
+        }
+    }
 }
 
 struct Inner {
@@ -26,6 +39,8 @@ struct Inner {
     trace: Option<Trace>,
     /// How many were lost of the trace there is.
     lost: u64,
+    /// There was one, and there is none since.
+    is_broken: bool,
     waiting: Vec<Option<Waiting>>,
     /// The service ends: nothing is begun any more.
     is_over: bool,
@@ -43,11 +58,9 @@ impl Traffic {
         let mut inner = self.inner();
         // What came before is for those who were there.
         inner.hand_out();
-        inner.waiting[n] = Some(Waiting {
-            tally: Tally::default(),
-            since: Instant::now(),
-            is_short: false,
-        });
+        let mut own = Waiting::new(Instant::now());
+        own.is_waiting = inner.trace.is_none();
+        inner.waiting[n] = Some(own);
     }
 
     fn goes(&self, n: usize) {
@@ -55,6 +68,7 @@ impl Traffic {
         inner.waiting[n] = None;
         if inner.waiting.iter().all(Option::is_none) {
             inner.trace = None;
+            inner.is_broken = false;
         }
     }
 
@@ -90,18 +104,43 @@ impl Inner {
         if self.trace.as_ref().is_some_and(Trace::goes_on) {
             return Ok(());
         }
-        let was_there = self.trace.take().is_some();
-        self.trace = Some(Trace::begin(&self.name)?);
-        self.lost = 0;
-        let now = Instant::now();
-        for own in self.waiting.iter_mut().flatten() {
-            // What went meanwhile nobody knows, and the time before there was one is not counted.
-            own.is_short |= was_there;
-            if !was_there {
-                own.since = now;
+        if self.trace.is_some() {
+            // What it still had.
+            self.hand_out();
+            (self.trace, self.is_broken) = (None, true);
+        }
+        match Trace::begin(&self.name) {
+            Ok(trace) => {
+                self.trace = Some(trace);
+                self.begun(Instant::now());
+                Ok(())
+            }
+            Err(lack) => {
+                self.failed();
+                Err(lack)
             }
         }
-        Ok(())
+    }
+
+    /// There is one, now or again. What went between two of them nobody knows.
+    fn begun(&mut self, now: Instant) {
+        self.lost = 0;
+        let is_short = std::mem::take(&mut self.is_broken);
+        for own in self.waiting.iter_mut().flatten() {
+            own.is_short |= is_short;
+            // The time in which there was none is not counted.
+            if own.is_waiting {
+                (own.since, own.is_waiting) = (now, false);
+            }
+        }
+    }
+
+    /// Everybody is told that there is none. What came before that is not of now when there is one again.
+    fn failed(&mut self) {
+        for own in self.waiting.iter_mut().flatten() {
+            own.tally = Tally::default();
+            own.is_waiting = true;
+        }
     }
 
     fn hand_out(&mut self) {
@@ -131,6 +170,7 @@ pub fn listen(
         name: session.into(),
         trace: None,
         lost: 0,
+        is_broken: false,
         waiting: ends.iter().map(|_| None).collect(),
         is_over: false,
     })));
@@ -153,4 +193,57 @@ pub fn listen(
         });
     }
     Ok(traffic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flows::Sums;
+
+    /// Without an administrator there is no trace, so this is how it goes when one is begun or not.
+    #[test]
+    fn what_was_lost_is_said_also_when_it_does_not_begin_again_at_once() {
+        let began = Instant::now();
+        let at = |seconds| began + Duration::from_secs(seconds);
+        let mut inner = Inner {
+            name: String::new(),
+            trace: None,
+            lost: 0,
+            is_broken: false,
+            waiting: vec![Some(Waiting::new(began)), None],
+            is_over: false,
+        };
+        let came = |inner: &mut Inner| {
+            let own = inner.waiting[0].as_mut().unwrap();
+            own.tally.owners.insert(
+                7,
+                Sums {
+                    received: 5,
+                    sent: 0,
+                },
+            );
+        };
+        let is = |inner: &Inner| {
+            let own = inner.waiting[0].as_ref().unwrap();
+            (own.tally.owners.len(), own.since, own.is_short)
+        };
+        // The first time nothing was lost.
+        inner.begun(at(1));
+        assert_eq!(is(&inner), (0, at(1), false));
+
+        // It breaks and begins again at once: what came before still counts, and so does the time.
+        came(&mut inner);
+        inner.is_broken = true;
+        inner.begun(at(3));
+        assert_eq!(is(&inner), (1, at(1), true));
+
+        // The same, but it takes three times.
+        inner.waiting[0].as_mut().unwrap().is_short = false;
+        inner.is_broken = true;
+        inner.failed();
+        inner.failed();
+        inner.begun(at(9));
+        assert_eq!(is(&inner), (0, at(9), true));
+        assert!(!inner.is_broken);
+    }
 }

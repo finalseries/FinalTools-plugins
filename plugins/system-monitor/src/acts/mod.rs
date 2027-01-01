@@ -16,7 +16,7 @@ use crate::heat::setup;
 use crate::heat::sys::{run_as_administrator, NotRun};
 use crate::metrics::identity::Identity;
 pub use ends::NoEnd;
-pub use startup::Switch;
+pub use startup::{NoSwitch, Switch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -27,6 +27,9 @@ pub enum Act {
     /// These, or none of them.
     End(Vec<Identity>),
 }
+
+/// So many letters a program can be given, with room for where it is.
+const LONGEST: usize = 32_000;
 
 /// The most of the name of a service that Windows takes.
 const NAME: usize = 256;
@@ -97,15 +100,21 @@ pub enum Outcome {
     Busy,
     /// Nobody can say how it is now.
     Unsure,
-    /// Of the processes, this one stood in the way, by its place among them. Those before it may have been ended.
-    Process(u16, NoEnd),
+    /// Nothing was done, and there is nothing to say of why.
+    NotDone,
+    /// All of the processes had ended by themselves before they were asked to.
+    Before,
+    /// All have ended, some of them by themselves.
+    Mixed,
+    /// Of the processes, this one stood in the way, by its place among them. And whether others were ended or asked to end.
+    Process(u16, NoEnd, bool),
     /// Windows did not do it, by its number.
     Failed(u32),
-    /// It did not say.
+    /// It did not say what it has done.
     Unknown,
 }
 
-const CODES: [(Outcome, u32); 7] = [
+const CODES: [(Outcome, u32); 10] = [
     (Outcome::Done, 0),
     (Outcome::NotAdministrator, 10),
     (Outcome::StillAtIt, 11),
@@ -113,6 +122,9 @@ const CODES: [(Outcome, u32); 7] = [
     (Outcome::Changed, 13),
     (Outcome::Busy, 14),
     (Outcome::Unsure, 15),
+    (Outcome::NotDone, 16),
+    (Outcome::Before, 17),
+    (Outcome::Mixed, 18),
 ];
 /// Before a number of Windows'. Its own never have this, nor have those of a program that broke down.
 const OF_WINDOWS: u32 = 0x2000_0000;
@@ -122,8 +134,8 @@ impl Outcome {
         if let Outcome::Failed(number) = self {
             return OF_WINDOWS | number & 0xffff;
         }
-        if let Outcome::Process(at, why) = self {
-            return ends::code(at, why);
+        if let Outcome::Process(at, why, is_begun) = self {
+            return ends::code(at, why, is_begun);
         }
         let own = CODES.iter().find(|(of, _)| *of == self);
         own.map_or(1, |(_, code)| *code)
@@ -167,7 +179,8 @@ pub fn have(act: &Act, owner: Option<isize>) -> Outcome {
     match run_as_administrator(program.as_os_str(), &act.written(), owner) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
-        Err(NotRun::Failed) => Outcome::Unknown,
+        Err(NotRun::Failed) => Outcome::NotDone,
+        Err(NotRun::Unheard) => Outcome::Unknown,
     }
 }
 
@@ -181,7 +194,7 @@ pub fn does(with: &[String]) -> Outcome {
         Some(Act::StopService(name)) => services::stop(&name),
         Some(Act::Startup(of)) => of.does(),
         Some(Act::End(all)) => ends::end(all),
-        None => Outcome::Unknown,
+        None => Outcome::NotDone,
     }
 }
 

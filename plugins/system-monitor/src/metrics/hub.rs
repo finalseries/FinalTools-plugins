@@ -18,6 +18,7 @@ use super::sys::plug::{self, Card, Plugged, Volume};
 use super::traffic::{Traffic, TrafficReader};
 use crate::diagnostics::{note, Event};
 use crate::flows::speed::Now;
+use crate::heat::sys::ticks;
 use crate::source::{Lack, Read, Shown, Source};
 
 /// What is read of the same again sooner than this says little of how much there is in a second.
@@ -648,7 +649,14 @@ impl Hub {
     /// What it sends and receives in a second.
     pub fn traffic_of(&self, id: &Identity, now: Instant) -> Shown<f64> {
         if let Some(all) = &self.counted {
-            return Shown::Value(all.owner(id.pid).both());
+            // Windows says it by the number alone, which another may have had a moment ago.
+            let is_its = id
+                .created
+                .is_some_and(|at| all.is_all_of(at, clock(), ticks()));
+            return match is_its {
+                true => Shown::Value(all.owner(id.pid).both()),
+                false => Shown::Reading,
+            };
         }
         let all = self.traffic.shown(now);
         // One that began after they were asked is there the next time.
@@ -679,6 +687,14 @@ impl Hub {
     pub fn read_again(&mut self, id: &Identity, now: Instant) {
         self.details.again(id, now);
     }
+}
+
+/// The time of day as Windows writes it when a process began.
+fn clock() -> u64 {
+    const BEFORE_1970: u64 = 11_644_473_600;
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let since = since.unwrap_or_default() + Duration::from_secs(BEFORE_1970);
+    u64::try_from(since.as_nanos() / 100).unwrap_or(u64::MAX)
 }
 
 /// What the process has of each of `cards`.

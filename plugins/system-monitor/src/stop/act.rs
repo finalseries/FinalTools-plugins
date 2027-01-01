@@ -20,10 +20,14 @@ pub enum End {
     Ended,
     /// By itself, before it was asked to.
     Before,
+    /// It is there no more. Whether it was ended or had ended before was not said.
+    Gone,
     /// Windows refused it, and it still runs.
     Refused(Lack),
     /// It was asked to end and has not stopped yet.
     NotYet,
+    /// Nobody said whether it was asked to end.
+    Unsaid,
     NotDone(NotDone),
 }
 
@@ -41,13 +45,13 @@ pub enum NotDone {
     Closing,
     /// Windows asked, and the person did not agree.
     Declined,
-    /// The program that would have done it did not run, or did not say.
+    /// The program that would have done it did not run.
     NotRun,
 }
 
 impl End {
     pub fn has_ended(self) -> bool {
-        matches!(self, End::Ended | End::Before)
+        matches!(self, End::Ended | End::Before | End::Gone)
     }
 }
 

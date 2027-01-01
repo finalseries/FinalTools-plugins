@@ -342,6 +342,7 @@ words! {
     SERVICE_STARTS = "正在启动 {}，请在 Windows 的窗口里确认";
     SERVICE_IS_STOPPED = "已停止 {}";
     SERVICE_IS_STARTED = "已启动 {}";
+    SERVICE_UNSAID = "不能确认 {} 有没有照做：执行的程序没有回报结果。请看清单里的状态。";
     SERVICE_ENDED = "{} 启动后自己停止了。有些服务没有事情可做时会这样";
     SERVICE_AT_IT = "{} 还没有完成，请看清单里的状态";
     SERVICE_NOT_STOPPED = "没有停止 {}：{}";
@@ -541,9 +542,12 @@ words! {
     END_COUNT = "{} {} 个";
     END_ENDED = "已结束";
     END_BEFORE = "原本就已结束";
+    END_GONE = "已经不在了";
     END_REFUSED = "被 Windows 拒绝";
     END_NOT_YET = "尚未完成";
     END_NOT_DONE = "没有执行";
+    END_UNSAID = "结果不明";
+    END_UNSAID_WHY = "以管理员身份结束的程序没有回报结果，请看清单里它是否还在";
     END_NOT_YET_WHY = "可能在等待设备或其他工作，停止后会自动更新";
     END_OTHERS = "因为其他目标没有结束";
     END_CLOSED = "窗口正在关闭";
@@ -648,6 +652,7 @@ words! {
     SWITCHED_ON = "已启用 {}。下次登录时才会执行，现在不会启动它。";
     SWITCHED_ON_DOUBTFUL = "已启用 {}，启用状态已经改变。{}";
     SWITCH_UNCHANGED = "没有改变 {}：{}。";
+    SWITCH_WHY_LONG = "它的名称太长，不能交给管理员程序处理；可以在 Windows 的启动设置里切换";
     SWITCH_UNSURE = "无法确认 {} 目前的状态：{}。请看清单或 Windows 启动设置里的状态。";
     SWITCH_WHY_BUSY = "另一个修改正在进行，等了 5 秒仍未结束";
     SWITCH_WHY_GONE = "它已经不存在";

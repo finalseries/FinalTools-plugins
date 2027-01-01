@@ -373,8 +373,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(switch) = acts::Switch::new(seen, to_off) else {
-            return self.say(why_locked(Locked::NotRead(None)), cx);
+        let switch = match acts::Switch::new(seen, to_off) {
+            Ok(switch) => switch,
+            Err(acts::NoSwitch::Unread) => {
+                return self.say(why_locked(Locked::NotRead(None)), cx);
+            }
+            Err(acts::NoSwitch::TooLong) => {
+                let why = words::SWITCH_WHY_LONG.text();
+                return self.say(words::SWITCH_UNCHANGED.with(&[&name, &why]), cx);
+            }
         };
         self.startup.acting = true;
         let owner = crate::system::handle(window).map(|own| own.0 as isize);

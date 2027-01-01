@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::{text, wait_there};
+use crate::flows::here::Here;
 use crate::flows::speed::Now;
 use crate::flows::{Event, Flow, Sums, Tally};
 use crate::links::{End, Kind, Raw};
@@ -87,6 +88,8 @@ pub fn speeds() -> Option<Now> {
     let mut now = Now {
         tally: Tally::default(),
         over: Duration::from_secs(1),
+        // As if it had just been heard.
+        at: crate::heat::sys::ticks(),
         is_short: false,
     };
     let end = |(address, port)| End {
@@ -95,7 +98,7 @@ pub fn speeds() -> Option<Now> {
         port,
     };
     for of in all {
-        now.tally.add(Event {
+        let event = Event {
             flow: Flow {
                 is_udp: of.udp,
                 owner: of.owner,
@@ -106,7 +109,8 @@ pub fn speeds() -> Option<Now> {
                 received: of.received,
                 sent: of.sent,
             },
-        });
+        };
+        now.tally.add(event, &Here::default());
     }
     Some(now)
 }

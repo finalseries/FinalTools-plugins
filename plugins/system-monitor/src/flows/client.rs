@@ -1,13 +1,12 @@
 //! The window's part: listens to the service as long as somebody looks at the connections, on a thread of its own.
 
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::speed::{Now, Recent};
 use super::wire::{self, HEAD};
 use super::PIPE;
-use crate::ear::{open_service, Ear};
+use crate::ear::{open_service, Ear, Ends};
 use crate::heat::sys::ticks;
 use crate::source::{Lack, Shown};
 
@@ -29,10 +28,10 @@ impl Kept {
     }
 
     /// Until it says nothing more.
-    fn hear(&self, mut pipe: impl Read, ends: &AtomicBool, wake: &dyn Fn()) {
+    fn hear(&self, mut pipe: impl Read, ends: &Ends, wake: &dyn Fn()) {
         let mut recent = Recent::default();
         let mut head = [0; HEAD];
-        while !ends.load(Ordering::Acquire) && pipe.read_exact(&mut head).is_ok() {
+        while !ends.is() && pipe.read_exact(&mut head).is_ok() {
             let Ok(heard) = wire::read(head, &mut pipe) else {
                 // Of another version, or not ours at all.
                 return;
@@ -113,7 +112,7 @@ mod tests {
     use super::*;
     use crate::ear::open;
     use crate::flows::{service, trace};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     fn until<T>(mut of: impl FnMut() -> Option<T>) -> T {

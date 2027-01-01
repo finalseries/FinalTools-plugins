@@ -3,7 +3,10 @@
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED,
+    ERROR_SERVICE_NOT_ACTIVE,
+};
 use windows::Win32::System::Services::*;
 
 use super::Outcome;
@@ -34,6 +37,35 @@ fn status(of: &Handle) -> windows::core::Result<SERVICE_STATUS> {
     // SAFETY: the service is open, and the place outlives the call.
     unsafe { QueryServiceStatus(of.0, &mut status) }?;
     Ok(status)
+}
+
+/// When it is started, as it is now.
+fn start_of(of: &Handle) -> windows::core::Result<SERVICE_START_TYPE> {
+    let mut long = 0;
+    // SAFETY: the service is open. The second time there is room for as much as Windows said the first time, as its numbers
+    // have to lie, and only what is no address in it is read.
+    unsafe {
+        match QueryServiceConfigW(of.0, None, 0, &mut long) {
+            Err(e) if e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() => return Err(e),
+            _ => {}
+        }
+        let count = (long as usize)
+            .max(size_of::<QUERY_SERVICE_CONFIGW>())
+            .div_ceil(8);
+        let mut room = vec![0_u64; count];
+        let place = room.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        QueryServiceConfigW(of.0, Some(place), (count * 8) as u32, &mut long)?;
+        Ok((*place).dwStartType)
+    }
+}
+
+/// Whether it may be told to stop: with one that is switched off nothing is done (C20), nor with a driver.
+fn may_stop(start: SERVICE_START_TYPE) -> Result<(), Outcome> {
+    match start {
+        SERVICE_AUTO_START | SERVICE_DEMAND_START => Ok(()),
+        SERVICE_DISABLED => Err(Outcome::Failed(ERROR_SERVICE_DISABLED.0)),
+        _ => Err(Outcome::NotDone),
+    }
 }
 
 /// Until it is at rest, one way or the other. None when it takes longer than that.
@@ -83,8 +115,17 @@ pub fn start(name: &[u16]) -> Outcome {
 
 /// Only this one: where others need it Windows says so, and it is left as it is.
 pub fn stop(name: &[u16]) -> Outcome {
+    // It may have been changed while Windows asked the person.
+    let service = open(name, SERVICE_STOP | SERVICE_QUERY_CONFIG);
+    let asked = service.and_then(|of| start_of(&of).map(|start| (of, start)));
+    let service = match asked {
+        Err(why) => return why.into(),
+        Ok((service, start)) => match may_stop(start) {
+            Err(why) => return why,
+            Ok(()) => service,
+        },
+    };
     let does = || {
-        let service = open(name, SERVICE_STOP)?;
         let mut last = SERVICE_STATUS::default();
         // SAFETY: the service is open, and the place outlives the call.
         match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut last) } {
@@ -118,6 +159,25 @@ mod tests {
         assert_eq!(started(of(SERVICE_STOPPED, 0)), Outcome::Ended);
         assert_eq!(started(of(SERVICE_STOPPED, 1068)), Outcome::Failed(1068));
         assert_eq!(started(None), Outcome::StillAtIt);
+    }
+
+    #[test]
+    fn one_that_is_switched_off_is_not_stopped() {
+        let disabled = Err(Outcome::Failed(1058));
+        assert_eq!(may_stop(SERVICE_DISABLED), disabled);
+        assert_eq!(may_stop(SERVICE_AUTO_START), Ok(()));
+        assert_eq!(may_stop(SERVICE_DEMAND_START), Ok(()));
+        for other in [
+            SERVICE_BOOT_START,
+            SERVICE_SYSTEM_START,
+            SERVICE_START_TYPE(9),
+        ] {
+            assert_eq!(may_stop(other), Err(Outcome::NotDone));
+        }
+        // Only looked at: every Windows has it, and it begins by itself.
+        let log: Vec<u16> = "EventLog".encode_utf16().collect();
+        let log = open(&log, SERVICE_QUERY_CONFIG).unwrap();
+        assert_eq!(start_of(&log).unwrap(), SERVICE_AUTO_START);
     }
 
     #[test]
