@@ -60,7 +60,8 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 - `id`、`name`、`version`、`author`、`description`（可省）、`keywords`、`panel`（省略即 `true`）、`background`（省略即 `false`）的规则同 `plugin.json`（`ft_plugin_core::manifest`），而且**必须和包内 `plugin.json` 逐字相等**，否则 FinalTools 拒装。`api` 是该 `plugin.json` 的 `api`。`id` 不可重复。未知字段忽略。
 - `package.url` 与 `icon` 必须是 `https://github.com/finalseries/FinalTools-plugins/releases/download/<tag>/<file>`，恰好两段，每段 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头，没有查询串或片段。`size` 1 字节到 64 MiB；`sha256` 是 zip 的 SHA-256，64 位小写十六进制。
 
-- `page` 是商店页面上要显示的内容，可省，规则见 `vendor/ft-plugin-store/page.rs`。它不影响装什么、跑什么：不合规则时 FinalTools 只略过这一段，插件照样列出；FinalTools 0.8.1 和更早的版本不认识它，会忽略。图标至多 1 MiB，截图至多 2 MiB，大小和 SHA-256 不符就不显示。
+- 最外层还可以有 `news`（FinalTools 自己的新功能，至多 5 项）和 `collections`（专题，至多 4 项），见下面的「首页的大图和专题」。
+- `page` 是商店页面上要显示的内容，可省，规则见 `vendor/ft-plugin-store/page.rs`，其中 `news` 的规则在同目录的 `news.rs`。它不影响装什么、跑什么：不合规则时 FinalTools 只略过这一段，插件照样列出；FinalTools 0.8.1 和更早的版本不认识它，会忽略。图标至多 1 MiB，截图至多 2 MiB，大小和 SHA-256 不符就不显示。
 
 ## 商店页面的内容
 
@@ -71,11 +72,30 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 | `version` | 这份内容写的是哪一版。必须等于 `plugin.json` 的版本，否则做不出索引：发新版时要一起改 `changes` 和 `released` |
 | `released` | 日期，`2026-12-24` 这样写 |
 | `summary` | 列表里的一句话，至多 40 字 |
+| `category` | 分类：`files` 文件、`ask` AI 与查询、`media` 影音与创作、`system` 设备与系统。没有写的只出现在「全部」 |
+| `online` | 联不联网，照代码写：`true` 会联网，局域网也算；`false` 完全不联网。拿不准就不写 |
 | `features`、`changes` | 能做什么、这一版改了什么。各至多 8 条，每条至多 100 字 |
+| `news` | 商店首页的大图，见下一节。可省 |
 | `needs`、`network`、`running`、`cost`、`note` | 需要什么、会连到哪里、关掉面板之后、费用、其他要说的。可省，每条至多 100 字 |
 | `shots` | 至多 5 张，`{ "file", "title" }`：`store/` 里完整的 PNG（至多 2 MiB，每边至多 4096 像素）和至多 24 字的标题 |
 
 截图放在 Release `store-index` 上，文件名带内容的 SHA-256 前 12 位，所以换了图就是另一个文件，旧索引指的那张不会变。
+
+### 首页的大图和专题
+
+格式和字数见 [`.agents/skills/store-news/FORMAT.md`](../.agents/skills/store-news/FORMAT.md)，怎么写见同目录的 `SKILL.md`。规则只有一份，就是 FinalTools 自己的 `news.rs`：FinalTools 读列表时，不合规则的那一项不声不响地略过，所以 `ft-store` 有一处不对就停下，写明是哪个文件的哪一栏。
+
+- 插件的大图是它的 `store.json` 里的 `news`，图片放在同一个 `store/` 文件夹。
+- FinalTools 自己的新功能和专题写在 `store/front.json` 的 `news` 和 `collections`，图片放在它旁边。
+
+两处的图片都用文件名写：`news` 的 `cover.file` 和 `sections[].shot`。`ft-store index` 把它们换成 `url`、`size`、`sha256`（段落里的叫 `image`），和截图一起放到 Release `store-index`。
+
+不用打包就能检查，在仓库根目录：
+
+```sh
+cargo run -q -p ft-store -- check            # 所有插件和 store/front.json
+cargo run -q -p ft-store -- check roon       # 只看这几个插件
+```
 
 ### 拍截图
 
@@ -125,7 +145,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Index    
 - 索引与签名必须成对：上传后会下载回来比对，任何一步失败就把原来那一对放回去。
 - 版本已有 Release 的插件不重发，索引用的是那个 Release 里的包。要发新版本，先改 `plugin.json` 和 `Cargo.toml` 的版本。
 - 索引是整个商店的，每次都包含所有插件。
-- `-Index` 用的 `store/` 是编出这些包的那个提交里的，不是本机的文件。截图先上传，索引后换，所以索引不会指到还没有的图。
+- FinalTools 发新版后，把它的新功能写进 `store/front.json`，合并后再做一次 `-Index`：它自己的大图随商店列表发布，不随 FinalTools 更新。没有新插件版本时不用 `-Packages`。
+- `-Index` 用的 `plugins/<id>/store/` 和 `store/` 是编出这些包的那个提交里的，不是本机的文件。截图先上传，索引后换，所以索引不会指到还没有的图。
 - `-Packages` 与 `-Index` 分开，因为改接口版本时顺序是：插件包、FinalTools、索引。索引先换的话，还没更新的用户会看到装不了的版本。
 - `-Index -SkipSign` 只生成索引，不签名也不上传。
 - 签名密钥默认用 `op` 从所有者的 1Password 读，要当场确认。`-Op` 换成别的 1Password 登录（例如服务账号的启动脚本），`-KeyRef` 写那边的 `op://` 位置。读到的密钥和 FinalTools 里的公钥对不上时不会签。
@@ -157,10 +178,10 @@ tools/pack.sh                                            # dist/packages/<id>-<v
 cargo run -p ft-store -- verify dist/packages/*.zip      # 照安装器的规则检查
 ```
 
-`tools/pack.sh` 也会用这些包生成 `dist/index.json` 和 `dist/images`，`store.json` 有问题在这里就会报错。
+`tools/pack.sh` 也会用这些包生成 `dist/index.json` 和 `dist/images`，`store.json` 或 `store/front.json` 有问题在这里就会报错；只打包指定的几个插件时不看 `front.json`，因为专题里可能有别的插件。
 
 `ft-store` 读包用的就是 FinalTools 安装器那个文件（`vendor/ft-plugin-store/zip.rs`），所以这里过的包安装器就收，这里拒的安装器也拒。索引的 1 MiB 上限量的是实际写出的字节（带缩进和结尾换行）。
 
 ## 工具的依赖
 
-`ft-store` 不进任何插件：`serde`、`serde_json`、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`png`（发布前把每张截图完整解码一遍）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。
+`ft-store` 不进任何插件：`serde`、`serde_json`、`serde_path_to_error`（报错时说出是哪一栏）、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`png`（发布前把每张截图完整解码一遍）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。

@@ -372,6 +372,50 @@ fn what_says_how_one_went_waits_until_that_one_can_be_read() {
 }
 
 #[test]
+fn a_retry_skips_only_a_finished_run_whose_notes_were_all_taken() {
+    let dir = folder("retry");
+    let folder = dir.join(FOLDER);
+    std::fs::create_dir(&folder).unwrap();
+    let run = folder.join("1-2.run");
+    let taken = [String::from("1-2-0-0-0.txt")];
+    std::fs::write(&run, "ft-crash run 1\n0\n").unwrap();
+    std::fs::write(folder.join(&taken[0]), a_crash().encode()).unwrap();
+    let writer = OpenOptions::new().append(true).open(&run).unwrap();
+    assert_eq!(collect_for_retry(&dir, &taken).len(), 1);
+    drop(writer);
+    assert!(collect_for_retry(&dir, &taken).is_empty());
+    assert_eq!(collect(&dir).len(), 1);
+
+    // Another of the same number is still a different note. Both are needed to judge the run.
+    std::fs::write(folder.join("1-2-0-0-1.txt"), a_crash().encode()).unwrap();
+    let held = alone(&folder.join(&taken[0]));
+    assert!(collect_for_retry(&dir, &taken).is_empty());
+    drop(held);
+    let both = collect_for_retry(&dir, &taken);
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().any(|n| n.name == "1-2-0-0-1.txt"));
+    assert!(both.iter().all(|n| n.crash.outcome == Outcome::WentOn));
+}
+
+#[test]
+fn a_retry_still_removes_empty_runs_and_notes_beyond_the_limit() {
+    let dir = folder("retry-cleanup");
+    let folder = dir.join(FOLDER);
+    std::fs::create_dir(&folder).unwrap();
+    let taken = [String::from("1-2-0-0-0.txt"), String::from("2-2-0-100-0.txt")];
+    for name in &taken {
+        std::fs::write(folder.join(name), a_crash().encode()).unwrap();
+    }
+    std::fs::write(folder.join("1-2.run"), "ft-crash run 1\n0\nbeyond 0\n").unwrap();
+    let kept: String = (0..MOST).map(|n| format!("{n}\n")).collect();
+    std::fs::write(folder.join("2-2.run"), format!("ft-crash run 1\n{kept}well 101\n")).unwrap();
+    assert!(collect_for_retry(&dir, &taken).is_empty());
+    assert_eq!(count(&dir, NOTE), 0);
+    assert!(collect_for_retry(&dir, &taken).is_empty());
+    assert_eq!(count(&dir, RUN), 0);
+}
+
+#[test]
 fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     let dir = folder("beyond");
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();

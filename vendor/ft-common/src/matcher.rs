@@ -184,6 +184,25 @@ impl Matcher {
         self.steps
     }
 
+    /// Whether any form matches. A filter can stop at a literal hit without building highlights
+    /// or checking whether another form ranks higher.
+    pub fn is_match(&mut self, q: &Query, name: &IndexedName) -> bool {
+        if q.chars.is_empty() || name.chars.is_empty() {
+            return false;
+        }
+        if literal_start(q, name).is_some() {
+            return true;
+        }
+        // REQ-82: only the first unit can start a nonliteral match.
+        let Some(first) = first_unit(name) else { return false };
+        let prefix = if first.is_han() {
+            self.readings(q, name).is_some() || self.reading_initials(q, name).is_some()
+        } else {
+            self.word_initials(q, name).is_some()
+        };
+        prefix || self.mixed(q, name).is_some()
+    }
+
     /// The best match of `q` on `name`: the lowest tier, then the fewest uncommon readings.
     pub fn match_name(&mut self, q: &Query, name: &IndexedName) -> Option<Match> {
         if q.chars.is_empty() || name.chars.is_empty() {
@@ -452,12 +471,16 @@ fn initial_cost(q: char, r: &HanReadings) -> Option<u16> {
 }
 
 /// REQ-42 with REQ-48: the first place where Q occurs in N, white space removed from both.
-fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
+fn literal_start(q: &Query, name: &IndexedName) -> Option<usize> {
     // Avoid preprocessing a long pasted query in find for every shorter name. Readings can be longer.
     if q.key.len() > name.flat.len() {
         return None;
     }
-    let at = name.flat.find(&*q.key)?;
+    name.flat.find(&*q.key)
+}
+
+fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
+    let at = literal_start(q, name)?;
     let first = name.flat[..at].chars().count();
     let len = q.chars.len();
     let mut highlights = name.flat_src[first..first + len].to_vec();

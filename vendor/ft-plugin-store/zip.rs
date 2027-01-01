@@ -302,11 +302,41 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
+// Row n gives a byte's contribution to the CRC when n more bytes follow it.
+// Advance the previous row by one zero byte using the same reflected update.
+static CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [CRC32_TABLE; 8];
+    let mut n = 1;
+    while n < tables.len() {
+        let mut i = 0;
+        while i < CRC32_TABLE.len() {
+            let crc = tables[n - 1][i];
+            tables[n][i] = (crc >> 8) ^ CRC32_TABLE[crc as u8 as usize];
+            i += 1;
+        }
+        n += 1;
+    }
+    tables
+};
+
 /// CRC-32 (IEEE 802.3, the polynomial zip uses, reflected `0xEDB88320`).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = (crc >> 8) ^ CRC32_TABLE[usize::from(crc as u8 ^ b)];
+    let (blocks, tail) = data.as_chunks::<8>();
+    for block in blocks {
+        // Slicing by eight: the incoming CRC mixes into the first four bytes, low byte first.
+        let [a, b, c, d] = crc.to_le_bytes();
+        crc = CRC32_TABLES[7][usize::from(a ^ block[0])]
+            ^ CRC32_TABLES[6][usize::from(b ^ block[1])]
+            ^ CRC32_TABLES[5][usize::from(c ^ block[2])]
+            ^ CRC32_TABLES[4][usize::from(d ^ block[3])]
+            ^ CRC32_TABLES[3][usize::from(block[4])]
+            ^ CRC32_TABLES[2][usize::from(block[5])]
+            ^ CRC32_TABLES[1][usize::from(block[6])]
+            ^ CRC32_TABLES[0][usize::from(block[7])];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][usize::from(crc as u8 ^ b)];
     }
     !crc
 }
@@ -380,6 +410,32 @@ mod tests {
     fn crc32_matches_the_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn crc32_matches_the_byte_at_a_time_update_at_block_boundaries() {
+        let data: Vec<u8> = (0..=255).cycle().take(4104).collect();
+        for start in 0..8 {
+            for len in (0..=32).chain(4095..=4097) {
+                let bytes = &data[start..start + len];
+                let mut crc = u32::MAX;
+                for &b in bytes {
+                    crc = (crc >> 8) ^ CRC32_TABLE[usize::from(crc as u8 ^ b)];
+                }
+                assert_eq!(crc32(bytes), !crc, "start {start}, length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_byte_in_a_stored_block_or_its_tail_fails_the_crc() {
+        let data = b"123456789abcdef";
+        let z = write(&[("a.txt", data)], false);
+        for i in 0..data.len() {
+            let mut bad = z.clone();
+            bad[LOCAL_LEN + 5 + i] ^= 1;
+            assert_eq!(read(&bad, &WIDE), Err(Refusal::Crc("a.txt".into())));
+        }
     }
 
     #[test]

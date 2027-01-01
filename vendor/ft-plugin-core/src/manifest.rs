@@ -10,6 +10,7 @@
 use std::fmt;
 
 use crate::url::{self, Url};
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -122,6 +123,38 @@ pub struct Manifest {
     /// asked. Such a plug-in is not ended for its removal either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<String>,
+    /// The same texts in English, where the ones above are in another language. A host from before this passes it over, and shows
+    /// those.
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
+    pub en: Option<English>,
+}
+
+/// A part that is an object or is not there. A list would be read as the fields in their order.
+pub fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Null => Ok(None),
+        part @ Value::Object(_) => serde_json::from_value(part).map(Some).map_err(Error::custom),
+        _ => Err(Error::custom("not an object")),
+    }
+}
+
+/// What the person is shown of a manifest, in English: where the interface is not in Chinese ([`Plugin::name_in`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct English {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<String>,
+}
+
+impl English {
+    /// The English of what has one, for an interface in `language`, a tag such as `zh-CN`. Not for one in Chinese, which a text
+    /// without English is taken to be in.
+    pub fn of<'a>(en: &'a Option<English>, language: &str) -> Option<&'a English> {
+        let chinese = language.split(['-', '_']).next().is_some_and(|first| first.eq_ignore_ascii_case("zh"));
+        en.as_ref().filter(|_| !chinese)
+    }
 }
 
 /// What a plug-in is asked about beside the text after its keyword, which it always is. It is told no other text.
@@ -243,12 +276,23 @@ pub struct Plugin {
     pub account: Option<AccountUse>,
     pub close_first: bool,
     pub removal: Option<String>,
+    pub en: Option<English>,
 }
 
 impl Plugin {
     /// Whether choosing it opens a panel in this host: one it describes, or one with its own window in it.
     pub fn opens_panel(&self) -> bool {
         self.panel || self.hosted
+    }
+
+    /// Its name where the interface is in `language`.
+    pub fn name_in(&self, language: &str) -> &str {
+        English::of(&self.en, language).map_or(&self.name, |en| &en.name)
+    }
+
+    /// Its description, in the same way.
+    pub fn description_in(&self, language: &str) -> &str {
+        English::of(&self.en, language).map_or(&self.description, |en| &en.description)
     }
 
     /// The manifest this plug-in decodes from again.
@@ -280,6 +324,7 @@ impl Plugin {
             account: self.account,
             close_first: self.close_first,
             removal: self.removal.clone(),
+            en: self.en.clone(),
         }
     }
 }
@@ -407,6 +452,8 @@ pub enum Refusal {
     /// The service or a tool is not a name of one, or there are no tools, too many, or a repeat.
     App,
     Removal,
+    /// One of its texts is not as the one it is the English of has to be, or stands for none.
+    English,
 }
 
 impl fmt::Display for Refusal {
@@ -430,6 +477,7 @@ impl fmt::Display for Refusal {
             Refusal::Icon => write!(f, "icon is not a plain .png file name"),
             Refusal::App => write!(f, "app is not a service of 1 to {MAX_SERVICE} of a-z, 0-9, _ and - with 1 to {MAX_TOOLS} distinct tools of 1 to {MAX_TOOL} of A-Z, 0-9 and _"),
             Refusal::Removal => write!(f, "removal is empty, longer than {MAX_DESCRIPTION} characters, or has control characters or outer spaces"),
+            Refusal::English => write!(f, "en has a name, a description or a removal that could not be the plug-in's own, or one that it has none of"),
         }
     }
 }
@@ -506,6 +554,9 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
     if m.removal.as_ref().is_some_and(|text| !is_text(text, MAX_DESCRIPTION, true)) {
         return Err(Refusal::Removal);
     }
+    if m.en.as_ref().is_some_and(|en| !is_english(en, m)) {
+        return Err(Refusal::English);
+    }
     Ok(Plugin {
         api: m.api,
         id: m.id.clone(),
@@ -532,14 +583,25 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         account: m.account,
         close_first: m.close_first,
         removal: m.removal.clone(),
+        en: m.en.clone(),
     })
 }
 
+/// Whether the English says what the manifest says, no less and no more, each by the rule of the text it stands for.
+fn is_english(en: &English, m: &Manifest) -> bool {
+    let description = is_text(&en.description, MAX_DESCRIPTION, false) && en.description.is_empty() == m.description.is_empty();
+    let removal = en.removal.as_ref().is_none_or(|text| is_text(text, MAX_DESCRIPTION, true)) && en.removal.is_some() == m.removal.is_some();
+    is_text(&en.name, MAX_NAME, true) && description && removal
+}
+
 /// What a `plugin.json` says is to be told before its plug-in is removed, also where the rest of it does not pass [`decode`]:
-/// the person may remove one that does not load.
-pub fn removal_in(text: &str) -> Option<String> {
+/// the person may remove one that does not load. In English where it has that and the interface is in `language`.
+pub fn removal_in(text: &str, language: &str) -> Option<String> {
     let whole = (text.len() <= MAX_MANIFEST).then(|| serde_json::from_str::<Value>(text).ok()).flatten()?;
-    whole.get("removal")?.as_str().filter(|said| is_text(said, MAX_DESCRIPTION, true)).map(str::to_string)
+    let said = |of: &Value| of.get("removal")?.as_str().filter(|said| is_text(said, MAX_DESCRIPTION, true)).map(str::to_string);
+    let own = said(&whole)?;
+    let en = Some(English { removal: whole.get("en").and_then(said), ..English::default() });
+    Some(English::of(&en, language).and_then(|en| en.removal.clone()).unwrap_or(own))
 }
 
 fn repeats(items: &[String]) -> bool {
@@ -588,12 +650,63 @@ mod tests {
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
             account: Some(AccountUse::Send),
             close_first: true,
-            removal: Some("It keeps its notes in Documents.".into()),
+            removal: Some("它的笔记留在「文档」里。".into()),
+            en: Some(English { name: "Echo Tool".into(), description: "Shows what you drop on it.".into(), removal: Some("It keeps its notes in Documents.".into()) }),
         }
     }
 
     fn app(service: &str, tools: &[&str]) -> App {
         App { service: service.into(), tools: tools.iter().map(|t| t.to_string()).collect() }
+    }
+
+    #[test]
+    fn its_texts_are_in_english_where_the_interface_is_not_in_chinese() {
+        let p = check(&good()).unwrap();
+        for (language, name) in [("zh-CN", "Echo"), ("ZH", "Echo"), ("zh_TW", "Echo"), ("en", "Echo Tool"), ("en_US", "Echo Tool"), ("ja", "Echo Tool"), ("", "Echo Tool")] {
+            assert_eq!(p.name_in(language), name, "{language}");
+        }
+        assert_eq!((p.description_in("zh-CN"), p.description_in("en")), ("Shows the files you drop on it.", "Shows what you drop on it."));
+        let text = encode(&good());
+        assert_eq!(removal_in(&text, "zh-CN").unwrap(), "它的笔记留在「文档」里。");
+        assert_eq!(removal_in(&text, "en").unwrap(), "It keeps its notes in Documents.");
+        let alone = Manifest { en: None, ..good() };
+        let p = check(&alone).unwrap();
+        assert_eq!((p.name_in("en"), p.description_in("en")), ("Echo", "Shows the files you drop on it."), "what there is");
+        assert_eq!(removal_in(&encode(&alone), "en"), alone.removal);
+        assert!(!encode(&alone).contains("\"en\""), "what is not there is not written");
+    }
+
+    #[test]
+    fn the_english_is_held_to_the_rules_of_what_it_stands_for() {
+        let with = |change: &dyn Fn(&mut English)| {
+            let mut m = good();
+            change(m.en.as_mut().unwrap());
+            check(&m).map(drop)
+        };
+        assert_eq!(with(&|_| ()), Ok(()));
+        for change in [
+            &(|en: &mut English| en.name.clear()) as &dyn Fn(&mut English),
+            &|en| en.name = "x".repeat(MAX_NAME + 1),
+            &|en| en.name = " Echo".into(),
+            &|en| en.description = "two\nlines".into(),
+            &|en| en.description = "x".repeat(MAX_DESCRIPTION + 1),
+            &|en| en.description.clear(),
+            &|en| en.removal = None,
+            &|en| en.removal = Some(String::new()),
+        ] {
+            assert_eq!(with(change), Err(Refusal::English));
+        }
+        assert_eq!(check(&Manifest { removal: None, ..good() }), Err(Refusal::English), "there is nothing it stands for");
+        let written = |en: Value| {
+            let mut whole = serde_json::to_value(good()).unwrap();
+            whole["en"] = en;
+            decode(&whole.to_string()).map(|p| p.en.is_some())
+        };
+        assert_eq!(written(serde_json::json!({ "name": "Echo", "description": "Shows it.", "removal": "It stays." })), Ok(true));
+        assert_eq!(written(Value::Null), Ok(false));
+        for off in [serde_json::json!(["Echo", "Shows it.", "It stays."]), "Echo".into()] {
+            assert_eq!(written(off), Err(Refusal::Json));
+        }
     }
 
     #[test]
@@ -713,16 +826,16 @@ mod tests {
         assert_eq!(check(&with(&longest)).map(|p| p.removal), Ok(Some(longest)));
         for bad in ["", " a", "a\nb", &"停".repeat(MAX_DESCRIPTION + 1)] {
             assert_eq!(check(&with(bad)), Err(Refusal::Removal), "{bad:?}");
-            assert_eq!(removal_in(&encode(&with(bad))), None, "{bad:?}");
+            assert_eq!(removal_in(&encode(&with(bad)), "zh-CN"), None, "{bad:?}");
         }
         let other = encode(&Manifest { api: API + 1, ..with("Items stay off.") });
         assert_eq!(decode(&other), Err(Refusal::Api(API + 1)));
-        assert_eq!(removal_in(&other).as_deref(), Some("Items stay off."));
-        assert_eq!(removal_in(r#"{"removal":"Items stay off."}"#).as_deref(), Some("Items stay off."));
+        assert_eq!(removal_in(&other, "zh-CN").as_deref(), Some("Items stay off."));
+        assert_eq!(removal_in(r#"{"removal":"Items stay off."}"#, "zh-CN").as_deref(), Some("Items stay off."));
         for none in ["", "[]", "{", r#"{"removal":true}"#, &encode(&Manifest { removal: None, ..good() })] {
-            assert_eq!(removal_in(none), None, "{none:?}");
+            assert_eq!(removal_in(none, "zh-CN"), None, "{none:?}");
         }
-        let plain = encode(&Manifest { removal: None, close_first: false, ..good() });
+        let plain = encode(&Manifest { removal: None, en: None, close_first: false, ..good() });
         assert!(!plain.contains("removal") && !plain.contains("close_first"), "what is not there is not written");
     }
 
@@ -848,7 +961,7 @@ mod tests {
         assert!(check(&Manifest { name: "回".repeat(MAX_NAME), ..good() }).is_ok());
         assert_eq!(check(&Manifest { description: "a\nb".into(), ..good() }), Err(Refusal::Description));
         assert_eq!(check(&Manifest { description: "a".repeat(MAX_DESCRIPTION + 1), ..good() }), Err(Refusal::Description));
-        assert!(check(&Manifest { description: String::new(), ..good() }).is_ok());
+        assert!(check(&Manifest { description: String::new(), en: None, ..good() }).is_ok());
     }
 
     #[test]
