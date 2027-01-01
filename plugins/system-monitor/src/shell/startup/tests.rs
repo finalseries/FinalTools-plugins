@@ -271,10 +271,20 @@ fn one_is_switched_off_and_on_again(cx: &mut TestAppContext) {
     assert_eq!(records(&with.folder), 1);
 
     // Pressed twice in haste, and whatever else was chosen between.
-    press(&shell, cx, "startup-switch");
+    tab_to(&shell, cx, "startup-switch");
+    // As if its word had changed only now, however long it took to come here.
+    let changes_now = |s: &Shell| {
+        let own = s.startup.page.table.chosen_row().unwrap().clone();
+        s.offers(&row(Origin::UserRun, "a", State::On));
+        s.startup.changed.borrow_mut().clear();
+        s.offers(&own);
+        own
+    };
+    shell.update(cx, |s, _| changes_now(s));
+    key(cx, "enter");
     assert!(shell.update(cx, |s, _| !s.startup.is_busy()));
     shell.update(cx, |s, _| {
-        let own = s.startup.page.table.chosen_row().unwrap().clone();
+        let own = changes_now(s);
         s.offers(&row(Origin::UserRun, "another", State::On));
         s.offers(&own);
         assert!(s.is_offered_too_new(&own));

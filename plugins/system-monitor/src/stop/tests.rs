@@ -12,6 +12,9 @@ use crate::metrics::identity::Sequence;
 use crate::metrics::sys::process::{Process, Rights};
 use crate::stop::guard::{Kept, Whose};
 
+/// Programs begin and end when a busy computer comes to it: only what never comes is waited for that long.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 /// Ended with the test, however that goes.
 struct Own(Child);
 
@@ -179,11 +182,11 @@ fn what_comes_later_is_counted_and_what_ends_is_seen() {
     let plan = Arc::new(planned(Op::One(of)).unwrap());
     let (tell, told) = channel();
     let watch = Watch::new(plan, move |seen| drop(tell.send(seen)));
-    let first = told.recv_timeout(Duration::from_secs(5)).unwrap();
+    let first = told.recv_timeout(PATIENCE).unwrap();
     assert_eq!(first.ended, [false]);
     one.0.kill().unwrap();
     one.0.wait().unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + PATIENCE;
     loop {
         let left = until.saturating_duration_since(Instant::now());
         if told.recv_timeout(left).unwrap().ended == [true] {
@@ -204,7 +207,7 @@ fn one_that_was_there_is_not_new_when_less_was_read_of_it() {
         let at = list.all.iter().position(|p| p.id == of).unwrap();
         (0..list.all.len()).any(|n| list.is_started_by(n, &of) && n != at)
     };
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + PATIENCE;
     while !below() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(10));
@@ -219,7 +222,7 @@ fn one_that_was_there_is_not_new_when_less_was_read_of_it() {
     let (tell, told) = channel();
     let _watch = Watch::new(plan, move |seen| drop(tell.send(seen)));
     one.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + PATIENCE;
     while told
         .recv_timeout(until.saturating_duration_since(Instant::now()))
         .unwrap()

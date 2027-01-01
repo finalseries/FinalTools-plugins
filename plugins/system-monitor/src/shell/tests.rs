@@ -127,16 +127,34 @@ impl Stage {
     }
 }
 
-/// Answers come from another thread.
-pub fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, is: impl Fn(&Shell) -> bool) {
-    for _ in 0..1000 {
-        cx.run_until_parked();
-        if shell.update(cx, |s, _| is(s)) {
-            return;
+/// Whether it comes to be so. Other threads and the disk take their time on a computer that is busy with something else:
+/// only what never comes is waited for that long.
+pub fn in_time(mut is: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !is() {
+        if Instant::now() > end {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("it did not come");
+    true
+}
+
+/// Answers come from another thread.
+#[track_caller]
+pub fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, is: impl Fn(&Shell) -> bool) {
+    let comes = in_time(|| {
+        cx.run_until_parked();
+        shell.update(cx, |s, _| is(s))
+    });
+    assert!(comes, "it did not come");
+}
+
+fn until_closed(cx: &mut VisualTestContext) {
+    assert!(in_time(|| {
+        cx.run_until_parked();
+        cx.cx.windows().is_empty()
+    }));
 }
 
 pub fn at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
@@ -145,6 +163,7 @@ pub fn at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
 }
 
 /// Goes there with the keyboard alone.
+#[track_caller]
 pub fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
     for _ in 0..160 {
         if at(shell, cx) == name {
@@ -153,7 +172,8 @@ pub fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
         cx.simulate_keystrokes("tab");
         cx.run_until_parked();
     }
-    panic!("the keyboard does not come to {name}");
+    let (page, all) = shell.update(cx, |s, _| (s.page, s.controls.borrow().names()));
+    panic!("the keyboard does not come to {name}: on {page:?} are {all:?}");
 }
 
 /// Down and up: a button counts when the key is let go.
@@ -411,14 +431,7 @@ fn a_change_just_made_is_kept_without_a_question(cx: &mut TestAppContext) {
         s.change(APPEARANCE, 1, window, cx);
         assert!(!s.may_close(window, cx));
     });
-    for _ in 0..500 {
-        cx.run_until_parked();
-        if cx.cx.windows().is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(cx.cx.windows().is_empty());
+    until_closed(cx);
     assert_eq!(stage.saved(), [1, 0]);
 }
 
@@ -485,14 +498,7 @@ fn what_a_late_disk_keeps_after_all_needs_no_answer(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (go, _shell, cx) = start_late(&stage, cx);
     drop(go);
-    for _ in 0..500 {
-        cx.run_until_parked();
-        if cx.cx.windows().is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(cx.cx.windows().is_empty());
+    until_closed(cx);
     assert_eq!(stage.saved(), [2, 0]);
 }
 

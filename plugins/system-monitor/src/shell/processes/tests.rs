@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use gpui::{EntityInputHandler, Modifiers, TestAppContext, VisualTestContext};
 
-use super::super::tests::{asks, at, key, next_frame, press, tab_to, until, wait, Stage};
+use super::super::tests::{asks, at, in_time, key, next_frame, press, tab_to, until, wait, Stage};
 use super::super::{controls, Question};
 use super::*;
 use crate::frame::Frame;
@@ -318,9 +318,11 @@ fn which_row_it_is_stays_as_long_as_the_keyboard_does(cx: &mut TestAppContext) {
     let (shell, cx, _) = open(&stage, cx, few());
     in_order(&shell, cx);
     let goes_to = |cx: &mut VisualTestContext, name| {
+        // It is drawn with that, once. What comes from elsewhere may have it drawn again, and then it has left.
         shell.update_in(cx, |s, window, cx| s.focus_on(name, window, cx));
+        let seat = shell.update(cx, |s, _| s.processes.said.last_seat());
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.processes.said.last_seat())
+        seat
     };
     shell.update(cx, |s, cx| s.press_row(&Key::Process(id(2)), cx));
     assert_eq!(goes_to(cx, LIST), (1, 4));
@@ -794,13 +796,8 @@ fn how_it_is_shown_is_kept_and_the_rest_is_not(cx: &mut TestAppContext) {
 
 /// The frame is written as the window closes.
 fn until_written(stage: &Stage) {
-    for _ in 0..500 {
-        if Frame::read(&stage.folder()).is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("it is not written");
+    let is_written = in_time(|| Frame::read(&stage.folder()).is_some());
+    assert!(is_written, "it is not written");
 }
 
 #[gpui::test]

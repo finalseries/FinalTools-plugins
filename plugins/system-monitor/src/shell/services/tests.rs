@@ -480,6 +480,8 @@ fn it_is_the_same_process_only_when_all_of_it_is() {
 /// At the page of processes, with these services beside them.
 fn beside(shell: &Entity<Shell>, cx: &mut VisualTestContext, rows: &[Row]) {
     press(shell, cx, "page-processes");
+    // What was read before they went to the services may be too old by now to be shown.
+    give_processes(shell, cx, few());
     let hosted = hosted(rows);
     shell.update(cx, |s, cx| s.show_hosted(hosted, cx));
     super::super::processes::tests::in_order(shell, cx);

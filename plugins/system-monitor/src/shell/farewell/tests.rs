@@ -7,6 +7,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use super::*;
 use crate::disk::tests::Temp;
 use crate::disk::Step as Doing;
+use crate::shell::tests::in_time;
 use crate::startup::Origin;
 
 type Said = Rc<Cell<Option<bool>>>;
@@ -72,15 +73,13 @@ fn go_to(this: &Entity<Farewell>, cx: &mut VisualTestContext, name: &str) {
     panic!("the keyboard does not come to {name}");
 }
 
+#[track_caller]
 fn until(cx: &mut VisualTestContext, is: impl Fn(&mut VisualTestContext) -> bool) {
-    for _ in 0..1000 {
+    let comes = in_time(|| {
         cx.run_until_parked();
-        if is(cx) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("it did not come");
+        is(cx)
+    });
+    assert!(comes, "it did not come");
 }
 
 fn left(name: &str) -> Left {

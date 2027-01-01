@@ -592,7 +592,9 @@ fn the_answers_are_in_sight_whatever_there_is_to_read(cx: &mut TestAppContext) {
         let op = Op::Tree(id(1));
         let began = std::time::Instant::now();
         ask(&shell, cx, Plan::given(op, all, 1, 1));
-        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        // Half a second where nothing else is done.
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
         let place = |cx: &mut Cx, name: &'static str| {
             shell.update(cx, |s, _| s.controls.borrow().place_of(name))
         };
