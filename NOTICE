@@ -30,6 +30,14 @@ The idea of plugins/dictionary is from Saladict
 (https://github.com/crimx/ext-saladict), Copyright (c) 2015 CRIMX, MIT License.
 None of its code or pictures is used.
 
+How plugins/todo reads a day and a time from a line is from NextTodo
+(https://github.com/JunieXD/NextTodo), Copyright (c) 2026 JunieXD, MIT License, put into
+Rust, with its tests; see plugins/todo/LICENSE-NextTodo.
+
+The idea of plugins/todo is from Super Productivity
+(https://github.com/super-productivity/super-productivity), MIT License.
+None of its code or pictures is used.
+
 The games of plugins/retro run on mGBA (https://mgba.io), Copyright (c) 2013-2026
 Jeffrey Pfau and contributors, under the Mozilla Public License 2.0; its files are in
 crates/mgba-core/upstream, unchanged, and crates/mgba-core/UPSTREAM.md says from where.

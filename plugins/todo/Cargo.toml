@@ -1,0 +1,54 @@
+[package]
+name = "todo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "待办, the FinalTools plug-in: things to do in one line, with the day and the time read from it, and a card at the corner of the screen when it is time."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `todo.exe`.
+[[bin]]
+name = "todo-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+shown-pictures = { path = "../../crates/shown-pictures", version = "0.1.0" }
+# What is kept, and what the process with the cards is told, is JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The rules by which a day is read from Chinese look at what is before and after it, which `regex` cannot.
+fancy-regex = { version = "0.22", default-features = false, features = ["std", "unicode"] }
+
+# The cards, a process of their own: the same as LocalSend's.
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_System_Diagnostics_ToolHelp"]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# Windows that are not on the screen, for `src/window/tests.rs`, and pictures of them.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11", "test-support"] }
