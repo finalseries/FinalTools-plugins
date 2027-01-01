@@ -38,11 +38,11 @@ pub trait Hands {
     /// Until its process is gone. Nothing when there is none.
     fn stop(&self) -> Done;
     fn delete(&self) -> Done;
-    /// Anew, in the place of one that is there.
+    /// Or has the one that is there be as it should. That one is still there when it fails.
     fn create(&self, program: &Path) -> Done;
     /// Whether the driver is there, whoever brought it. What cannot be read is not the same as no.
     fn has_driver(&self) -> Done<bool>;
-    /// Runs the driver's own setup to its end, and has the number it ends with.
+    /// Runs the driver's own setup to its end, and has the number it ends with. What it was unpacked to may stay.
     fn driver(&self, folder: &Path, what: &str) -> Done<i32>;
     /// Whether it is among the programs that Windows lists.
     fn is_listed(&self) -> Done<bool>;
@@ -132,10 +132,10 @@ pub fn install(hands: &impl Hands, folder: &Path, own: &Path, with_driver: bool)
             }
             outcome
         }
-        Err(why) => {
-            change.undo();
-            why
-        }
+        Err(why) => match change.undo() {
+            true => why,
+            false => Outcome::NotRestored,
+        },
     }
 }
 
@@ -188,7 +188,7 @@ impl<H: Hands> Change<'_, H> {
             // First, so that it is known whose it is even if this ends in the middle.
             hands.set_brought(true).map_err(|_| Outcome::Files)?;
             self.has_driver = true;
-            match hands.driver(self.folder, "-install") {
+            match setup(hands, self.folder, "-install") {
                 Ok(0) => {}
                 Ok(REBOOT) => outcome = Outcome::NeedsRestart,
                 _ => return Err(Outcome::Driver),
@@ -198,50 +198,55 @@ impl<H: Hands> Change<'_, H> {
             }
         }
         hands.stop().map_err(|_| Outcome::Service)?;
-        match fs::rename(&self.program, &self.old) {
+        match patiently(|| fs::rename(&self.program, &self.old)) {
             Ok(()) => self.has_moved = true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(files(e)),
         }
         fs::rename(&new, &self.program).map_err(files)?;
         self.has_file = true;
-        // Also when it fails: the one before may be gone by then.
         self.has_service = true;
         hands.create(&self.program).map_err(|_| Outcome::Service)?;
         hands.list(&self.program).map_err(|_| Outcome::Files)?;
         Ok(outcome)
     }
 
-    /// As well as it goes.
-    fn undo(&mut self) {
+    /// Whether all is as it was. Each step is taken, whatever became of the one before.
+    fn undo(&mut self) -> bool {
         let (hands, before) = (self.hands, self.before);
-        let _ = deleted(&self.folder.join(NEW));
+        let mut all = true;
+        let mut also = |is: bool| all &= is;
         if self.has_service {
-            let _ = hands.stop();
+            also(hands.stop().is_ok());
             if !before.service {
-                let _ = hands.delete();
+                also(hands.delete().is_ok());
             }
         }
         // A driver that will not go again can still be removed in the list of programs, for which the program has to stay.
         let stays = self.has_driver && !self.takes_driver_back();
+        also(!stays);
         if stays {
             if !self.has_file && !self.has_moved && !before.service {
-                let _ = copy(self.own, &self.program);
+                also(copy(self.own, &self.program).is_ok());
             }
-            let _ = hands.list(&self.program);
+            also(hands.list(&self.program).is_ok());
+        }
+        for name in [NEW, PAWNIO_NAME] {
+            also(deleted(&self.folder.join(name)).is_ok());
         }
         if self.has_moved {
-            let _ = deleted(&self.program);
-            let _ = fs::rename(&self.old, &self.program);
+            also(!self.has_file || deleted(&self.program).is_ok());
+            also(fs::rename(&self.old, &self.program).is_ok());
         } else if self.has_file && !stays {
-            let _ = deleted(&self.program);
+            also(deleted(&self.program).is_ok());
         }
         if self.has_service && before.service {
-            let _ = hands.create(&self.program);
+            also(hands.create(&self.program).is_ok());
         }
         if !before.listed && !stays {
-            let _ = hands.unlist();
+            also(hands.unlist().is_ok());
         }
+        all
     }
 
     /// Whether the one that came just now is gone, and what is written of it is as before.
@@ -249,13 +254,27 @@ impl<H: Hands> Change<'_, H> {
         let hands = self.hands;
         match hands.has_driver() {
             Ok(false) => {}
-            Ok(true) => match hands.driver(self.folder, "-uninstall") {
-                Ok(0 | REBOOT) => {}
-                _ => return false,
-            },
-            Err(_) => return false,
+            Ok(true) if goes(hands, self.folder).is_some() => {}
+            _ => return false,
         }
         hands.set_brought(self.before.brought).is_ok()
+    }
+}
+
+/// Runs the driver's setup, and leaves nothing of it whatever became of it, also when there was no room for all of it.
+fn setup(hands: &impl Hands, folder: &Path, what: &str) -> Done<i32> {
+    let ended = hands.driver(folder, what);
+    let _ = deleted(&folder.join(PAWNIO_NAME));
+    ended
+}
+
+/// Has the driver removed. None when it is still there, or may be; otherwise whether that takes a restart.
+fn goes(hands: &impl Hands, folder: &Path) -> Option<bool> {
+    match setup(hands, folder, "-uninstall") {
+        // It is not enough that its setup says so.
+        Ok(0) if matches!(hands.has_driver(), Ok(false)) => Some(false),
+        Ok(REBOOT) => Some(true),
+        _ => None,
     }
 }
 
@@ -285,12 +304,8 @@ pub fn remove_driver(hands: &impl Hands, folder: &Path) -> Outcome {
 
 fn take_driver_away(hands: &impl Hands, folder: &Path, before: Before) -> Result<Outcome, Outcome> {
     let mut outcome = Outcome::Done;
-    if before.brought && before.driver {
-        match hands.driver(folder, "-uninstall") {
-            Ok(0) if !hands.has_driver().unwrap_or(true) => {}
-            Ok(REBOOT) => outcome = Outcome::NeedsRestart,
-            _ => return Err(Outcome::KeptDriver),
-        }
+    if before.brought && before.driver && goes(hands, folder).ok_or(Outcome::KeptDriver)? {
+        outcome = Outcome::NeedsRestart;
     }
     if before.brought {
         // One that somebody else puts there from now on is not ours.
@@ -299,52 +314,77 @@ fn take_driver_away(hands: &impl Hands, folder: &Path, before: Before) -> Result
     Ok(outcome)
 }
 
-/// The entry in the list of programs goes last, so that whatever fails can be tried again from there.
+/// The entry in the list of programs goes last but for the files nobody needs any more, and with the program it runs: whatever
+/// fails can be tried again from there.
 fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, Outcome> {
     let before = Before::look(hands)?;
     let gone = hands.stop().and_then(|()| hands.delete());
     gone.map_err(|_| Outcome::Service)?;
     let outcome = take_driver_away(hands, folder, before)?;
     let files = |_: io::Error| Outcome::Files;
-    let program = folder.join(PROGRAM);
-    if own.starts_with(folder) {
-        // It cannot delete itself: Windows does it when it starts the next time. Only under another name, or one that is put
-        // there again before that would be deleted with it.
-        let old = folder.join(format!("{OLD}{}", std::process::id()));
-        match fs::rename(&program, &old) {
-            Ok(()) => hands.later(&old),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(files(e)),
-        }
-        // Only if it is empty by then.
-        hands.later(folder);
-    } else {
-        deleted(&program).map_err(files)?;
-    }
     for name in [PAWNIO_NAME, NEW] {
         deleted(&folder.join(name)).map_err(files)?;
     }
-    // Of earlier times, unless they still run.
-    for old in fs::read_dir(folder).map_err(files)?.flatten() {
-        if old.file_name().to_string_lossy().starts_with(OLD) {
-            let _ = fs::remove_file(old.path());
+    let program = folder.join(PROGRAM);
+    let old = folder.join(format!("{OLD}{}", std::process::id()));
+    // Looked for while it can still be tried again.
+    let mut olds = vec![old.clone()];
+    for one in fs::read_dir(folder).map_err(files)? {
+        let one = one.map_err(files)?;
+        if one.file_name().to_string_lossy().starts_with(OLD) && one.path() != old {
+            olds.push(one.path());
         }
     }
-    hands.unlist().map_err(|_| Outcome::Files)?;
+    let has_moved = match patiently(|| fs::rename(&program, &old)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(files(e)),
+    };
+    if hands.unlist().is_err() {
+        if has_moved && patiently(|| fs::rename(&old, &program)).is_err() {
+            // Then the list is to run it under the name it has now.
+            let _ = hands.list(&old);
+            return Err(Outcome::NotRestored);
+        }
+        return Err(Outcome::Files);
+    }
+    // Only now, as the list may have run one of these. A program cannot delete itself: Windows does it when it starts the next
+    // time. Under such a name, and not under the one that the next one will have.
+    let mut waits = false;
+    for one in olds {
+        let runs = one.exists() && (own == one || (own == program && one == old));
+        if runs || deleted(&one).is_err() {
+            hands.later(&one);
+            waits = true;
+        }
+    }
+    if waits {
+        // Only if it is empty by then.
+        hands.later(folder);
+    }
     Ok(outcome)
 }
 
-/// What was running a moment ago, or is being looked at by a virus scanner, is free again soon. None there is as good.
+/// None there is as good.
 fn deleted(file: &Path) -> io::Result<()> {
+    match patiently(|| fs::remove_file(file)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// What was running a moment ago, or is being looked at by a virus scanner, is free again soon.
+fn patiently(does: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let limit = match cfg!(test) {
         true => Duration::from_millis(50),
         false => Duration::from_secs(5),
     };
     let since = Instant::now();
     loop {
-        match fs::remove_file(file) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if since.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+        match does() {
+            Err(e) if e.kind() != io::ErrorKind::NotFound && since.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             done => return done,
         }
     }
@@ -387,18 +427,27 @@ mod tests {
         steps: RefCell<Vec<&'static str>>,
         /// Which of them fails, counted from one.
         fails: Cell<usize>,
+        /// This one fails each time.
+        never: Cell<&'static str>,
+        /// The driver's setup says that it has removed it, and has not.
+        driver_lies: Cell<bool>,
         /// The driver is in use, or its setup does nothing.
         driver_stays: Cell<bool>,
         is_unsure: Cell<bool>,
         reboots: Cell<bool>,
         later: RefCell<Vec<PathBuf>>,
+        /// What the list of programs runs.
+        runs: RefCell<PathBuf>,
+        /// A virus scanner has this folder's old program open from when the entry in the list could not be deleted.
+        scans: RefCell<Option<PathBuf>>,
+        scanned: RefCell<Option<File>>,
     }
 
     impl Made {
         fn step(&self, name: &'static str) -> Done {
             let mut steps = self.steps.borrow_mut();
             steps.push(name);
-            match steps.len() == self.fails.get() {
+            match steps.len() == self.fails.get() || name == self.never.get() {
                 true => Err(Failed),
                 false => Ok(()),
             }
@@ -423,8 +472,6 @@ mod tests {
         }
         fn create(&self, program: &Path) -> Done {
             assert!(program.exists(), "there is something to run");
-            // The one before is gone first, as in truth.
-            self.is.borrow_mut().service = false;
             self.step("create")?;
             self.is.borrow_mut().service = true;
             Ok(())
@@ -435,11 +482,12 @@ mod tests {
                 false => Ok(self.is.borrow().driver),
             }
         }
-        fn driver(&self, _: &Path, what: &str) -> Done<i32> {
+        fn driver(&self, folder: &Path, what: &str) -> Done<i32> {
             let puts = what == "-install";
+            fs::write(folder.join(PAWNIO_NAME), "setup").unwrap();
             self.step(if puts { "driver" } else { "no driver" })?;
             if !puts && self.driver_stays.get() {
-                return Ok(1);
+                return Ok(i32::from(!self.driver_lies.get()));
             }
             self.is.borrow_mut().driver = puts;
             Ok(if self.reboots.get() { REBOOT } else { 0 })
@@ -447,12 +495,18 @@ mod tests {
         fn is_listed(&self) -> Done<bool> {
             Ok(self.is.borrow().listed)
         }
-        fn list(&self, _: &Path) -> Done {
+        fn list(&self, program: &Path) -> Done {
             self.step("list")?;
+            *self.runs.borrow_mut() = program.to_owned();
             self.is.borrow_mut().listed = true;
             Ok(())
         }
         fn unlist(&self) -> Done {
+            if let Some(folder) = self.scans.borrow().as_ref() {
+                let old = folder.join(format!("{OLD}{}", std::process::id()));
+                let held = File::options().read(true).share_mode(1).open(old);
+                *self.scanned.borrow_mut() = Some(held.unwrap());
+            }
             self.step("unlist")?;
             let mut is = self.is.borrow_mut();
             (is.listed, is.brought) = (false, false);
@@ -678,12 +732,13 @@ mod tests {
     fn a_driver_that_will_not_go_can_be_removed_later() {
         let case = Case::with_one();
         case.made.driver_stays.set(true);
-        assert_eq!(case.remove(), Outcome::KeptDriver);
-        let is = Is {
-            service: false,
-            ..ALL
-        };
-        assert_eq!((case.made.is(), case.files()), (is, program("old")));
+        for lies in [false, true] {
+            case.made.driver_lies.set(lies);
+            assert_eq!(case.remove(), Outcome::KeptDriver);
+            let is = case.made.is();
+            assert!(is.driver && is.listed && is.brought && !is.service);
+            assert!(case.folder().join(PROGRAM).exists());
+        }
         case.made.driver_stays.set(false);
         assert_eq!(case.remove(), Outcome::Done);
         assert!(case.is_all_gone());
@@ -692,14 +747,15 @@ mod tests {
     /// The same when it came with what then failed: there is still a program that can be asked to take it away.
     #[test]
     fn a_driver_that_came_for_nothing_and_stays_is_listed() {
-        for step in ["stop", "create", "list"] {
+        for (step, lies) in [("stop", false), ("create", true), ("list", false)] {
             let case = Case::new();
             case.install();
             let n = case.made.steps.borrow().iter().position(|s| *s == step);
             let case = Case::new();
             case.made.driver_stays.set(true);
+            case.made.driver_lies.set(lies);
             case.made.fails.set(n.unwrap() + 1);
-            assert!(!case.install().is_good());
+            assert_eq!(case.install(), Outcome::NotRestored);
             let is = case.made.is();
             assert!(
                 is.driver && is.listed && is.brought && !is.service,
@@ -707,6 +763,64 @@ mod tests {
             );
             assert!(case.folder().join(PROGRAM).exists(), "{step}");
         }
+    }
+
+    #[test]
+    fn what_cannot_be_put_back_is_told() {
+        let case = Case::with_one();
+        case.made.never.set("create");
+        assert_eq!(case.install(), Outcome::NotRestored);
+        assert_eq!((case.made.is(), case.files()), (ALL, program("old")));
+    }
+
+    /// Whatever fails, the program that the list of programs runs is there as long as it is in that list.
+    #[test]
+    fn a_removal_that_fails_can_be_tried_again() {
+        let case = Case::with_one();
+        assert_eq!(case.remove(), Outcome::Done);
+        let steps = case.made.steps.borrow().len();
+        assert!(steps >= 5);
+        for n in 1..=steps {
+            let case = Case::with_one();
+            case.made.fails.set(n);
+            assert!(!case.remove().is_good(), "{n}");
+            let is_there = case.folder().join(PROGRAM).exists();
+            assert!(is_there && case.made.is().listed, "{n}");
+            assert_eq!(case.remove(), Outcome::Done, "{n}");
+            assert!(case.is_all_gone(), "{n}");
+        }
+        let case = Case::with_one();
+        let setup = case.folder().join(PAWNIO_NAME);
+        fs::write(&setup, "").unwrap();
+        // Without a driver to be removed it is not written anew.
+        case.made.is.borrow_mut().driver = false;
+        let held = File::options().read(true).share_mode(1).open(&setup);
+        assert_eq!(case.remove(), Outcome::Files);
+        assert!(case.folder().join(PROGRAM).exists() && case.made.is().listed);
+        drop(held);
+        assert_eq!(case.remove(), Outcome::Done);
+        assert!(case.is_all_gone());
+    }
+
+    /// Not even the name can be given back: then it is that one which the list of programs runs, and all goes with it.
+    #[test]
+    fn the_list_of_programs_always_runs_what_is_there() {
+        let case = Case::with_one();
+        *case.made.scans.borrow_mut() = Some(case.folder());
+        case.made.never.set("unlist");
+        assert_eq!(case.remove(), Outcome::NotRestored);
+        let runs = case.made.runs.borrow().clone();
+        assert!(runs.exists() && case.made.is().listed);
+        case.made.scans.take();
+        case.made.scanned.take();
+        // From there, and once more in vain.
+        assert!(!remove(&case.made, &case.folder(), &runs).is_good());
+        assert!(runs.exists() && case.made.is().listed);
+        assert!(case.made.later.borrow().is_empty());
+        case.made.never.set("");
+        assert_eq!(remove(&case.made, &case.folder(), &runs), Outcome::Done);
+        assert_eq!(case.made.is(), Is::default());
+        assert_eq!(*case.made.later.borrow(), [runs, case.folder()]);
     }
 
     #[test]

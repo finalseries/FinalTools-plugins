@@ -41,6 +41,28 @@ struct State {
     pauses: bool,
     /// The person does not want it read, or it is not known yet whether they do.
     is_off: bool,
+    /// Nor now: nobody can see it.
+    rests: bool,
+}
+
+impl State {
+    fn is_held(&self) -> bool {
+        self.pauses || self.rests || self.is_off
+    }
+
+    fn begins_again(&mut self) {
+        self.looks = true;
+        // What was heard before that is not said to be so now.
+        if self.now != Now::Missing {
+            self.now = Now::Begins;
+        }
+        NEWS.notify_all();
+    }
+
+    /// Whether it is time to look again. What was to be done at once is still to be done when it was held until now.
+    fn goes_on(&mut self, is_late: bool) -> bool {
+        !self.is_held() && (std::mem::take(&mut self.looks) || is_late)
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -48,6 +70,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     looks: false,
     pauses: false,
     is_off: true,
+    rests: false,
 });
 static NEWS: Condvar = Condvar::new();
 
@@ -117,8 +140,9 @@ pub fn set_off(is: bool) {
     let mut state = state();
     if state.is_off != is {
         state.is_off = is;
-        state.looks = true;
-        NEWS.notify_all();
+        if !is {
+            state.begins_again();
+        }
     }
 }
 
@@ -193,6 +217,7 @@ pub fn start(tell: impl Fn() + Send + 'static) {
         std::thread::spawn(move || {
             let mut told = None;
             loop {
+                wait(Duration::ZERO);
                 let (now, after) = match listen() {
                     // Whoever puts it into place by another way is found within a minute.
                     None => (Now::Missing, Duration::from_secs(60)),
@@ -219,6 +244,18 @@ pub fn is_paused() -> bool {
     state().pauses
 }
 
+/// Whether anybody can see it. The service ends by itself soon after nobody listens.
+pub fn listens(is: bool) {
+    let mut state = state();
+    if state.rests != is {
+        return;
+    }
+    state.rests = !is;
+    if is {
+        state.begins_again();
+    }
+}
+
 /// It was put into place or taken away, or neither.
 pub fn look_again() {
     let mut state = state();
@@ -233,10 +270,10 @@ pub fn look_again() {
 fn wait(limit: Duration) {
     let since = Instant::now();
     let mut state = state();
-    while !std::mem::take(&mut state.looks) {
-        // While it is put into place or taken away, for as long as that takes.
+    loop {
+        // While it is held, for as long as that takes.
         let left = limit.saturating_sub(since.elapsed());
-        if left.is_zero() && !state.pauses {
+        if state.goes_on(left.is_zero()) {
             return;
         }
         let step = left.max(Duration::from_secs(1));
@@ -252,9 +289,6 @@ fn listen() -> Option<()> {
         Ok(None) => return None,
         Err(_) => return Some(()),
     };
-    if is_off() {
-        return Some(());
-    }
     let Some(process) = service.runs(BEGINS) else {
         return Some(());
     };
@@ -272,7 +306,7 @@ fn listen() -> Option<()> {
         // One of another version is as good as none: it is put into place anew.
         let (said, at) = Said::read(said)?;
         let mut state = state();
-        if state.pauses || state.is_off {
+        if state.is_held() {
             break;
         }
         state.now = Now::Heard(said, at);
@@ -296,6 +330,25 @@ mod tests {
         assert_eq!(shown(Now::Begins, at), Shown::Reading);
         let missing = Shown::Unavailable(Lack::NotInstalled);
         assert_eq!(shown(Now::Missing, at), missing);
+    }
+
+    /// Not by being asked for either, as when the window is seen again while it is being taken away.
+    #[test]
+    fn nobody_listens_while_it_is_held() {
+        for (pauses, rests) in [(true, false), (false, true), (true, true)] {
+            let mut state = State {
+                now: Now::Silent,
+                looks: true,
+                pauses,
+                rests,
+                is_off: false,
+            };
+            assert!(!state.goes_on(true));
+            (state.pauses, state.rests) = (false, false);
+            assert!(state.goes_on(false), "it was to be looked at once");
+            assert!(!state.goes_on(false), "and only once");
+            assert!(state.goes_on(true));
+        }
     }
 
     #[test]

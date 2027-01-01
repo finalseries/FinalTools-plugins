@@ -43,11 +43,13 @@ pub enum Outcome {
     KeptDriver,
     /// It could not be told whether the driver is there, and whose it is. Nothing was done to it.
     Unsure,
+    /// It failed in the middle, and not all is as it was before.
+    NotRestored,
     /// It could not be run, or did not say.
     Unknown,
 }
 
-const CODES: [(Outcome, u32); 9] = [
+const CODES: [(Outcome, u32); 10] = [
     (Outcome::Done, 0),
     (Outcome::NeedsRestart, 10),
     (Outcome::NotAdministrator, 11),
@@ -57,6 +59,7 @@ const CODES: [(Outcome, u32); 9] = [
     (Outcome::Busy, 15),
     (Outcome::KeptDriver, 16),
     (Outcome::Unsure, 17),
+    (Outcome::NotRestored, 18),
 ];
 
 impl Outcome {

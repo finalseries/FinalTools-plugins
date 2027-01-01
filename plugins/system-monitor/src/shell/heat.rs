@@ -39,6 +39,7 @@ pub(super) fn why_not(of: Outcome) -> Option<Word> {
         Outcome::Busy => words::HEAT_BUSY,
         Outcome::KeptDriver => words::HEAT_KEPT_DRIVER,
         Outcome::Unsure => words::HEAT_UNSURE,
+        Outcome::NotRestored => words::HEAT_NOT_RESTORED,
         Outcome::Unknown => words::LACK_UNKNOWN,
     })
 }
@@ -76,6 +77,8 @@ impl Shell {
         }
     }
 
+    /// It listens as long as the window can be seen ([`Shell::heat_seen`]), and no longer than this process is there, which ends
+    /// as the window is closed. What may stay in the background then is another one, which never listens (`src/resident.rs`).
     pub(super) fn heat_opened(&mut self) {
         // What the tests of the window find is not to depend on the computer they run on.
         if cfg!(test) {
@@ -84,6 +87,11 @@ impl Shell {
         self.sync_reader();
         let mail = self.mail.clone();
         client::start(move || mail.send(Letter::Heat));
+    }
+
+    /// Nobody sees it of a window that is minimized: then the service has nobody who listens, and ends.
+    pub(super) fn heat_seen(&self) {
+        client::listens(!self.minimized);
     }
 
     /// What is listened to is what the settings say.
@@ -192,8 +200,12 @@ impl Shell {
     }
 
     pub(super) fn reader_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_there = client::is_there();
         let is_on = self.is_reading_as_administrator();
+        // With nobody listening it is not known from that.
+        let is_there = match is_on {
+            true => client::is_there(),
+            false => (!cfg!(test)).then(client::is_in_place),
+        };
         let now = match (self.heat.working, is_on, is_there) {
             (Some(Verb::Reader), ..) => words::READER_INSTALLING,
             (Some(Verb::Install), ..) if self.heat.opens => words::READER_INSTALLING,
@@ -405,7 +417,7 @@ impl Shell {
 mod tests {
     use super::*;
 
-    const ALL: [Outcome; 11] = [
+    const ALL: [Outcome; 12] = [
         Outcome::Done,
         Outcome::NeedsRestart,
         Outcome::Refused,
@@ -416,6 +428,7 @@ mod tests {
         Outcome::Busy,
         Outcome::KeptDriver,
         Outcome::Unsure,
+        Outcome::NotRestored,
         Outcome::Unknown,
     ];
 
