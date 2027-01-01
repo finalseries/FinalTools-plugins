@@ -275,16 +275,22 @@ impl PartialEq<Text> for String {
     }
 }
 
-/// What every text is asked as it is compiled: that neither language was left out. Only what stands between two texts, a
-/// space or a comma, may be nothing in Chinese.
+/// Whether neither language was left out. Only what stands between two texts, a space, a comma or a dot, may be nothing in
+/// Chinese.
+pub const fn is_pair(zh: &str, en: &str) -> bool {
+    let (no_zh, no_en) = (is_blank(zh), is_blank(en));
+    let between = no_en || matches!(en.as_bytes().trim_ascii(), b"," | b"\xc2\xb7");
+    if no_zh {
+        between
+    } else {
+        !no_en
+    }
+}
+
+/// What every text is asked as it is compiled.
 #[doc(hidden)]
 pub const fn check(zh: &str, en: &str) {
-    let (no_zh, no_en) = (is_blank(zh), is_blank(en));
-    let between = no_en || matches!(en.as_bytes().trim_ascii(), b",");
-    assert!(
-        if no_zh { between } else { !no_en },
-        "a text without its Chinese or its English"
-    );
+    assert!(is_pair(zh, en), "a text without its Chinese or its English");
 }
 
 /// Whether nothing of it shows: Unicode's white space, and the letters that are as empty. `char::is_whitespace` of a whole
@@ -439,6 +445,7 @@ mod tests {
             ("保存", "Save"),
             ("", " "),
             ("", ", "),
+            ("\u{3000}", " · "),
             ("", ""),
             ("{}", "{}"),
         ] {

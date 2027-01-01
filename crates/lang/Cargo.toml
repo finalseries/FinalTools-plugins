@@ -9,3 +9,8 @@ description = "Texts of a plug-in in English and in Simplified Chinese, side by 
 
 [lib]
 doctest = false
+
+# What `tests/every_text.rs` reads the sources with.
+[dev-dependencies]
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+syn = { version = "2.0.119", features = ["full", "visit"] }

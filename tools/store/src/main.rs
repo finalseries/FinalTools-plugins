@@ -90,7 +90,11 @@ pub struct Entry {
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "manifest::object",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub en: Option<English>,
     /// What the store's page of it shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,26 +557,30 @@ fn described(program: &[u8]) -> Option<Vec<(u16, String)>> {
     let layout = Layout::of(program)?;
     let resources = layout.at(Some(layout.directory(2)?).filter(|rva| *rva != 0)?)?;
     const DEEPER: usize = 1 << 31;
-    // What a directory has: numbers, and where each leads.
+    // What a directory has by number, and where each leads. What it has by name comes before those.
     let listed = |at: usize| -> Option<Vec<(usize, usize)>> {
-        let entries = word(resources, at + 12)? + word(resources, at + 14)?;
+        let named = word(resources, at + 12)?;
+        let entries = named..named + word(resources, at + 14)?;
         let entry = |n| {
             let e = at + 16 + n * 8;
             Some((long(resources, e)?, long(resources, e + 4)?))
         };
-        (0..entries).map(entry).collect()
+        entries.map(entry).collect()
     };
     let within = |at: usize, wanted: usize| {
         let (_, next) = listed(at)?.into_iter().find(|(n, _)| *n == wanted)?;
         (next & DEEPER != 0).then_some(next & !DEEPER)
     };
     // `RT_VERSION`, and `VS_VERSION_INFO`.
-    let of_languages = listed(within(within(0, 16)?, 1)?)?;
+    let of_languages = within(within(0, 16)?, 1)?;
+    // A language has no name.
+    let of_languages =
+        listed(of_languages).filter(|_| word(resources, of_languages + 12) == Some(0))?;
     let one = |(language, at): (usize, usize)| {
         let at = Some(at).filter(|at| at & DEEPER == 0)?;
         let version = layout.at(long(resources, at)?)?;
         let version = version.get(..long(resources, at + 4)?)?;
-        // A larger one is where a name is, or of no language.
+        // A larger one is of no language.
         Some((u16::try_from(language).ok()?, description(version)?))
     };
     of_languages.into_iter().map(one).collect()
@@ -1181,6 +1189,11 @@ mod tests {
         let mut two = program.clone();
         two[0xe00 + 0x50 + 14] = 2;
         assert_eq!(super::described(&two), None);
+        // By a name that is a number too, which Windows does not look at.
+        let mut named = program_for(&[(0x804, "音乐"), (0x409, "Music")], CHINESE);
+        assert_eq!(super::described(&named).unwrap().len(), 2);
+        (named[0xe00 + 0x50 + 12], named[0xe00 + 0x50 + 14]) = (1, 1);
+        assert_eq!(super::described(&named), None);
         // Its section ends in the middle of it, and the file goes on.
         let mut short = program.clone();
         short[0x58 + 240 + 16..][..4].copy_from_slice(&0xd80u32.to_le_bytes());
@@ -1428,6 +1441,9 @@ mod tests {
         assert_eq!(std::fs::read(images.join(name)).unwrap(), shot);
         let back: Index = serde_json::from_str(&render(&index).unwrap()).unwrap();
         assert_eq!(back, index);
+        let mut list: serde_json::Value = serde_json::from_str(&render(&index).unwrap()).unwrap();
+        list["plugins"][0]["en"] = serde_json::json!(["Echo", "Says it again."]);
+        assert!(serde_json::from_value::<Index>(list).is_err());
         assert_eq!(page.en, None);
         let said = |en: &str| {
             good.replace(
@@ -1465,7 +1481,9 @@ mod tests {
             assert!(e.contains(why), "{to}: {e}");
         }
         // By the order of its fields alone.
-        say(&said(r#"["Say it once", ["Listens"], ["New"], "", "", "", "Free"]"#));
+        say(&said(
+            r#"["Say it once", ["Listens"], ["New"], "", "", "", "Free"]"#,
+        ));
         assert!(made().unwrap_err().contains("not an object"));
         for (from, to, why) in [
             ("0.2.0", "0.1.0", "say what is new"),

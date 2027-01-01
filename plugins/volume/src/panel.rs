@@ -169,13 +169,13 @@ impl Panel {
         self.closed = true;
     }
 
-    /// Where the person is in it.
-    pub fn stand(&self) -> Stand {
+    /// Where the person is in it, for the panel in its place. What waits for the first look is done there and not here.
+    pub fn stand(&mut self) -> Stand {
         Stand {
             chosen: self.chosen.clone(),
             text: self.text.clone(),
             typed: self.typed.clone(),
-            entered: self.entered,
+            entered: std::mem::take(&mut self.entered),
             page: self.page,
         }
     }
@@ -1478,12 +1478,14 @@ mod tests {
         assert!(shown.contains("第 2 / 2 页"), "{shown}");
         assert!(!shown.contains("enter."), "done already: {shown}");
         assert!(orders.try_recv().is_err());
-        // Enter before the first look is still to come.
-        let (mut before, _rx) = panel();
+        // Enter before the first look is still to come, once, even if the look comes between.
+        let (mut before, other) = panel();
         before.event(Event::Entered { text: "30".into() });
-        before.close();
         let (mut next, orders) = panel();
         next.stand_at(before.stand());
+        found(&mut before, many(), 0);
+        before.close();
+        assert!(other.try_recv().is_err());
         found(&mut next, many(), 0);
         let change = Change::Percent(30);
         let set = Order::Set {

@@ -3,11 +3,18 @@
 //!
 //! What is no text of the interface, such as a word a person may type or the data of a table, says why it is in one
 //! language: `// One language: what is typed.` on its line or the line above holds for that statement's lines up to the
-//! next blank line, and `//! One language: …` before the first code of a file for all of it. Tests are passed over.
+//! next blank line, and `//! One language: …` at the top of a file for all of it. Tests are passed over.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+
+use proc_macro2::{Delimiter, LineColumn, Span, TokenStream, TokenTree};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{Attribute, Lit, Meta, Token};
 
 const REASON: &str = "One language: ";
 
@@ -47,256 +54,256 @@ enum Token {
     Text(String),
 }
 
+/// What a source has that is there outside of tests.
 struct Read {
     /// Each with its line.
     tokens: Vec<(usize, Token)>,
     /// The lines that are in one language for a reason.
     excused: HashSet<usize>,
+    /// All of it is.
     whole: bool,
+    modules: Vec<Module>,
 }
 
-fn read(source: &str) -> Read {
-    let c: Vec<char> = source.chars().collect();
-    let (mut at, mut line) = (0, 1);
-    let mut out = Read {
-        tokens: Vec::new(),
-        excused: HashSet::new(),
-        whole: false,
+/// A module in a file of its own, where a source says there is one.
+struct Module {
+    /// From the folder of the source, or with `nested` from the folder its modules are in.
+    path: PathBuf,
+    nested: bool,
+    /// Its path was written out.
+    told: bool,
+    /// It is only there in tests.
+    tests: bool,
+}
+
+fn read(source: &str) -> syn::Result<Read> {
+    let file = syn::parse_file(source)?;
+    let mut seen = Seen {
+        tests: file.attrs.iter().any(of_tests),
+        ..Seen::default()
     };
-    let blank: Vec<bool> = source.lines().map(|l| l.trim().is_empty()).collect();
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    while at < c.len() {
-        let (from, began) = (at, line);
-        let next = c.get(at + 1).copied();
-        // `r"`, `r#"`, `br"`, `b"`, `c"`: the letters before the quote.
-        let letters = c[at..]
-            .iter()
-            .take(2)
-            .take_while(|c| matches!(c, 'b' | 'r' | 'c'))
-            .count();
-        let raw = c[at..at + letters].contains(&'r');
-        let hashes = if raw {
-            c[at + letters..].iter().take_while(|c| **c == '#').count()
-        } else {
-            0
-        };
-        if c[at] == '/' && next == Some('/') {
-            while at < c.len() && c[at] != '\n' {
-                at += 1;
-            }
-            let comment: String = c[from..at].iter().collect();
-            if comment.contains(REASON) {
-                // Of a module within the file it is no more than a comment.
-                if comment.starts_with("//!") && out.tokens.is_empty() {
-                    out.whole = true;
-                }
-                let mut on = began;
-                while on <= blank.len() && !blank[on - 1] {
-                    out.excused.insert(on);
-                    on += 1;
-                }
-            }
-        } else if c[at] == '/' && next == Some('*') {
-            let mut deep = 0;
-            loop {
-                match (c.get(at), c.get(at + 1)) {
-                    (Some('/'), Some('*')) => (deep, at) = (deep + 1, at + 2),
-                    (Some('*'), Some('/')) => (deep, at) = (deep - 1, at + 2),
-                    (Some('\n'), _) => (line, at) = (line + 1, at + 1),
-                    (Some(_), _) => at += 1,
-                    (None, _) => break,
-                }
-                if deep == 0 {
-                    break;
-                }
-            }
-        } else if c.get(at + letters + hashes) == Some(&'"') {
-            at += letters + hashes + 1;
-            let start = at;
-            while at < c.len() {
-                if c[at] == '\\' && !raw {
-                    line += usize::from(c.get(at + 1) == Some(&'\n'));
-                    at += 2;
-                } else if c[at] == '"'
-                    && c[at + 1..].iter().take_while(|c| **c == '#').count() >= hashes
-                {
-                    break;
-                } else {
-                    line += usize::from(c[at] == '\n');
-                    at += 1;
-                }
-            }
-            let text: String = c[start..at.min(c.len())].iter().collect();
-            let text = if raw { text } else { unescaped(&text) };
-            out.tokens.push((began, Token::Text(text)));
-            at += 1 + hashes;
-        } else if c[at] == '\'' {
-            // A lifetime has no quote after its first letter.
-            let end = match next {
-                Some('\\') => c[at + 3..]
-                    .iter()
-                    .position(|c| *c == '\'')
-                    .map(|n| at + 3 + n),
-                _ => (c.get(at + 2) == Some(&'\'')).then_some(at + 2),
-            };
-            match end {
-                Some(end) => {
-                    let text: String = c[at + 1..end].iter().collect();
-                    out.tokens.push((line, Token::Text(unescaped(&text))));
-                    at = end + 1;
-                }
-                None => at += 1,
-            }
-        } else if is_word(c[at]) {
-            while at < c.len() && is_word(c[at]) {
-                at += 1;
-            }
-            out.tokens
-                .push((line, Token::Plain(c[from..at].iter().collect())));
-        } else {
-            if !c[at].is_whitespace() {
-                out.tokens.push((line, Token::Plain(c[at].to_string())));
-            }
-            line += usize::from(c[at] == '\n');
-            at += 1;
-        }
+    seen.visit_file(&file);
+    let docs = file.attrs.iter().filter(|a| a.path().is_ident("doc"));
+    let whole = docs
+        .filter_map(|a| written(&a.meta))
+        .any(|d| d.contains(REASON));
+    let (mut tokens, mut literals) = (Vec::new(), Vec::new());
+    if !seen.tests {
+        flatten(source.parse()?, &seen.hidden, &mut tokens, &mut literals);
     }
-    out
+    let mut excused = HashSet::new();
+    let lines: Vec<&str> = source.lines().collect();
+    for (n, line) in lines.iter().enumerate() {
+        let Some(at) = line.find(REASON).filter(|at| line[..*at].contains("//")) else {
+            continue;
+        };
+        let at = LineColumn {
+            line: n + 1,
+            column: line[..at].chars().count(),
+        };
+        if literals.iter().any(|l: &Range<LineColumn>| l.contains(&at)) {
+            continue;
+        }
+        let rest = lines[n..].iter().take_while(|l| !l.trim().is_empty());
+        excused.extend(rest.enumerate().map(|(more, _)| n + 1 + more));
+    }
+    Ok(Read {
+        tokens,
+        excused,
+        whole,
+        modules: seen.modules,
+    })
 }
 
-/// With its `\u{…}` as the letters they stand for. The other escapes stand for none that is looked for.
-fn unescaped(text: &str) -> String {
-    let (mut out, mut rest) = (String::new(), text);
-    while let Some(at) = rest.find('\\') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let number = rest.strip_prefix(r"\u{").and_then(|r| r.split_once('}'));
-        let letter = number.and_then(|(n, after)| {
-            let n = u32::from_str_radix(&n.replace('_', ""), 16).ok()?;
-            Some((char::from_u32(n)?, after))
-        });
-        match letter {
-            Some((letter, after)) => {
-                out.push(letter);
-                rest = after;
-            }
-            None => {
-                let whole = rest.char_indices().nth(2).map_or(rest.len(), |(i, _)| i);
-                out.push_str(&rest[..whole]);
-                rest = &rest[whole..];
-            }
+fn place(span: Span) -> Range<LineColumn> {
+    span.start()..span.end()
+}
+
+/// The text in `name = "text"`.
+fn written(meta: &Meta) -> Option<String> {
+    let Meta::NameValue(pair) = meta else {
+        return None;
+    };
+    let syn::Expr::Lit(text) = &pair.value else {
+        return None;
+    };
+    match &text.lit {
+        Lit::Str(text) => Some(text.value()),
+        _ => None,
+    }
+}
+
+/// Whether what has this attribute is only there in tests: `#[test]`, and a `cfg` that asks for `test`.
+fn of_tests(attribute: &Attribute) -> bool {
+    fn asks(meta: &Meta) -> bool {
+        let Meta::List(list) = meta else {
+            return meta.path().is_ident("test");
+        };
+        let within = Punctuated::<Meta, Token![,]>::parse_terminated;
+        let Ok(within) = list.parse_args_with(within) else {
+            return false;
+        };
+        if list.path.is_ident("any") {
+            !within.is_empty() && within.iter().all(asks)
+        } else {
+            (list.path.is_ident("all") || list.path.is_ident("cfg")) && within.iter().any(asks)
         }
     }
-    out + rest
+    let path = attribute.path();
+    path.segments.last().is_some_and(|s| s.ident == "test")
+        || path.is_ident("cfg") && asks(&attribute.meta)
+}
+
+/// Goes through a source for its modules, and for what is only there in tests.
+#[derive(Default)]
+struct Seen {
+    tests: bool,
+    /// The modules within the file that it is in.
+    within: Vec<String>,
+    hidden: Vec<Range<LineColumn>>,
+    modules: Vec<Module>,
+}
+
+macro_rules! without_tests {
+    ($($visit:ident: $node:ident,)*) => {$(
+        fn $visit(&mut self, node: &'a syn::$node) {
+            let before = self.tests;
+            if node.attrs.iter().any(of_tests) {
+                self.hidden.push(place(node.span()));
+                self.tests = true;
+            }
+            visit::$visit(self, node);
+            self.tests = before;
+        }
+    )*};
+}
+
+impl<'a> Visit<'a> for Seen {
+    fn visit_item_mod(&mut self, node: &'a syn::ItemMod) {
+        let before = self.tests;
+        if node.attrs.iter().any(of_tests) {
+            self.hidden.push(place(node.span()));
+            self.tests = true;
+        }
+        let name = node.ident.to_string();
+        if node.content.is_some() {
+            self.within.push(name);
+            visit::visit_item_mod(self, node);
+            self.within.pop();
+        } else {
+            let told = node.attrs.iter().find(|a| a.path().is_ident("path"));
+            let told = told.and_then(|a| written(&a.meta));
+            let folder: PathBuf = self.within.iter().collect();
+            self.modules.push(Module {
+                nested: told.is_none() || !self.within.is_empty(),
+                told: told.is_some(),
+                path: folder.join(told.unwrap_or(name)),
+                tests: self.tests,
+            });
+        }
+        self.tests = before;
+    }
+
+    without_tests! {
+        visit_item_const: ItemConst,
+        visit_item_enum: ItemEnum,
+        visit_item_fn: ItemFn,
+        visit_item_foreign_mod: ItemForeignMod,
+        visit_item_impl: ItemImpl,
+        visit_item_macro: ItemMacro,
+        visit_item_static: ItemStatic,
+        visit_item_struct: ItemStruct,
+        visit_item_trait: ItemTrait,
+        visit_item_type: ItemType,
+        visit_item_union: ItemUnion,
+        visit_item_use: ItemUse,
+        visit_impl_item_const: ImplItemConst,
+        visit_impl_item_fn: ImplItemFn,
+        visit_impl_item_macro: ImplItemMacro,
+        visit_impl_item_type: ImplItemType,
+        visit_trait_item_const: TraitItemConst,
+        visit_trait_item_fn: TraitItemFn,
+        visit_trait_item_macro: TraitItemMacro,
+        visit_trait_item_type: TraitItemType,
+        visit_field: Field,
+        visit_variant: Variant,
+        visit_arm: Arm,
+        visit_field_value: FieldValue,
+        visit_local: Local,
+        visit_stmt_macro: StmtMacro,
+        visit_expr_block: ExprBlock,
+        visit_expr_call: ExprCall,
+        visit_expr_method_call: ExprMethodCall,
+        visit_expr_if: ExprIf,
+        visit_expr_macro: ExprMacro,
+    }
+}
+
+/// Every token that is not `hidden`, one after the other, and where the texts are.
+fn flatten(
+    stream: TokenStream,
+    hidden: &[Range<LineColumn>],
+    out: &mut Vec<(usize, Token)>,
+    literals: &mut Vec<Range<LineColumn>>,
+) {
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        let at = place(tree.span());
+        let line = at.start.line;
+        if hidden.iter().any(|h| h.contains(&at.start)) {
+            continue;
+        }
+        match tree {
+            TokenTree::Group(group) => {
+                // A macro may be called with any of the three.
+                let called = out.len().checked_sub(2).is_some_and(|i| {
+                    matches!(plain(out, i), "tr" | "trf") && plain(out, i + 1) == "!"
+                });
+                let (open, close) = match group.delimiter() {
+                    _ if called => ("(", ")"),
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push((line, Token::Plain(open.into())));
+                flatten(group.stream(), hidden, out, literals);
+                let line = group.span_close().start().line;
+                out.push((line, Token::Plain(close.into())));
+            }
+            TokenTree::Literal(literal) => {
+                literals.push(at);
+                out.push((
+                    line,
+                    match Lit::new(literal) {
+                        Lit::Str(s) => Token::Text(s.value()),
+                        Lit::Char(c) => Token::Text(c.value().into()),
+                        Lit::CStr(s) => Token::Text(s.value().to_string_lossy().into()),
+                        _ => Token::Plain("0".into()),
+                    },
+                ));
+            }
+            TokenTree::Punct(mark) if mark.as_char() == '#' => {
+                // A comment for the documentation is an attribute too.
+                trees.next_if(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '!'));
+                let doc = |t: &TokenTree| {
+                    let TokenTree::Group(g) = t else { return false };
+                    let first = g.stream().into_iter().next();
+                    matches!(first, Some(TokenTree::Ident(i)) if i == "doc")
+                };
+                if trees.next_if(doc).is_none() {
+                    out.push((line, Token::Plain("#".into())));
+                }
+            }
+            other => out.push((line, Token::Plain(other.to_string()))),
+        }
+    }
 }
 
 fn plain(tokens: &[(usize, Token)], at: usize) -> &str {
     match tokens.get(at) {
         Some((_, Token::Plain(p))) => p,
         _ => "",
-    }
-}
-
-/// The place after the item that begins at `at`: its block, or its `;`.
-fn after_item(tokens: &[(usize, Token)], mut at: usize) -> usize {
-    let mut deep = 0;
-    while at < tokens.len() {
-        match plain(tokens, at) {
-            "{" | "(" | "[" => deep += 1,
-            // The end of what it is in: its last, without a comma.
-            "}" | ")" | "]" if deep == 0 => return at,
-            "}" | ")" | "]" => {
-                deep -= 1;
-                if deep == 0 && plain(tokens, at) == "}" {
-                    return at + 1;
-                }
-            }
-            ";" | "," if deep == 0 => return at + 1,
-            _ => {}
-        }
-        at += 1;
-    }
-    at
-}
-
-/// Without what is only there in tests, and the modules that are, by their files.
-fn without_tests(tokens: &[(usize, Token)], beside: &Path) -> (Vec<(usize, Token)>, Vec<PathBuf>) {
-    let (mut kept, mut files) = (Vec::new(), Vec::new());
-    let mut at = 0;
-    // The modules within the file that `at` is in, each with how deep its block is.
-    let (mut deep, mut within) = (0, Vec::<(usize, &str)>::new());
-    while at < tokens.len() {
-        if plain(tokens, at) == "#" && plain(tokens, at + 1) == "[" {
-            let mut end = at + 1;
-            let mut deep = 0;
-            loop {
-                match plain(tokens, end) {
-                    "[" | "(" => deep += 1,
-                    "]" | ")" => deep -= 1,
-                    _ => {}
-                }
-                end += 1;
-                if deep == 0 || end >= tokens.len() {
-                    break;
-                }
-            }
-            let names: Vec<&str> = (at..end)
-                .map(|i| plain(tokens, i))
-                .filter(|p| p.chars().all(|c| c.is_alphabetic()))
-                .collect();
-            if names == ["cfg", "test"]
-                || names == ["test"]
-                || names == ["cfg", "all", "test", "windows"]
-                || names == ["cfg", "all", "windows", "test"]
-            {
-                let mut item = end;
-                while plain(tokens, item) == "#" {
-                    item = after_attribute(tokens, item);
-                }
-                let after = after_item(tokens, item);
-                let module = (item..after).find(|i| plain(tokens, *i) == "mod");
-                if let Some(module) = module.filter(|m| plain(tokens, m + 2) == ";") {
-                    let name = plain(tokens, module + 1);
-                    let beside = within
-                        .iter()
-                        .fold(beside.to_path_buf(), |b, (_, m)| b.join(m));
-                    files.extend([beside.join(format!("{name}.rs")), beside.join(name)]);
-                }
-                at = after;
-                continue;
-            }
-        }
-        match plain(tokens, at) {
-            "{" => {
-                deep += 1;
-                if at >= 2 && plain(tokens, at - 2) == "mod" {
-                    within.push((deep, plain(tokens, at - 1)));
-                }
-            }
-            "}" => {
-                within.pop_if(|(block, _)| *block == deep);
-                deep = deep.saturating_sub(1);
-            }
-            _ => {}
-        }
-        kept.push(tokens[at].clone());
-        at += 1;
-    }
-    (kept, files)
-}
-
-fn after_attribute(tokens: &[(usize, Token)], mut at: usize) -> usize {
-    let mut deep = 0;
-    loop {
-        at += 1;
-        match plain(tokens, at) {
-            "[" => deep += 1,
-            "]" => deep -= 1,
-            _ => {}
-        }
-        if deep == 0 || at >= tokens.len() {
-            return at + 1;
-        }
     }
 }
 
@@ -344,9 +351,9 @@ fn is_said_in_two(tokens: &[(usize, Token)], at: usize) -> bool {
     plain(tokens, next) == "," && matches!(tokens.get(second), Some((_, Token::Text(_))))
 }
 
-/// Every literal of `tokens` that is off, with its line and what is wrong.
-fn faults(read: &Read, tokens: &[(usize, Token)]) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
+/// Every literal that is off, with its line and what is wrong.
+fn faults(read: &Read) -> Vec<(usize, String)> {
+    let (tokens, mut out) = (&read.tokens[..], Vec::new());
     if read.whole {
         return out;
     }
@@ -354,6 +361,14 @@ fn faults(read: &Read, tokens: &[(usize, Token)]) -> Vec<(usize, String)> {
         |at: usize| BEGINS.iter().any(|b| follows(tokens, at, b)) || is_said_in_two(tokens, at);
     for (at, (line, token)) in tokens.iter().enumerate() {
         let Token::Text(text) = token else { continue };
+        // Only a constant one has its compiler look at this.
+        if BEGINS[..4].iter().any(|b| follows(tokens, at, b)) && plain(tokens, at + 1) == "," {
+            if let Some((_, Token::Text(en))) = tokens.get(at + 2) {
+                if !lang::is_pair(text, en) {
+                    out.push((*line, format!("{text:?} is {en:?}")));
+                }
+            }
+        }
         // A blank is compared with, not read: the wide space, and a filler that shows nothing.
         let shown = text.chars().any(|c| !c.is_whitespace() && c != '\u{ffa0}');
         if !shown || !lang::has_chinese(text) || read.excused.contains(line) || begins(at) {
@@ -411,37 +426,72 @@ fn must(group: &str, name: &str) -> bool {
     group == "plugins" && !NOT_YET.contains(&name)
 }
 
-/// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has no pair yet.
-fn look(files: &[(PathBuf, String)], must: bool) -> Vec<String> {
-    let (mut of_tests, mut all) = (Vec::new(), Vec::new());
-    for (file, source) in files {
-        let read = read(source);
-        let own = matches!(
-            file.file_stem().and_then(|s| s.to_str()),
-            Some("mod" | "lib" | "main")
-        );
-        let beside = if own {
-            file.parent().unwrap().to_path_buf()
-        } else {
-            file.with_extension("")
-        };
-        let (tokens, tests) = without_tests(&read.tokens, &beside);
-        of_tests.extend(tests);
-        // The last of them is another's, and so is a `Text` without this crate.
-        let pairs = |at| BEGINS[..4].iter().any(|b| follows(&tokens, at, b));
-        let uses = |at| (0..3).all(|n| plain(&tokens, at + n) == ["lang", ":", ":"][n]);
-        let begun = [(0..tokens.len()).any(pairs), (0..tokens.len()).any(uses)];
-        all.push((file, begun, faults(&read, &tokens)));
+/// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has nothing of `lang` yet.
+fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
+    let files: BTreeMap<PathBuf, String> = files.into_iter().collect();
+    // Not worth a closer look.
+    let names = |s: &String| s.contains("lang::") || s.contains("lang as");
+    if !must && !files.values().any(names) {
+        return Vec::new();
     }
-    all.retain(|(file, ..)| !of_tests.iter().any(|t| file.starts_with(t)));
-    let begun = (0..2).all(|of| all.iter().any(|(_, begun, _)| begun[of]));
+    // Each that was looked at, with whether that was for tests alone.
+    let mut seen: BTreeMap<PathBuf, (bool, Read)> = BTreeMap::new();
+    let is_root = |f: &Path| f.ends_with("lib.rs") || f.ends_with("main.rs");
+    let roots = files.keys().filter(|f| is_root(f));
+    let mut next: Vec<_> = roots.map(|f| (f.clone(), false, false)).collect();
+    loop {
+        // Last those that nothing names.
+        let other = || files.keys().find(|f| !seen.contains_key(*f));
+        let other = || other().map(|f| (f.clone(), false, false));
+        let Some((file, tests, folder_of_its_own)) = next.pop().or_else(other) else {
+            break;
+        };
+        if seen.get(&file).is_some_and(|(before, _)| !before || tests) {
+            continue;
+        }
+        let source = files.get(&file).cloned();
+        let source = source.or_else(|| std::fs::read_to_string(&file).ok());
+        let source = source.unwrap_or_else(|| panic!("no {}", file.display()));
+        let mut read = read(&source).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let own = folder_of_its_own || is_root(&file) || file.ends_with("mod.rs");
+        let beside = file.parent().unwrap();
+        for module in std::mem::take(&mut read.modules) {
+            let within = match module.nested && !own {
+                true => file.with_extension(""),
+                false => beside.to_path_buf(),
+            };
+            let path = within.join(&module.path);
+            let path = if module.told {
+                path
+            } else {
+                let [one, other] = [path.with_extension("rs"), path.join("mod.rs")];
+                if files.contains_key(&other) {
+                    other
+                } else {
+                    one
+                }
+            };
+            next.push((path, tests || module.tests, module.told));
+        }
+        seen.insert(file, (tests, read));
+    }
+    let all: Vec<_> = seen
+        .into_iter()
+        .filter_map(|(file, (tests, read))| (!tests).then_some((file, read)))
+        .collect();
+    let uses = |tokens: &[(usize, Token)], at| {
+        follows(tokens, at, &["lang", ":", ":"]) || follows(tokens, at, &["lang", "as"])
+    };
+    let begun = all
+        .iter()
+        .any(|(_, r)| (0..=r.tokens.len()).any(|at| uses(&r.tokens, at)));
     if !must && !begun {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (file, _, faults) in all {
+    for (file, read) in &all {
         let of_file = |(line, text)| format!("{}:{line}: {text}", file.display());
-        out.extend(faults.into_iter().map(of_file));
+        out.extend(faults(read).into_iter().map(of_file));
     }
     out
 }
@@ -454,7 +504,7 @@ fn no_text_is_in_chinese_alone() {
         .canonicalize()
         .unwrap();
     let only = std::env::var("LANG_CRATE").ok();
-    let mut said = String::new();
+    let (mut said, mut seen) = (String::new(), Vec::new());
     for group in ["plugins", "crates"] {
         let mut folders: Vec<PathBuf> = std::fs::read_dir(root.join(group))
             .unwrap()
@@ -468,12 +518,14 @@ fn no_text_is_in_chinese_alone() {
             if name == "lang" || only.as_ref().is_some_and(|o| *o != name) {
                 continue;
             }
+            seen.push(name.clone());
             let must = only.is_some() || must(group, &name);
-            for fault in look(&of_crate(&folder), must) {
+            for fault in look(of_crate(&folder), must) {
                 writeln!(said, "{}", fault.trim_start_matches(r"\\?\")).unwrap();
             }
         }
     }
+    assert!(!only.is_some_and(|o| !seen.contains(&o)), "no such crate");
     assert!(
         said.is_empty(),
         "{} texts in one language:\n{said}",
@@ -486,8 +538,8 @@ fn a_plug_in_without_any_english_is_found() {
     assert!(must("plugins", "new") && !must("plugins", NOT_YET[0]) && !must("crates", "new"));
     let look = |sources: [&str; 2], must| {
         let files = ["src/lib.rs", "src/a.rs"].map(PathBuf::from);
-        let files: Vec<_> = files.into_iter().zip(sources.map(String::from)).collect();
-        look(&files, must).len()
+        let files = files.into_iter().zip(sources.map(String::from));
+        look(files.collect(), must).len()
     };
     let chinese = "fn a() { f(\"甲\") }";
     assert_eq!(look(["mod a;", chinese], true), 1);
@@ -512,29 +564,51 @@ fn a_plug_in_without_any_english_is_found() {
     }
 }
 
+/// The faults of a file, or of what is within a function.
 fn of(source: &str) -> Vec<String> {
-    let read = read(source);
-    let (tokens, _) = without_tests(&read.tokens, Path::new("x"));
-    faults(&read, &tokens)
-        .into_iter()
-        .map(|(line, text)| format!("{line} {text}"))
-        .collect()
+    let read = read(source).or_else(|_| read(&format!("fn a() {{ {source} }}")));
+    let say = |(line, text)| format!("{line} {text}");
+    faults(&read.unwrap()).into_iter().map(say).collect()
 }
 
 #[test]
 fn the_files_of_tests_are_the_ones_of_the_module_they_are_in() {
-    let file = |name: &str, source: &str| (PathBuf::from(name), source.to_string());
+    let found = |sources: &[(&str, &str)]| {
+        let files = sources
+            .iter()
+            .map(|(f, s)| (PathBuf::from(f), s.to_string()));
+        let found = look(files.collect(), true);
+        let mut found: Vec<char> = found.iter().filter_map(|f| f.chars().last()).collect();
+        found.sort();
+        String::from_iter(found)
+    };
+    let [a, b, c] = ["甲", "乙", "丙"].map(|t| format!("fn a() {{ f(\"{t}\") }}"));
+    let lib = "mod data; mod nested { fn a() {} #[cfg(test)] mod data; } #[cfg(test)] mod tests;";
     let files = [
-        file(
-            "src/lib.rs",
-            "mod data; mod nested { fn a() {} #[cfg(test)] mod data; } #[cfg(test)] mod tests;",
-        ),
-        file("src/data.rs", "f(\"甲\")"),
-        file("src/nested/data.rs", "f(\"乙\")"),
-        file("src/tests/more.rs", "f(\"丙\")"),
+        ("src/lib.rs", lib),
+        ("src/data.rs", &a),
+        ("src/nested/data.rs", &b),
     ];
-    let found = look(&files, true);
-    assert!(found.len() == 1 && found[0].ends_with("甲"), "{found:?}");
+    assert_eq!(found(&[&files[..], &[("src/tests.rs", &c)]].concat()), "甲");
+    // Within a module of tests, and with a path that was told.
+    let lib = "#[cfg(test)] mod tests { mod data; } #[cfg(test)] #[path = \"fake.rs\"] mod com; #[cfg(not(test))] mod com;";
+    let files = [
+        ("src/lib.rs", lib),
+        ("src/tests/data.rs", &a),
+        ("src/fake.rs", &b),
+    ];
+    assert_eq!(found(&[&files[..], &[("src/com.rs", &c)]].concat()), "丙");
+    // Of a module that is no `mod.rs`, and one that nothing names.
+    let files = [
+        ("src/lib.rs", "mod a;"),
+        ("src/a.rs", "mod b; #[cfg(test)] mod c;"),
+    ];
+    let more = [
+        ("src/a/b.rs", &*a),
+        ("src/a/c.rs", &b),
+        ("src/alone.rs", &c),
+    ];
+    assert_eq!(found(&[&files[..], &more].concat()), "丙甲");
 }
 
 #[test]
@@ -567,24 +641,43 @@ fn what_is_found_and_what_is_not() {
         "nor is the English in Chinese"
     );
     assert_eq!(
-        of("#[cfg(test)]\nmod tests { f(\"甲\"); }\n#[test]\nfn a() { f(\"乙\") }\nf(\"丙\")"),
+        of("#[cfg(test)]\nmod tests { const A: B = f(\"甲\"); }\n#[test]\nfn a() { f(\"乙\") }\nf(\"丙\")"),
         ["5 丙"]
     );
     assert_eq!(
         of("enum E { A, #[cfg(test)] B }\nfn a() { f(\"甲\") }"),
         ["2 甲"]
     );
+    for only in [
+        "#[cfg(test)] const A: Result<&str, &str> = Ok(\"甲\");",
+        "#[cfg(test)] fn a<A, B>() { f(\"甲\") }",
+        "#[cfg(all(test, target_os = \"windows\"))] fn a() { f(\"甲\") }",
+        "struct A; impl A { #[cfg(test)] fn a() { f(\"甲\") } }",
+        "#[gpui::test] fn a() { f(\"甲\") }",
+        "fn a() { #[cfg(test)] f(\"甲\"); }",
+    ] {
+        assert!(of(only).is_empty(), "{only}");
+    }
+    for not_only in ["not(test)", "any(test, windows)", "windows"] {
+        let source = format!("#[cfg({not_only})] fn a() {{ f(\"甲\") }}");
+        assert_eq!(of(&source), ["1 甲"]);
+    }
+    assert!(of("lang::tr![\"甲\", \"A\"]; lang::tr!{\"甲\", \"A\"}").is_empty());
     assert_eq!(
         of("// One language: typed.\nf(\"甲\",\n\"乙\");\n\nf(\"丙\")"),
         ["5 丙"]
     );
-    assert!(of("//! One language: data.\n\nf(\"甲\")").is_empty());
+    assert!(of("//! One language: data.\n\nfn a() { f(\"甲\") }").is_empty());
     assert_eq!(
-        of("mod a {\n//! One language: data.\nf(\"甲\")\n}\n\nf(\"乙\")"),
+        of("mod a {\n//! One language: data.\nfn a() { f(\"甲\") }\n}\n\nfn a() { f(\"乙\") }"),
         ["6 乙"]
     );
+    assert_eq!(
+        of("fn a() { Text::new(\"甲\", \" \"); tr!(\"\", \", \") }"),
+        ["1 \"甲\" is \" \""]
+    );
     // By its number too, but not where that is the text itself.
-    assert_eq!(of(r#"tr!("甲", "a\u{7532}\n")"#), ["1 a甲\\n"]);
+    assert_eq!(of(r#"tr!("甲", "a\u{7532}\n")"#), ["1 a甲\n"]);
     assert_eq!(of(r"f('\u{75_32}')"), ["1 甲"]);
     assert!(of(r"f('\u{3000}'); f('\u{ffa0}')").is_empty());
     assert!(of("matches!(c, '一'..='鿿' | '㐀'..='䶿')").is_empty());
