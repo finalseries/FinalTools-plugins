@@ -25,15 +25,18 @@ pub struct Photo {
 
 /// One that moves fails with [`Failed::Moves`].
 pub fn read(path: &Path) -> Result<Photo> {
-    first(&picture::read(path)?)
+    first(&picture::read(path)?, false)
 }
 
-/// The same of what is in memory.
+/// The same of what is in memory, as from the clipboard.
 pub fn of_bytes(bytes: Vec<u8>) -> Result<Photo> {
-    first(&picture::of_bytes(bytes)?)
+    // Some programs put a bitmap there that says of every dot that it cannot be seen, and do not mean it.
+    let ghost = bytes.starts_with(b"BM");
+    first(&picture::of_bytes(bytes)?, ghost)
 }
 
-fn first(all: &Pictures) -> Result<Photo> {
+/// A `ghost` is one of which nothing could be seen, and that is taken for whole then.
+fn first(all: &Pictures, ghost: bool) -> Result<Photo> {
     if all.moves() {
         return Err(Failed::Moves);
     }
@@ -45,8 +48,7 @@ fn first(all: &Pictures) -> Result<Photo> {
     let mut rgba = one.rgba()?;
     let mut clear = one.clear;
     let dots = || rgba.as_chunks::<4>().0.iter();
-    if clear && dots().all(|d| d[3] == 0) {
-        // What some programs put on the clipboard says so of every dot and does not mean it.
+    if clear && ghost && dots().all(|d| d[3] == 0) {
         rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
         clear = false;
     } else if clear {
@@ -115,10 +117,17 @@ mod tests {
     }
 
     #[test]
-    fn what_cannot_be_seen_at_all_is_taken_for_whole() {
+    fn what_cannot_be_seen_at_all_is_taken_for_whole_as_a_bitmap_only() {
         let mut ghost = dots();
         ghost.iter_mut().skip(3).step_by(4).for_each(|a| *a = 0);
         let back = of_bytes(coded(&ghost, (3, 2), true, false).unwrap()).unwrap();
+        assert!(back.clear);
+        assert!(back.rgba.iter().skip(3).step_by(4).all(|a| *a == 0));
+
+        let image = image::RgbaImage::from_raw(3, 2, ghost).unwrap();
+        let mut file = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut file, image::ImageFormat::Bmp).unwrap();
+        let back = of_bytes(file.into_inner()).unwrap();
         assert!(!back.clear);
         assert!(back.rgba.iter().skip(3).step_by(4).all(|a| *a == 255));
     }

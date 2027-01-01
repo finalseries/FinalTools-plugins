@@ -222,7 +222,7 @@ impl Desk {
                     .child(format!("{w} × {h}")),
             );
         let (can_undo, can_redo) = work.steps.can();
-        let can_undo = can_undo || self.typing.is_some();
+        let can_undo = can_undo || self.typing.is_some() || self.can_go_back();
         let free = self.saving.is_none();
         // One button is the one to press, and while something is chosen below that is there.
         let busy = matches!(self.tool, Some(Tool::Cut | Tool::Size));
@@ -546,23 +546,25 @@ impl Desk {
                 let work = self.work.as_ref()?;
                 let stem = work.path.file_stem().unwrap_or_default().to_string_lossy();
                 let more = if work.pasted { "" } else { "-编辑" };
-                let kind = if self.jpeg { "jpg" } else { "png" };
+                let kind = if work.jpeg { "jpg" } else { "png" };
                 let place = match work.pasted {
                     true => "放在「图片」文件夹里。",
                     false => "放在原图旁边，原来的图不变。",
                 };
-                let about = match (self.jpeg, work.source.clear) {
+                let about = match (work.jpeg, work.source.clear) {
                     (true, true) => "透明的地方会变成白色。",
                     _ => "里面没有拍摄地点和相机信息。",
                 };
-                let is = usize::from(self.jpeg);
+                let is = usize::from(work.jpeg);
                 let form = div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child("格式")
                     .child(self.choices("form", &["PNG", "JPG"], is, cx, |d, n, _, _| {
-                        d.jpeg = n == 1
+                        if let Some(work) = &mut d.work {
+                            work.jpeg = n == 1;
+                        }
                     }));
                 let says = div()
                     .my(px(14.))

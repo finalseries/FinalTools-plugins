@@ -85,8 +85,21 @@ struct Work {
     /// The file, or the one it would have been.
     path: PathBuf,
     pasted: bool,
-    /// As it was when it was last kept somewhere.
-    kept: Look,
+    /// As it is in a file.
+    filed: Look,
+    /// As it was when it was last copied, and the number the clipboard had then.
+    copied: Option<(Look, u64)>,
+    jpeg: bool,
+}
+
+impl Work {
+    fn is_copied(&self) -> bool {
+        self.copied.as_ref().is_some_and(|c| c.0 == self.steps.now)
+    }
+
+    fn is_filed(&self) -> bool {
+        self.steps.now == self.filed
+    }
 }
 
 /// Words that are being typed.
@@ -114,8 +127,10 @@ struct Note {
 pub struct Desk {
     focus: FocusHandle,
     /// Where a picture goes that has no file to lie beside.
-    pictures: PathBuf,
+    pictures: Option<PathBuf>,
     work: Option<Work>,
+    /// The one before, if that was only copied. It can be had again until something is done to this one.
+    before: Option<Work>,
     opening: Option<Task<()>>,
     saving: Option<Task<()>>,
     /// The window is to be closed once that is done.
@@ -125,7 +140,6 @@ pub struct Desk {
     width: f32,
     mosaic: bool,
     ratio: usize,
-    jpeg: bool,
     /// What is to be left of it, in dots of what comes of it. There while that is chosen.
     cut: Option<Rect>,
     picked: Option<usize>,
@@ -145,7 +159,7 @@ pub struct Desk {
 }
 
 impl Desk {
-    pub fn new(pictures: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Desk {
+    pub fn new(pictures: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Desk {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let me = cx.weak_entity();
@@ -171,6 +185,7 @@ impl Desk {
             focus,
             pictures,
             work: None,
+            before: None,
             opening: None,
             saving: None,
             closes: false,
@@ -179,7 +194,6 @@ impl Desk {
             width: 6.,
             mosaic: false,
             ratio: 0,
-            jpeg: false,
             cut: None,
             picked: None,
             hold: None,
@@ -202,7 +216,8 @@ impl Desk {
 
     /// Something was done that is in no file and on no clipboard.
     fn is_new(&self) -> bool {
-        self.work.as_ref().is_some_and(|w| w.steps.now != w.kept)
+        let new = |w: &Work| !w.is_filed() && !w.is_copied();
+        self.work.as_ref().is_some_and(new)
     }
 
     fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -257,10 +272,10 @@ impl Desk {
         self.card = None;
         let (pasted, path) = match &what {
             What::File(path) => (false, path.clone()),
-            What::Bytes(_) => (
-                true,
-                self.pictures.join(format!("截图 {}.png", clip::now())),
-            ),
+            What::Bytes(_) => {
+                let name = format!("截图 {}.png", clip::now());
+                (true, self.pictures.clone().unwrap_or_default().join(name))
+            }
         };
         let name = path.clone();
         let read = cx.background_executor().spawn(async move {
@@ -280,19 +295,25 @@ impl Desk {
                 match read {
                     Ok((source, jpeg, count)) => {
                         let look = Look::new(source.size);
-                        desk.work = Some(Work {
+                        let was = desk.work.replace(Work {
                             source,
                             steps: Steps::new(look.clone()),
                             path,
                             pasted,
-                            kept: look,
+                            filed: look,
+                            copied: None,
+                            jpeg,
                         });
-                        desk.jpeg = jpeg;
                         desk.view = View::default();
                         desk.typing = None;
                         desk.pick(None, window, cx);
                         if count > 1 {
                             desk.say(format!("这个文件里有 {count} 张图，打开的是第一张"), cx);
+                        }
+                        // Something else may be on the clipboard by now, such as this picture.
+                        if let Some(was) = was.filter(|w| w.is_copied() && !w.is_filed()) {
+                            desk.before = Some(was);
+                            desk.say("上一张只复制过，没有导出。按 Ctrl+Z 可以回去", cx);
                         }
                     }
                     Err(why) => desk.warn(cannot_open(&why, &name), cx),
@@ -349,7 +370,12 @@ impl Desk {
             return false;
         }
         self.settle(cx);
-        if !self.is_new() {
+        // What was copied is nowhere once something else is on the clipboard.
+        let gone = self.work.as_ref().is_some_and(|w| {
+            let there = w.copied.as_ref().is_some_and(|c| c.1 == number(cx));
+            !w.is_filed() && !there
+        });
+        if !self.is_new() && !gone {
             return true;
         }
         self.card = Some(Card::Lose(Next::Close));
@@ -393,11 +419,25 @@ impl Desk {
         }
     }
 
+    /// The one that is there is not about to go: what is done to it then would be lost.
+    fn stays(&mut self) -> Option<&mut Work> {
+        self.work.as_mut().filter(|_| self.opening.is_none())
+    }
+
     /// Does something to the picture, which can be undone.
     fn step(&mut self, with: impl FnOnce(&mut Look)) {
-        if let Some(work) = &mut self.work {
+        if let Some(work) = self.stays() {
             work.steps.step(with);
+            if work.steps.can().0 {
+                self.before = None;
+            }
         }
+    }
+
+    /// Nothing was done to this one yet, and the one before can be had again.
+    fn can_go_back(&self) -> bool {
+        let new = |w: &Work| w.steps.can() == (false, false);
+        self.before.is_some() && self.work.as_ref().is_some_and(new)
     }
 
     fn back_or_on(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -408,7 +448,13 @@ impl Desk {
             window.focus(&self.focus, cx);
             return cx.notify();
         }
-        if let Some(work) = &mut self.work {
+        if !on && self.opening.is_none() && self.can_go_back() {
+            self.work = self.before.take();
+            self.view = View::default();
+            self.note = None;
+            return self.pick(None, window, cx);
+        }
+        if let Some(work) = self.stays() {
             let done = if on {
                 work.steps.redo()
             } else {
@@ -453,6 +499,9 @@ impl Desk {
     }
 
     fn widen_to(&mut self, to: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stays().is_none() {
+            return;
+        }
         self.step(|look| look.widen(to));
         if let Some((w, h)) = self.look().map(Look::size) {
             self.say(format!("现在是 {w} × {h}"), cx);
@@ -573,7 +622,7 @@ impl Desk {
         if let Some(typing) = &mut self.typing {
             with(&mut typing.mark);
             typing.color.set(typing.mark.color);
-        } else if let (Some(n), Some(work)) = (self.picked, &mut self.work) {
+        } else if let (Some(n), Some(work)) = (self.picked, self.stays()) {
             let change = |look: &mut Look| {
                 if let Some(mark) = look.marks.get_mut(n) {
                     with(Arc::make_mut(mark));
@@ -604,6 +653,11 @@ impl Desk {
         if self.saving.is_some() {
             return None;
         }
+        // The size that is said above is that of the frame, and nobody wants what is beside it in the file.
+        let all = self.look().map(|l| cut::largest(l.size(), None));
+        if self.cut.is_some() && self.cut != all {
+            self.finish_cut(window, cx);
+        }
         let work = self.work.as_ref()?;
         Some((work.source.clone(), work.steps.now.clone()))
     }
@@ -614,7 +668,10 @@ impl Desk {
         let (Some((source, look)), Some(work)) = (self.ready(window, cx), &self.work) else {
             return cx.notify();
         };
-        let (path, jpeg) = (work.path.clone(), self.jpeg);
+        if work.pasted && self.pictures.is_none() {
+            return self.warn("找不到「图片」文件夹，没有存。可以先复制", cx);
+        }
+        let (path, jpeg) = (work.path.clone(), work.jpeg);
         let more = if work.pasted { "" } else { "-编辑" };
         let (of, kept) = (source.clone(), look.clone());
         let made = cx.background_executor().spawn(async move {
@@ -629,7 +686,9 @@ impl Desk {
                 desk.saving = None;
                 match made {
                     Ok(file) => {
-                        desk.keep(&of, kept);
+                        if let Some(work) = desk.of(&of) {
+                            work.filed = kept;
+                        }
                         let name = file.file_name().unwrap_or_default().to_string_lossy();
                         let text = format!("已存成「{name}」").into();
                         desk.tell(text, Some(file), false, cx);
@@ -651,11 +710,10 @@ impl Desk {
         }
     }
 
-    /// Another picture may be there meanwhile.
-    fn keep(&mut self, of: &Arc<Source>, look: Look) {
-        if let Some(work) = self.work.as_mut().filter(|w| Arc::ptr_eq(&w.source, of)) {
-            work.kept = look;
-        }
+    /// What is done to this picture: another one may be there meanwhile.
+    fn of(&mut self, source: &Arc<Source>) -> Option<&mut Work> {
+        let mut all = self.work.iter_mut().chain(&mut self.before);
+        all.find(|w| Arc::ptr_eq(&w.source, source))
     }
 
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -679,7 +737,10 @@ impl Desk {
                 let made = made.map_err(|why| cannot_save(&why));
                 match made.and_then(|(png, dib)| put(&png, &dib, window, cx)) {
                     Ok(()) => {
-                        desk.keep(&of, kept);
+                        let number = number(cx);
+                        if let Some(work) = desk.of(&of) {
+                            work.copied = Some((kept, number));
+                        }
                         desk.say("已复制，可以直接贴到聊天里", cx);
                     }
                     Err(why) => desk.warn(why, cx),
@@ -765,6 +826,20 @@ fn put(png: &[u8], dib: &[u8], window: &Window, cx: &mut App) -> Result<(), Stri
     }
     let window = clip::window(window).ok_or("剪贴板用不了")?;
     clip::put(window, png, dib)
+}
+
+/// Another one each time something else is on the clipboard.
+fn number(cx: &App) -> u64 {
+    if !cfg!(test) {
+        return clip::number().into();
+    }
+    let first = cx
+        .read_from_clipboard()
+        .and_then(|c| c.into_entries().next());
+    match first {
+        Some(ClipboardEntry::Image(image)) => image.id(),
+        _ => 0,
+    }
 }
 
 fn cannot_open(why: &Failed, path: &Path) -> String {

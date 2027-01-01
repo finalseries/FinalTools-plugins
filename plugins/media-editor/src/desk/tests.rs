@@ -54,7 +54,7 @@ fn white(size: (u32, u32)) -> Vec<u8> {
 
 fn open<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
     cx.executor().allow_parking();
-    let pictures = folder.0.clone();
+    let pictures = Some(folder.0.clone());
     let (desk, cx) = cx.add_window_view(|window, cx| Desk::new(pictures, window, cx));
     cx.simulate_resize(size(px(1000.), px(700.)));
     cx.update(|window, _| window.activate_window());
@@ -418,6 +418,84 @@ fn the_keys_work_after_a_question_in_the_middle_of_words(cx: &mut TestAppContext
     assert!(desk.update(cx, |d, _| d.card.is_none()));
     cx.simulate_keystrokes("ctrl-z");
     assert!(look(&desk, cx).marks.is_empty());
+}
+
+#[gpui::test]
+fn a_frame_that_is_not_done_counts_for_what_is_kept(cx: &mut TestAppContext) {
+    let folder = Folder::new("frame");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Cut, cx);
+    drag(&desk, (0., 0.), (100., 50.), cx);
+    cx.simulate_keystrokes("ctrl-s enter");
+    until(&desk, cx, |d| d.saving.is_none() && d.note.is_some());
+    let made = photo::read(&folder.0.join("a-编辑.png")).unwrap();
+    assert_eq!((made.width, made.height), (300, 250));
+    assert_eq!(look(&desk, cx).size(), (300, 250));
+}
+
+#[gpui::test]
+fn nothing_is_done_to_a_picture_that_is_about_to_go(cx: &mut TestAppContext) {
+    let folder = Folder::new("goes");
+    let (desk, cx) = with(&folder, cx);
+    let other = folder.picture("b.png");
+    cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            d.open(What::File(other), window, cx);
+            d.turn(window, cx);
+            d.widen_to(100, window, cx);
+            assert_eq!(*d.look().unwrap(), Look::new((400, 300)));
+        })
+    });
+    until(&desk, cx, |d| d.opening.is_none());
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.turn(window, cx)));
+    assert_eq!(look(&desk, cx).size(), (300, 400));
+}
+
+#[gpui::test]
+fn what_was_only_copied_can_be_had_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("copied");
+    let (desk, cx) = with(&folder, cx);
+    let other = folder.picture("b.png");
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    let copy = |desk: &Entity<Desk>, cx: Cx| {
+        cx.simulate_keystrokes("ctrl-c");
+        until(desk, cx, |d| d.saving.is_none());
+    };
+    copy(&desk, cx);
+    let was = look(&desk, cx);
+    // Nobody is asked, and it is not lost.
+    take(&desk, What::File(other.clone()), cx);
+    assert!(look(&desk, cx).marks.is_empty());
+    assert!(desk.update(cx, |d, _| d.note.as_ref().unwrap().text.contains("Ctrl+Z")));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(look(&desk, cx), was);
+
+    // Once something else is on the clipboard it is nowhere but here.
+    cx.write_to_clipboard(ClipboardItem::new_string("words".into()));
+    assert!(!cx.simulate_close());
+    cx.simulate_keystrokes("escape");
+    copy(&desk, cx);
+    assert!(cx.simulate_close());
+
+    // What was done to the next one is undone first.
+    take(&desk, What::File(other), cx);
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (20., 20.), (120., 60.), cx);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert!(look(&desk, cx).marks.is_empty());
+}
+
+#[gpui::test]
+fn without_a_folder_for_pictures_nothing_is_written(cx: &mut TestAppContext) {
+    let folder = Folder::new("nowhere");
+    let (desk, cx) = open(&folder, cx);
+    desk.update(cx, |d, _| d.pictures = None);
+    take(&desk, What::Bytes(white((40, 30))), cx);
+    cx.simulate_keystrokes("ctrl-s enter");
+    let note = desk.update(cx, |d, _| d.note.as_ref().unwrap().text.clone());
+    assert!(note.contains("图片"), "{note}");
+    assert!(folder.names().is_empty() && desk.update(cx, |d, _| d.saving.is_none()));
 }
 
 #[gpui::test]

@@ -9,7 +9,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -38,6 +39,12 @@ pub fn put(window: HWND, png: &[u8], dib: &[u8]) -> Result<(), String> {
         let _ = CloseClipboard();
         done.map_err(no)
     }
+}
+
+/// Another number each time something else is there.
+pub fn number() -> u32 {
+    // SAFETY: it only returns a number.
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Gives the clipboard, which is open, a copy of some bytes.
@@ -102,8 +109,8 @@ pub fn now() -> String {
     )
 }
 
-/// The person's folder for pictures, for what was pasted and has no file to lie beside.
-pub fn pictures() -> PathBuf {
+/// The person's folder for pictures, for what was pasted and has no file to lie beside. Windows may not know of one.
+pub fn pictures() -> Option<PathBuf> {
     // SAFETY: the name is Windows' own until it is given back, which it is once.
     let named = unsafe {
         SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).map(|name| {
@@ -112,8 +119,7 @@ pub fn pictures() -> PathBuf {
             path
         })
     };
-    let named = named.ok().and_then(|n| n.ok()).map(PathBuf::from);
-    named.unwrap_or_else(std::env::temp_dir)
+    named.ok()?.ok().map(PathBuf::from)
 }
 
 #[cfg(test)]

@@ -26,16 +26,17 @@ pub struct Source {
     /// Something may be seen through.
     pub clear: bool,
     levels: Vec<Level>,
+    /// As it came, if something may be seen through: of a dot that is hardly seen little of the colour is left above.
+    own: Vec<u8>,
 }
 
 impl Source {
     /// Of rows from the top, with how much is seen of each dot beside its colour.
     pub fn new(size: (u32, u32), mut rgba: Vec<u8>, clear: bool) -> Source {
+        let own = if clear { rgba.clone() } else { Vec::new() };
         if clear {
-            for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
-                for c in [r, g, b] {
-                    *c = part(*c, *a);
-                }
+            for dot in rgba.as_chunks_mut::<4>().0 {
+                *dot = seen(*dot);
             }
         }
         let mut levels = vec![Level {
@@ -51,8 +52,14 @@ impl Source {
             size,
             clear,
             levels,
+            own,
         }
     }
+}
+
+/// A dot whose colours are as much as is seen of them.
+fn seen([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    [part(r, a), part(g, a), part(b, a), a]
 }
 
 /// `c` of 255 parts of `a`.
@@ -233,16 +240,30 @@ pub fn base(source: &Source, look: &Look, part: &Part) -> Vec<u8> {
     let step = (f64::from((b.0 - a.0).abs()), f64::from((b.1 - a.1).abs()));
     // The smallest copy that has at least as many dots as are made.
     let most = step.0.min(step.1).max(1.).log2().floor() as usize;
-    let level = match part.zoom == (1., 1.) && part.wide == look.size().0 {
+    let most = match part.zoom == (1., 1.) && part.wide == look.size().0 {
         true => 0,
         false => most.min(source.levels.len() - 1),
     };
-    let (of, less) = (&source.levels[level], f64::from(1u32 << level));
     let crop = look.crop;
-    let within = |from: u32, long: u32| {
-        let low = from >> level;
-        (low, (from + long).div_ceil(1 << level).max(low + 1))
+    // Its dots that have nothing in them of what was cut off.
+    let within = |level: usize, from: u32, long: u32, all: u32| {
+        let to = from + long;
+        let high = if to == all {
+            to.div_ceil(1 << level)
+        } else {
+            to >> level
+        };
+        (from.div_ceil(1 << level), high)
     };
+    let inside = |level: usize| {
+        let x = within(level, crop.x, crop.w, source.size.0);
+        let y = within(level, crop.y, crop.h, source.size.1);
+        (x.0 < x.1 && y.0 < y.1).then_some((level, x, y))
+    };
+    // The picture itself always has some.
+    let found = (0..=most).rev().find_map(inside);
+    let (level, by_x, by_y) = found.expect("a part with a dot in it");
+    let (of, less) = (&source.levels[level], f64::from(1u32 << level));
     // Edges by the numbers themselves: a large picture has more dots than such small numbers tell apart.
     let (full, seen) = (
         look.size(),
@@ -266,7 +287,6 @@ pub fn base(source: &Source, look: &Look, part: &Part) -> Vec<u8> {
     let (other_x, other_y) = (matches!(turns, 1 | 2), matches!(turns, 2 | 3));
     let columns = |n: f64| along(n, part.left, part.zoom.0, full.0, seen.0, low_x, other_x);
     let lines = |n: f64| along(n, part.top, part.zoom.1, full.1, seen.1, low_y, other_y);
-    let (by_x, by_y) = (within(crop.x, crop.w), within(crop.y, crop.h));
     let (x, y) = if turned { (by_y, by_x) } else { (by_x, by_y) };
     let columns = sums(part.wide, x, part.sharp, columns);
     let lines = sums(part.high, y, part.sharp, lines);
@@ -326,8 +346,17 @@ pub fn marks<'a>(
     marks: impl IntoIterator<Item = &'a Mark>,
 ) {
     let to = part.of_picture(look);
-    for mark in marks {
-        draw(dots, (part.wide, part.high), to, mark, look.drawn(mark));
+    let all: Vec<&Mark> = marks.into_iter().collect();
+    let mut on = |mark: &Mark| draw(dots, (part.wide, part.high), to, mark, look.drawn(mark));
+    for (n, mark) in all.iter().enumerate() {
+        if matches!(mark.shape, Shape::Mosaic(..)) {
+            // What a cover above it hides is not to be in the colour of its squares, which are seen beside the cover.
+            let above = all[n + 1..].iter();
+            above
+                .filter(|m| matches!(m.shape, Shape::Cover(..)))
+                .for_each(|m| on(m));
+        }
+        on(mark);
     }
 }
 
@@ -492,12 +521,29 @@ pub fn whole_picture(source: &Source, look: &Look) -> Vec<u8> {
     let mut dots = base(source, look, &part);
     marks(&mut dots, look, &part, look.marks.iter().map(|m| &**m));
     if source.clear {
-        rows(&mut dots, part.wide as usize * 4, |_, row| {
-            for [r, g, b, a] in row.as_chunks_mut::<4>().0 {
-                let of = u32::from(*a).max(1);
-                for c in [r, g, b] {
-                    *c = ((u32::from(*c) * 255 + of / 2) / of).min(255) as u8;
+        let back = look.transform().invert().unwrap_or_default();
+        let own = source.own.as_chunks::<4>().0;
+        let own = |x: usize, y: usize| {
+            let (x, y) = mapped(back, (x as f32 + 0.5, y as f32 + 0.5));
+            own[y as usize * source.size.0 as usize + x as usize]
+        };
+        let full = look.is_full_size();
+        rows(&mut dots, part.wide as usize * 4, |y, row| {
+            for (x, dot) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let of = u32::from(dot[3]);
+                if of == 0 {
+                    // The colour of what nobody sees is not told.
+                    continue;
                 }
+                // Where nothing was done it is what it was.
+                let was = if full { own(x, y) } else { [0; 4] };
+                *dot = match seen(was) == *dot {
+                    true => was,
+                    false => {
+                        let whole = |c: u8| ((u32::from(c) * 255 + of / 2) / of).min(255) as u8;
+                        [whole(dot[0]), whole(dot[1]), whole(dot[2]), dot[3]]
+                    }
+                };
             }
         });
     }
@@ -636,6 +682,52 @@ mod tests {
     }
 
     #[test]
+    fn what_was_cut_off_is_not_seen_from_afar() {
+        // White, and black around it.
+        let (w, h) = (2048, 1500);
+        let dot = |n: u32| {
+            let (x, y) = (n % w, n / w);
+            let inside = (1..w - 1).contains(&x) && (1..h - 1).contains(&y);
+            [if inside { 255 } else { 0 }; 3]
+        };
+        let dots = (0..w * h).flat_map(|n| {
+            let [r, g, b] = dot(n);
+            [r, g, b, 255]
+        });
+        let source = Source::new((w, h), dots.collect(), false);
+        let mut look = Look::new((w, h));
+        look.cut(Rect::of((1., 1.), (2047., 1499.)));
+        let part = Part {
+            wide: 1023,
+            high: 749,
+            zoom: (0.5, 0.5),
+            ..Part::all(look.size())
+        };
+        assert!(base(&source, &look, &part).iter().all(|c| *c == 255));
+    }
+
+    #[test]
+    fn what_is_hardly_seen_keeps_its_colour() {
+        let dot = |n: u8| [100 + n, 4 * n, 250, n % 5];
+        let dots: Vec<u8> = (0..60).flat_map(dot).collect();
+        let source = Source::new((10, 6), dots.clone(), true);
+        let was = dots.as_chunks::<4>().0;
+        let mut look = Look::new((10, 6));
+        look.cut(Rect::of((2., 1.), (10., 6.)));
+        for turns in 0..4 {
+            look.turns = turns;
+            let made = whole_picture(&source, &look);
+            for (n, dot) in made.as_chunks::<4>().0.iter().enumerate() {
+                let n = n as u32;
+                let (x, y) = (n % look.size().0, n / look.size().0);
+                let (x, y) = look.back((x as f32 + 0.5, y as f32 + 0.5));
+                let was = was[y as usize * 10 + x as usize];
+                assert_eq!(*dot, if was[3] == 0 { [0; 4] } else { was });
+            }
+        }
+    }
+
+    #[test]
     fn a_cover_leaves_nothing_at_any_size() {
         let source = source(200, 120);
         let mut look = Look::new((200, 120));
@@ -670,11 +762,19 @@ mod tests {
             Source::new((90, 60), (0..90 * 60).flat_map(dot).collect(), false)
         };
         let (one, two) = (other(false), other(true));
-        for shape in [Shape::Cover, Shape::Mosaic] {
-            let hides = mark(shape((20.5, 15.), (40.3, 30.7)));
-            let solid = matches!(hides.shape, Shape::Cover(..));
+        let hides = ((20.5, 15.), (40.005, 30.7));
+        for (shape, below) in [
+            (Shape::Cover(hides.0, hides.1), None),
+            (Shape::Mosaic(hides.0, hides.1), None),
+            (
+                Shape::Cover(hides.0, hides.1),
+                Some(Shape::Mosaic((12., 9.), (60., 50.))),
+            ),
+        ] {
+            let solid = matches!(shape, Shape::Cover(..));
             let mut look = Look::new((90, 60));
-            look.marks.push(Arc::new(hides));
+            let marks = below.into_iter().chain([shape]);
+            look.marks = marks.map(|s| Arc::new(mark(s))).collect();
             look.cut(Rect::of((3., 2.), (85., 57.)));
             for turns in 0..4 {
                 look.turns = turns;
@@ -682,7 +782,8 @@ mod tests {
                     look.widen(to);
                     let (wide, high) = look.size();
                     let (a, b) = (whole_picture(&one, &look), whole_picture(&two, &look));
-                    let at = look.drawn(&look.marks[0]).through(look.transform());
+                    let hides = look.marks.last().unwrap();
+                    let at = look.drawn(hides).through(look.transform());
                     let [left, top, right, bottom] = whole(at, wide, high);
                     for (n, (a, b)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks().0).enumerate()
                     {

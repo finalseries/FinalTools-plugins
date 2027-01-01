@@ -259,6 +259,11 @@ impl Look {
         (side(w), side(h))
     }
 
+    /// Whether each dot of it is one of the picture.
+    pub fn is_full_size(&self) -> bool {
+        self.size() == self.part()
+    }
+
     /// From the picture's own dots to those of what comes of it.
     pub fn transform(&self) -> Transform {
         let ((w, h), part) = (self.size(), self.part());
@@ -292,10 +297,10 @@ impl Look {
             return at;
         }
         let hides = Rect {
-            left: (at.left + 0.01).floor(),
-            top: (at.top + 0.01).floor(),
-            right: (at.right - 0.01).ceil(),
-            bottom: (at.bottom - 0.01).ceil(),
+            left: at.left.floor(),
+            top: at.top.floor(),
+            right: at.right.ceil(),
+            bottom: at.bottom.ceil(),
         };
         // What was cut off is in no dot that is made, so nothing has to be hidden of it.
         let (left, top) = (self.crop.x as f32, self.crop.y as f32);
