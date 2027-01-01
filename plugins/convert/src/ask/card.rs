@@ -48,8 +48,10 @@ pub struct Card {
     most: Entity<Field>,
     /// The sides and not the hundredths.
     by_sides: bool,
-    /// The person wrote a side: it is not to be another when the picture was read.
-    is_written: bool,
+    /// The side the person wrote last, if any, and whether that is the width: it is not to be another when the picture was read.
+    written: Option<bool>,
+    /// What was typed is to be done as soon as the picture is read.
+    waits: bool,
     /// Where the line for the hundredths is, and whether the pointer has it.
     track: Rc<Cell<Bounds<Pixels>>>,
     pulls: bool,
@@ -69,6 +71,7 @@ impl Card {
         let about = About {
             count: files.len(),
             size: None,
+            unread: None,
             largest: files.iter().map(bytes).max().unwrap_or(0),
         };
         let name = match files {
@@ -92,7 +95,8 @@ impl Card {
             high,
             most,
             by_sides: false,
-            is_written: false,
+            written: None,
+            waits: false,
             track: Rc::default(),
             pulls: false,
             done,
@@ -127,8 +131,8 @@ impl Card {
         self.small = shown(draw::square(dots, 120));
         if self.about.count == 1 {
             self.about.size = Some(size);
-            if self.is_written {
-                self.follow(true, cx);
+            if let Some(by_width) = self.written {
+                self.follow(by_width, cx);
             } else {
                 let wide = size.0.min(1920);
                 let high = worth::beside(wide, size.1, size.0);
@@ -136,6 +140,21 @@ impl Card {
                     field.update(cx, |f, cx| f.set(&side.to_string(), cx));
                 }
             }
+        }
+        self.goes_on(cx);
+    }
+
+    /// It cannot be read, for this reason.
+    pub fn unseen(&mut self, why: String, cx: &mut Context<Self>) {
+        if self.about.count == 1 {
+            self.about.unread = Some(why);
+        }
+        self.goes_on(cx);
+    }
+
+    fn goes_on(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.waits) {
+            self.go(cx);
         }
         cx.notify();
     }
@@ -148,9 +167,12 @@ impl Card {
         cx: &mut Context<Self>,
     ) {
         let is_side = *field == self.wide || *field == self.high;
+        if *said != Said::Enter {
+            self.waits = false;
+        }
         match said {
             Said::Changed if is_side => {
-                self.is_written = true;
+                self.written = Some(*field == self.wide);
                 self.follow(*field == self.wide, cx);
             }
             Said::Enter => self.go(cx),
@@ -168,7 +190,7 @@ impl Card {
                 let next = now.saturating_add_signed(step).max(1);
                 field.update(cx, |f, cx| f.set(&next.to_string(), cx));
                 if is_side {
-                    self.is_written = true;
+                    self.written = Some(*field == self.wide);
                     self.follow(*field == self.wide, cx);
                 }
             }
@@ -202,14 +224,16 @@ impl Card {
         worth::will(typed, &self.about)
     }
 
-    fn go(&self, cx: &Context<Self>) {
-        if let Ok(will) = self.will(cx) {
-            (self.done)(Some(will.to));
+    fn go(&mut self, cx: &Context<Self>) {
+        match self.will(cx) {
+            Ok(will) => (self.done)(Some(will.to)),
+            Err(_) => self.waits = self.by_sides && self.about.is_read_first(),
         }
     }
 
     pub fn turn(&mut self, by_sides: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.by_sides = by_sides;
+        self.waits = false;
         self.begin(window, cx);
         cx.notify();
     }

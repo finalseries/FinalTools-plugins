@@ -62,19 +62,28 @@ impl Picture {
             .clamp(0., (self.levels.len() - 1) as f64);
         let scale = level.exp2();
         let (from, is_first) = (&self.levels[level as usize], level == 0.);
-        // Two of each, a quarter of the way to each side.
+        // Two of each, a quarter of the way to each side. One dot that is larger than the screen's has one colour.
+        let apart = if step > 1. { 0.25 } else { 0. };
         let places = |room: u32, middle: f64, side: usize| -> Vec<Option<[usize; 2]>> {
             let all = self.side(side);
-            (0..room)
+            let mut places: Vec<_> = (0..room)
                 .map(|n| {
                     let at = middle + (f64::from(n) + 0.5 - f64::from(room) / 2.) * step;
-                    let two = [-0.25, 0.25].map(|part| {
+                    let two = [-apart, apart].map(|part| {
                         let at = ((at + part * step) / scale).max(0.) as usize;
                         at.min([from.size.0, from.size.1][side] - 1)
                     });
                     (0. ..all).contains(&at).then_some(two)
                 })
-                .collect()
+                .collect();
+            // What is between the middles of two of the screen's is seen too.
+            if all < step && places.iter().all(Option::is_none) {
+                let at = f64::from(room) / 2. + (all / 2. - middle) / step;
+                if let Some(place) = (at >= 0.).then(|| places.get_mut(at as usize)).flatten() {
+                    *place = Some([0, [from.size.0, from.size.1][side] - 1]);
+                }
+            }
+            places
         };
         let across = places(size.0, middle.0, 0);
         let down = places(size.1, middle.1, 1);
@@ -272,6 +281,34 @@ mod tests {
             let [_, g, r, _] = made.get_pixel(x, y).0;
             let is = |c: u8, at: u32| u32::from(c).abs_diff(at * 8 + 4) <= 2;
             assert!(is(r, x) && is(g, y), "{x} {y}: {r} {g}");
+        }
+    }
+
+    #[test]
+    fn no_dot_of_the_screen_is_between_two_large_ones() {
+        let rgba = [[255, 0, 0, 255], [0, 0, 255, 255]].concat();
+        let picture = Picture::new(Dots { size: (2, 1), rgba });
+        for zoom in [1., 1.5, 48.] {
+            let made = picture.part((761, 49), zoom, (1., 0.5), WHITE);
+            let is_own = |p: &Rgba<u8>| matches!(p.0, [0, 0, 255, _] | [255, 0, 0, _] | [.., 0]);
+            assert!(made.pixels().all(is_own), "{zoom}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_seen_however_thin_it_is() {
+        let line = |size| {
+            Picture::new(Dots {
+                size,
+                rgba: [9, 8, 7, 255].repeat(2000),
+            })
+        };
+        let seen = |made: RgbaImage| made.pixels().filter(|p| p.0 == [7, 8, 9, 255]).count();
+        for room in [(760, 494), (761, 495)] {
+            let made = line((2000, 1)).part(room, 0.38, (1000., 0.5), WHITE);
+            assert!(seen(made).abs_diff(760) <= 1);
+            let made = line((1, 2000)).part((room.1, room.0), 0.38, (0.5, 1000.), WHITE);
+            assert!(seen(made).abs_diff(760) <= 1);
         }
     }
 

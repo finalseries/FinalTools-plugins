@@ -96,6 +96,39 @@ fn what_was_written_before_the_picture_was_read_stays(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_side_that_was_written_is_the_one_that_stays(cx: &mut TestAppContext) {
+    let (card, said, cx) = card(Ask::Size, &["a.jpg"], cx);
+    press("by-sides", cx);
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("300");
+    card.update(cx, |card, cx| card.seen((4000, 3000), &dots(8, 6), cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), [Some(To::Sized(400, 300, true))]);
+}
+
+/// Whether it is to be larger is not known before.
+#[gpui::test]
+fn an_enter_before_the_picture_was_read_is_done_after_it(cx: &mut TestAppContext) {
+    let (card, said, cx) = card(Ask::Size, &["a.jpg"], cx);
+    press("by-sides", cx);
+    cx.simulate_input("1600");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), []);
+    card.update(cx, |card, cx| card.seen((800, 600), &dots(8, 6), cx));
+    assert_eq!(said.take(), [Some(To::Sized(1600, 1200, true))]);
+}
+
+#[gpui::test]
+fn a_picture_that_cannot_be_read_has_no_sides(cx: &mut TestAppContext) {
+    let (card, said, cx) = card(Ask::Size, &["a.jpg"], cx);
+    press("by-sides", cx);
+    cx.simulate_keystrokes("enter");
+    card.update(cx, |card, cx| card.unseen("读不了".into(), cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), []);
+}
+
+#[gpui::test]
 fn several_fit_into_a_size_and_have_no_shape_in_common(cx: &mut TestAppContext) {
     let (card, said, cx) = card(Ask::Size, &["a.jpg", "b.png"], cx);
     press("by-sides", cx);
@@ -194,6 +227,16 @@ fn the_picture_is_larger_around_the_pointer_and_can_be_pulled(cx: &mut TestAppCo
     assert_eq!(copied(cx), "none");
     cx.simulate_click(to, none);
     assert_eq!(copied(cx), was);
+}
+
+#[gpui::test]
+fn beside_the_picture_nothing_is_taken(cx: &mut TestAppContext) {
+    let (_, cx) = pick(dots(20, 10), cx);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("none".into()));
+    let room = cx.debug_bounds("picture").unwrap();
+    let above = point(room.center().x, room.top() + px(3.));
+    cx.simulate_click(above, Modifiers::default());
+    assert_eq!(copied(cx), "none");
 }
 
 #[gpui::test]

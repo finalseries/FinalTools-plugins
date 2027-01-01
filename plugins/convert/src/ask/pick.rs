@@ -8,8 +8,8 @@ use convert_core::Dots;
 use gpui::prelude::*;
 use gpui::{
     div, img, point, px, rgb as plain, AnyElement, ClipboardItem, Context, Div, FocusHandle, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent,
-    SharedString, Task, Window, WindowControlArea,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, SharedString, Task, Window, WindowControlArea,
 };
 
 use super::draw::{hex, hsl, rgb, Colour, Ground, Picture};
@@ -198,6 +198,22 @@ impl Pick {
         )
     }
 
+    /// Whether the picture is there, and not what is beside it. One that is hardly to be seen is easier to hit than it is large.
+    fn is_on(&self, at: Point<Pixels>) -> bool {
+        /// In dots of the screen.
+        const LEAST: f64 = 8.;
+        let Some(size) = self.picture().map(Picture::size) else {
+            return false;
+        };
+        let (zoom, (x, y)) = (self.zoom(), self.inside(at));
+        let side = |at: f64, all: u32| {
+            let all = f64::from(all);
+            let more = (LEAST / zoom - all).max(0.) / 2.;
+            (-more..all + more).contains(&at)
+        };
+        side(x, size.0) && side(y, size.1)
+    }
+
     fn colour(&self) -> Option<Colour> {
         let [r, g, b, a] = self.picture()?.dot(self.dot);
         (a > 0).then_some([r, g, b])
@@ -207,10 +223,16 @@ impl Pick {
         let Some((wide, high)) = self.picture().map(Picture::size) else {
             return;
         };
+        // Beside the picture the pointer is one like any other, and the glass stays where it was.
+        let is_on = self.is_on(at);
+        self.hide(is_on);
+        cx.notify();
+        if !is_on {
+            return;
+        }
         let (x, y) = self.inside(at);
         let side = |at: f64, all: u32| (at.max(0.) as u32).min(all - 1);
         self.dot = (side(x, wide), side(y, high));
-        cx.notify();
     }
 
     fn moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -442,7 +464,11 @@ impl Pick {
             .id("picture")
             .debug_selector(|| "picture".into())
             .children(self.part.image.clone().map(|part| img(part).size_full()))
-            .on_hover(cx.listener(|pick, over, _, _| pick.hide(*over)))
+            .on_hover(cx.listener(|pick, over, _, _| {
+                if !over {
+                    pick.hide(false);
+                }
+            }))
             .on_mouse_move(cx.listener(|pick, e, _, cx| pick.moved(e, cx)))
             .on_scroll(cx.listener(|pick, e, _, cx| pick.rolled(e, cx)))
             .on_mouse_down(
@@ -455,9 +481,10 @@ impl Pick {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|pick, _, _, cx| {
+                cx.listener(|pick, e: &MouseUpEvent, _, cx| {
                     // What was pulled about was not meant to be taken.
-                    if pick.press.take().is_some_and(|(_, _, goes)| !goes) {
+                    let stays = pick.press.take().is_some_and(|(_, _, goes)| !goes);
+                    if stays && pick.is_on(e.position) {
                         pick.take(cx);
                     }
                 }),

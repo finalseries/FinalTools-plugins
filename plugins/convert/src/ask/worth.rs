@@ -26,8 +26,17 @@ pub struct About {
     pub count: usize,
     /// Of the one, once it was read.
     pub size: Option<(u32, u32)>,
+    /// Why it could not be.
+    pub unread: Option<String>,
     /// How many bytes the largest has.
     pub largest: u64,
+}
+
+impl About {
+    /// Whether its sides are still to come.
+    pub fn is_read_first(&self) -> bool {
+        self.count == 1 && self.size.is_none() && self.unread.is_none()
+    }
 }
 
 /// What is to be done, and what comes of it: words, and after them what matters.
@@ -108,12 +117,18 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             let (Some(wide), Some(high)) = (whole(wide), whole(high)) else {
                 return Err("填宽和高，单位是像素".into());
             };
+            if let Some(why) = &about.unread {
+                return Err(why.clone());
+            }
+            // One that is not read yet may have to be made larger.
+            if about.is_read_first() {
+                return Err("正在读取图片…".into());
+            }
             let Some(size) = about.size else {
                 fits((wide, high))?;
-                let each = if about.count > 1 { "每张都" } else { "" };
                 return Ok(Will {
                     to: To::Sized(wide, high, false),
-                    says: format!("{each}不超过"),
+                    says: "每张都不超过".into(),
                     size: sides((wide, high)),
                 });
             };
@@ -129,8 +144,9 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             })
         }
         Typed::Most(text) => {
+            // Never more than was written.
             let most = number(text).filter(|n| *n <= MOST);
-            let most = most.map(|n| (n * 1024.).round() as u32);
+            let most = most.map(|n| (n * 1024.).floor() as u32);
             let Some(most) = most.filter(|n| *n > 0) else {
                 return Err(format!("填 0.01 到 {MOST:.0} 之间的数字"));
             };
@@ -165,6 +181,7 @@ mod tests {
         About {
             count: 1,
             size: Some((4032, 3024)),
+            unread: None,
             largest: 8 << 20,
         }
     }
@@ -193,6 +210,7 @@ mod tests {
         let to = |text| will(&Typed::Most(text), &one()).map(|w| w.to);
         assert_eq!(to("2"), Ok(To::Smaller(Some(2048))));
         assert_eq!(to("1。5"), Ok(To::Smaller(Some(1536))));
+        assert_eq!(to("0.2"), Ok(To::Smaller(Some(204))), "not more");
         assert_eq!(to("0.01"), Ok(To::Smaller(Some(10))));
         for text in ["8", "9", "0", "0.0001", "1001", ""] {
             assert!(to(text).is_err(), "{text}");
@@ -203,8 +221,7 @@ mod tests {
     fn of_several_no_size_is_said_that_they_do_not_have() {
         let all = About {
             count: 3,
-            size: None,
-            largest: 0,
+            ..About::default()
         };
         let made = will(&Typed::Percent("60"), &all).unwrap();
         assert_eq!(made.says + &made.size, "每张都变成原来的60%");

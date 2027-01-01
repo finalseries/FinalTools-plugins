@@ -201,8 +201,7 @@ async fn number(ask: Ask, files: Vec<PathBuf>, mail: &Mail<Heard>, cx: &mut Asyn
     let hears = |card: &mut Card, heard, cx: &mut gpui::Context<Card>| match heard {
         Heard::Dark(_) => cx.notify(),
         Heard::Seen(Ok((size, dots))) => card.seen(size, &dots, cx),
-        // The work says why.
-        Heard::Seen(Err(_)) => {}
+        Heard::Seen(Err(why)) => card.unseen(why, cx),
     };
     shows(opening.await.ok(), mail, hears, |_| (), cx).await;
 }
