@@ -36,7 +36,7 @@ use panel::{Panel, Stop, Wish};
 use server::Server;
 
 /// How long the panel waits for its dial, to be shown with it at once. Usually it takes less than a tenth of this.
-const FIRST: Duration = Duration::from_millis(300);
+pub const FIRST: Duration = Duration::from_millis(300);
 
 struct Order {
     test: Stop,

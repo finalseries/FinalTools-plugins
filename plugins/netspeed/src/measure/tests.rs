@@ -145,6 +145,16 @@ fn a_server_that_has_enough_of_the_latency_while_bytes_move_ends_the_test() {
 }
 
 #[test]
+fn of_several_refusals_the_one_that_says_for_how_long_stays() {
+    let (limited, no) = (Fail::Later(3403), Fail::Refused(413));
+    for both in [[limited, no], [no, limited]] {
+        let shared = Shared::default();
+        both.into_iter().for_each(|fail| shared.refuse(fail));
+        assert_eq!(*shared.refused.lock().unwrap(), Some(limited));
+    }
+}
+
+#[test]
 fn a_server_that_has_enough_of_uploads_says_for_how_long() {
     let (server, _) = server("one", Wrong::Up(429));
     let report = test(&[server]).unwrap();

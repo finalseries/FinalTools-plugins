@@ -8,7 +8,7 @@
 //! time without what the server says it worked. Which it is, the connection of the first request tells.
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -332,9 +332,13 @@ struct Shared {
 }
 
 impl Shared {
+    /// Of several, the one that says for how long stays.
     fn refuse(&self, fail: Fail) {
         let refused = self.refused.lock();
-        *refused.unwrap_or_else(PoisonError::into_inner) = Some(fail);
+        let mut refused = refused.unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*refused, Some(Fail::Later(_))) {
+            *refused = Some(fail);
+        }
     }
 }
 
@@ -363,7 +367,7 @@ fn flow(
     let mut samples = Samples::default();
     let ended = loop {
         thread::sleep(times.tick);
-        let (at, moved) = (began.elapsed(), shared.moved.load(Relaxed));
+        let (at, moved) = (began.elapsed(), shared.moved.load(SeqCst));
         samples.0.push((at, moved));
         if stop.load(Relaxed) {
             break Err(Fail::Stopped);
@@ -381,7 +385,7 @@ fn flow(
         if at >= times.warm && threads.len() == times.lines {
             let (probe, shared) = (probe.clone(), shared.clone());
             threads.push(thread::spawn(move || {
-                while !shared.over.load(Relaxed) {
+                while !shared.over.load(SeqCst) {
                     let took = probe.knock();
                     if let Err(fail @ Fail::Later(_)) = took {
                         return shared.refuse(fail);
@@ -396,22 +400,23 @@ fn flow(
         let part = at.as_secs_f32() / times.flow.as_secs_f32();
         tick(samples.live(), part.min(1.0));
     };
-    shared.over.store(true, Relaxed);
+    shared.over.store(true, SeqCst);
     let since = Instant::now();
     while threads.iter().any(|t| !t.is_finished()) {
         // Only a result is worth waiting for an answer.
-        let answer = ended.is_ok() && shared.unanswered.load(Relaxed) > 0;
+        let answer = ended.is_ok() && shared.unanswered.load(SeqCst) > 0;
         if since.elapsed() >= if answer { TO_ANSWER } else { TO_END } {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
     ended?;
-    // One of the last may have been refused since.
+    // One of the last may have been refused since. It is unanswered until that is known, so this is asked first.
+    let unanswered = shared.unanswered.load(SeqCst) > 0;
     if let Some(fail) = refused() {
         return Err(fail);
     }
-    if shared.unanswered.load(Relaxed) > 0 {
+    if unanswered {
         return Err(Fail::Unreachable);
     }
     let mbps = samples.steady(times.warm).filter(|mbps| *mbps > 0.0);
@@ -432,44 +437,51 @@ fn line(site: &Site, way: Way, shared: &Shared) {
         noise(&mut chunk);
     }
     let count = |bytes: u64| {
-        shared.moved.fetch_add(bytes, Relaxed);
-        !shared.over.load(Relaxed)
+        shared.moved.fetch_add(bytes, SeqCst);
+        !shared.over.load(SeqCst)
     };
-    while !shared.over.load(Relaxed) {
+    while !shared.over.load(SeqCst) {
         let began = Instant::now();
+        let mut whole = false;
         let done = match way {
             Way::Down => take(site, &mut chunk, count),
             Way::Up => {
-                let (mut left, mut whole) = (size, false);
+                let mut left = size;
                 let sent = |bytes: u32| {
                     left -= bytes.min(left);
-                    let on = count(u64::from(bytes));
-                    // One that is left in the middle because the time is over gets no answer, and needs none.
-                    if on && left == 0 {
-                        whole = true;
-                        shared.unanswered.fetch_add(1, Relaxed);
+                    whole = left == 0;
+                    if whole {
+                        // Before its bytes count, so that they never do without it. Its answer is waited for even when the
+                        // time is over. One that is left in the middle gets none.
+                        shared.unanswered.fetch_add(1, SeqCst);
                     }
-                    on
+                    count(u64::from(bytes)) || whole
                 };
-                let done = site.post(&server::up(size), size, &chunk, sent).map(drop);
-                // A connection that broke instead of an answer leaves it unanswered.
-                if whole && done != Err(Fail::Unreachable) {
-                    shared.unanswered.fetch_sub(1, Relaxed);
-                }
-                done
+                site.post(&server::up(size), size, &chunk, sent).map(drop)
             }
         };
+        let refused = match done {
+            // Asking on would only make it longer.
+            Err(Fail::Later(_)) => done.err(),
+            // Its bytes are no speed, so there is no result with them. A connection that breaks is another matter.
+            Err(Fail::Refused(_)) if way == Way::Up => done.err(),
+            _ => None,
+        };
+        if let Some(fail) = refused {
+            shared.refuse(fail);
+        }
+        // After the refusal is known. A connection that broke instead of an answer leaves it unanswered.
+        if whole && done != Err(Fail::Unreachable) {
+            shared.unanswered.fetch_sub(1, SeqCst);
+        }
         match done {
+            _ if refused.is_some() => return,
             Ok(()) => {
                 failed = 0;
                 if began.elapsed() < SOON {
                     size = (size * 2).min(UP.1);
                 }
             }
-            // Asking on would only make it longer.
-            Err(fail @ Fail::Later(_)) => return shared.refuse(fail),
-            // Its bytes are no speed, so there is no result with them. A connection that breaks is another matter.
-            Err(fail @ Fail::Refused(_)) if way == Way::Up => return shared.refuse(fail),
             Err(fail) => {
                 let mut last = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
                 *last = Some(fail);

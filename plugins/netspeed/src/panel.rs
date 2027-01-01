@@ -197,10 +197,11 @@ impl Panel {
                         latency: report.latency.map(|l| l.ms),
                         jitter: report.latency.map(|l| l.jitter),
                     });
-                    if let Some(forgets) = &mut self.forgets {
-                        forgets.newer += 1;
+                    match &mut self.forgets {
+                        // It is saved once it is known which others stay: with them now, they would come back.
+                        Some(forgets) => forgets.newer += 1,
+                        None => self.save(),
                     }
-                    self.save();
                 }
                 self.report = report;
             }
@@ -239,13 +240,12 @@ impl Panel {
                 self.kept.past.truncate(forgets.newer);
                 self.past = false;
                 self.lost = false;
-                if forgets.newer > 0 {
-                    // What was saved with them has the older ones too.
-                    self.save();
-                }
             } else {
                 // What is kept there is what it was.
                 self.not_forgotten = true;
+            }
+            if forgets.newer > 0 {
+                self.save();
             }
             self.draw();
         } else if self.lost == saved {
@@ -787,12 +787,13 @@ mod tests {
             act(&mut panel, "back");
             let test = begin(&mut panel);
             panel.ended(&test, Ok(report()), "12-24 18:00".into());
-            assert_eq!(saves(), [(1, 0), (2, 3)]);
+            // Not with those that are to be forgotten.
+            assert_eq!(saves(), [(1, 0)]);
             panel.saved(RequestId(1), done);
             assert_eq!(panel.kept.past[0].at, "12-24 18:00");
             // What is kept in the end is what is shown.
-            let (left, again) = if done { (1, vec![(3, 1)]) } else { (3, vec![]) };
-            assert_eq!((panel.kept.past.len(), saves()), (left, again));
+            let left = if done { 1 } else { 3 };
+            assert_eq!((panel.kept.past.len(), saves()), (left, vec![(2, left)]));
         }
     }
 
