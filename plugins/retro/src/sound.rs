@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Result, PWSTR};
+use windows::core::{w, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
@@ -23,6 +23,8 @@ const LOOK: Duration = Duration::from_secs(1);
 const TURN: u32 = 200;
 /// How much of the way to another loudness is gone with each sample: a jump would be a click.
 const SOFT: f32 = 0.004;
+/// The same for the way to silence when there is no more, which takes about a hundredth of a second.
+const FADE: f32 = 0.01;
 
 #[derive(Default)]
 struct Inside {
@@ -38,6 +40,8 @@ struct Inside {
     loud: f32,
     /// How loud the last sample was given.
     was: f32,
+    /// That sample.
+    last: Sample,
 }
 
 #[derive(Default)]
@@ -83,16 +87,68 @@ impl Tube {
         inside.heard.then(|| inside.samples.len() + inside.waiting)
     }
 
-    fn take(&self, to: &mut [Sample]) -> usize {
+    /// `short`: Windows has nothing else in hand, so when there is no more here it is to go quiet, and not to break off.
+    fn take(&self, to: &mut [Sample], short: bool) -> usize {
         let mut inside = self.lock();
         let count = to.len().min(inside.samples.len());
         let (mut was, loud) = (inside.was, inside.loud);
+        let mut last = inside.last;
         for (to, sample) in to.iter_mut().zip(inside.samples.drain(..count)) {
-            was += (loud - was) * SOFT;
-            *to = sample.map(|v| v * was);
+            // Nothing is as loud at any loudness: what comes after it is to begin softly.
+            if sample != [0.; 2] {
+                was += (loud - was) * SOFT;
+            }
+            last = sample.map(|v| v * was);
+            *to = last;
         }
-        inside.was = was;
-        count
+        let mut given = count;
+        if short && last != [0.; 2] {
+            for to in &mut to[count..] {
+                last = last.map(|v| v * (1. - FADE));
+                if last.iter().all(|v| v.abs() < 1e-4) {
+                    last = [0.; 2];
+                    break;
+                }
+                *to = last;
+                given += 1;
+            }
+            // What comes next begins as softly.
+            was = 0.;
+        }
+        (inside.was, inside.last) = (was, last);
+        given
+    }
+}
+
+/// Adds `from`, with `rate` samples a second, to `to`, which has `wanted`. One of the two is the other times a power of two.
+/// `last` is the sample before these.
+pub fn convert(
+    from: &[[i16; 2]],
+    rate: u32,
+    to: &mut Vec<[i16; 2]>,
+    wanted: u32,
+    last: &mut [i16; 2],
+) {
+    if rate > wanted {
+        // All of them are in it: to take one of some and leave the others out is heard as a rattle.
+        let many = (rate / wanted) as usize;
+        to.extend(from.chunks_exact(many).map(|part| {
+            [0, 1].map(|side| {
+                let sum: i32 = part.iter().map(|s| i32::from(s[side])).sum();
+                (sum / many as i32) as i16
+            })
+        }));
+    } else {
+        let steps = (wanted / rate) as i32;
+        for sample in from {
+            to.extend((1..=steps).map(|step| {
+                [0, 1].map(|side| {
+                    let (was, is) = (i32::from(last[side]), i32::from(sample[side]));
+                    (was + (is - was) * step / steps) as i16
+                })
+            }));
+            *last = *sample;
+        }
     }
 }
 
@@ -214,13 +270,23 @@ impl Drop for Com {
 }
 
 /// Windows lets a busy computer take this thread's turn last, until it is dropped.
-struct First(HANDLE);
+pub struct First(HANDLE);
 
 impl First {
-    fn begin() -> Result<First> {
+    fn sound() -> Result<First> {
+        First::begin(w!("Pro Audio"))
+    }
+
+    /// For the one that makes the sound: as late as that is, it is heard.
+    pub fn game() -> Result<First> {
+        First::begin(w!("Games"))
+    }
+
+    /// `name` is one of the tasks that Windows knows.
+    fn begin(name: PCWSTR) -> Result<First> {
         let mut task = 0;
-        // SAFETY: `task` outlives the call.
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.map(First)
+        // SAFETY: `task` outlives the call, and the name is part of the program.
+        unsafe { AvSetMmThreadCharacteristicsW(name, &mut task) }.map(First)
     }
 }
 
@@ -234,7 +300,7 @@ impl Drop for First {
 fn play(tube: &Tube, rate: u32) {
     // In this order: what is made last goes first.
     let Ok(_com) = Com::begin() else { return };
-    let _first = First::begin();
+    let _first = First::sound();
     // SAFETY: COM was begun on this thread.
     let all: Result<IMMDeviceEnumerator> =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
@@ -271,7 +337,9 @@ fn song(tube: &Tube, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
     let mut looked = Instant::now();
     loop {
         let waiting = out.waiting()?;
-        out.give(out.size - waiting, |to| tube.take(to))?;
+        // It asks every hundredth of a second: with less than one and a half in hand it may have none the next time.
+        let short = waiting < rate / 64;
+        out.give(out.size - waiting, |to| tube.take(to, short))?;
         let waiting = out.waiting()?;
         {
             let mut inside = tube.lock();
@@ -306,7 +374,7 @@ mod tests {
         tube.lock().heard = true;
         assert_eq!(tube.left(), Some(6));
         let mut to = [[9.; 2]; 8];
-        assert_eq!(tube.take(&mut to), 6);
+        assert_eq!(tube.take(&mut to, false), 6);
         assert_eq!(to[0], [4000. / 32768., 0.]);
         assert_eq!(to[6], [9.; 2]);
         assert_eq!(tube.left(), Some(0));
@@ -318,9 +386,56 @@ mod tests {
         tube.loud(100);
         tube.put((0..4000).map(|_| [i16::MIN; 2]), 9999);
         let mut to = vec![[0.; 2]; 4000];
-        tube.take(&mut to);
-        let steps = to.windows(2).map(|w| (w[1][0] - w[0][0]).abs());
-        assert!(steps.fold(0., f32::max) < 0.005);
+        tube.take(&mut to, false);
+        assert!(steepest(&to) < 0.005);
         assert!(to[3999][0] < -0.99);
+    }
+
+    fn steepest(sound: &[Sample]) -> f32 {
+        let steps = sound.windows(2).map(|w| (w[1][0] - w[0][0]).abs());
+        steps.fold(0., f32::max)
+    }
+
+    #[test]
+    fn it_goes_quiet_softly_when_there_is_no_more() {
+        let tube = Tube::default();
+        tube.loud(100);
+        let some = || (0..3000).map(|_| [i16::MAX; 2]);
+        tube.put(some(), 9999);
+        let mut to = vec![[0.; 2]; 5000];
+        // Windows has enough: there may be more before it is needed.
+        assert_eq!(tube.take(&mut to[..3000], false), 3000);
+        assert_eq!(tube.take(&mut [[0.; 2]; 10], false), 0);
+        let given = 3000 + tube.take(&mut to[3000..], true);
+        assert!((3400..4500).contains(&given), "{given}");
+        assert!(steepest(&to) < 0.011);
+        // Then there is nothing to be given.
+        assert_eq!(tube.take(&mut [[0.; 2]; 10], true), 0);
+        // As when it goes on: nothing at first, and then the sound in the middle of a wave.
+        tube.put(std::iter::repeat_n([0; 2], 900).chain(some()), 9999);
+        to.truncate(given);
+        to.resize(given + 3000, [0.; 2]);
+        assert_eq!(tube.take(&mut to[given..], false), 3000);
+        assert!(to[given + 2999][0] > 0.99);
+        assert!(steepest(&to) < 0.011);
+    }
+
+    #[test]
+    fn another_rate_is_the_same_sound() {
+        let (mut to, mut last) = (Vec::new(), [0; 2]);
+        let from: Vec<_> = (1..=8).map(|n| [n * 100, -n * 100]).collect();
+        convert(&from, 2, &mut to, 2, &mut last);
+        assert_eq!(to, from);
+        to.clear();
+        last = [0; 2];
+        convert(&from[..1], 1, &mut to, 2, &mut last);
+        convert(&from[1..2], 1, &mut to, 2, &mut last);
+        assert_eq!(to, [[50, -50], [100, -100], [150, -150], [200, -200]]);
+        to.clear();
+        convert(&from, 8, &mut to, 2, &mut last);
+        assert_eq!(to, [[250, -250], [650, -650]]);
+        to.clear();
+        convert(&[[i16::MAX, i16::MIN]; 16], 16, &mut to, 1, &mut last);
+        assert_eq!(to, [[i16::MAX, i16::MIN]]);
     }
 }
