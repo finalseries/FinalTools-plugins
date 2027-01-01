@@ -6,23 +6,37 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use windows::core::BOOL;
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, SIZE, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND, LPARAM, SIZE, WIN32_ERROR,
+};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::Storage::EnhancedStorage::PKEY_FileDescription;
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop, IEnumShellItems,
-    IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetKnownFolderItem,
-    SHGetKnownFolderPath, ShellExecuteExW, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    IShellItem, IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName,
+    SHGetKnownFolderItem, SHGetKnownFolderPath, ShellExecuteExW, KF_FLAG_DEFAULT,
+    KF_FLAG_DONT_VERIFY, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, SW_SHOWNORMAL,
+    WS_EX_TOOLWINDOW,
+};
+
+use crate::store::{named, Program};
 
 /// The program is to open what comes after this, and to end.
 pub const OPEN: &str = "--open";
@@ -92,9 +106,16 @@ pub fn picture(path: &Path) -> Option<Dots> {
         let item: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
         let side = SIDE as i32;
-        let made = item
-            .GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY)
-            .ok()?;
+        let ask = || {
+            let made = item.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY);
+            made.ok()
+        };
+        // Just after Windows began it may have none yet.
+        let again = || {
+            std::thread::sleep(Duration::from_millis(50));
+            ask()
+        };
+        let made = ask().or_else(again).or_else(again)?;
         let dots = dots(made);
         let _ = DeleteObject(made.into());
         dots.map(whole)
@@ -217,6 +238,78 @@ pub fn programs() -> Vec<(String, String)> {
     all().unwrap_or_default()
 }
 
+/// The programs that have a window, in the order of their names.
+pub fn running() -> Vec<Program> {
+    unsafe extern "system" fn one(window: HWND, all: LPARAM) -> BOOL {
+        // SAFETY: it is what is given below, for as long as that call goes on; else only asks.
+        unsafe {
+            let mut is_hidden = 0_u32;
+            let size = size_of_val(&is_hidden) as u32;
+            let to = (&raw mut is_hidden).cast();
+            let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, to, size);
+            let how = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            let is_seen = IsWindowVisible(window).as_bool()
+                && is_hidden == 0
+                && how & WS_EX_TOOLWINDOW.0 == 0
+                && GetWindow(window, GW_OWNER).is_err()
+                && GetWindowTextLengthW(window) > 0;
+            let mut process = 0;
+            GetWindowThreadProcessId(window, Some(&mut process));
+            let all = &mut *(all.0 as *mut Vec<u32>);
+            if is_seen && !all.contains(&process) {
+                all.push(process);
+            }
+        }
+        true.into()
+    }
+    let mut processes: Vec<u32> = Vec::new();
+    // SAFETY: the list is there for the call.
+    let _ = unsafe { EnumWindows(Some(one), LPARAM(&raw mut processes as isize)) };
+    let mut all: Vec<Program> = Vec::new();
+    for path in processes.into_iter().filter_map(path_of) {
+        let Some(file) = path.file_name().map(|f| f.to_string_lossy().to_lowercase()) else {
+            continue;
+        };
+        // All programs of the Store have the same, and the person is in FinalTools right now.
+        let is_none = file == "applicationframehost.exe" || file.starts_with("finaltools");
+        if is_none || all.iter().any(|p| p.file == file) {
+            continue;
+        }
+        let name = named(&description(&path).unwrap_or_default());
+        let name = match name.is_empty() {
+            true => named(&path.file_stem().unwrap_or_default().to_string_lossy()),
+            false => name,
+        };
+        all.push(Program { file, name });
+    }
+    all.sort_by_cached_key(|p| p.name.to_lowercase());
+    all
+}
+
+fn path_of(process: u32) -> Option<PathBuf> {
+    let mut path = [0; 1024];
+    let mut length = path.len() as u32;
+    // SAFETY: no more is written than there is room for, and what is opened is closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let to = PWSTR(path.as_mut_ptr());
+        let said = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, to, &mut length);
+        let _ = CloseHandle(process);
+        said.ok()?;
+    }
+    Some(String::from_utf16_lossy(&path[..length as usize]).into())
+}
+
+/// What a program says it is.
+fn description(path: &Path) -> Option<String> {
+    // SAFETY: the name is there for the call, and what Windows writes is given back.
+    unsafe {
+        let item: IShellItem2 =
+            SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        text(item.GetString(&PKEY_FileDescription).ok()?)
+    }
+}
+
 /// The program's part with [`OPEN`]: opens it as a double click would. The code it ends with is why it could not.
 pub fn open(what: &OsStr) -> ! {
     let _com = begin();
@@ -325,6 +418,10 @@ mod tests {
         assert!(calls.all.as_chunks::<4>().0.iter().any(|d| d[3] == 255));
         picture_of(&root);
         assert_eq!(picture(&root.join("none here.exe")), None);
+        assert!(description(&root.join("explorer.exe")).is_some_and(|d| !d.is_empty()));
+        for program in running() {
+            assert!(!program.name.is_empty() && program.file == program.file.to_lowercase());
+        }
         println!("{:?}", because(2));
         assert!(!because(5).is_empty());
     }

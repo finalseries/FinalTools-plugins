@@ -1,11 +1,11 @@
-//! The keys that are held, as FinalTools writes them (`alt+q`), as Windows takes them, and as people read them.
+//! The keys that are held, as FinalTools writes them (`alt+q`), as the ring takes them, and as people read them.
 
 use drag_ring::Keys;
 
-/// What is held until the person chooses something else.
-pub const FIRST: &str = "alt+q";
-/// The next of these where another program has that.
-pub const OTHERS: [&str; 4] = [FIRST, "alt+w", "alt+x", "ctrl+alt+q"];
+/// Ctrl pressed twice: what is held until the person chooses something else. Keys with Alt are for the abilities in many games.
+pub const TWICE: &str = "ctrl+ctrl";
+/// For who wants keys that are held together: the first of these that no other program has.
+pub const TOGETHER: [&str; 4] = ["alt+q", "alt+w", "alt+x", "ctrl+alt+q"];
 
 const MODS: [(&str, &str, u32); 4] = [
     ("ctrl", "Ctrl", 2),
@@ -33,6 +33,9 @@ const F: u16 = 0x70;
 
 pub fn read(typed: &str) -> Result<Keys, &'static str> {
     const NO: &str = "这个键不能用，换一个";
+    if typed == TWICE {
+        return Ok(Keys::CtrlTwice);
+    }
     let mut mods = 0;
     let mut held: Vec<&str> = typed.split('+').collect();
     let (_, code) = held.pop().and_then(key).ok_or(NO)?;
@@ -44,7 +47,15 @@ pub fn read(typed: &str) -> Result<Keys, &'static str> {
     if is_theirs && !(F..F + 24).contains(&code) {
         return Err("要有 Alt 或 Win，不然会和别的程序的快捷键冲突");
     }
-    Ok(Keys { mods, key: code })
+    Ok(Keys::Together { mods, key: code })
+}
+
+/// What the person is to do.
+pub fn how(typed: &str) -> String {
+    match typed == TWICE {
+        true => "连按两下 Ctrl，第二下按住不放".into(),
+        false => format!("按住 {}", says(typed)),
+    }
 }
 
 /// As the keys are labelled.
@@ -78,16 +89,18 @@ mod tests {
     #[test]
     fn keys_are_what_they_say() {
         for (typed, mods, code, says_) in [
-            (FIRST, 1, 0x51, "Alt+Q"),
+            ("alt+q", 1, 0x51, "Alt+Q"),
             ("ctrl+alt+space", 3, 0x20, "Ctrl+Alt+空格"),
             ("win+f2", 8, 0x71, "Win+F2"),
             ("ctrl+f24", 2, 0x87, "Ctrl+F24"),
             ("alt+shift+left", 5, 0x25, "Alt+Shift+←"),
         ] {
-            assert_eq!(read(typed), Ok(Keys { mods, key: code }));
-            assert_eq!(says(typed), says_);
+            assert_eq!(read(typed), Ok(Keys::Together { mods, key: code }));
+            assert_eq!(how(typed), format!("按住 {says_}"));
         }
-        assert!(OTHERS.iter().all(|k| read(k).is_ok()));
+        assert!(TOGETHER.iter().all(|k| read(k).is_ok()));
+        assert_eq!(read(TWICE), Ok(Keys::CtrlTwice));
+        assert!(how(TWICE).contains("两下 Ctrl"));
         for typed in ["ctrl+c", "ctrl+shift+t", "shift+a", "q", "f", "ctrl+f"] {
             assert!(read(typed).unwrap_err().contains("Alt"), "{typed}");
         }
