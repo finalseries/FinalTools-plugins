@@ -53,6 +53,8 @@ pub trait Hands {
     fn is_ours(&self) -> Done<bool>;
     /// Fails when there is none.
     fn make_ours(&self) -> Done;
+    /// Whether this is the file of the program that runs.
+    fn is_running(&self, file: &File) -> Done<bool>;
     /// Deleted when Windows starts the next time.
     fn later(&self, of: &Path);
 }
@@ -186,7 +188,7 @@ impl<H: Hands> Change<'_, H> {
         let files = |_: io::Error| Outcome::Files;
         // All that can fail for want of room or rights comes before anything is touched.
         let new = self.folder.join(NEW);
-        copy(self.own, &new).map_err(files)?;
+        copy(hands, self.own, &new).map_err(files)?;
         let mut outcome = Outcome::Done;
         if !self.before.driver {
             self.has_driver = true;
@@ -237,7 +239,7 @@ impl<H: Hands> Change<'_, H> {
             // It may have come without that being written yet.
             also(hands.make_ours().is_ok());
             if !self.has_file && !self.has_moved && !before.service {
-                also(copy(self.own, &self.program).is_ok());
+                also(copy(hands, self.own, &self.program).is_ok());
             }
             also(hands.list(&self.program).is_ok());
         }
@@ -383,15 +385,18 @@ fn patiently(does: impl Fn() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Whoever could change it before it was opened could have changed it before the person was asked, too: from then on nobody
-/// can.
-fn copy(from: &Path, to: &Path) -> io::Result<()> {
+/// Of the program that the person has agreed to, and no other: its folder is one that every program of the person's can write to.
+/// As long as it is open nobody can rename it or write to it.
+fn copy(hands: &impl Hands, from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
     let mut options = File::options();
     let mut from = options
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
         .open(from)?;
+    if !hands.is_running(&from).unwrap_or(false) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let mut to = File::create(to)?;
     io::copy(&mut from, &mut to)?;
     to.sync_all()
@@ -427,6 +432,8 @@ mod tests {
         /// The driver is in use, or its setup does nothing.
         driver_stays: Cell<bool>,
         is_unsure: Cell<bool>,
+        /// Another file is in the place of the program that runs.
+        is_swapped: Cell<bool>,
         reboots: Cell<bool>,
         later: RefCell<Vec<PathBuf>>,
         /// What the list of programs runs.
@@ -513,6 +520,9 @@ mod tests {
             self.step("ours")?;
             self.is.borrow_mut().ours = true;
             Ok(())
+        }
+        fn is_running(&self, _: &File) -> Done<bool> {
+            Ok(!self.is_swapped.get())
         }
         fn later(&self, of: &Path) {
             self.later.borrow_mut().push(of.to_owned());
@@ -786,6 +796,15 @@ mod tests {
             assert!(case.made.steps.borrow().is_empty());
             assert_eq!((case.made.is(), case.files()), (is, files));
         }
+    }
+
+    #[test]
+    fn only_the_program_that_runs_is_put_there() {
+        let case = Case::new();
+        case.made.is_swapped.set(true);
+        assert_eq!(case.install(), Outcome::Files);
+        assert!(case.is_all_gone());
+        assert!(!case.made.steps.borrow().contains(&"driver"));
     }
 
     #[test]

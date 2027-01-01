@@ -14,15 +14,23 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{
+    GetFinalPathNameByHandleW, MoveFileExW, FILE_NAME_NORMALIZED, FILE_NAME_OPENED,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, MOVEFILE_DELAY_UNTIL_REBOOT, VOLUME_NAME_NT,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Services::*;
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use super::ask::Outcome;
@@ -130,10 +138,43 @@ impl Hands for Windows {
         Ok(make_ours()?)
     }
 
+    fn is_running(&self, file: &File) -> Result<bool, Failed> {
+        // SAFETY: no name is that of this program, which is there as long as it runs.
+        let own = unsafe { GetModuleHandleW(None) }?;
+        Ok(is_mapped(own, file)?)
+    }
+
     fn later(&self, of: &Path) {
         // SAFETY: a name that outlives the call.
         let _ = unsafe { MoveFileExW(&HSTRING::from(of), None, MOVEFILE_DELAY_UNTIL_REBOOT) };
     }
+}
+
+/// Whether this is the file that was loaded there. Windows has the name that one is called by now, also after it was renamed
+/// and another one put in its place. As it may have been loaded by a short name, the one the file was opened by counts too.
+fn is_mapped(module: HMODULE, file: &File) -> windows::core::Result<bool> {
+    let mut loaded = vec![0; 32768];
+    // SAFETY: the place outlives the call.
+    let long = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), module.0, &mut loaded) };
+    if long == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    loaded.truncate(long as usize);
+    for form in [FILE_NAME_NORMALIZED, FILE_NAME_OPENED] {
+        let form = GETFINALPATHNAMEBYHANDLE_FLAGS(form.0 | VOLUME_NAME_NT.0);
+        let mut opened = vec![0; 32768];
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: the file is open, and the place outlives the call.
+        let long = unsafe { GetFinalPathNameByHandleW(handle, &mut opened, form) } as usize;
+        if long == 0 || long > opened.len() {
+            return Err(windows::core::Error::from_thread());
+        }
+        // SAFETY: both outlive the call.
+        if unsafe { CompareStringOrdinal(&loaded, &opened[..long], true) } == CSTR_EQUAL {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Runs its own setup, from where nobody can put anything beside it, and waits however long it takes: until it has ended it
@@ -270,22 +311,24 @@ fn stop() -> windows::core::Result<()> {
     };
     let late = || windows::core::Error::from(ERROR_SERVICE_REQUEST_TIMEOUT.to_hresult());
     let end = Instant::now() + Duration::from_secs(20);
-    let mut process = None;
+    // Each it has run in since: a window may have it begin anew between two looks.
+    let mut all: Vec<(u32, Process)> = Vec::new();
     loop {
         let (state, number) = sys::state(own.0)?;
         if state == SERVICE_STOPPED {
             break;
         }
-        if process.is_none() && number != 0 {
-            process = Process::open(number)?;
+        if number != 0 && all.last().is_none_or(|(of, _)| *of != number) {
+            if let Some(process) = Process::open(number)? {
+                all.push((number, process));
+            }
             let (is, of) = sys::state(own.0)?;
             // It may have stopped meanwhile, and its process still be there.
             if is == SERVICE_STOPPED {
                 break;
             }
-            // It has begun anew meanwhile, in another one.
+            // It has begun anew meanwhile. The one before is waited for as well.
             if of != number {
-                process = None;
                 continue;
             }
         }
@@ -303,9 +346,9 @@ fn stop() -> windows::core::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    match process {
-        Some(process) if !process.ends(end) => Err(late()),
-        _ => Ok(()),
+    match all.iter().all(|(_, process)| process.ends(end)) {
+        true => Ok(()),
+        false => Err(late()),
     }
 }
 
@@ -478,6 +521,48 @@ mod tests {
             sum(include_bytes!("../../pawnio/AMDFamily17.bin")),
             "dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91"
         );
+    }
+
+    /// Loaded as Windows loads a program, and then renamed, with another one in its place.
+    #[test]
+    fn what_was_loaded_is_known_whatever_it_is_called() {
+        use std::fs;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows::Win32::System::LibraryLoader::*;
+        let temp = crate::disk::tests::Temp::new();
+        let at = |name: &str| temp.0.join(name);
+        let open = |path: &Path| File::options().read(true).share_mode(1).open(path).unwrap();
+        // SAFETY: a library of the system's, of which nothing is run.
+        let load = |path: &Path| unsafe {
+            let how = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+            let own = LoadLibraryExW(&HSTRING::from(path), None, how).unwrap();
+            // Its lowest bits say how it was loaded.
+            (own, HMODULE((own.0 as usize & !3) as *mut _))
+        };
+        let this = open(&std::env::current_exe().unwrap());
+        assert!(Windows.is_running(&this).is_ok_and(|is| is));
+        let (own, other) = (at("the program.dll"), at("another one.dll"));
+        fs::copy(r"C:\Windows\System32\version.dll", &own).unwrap();
+        fs::copy(&own, &other).unwrap();
+        let (module, place) = load(&own);
+        assert!(is_mapped(place, &open(&own)).unwrap());
+        assert!(!is_mapped(place, &open(&other)).unwrap());
+        fs::rename(&own, at("aside.dll")).unwrap();
+        fs::rename(&other, &own).unwrap();
+        assert!(!is_mapped(place, &open(&own)).unwrap());
+        assert!(is_mapped(place, &open(&at("aside.dll"))).unwrap());
+        let mut short = [0; 1024];
+        // SAFETY: both outlive the call.
+        let long = unsafe { GetShortPathNameW(&HSTRING::from(own.as_path()), Some(&mut short)) };
+        let short = PathBuf::from(String::from_utf16_lossy(&short[..long as usize]));
+        let (by_short, place) = load(&short);
+        assert!(is_mapped(place, &open(&short)).unwrap(), "{short:?}");
+        // SAFETY: loaded above, and let go of once.
+        unsafe {
+            FreeLibrary(module).unwrap();
+            FreeLibrary(by_short).unwrap();
+        }
     }
 
     #[test]
