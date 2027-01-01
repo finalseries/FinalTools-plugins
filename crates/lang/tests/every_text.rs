@@ -550,7 +550,8 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
                 path
             } else {
                 let [one, other] = [path.with_extension("rs"), path.join("mod.rs")];
-                if files.contains_key(&other) {
+                // One that is outside of `src` is not among them.
+                if files.contains_key(&other) || other.exists() {
                     other
                 } else {
                     one
