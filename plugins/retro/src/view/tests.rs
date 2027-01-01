@@ -427,6 +427,90 @@ fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn fresh_games_match_whole_paths_in_large_selections(cx: &mut TestAppContext) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let own = Temporary::new();
+    let mut person = Person::new(&own, cx);
+    person.does(|b, _| {
+        let known = |id| crate::kept::Known {
+            size: 1,
+            changed: 0,
+            id,
+            gba: false,
+        };
+        for (path, id) in [
+            (r"C:\games\a.gb", "nested"),
+            (r"C:\tmp\..\GAMES\z.gb", "sibling"),
+            (r"C:\games2\a.gb", "outside"),
+            (r"C:\Games\a.gb", "nested"),
+            (r"D:\one.gb", "file"),
+            (r"relative\a.gb", "relative"),
+            (r"\\server\share\a.gb", "unc"),
+            (r"\\?\C:\games\a.gb", "verbatim"),
+            (r"Ü\a.gb", "unicode"),
+            ("\u{fffd}/a.gb", "lossy"),
+        ] {
+            b.kept.known.insert(path.into(), known(Some(id.into())));
+        }
+        b.kept.known.insert(r"C:\games\bad.gb".into(), known(None));
+        let away = crate::library::Found {
+            id: "away".into(),
+            name: String::new(),
+            path: r"C:\GAMES\psx\disc".into(),
+            shape: (4, 3),
+            away: Some(crate::esde::Away {
+                system: "psx".into(),
+                console: String::new(),
+                art: None,
+            }),
+        };
+        // The nested selection must not hide later siblings under the same root.
+        b.fresh = [
+            r"D:\ONE.gb",
+            r"C:\games\a.gb",
+            "C:/other/../games/.",
+            r"C:\GAMES\a.gb",
+            "relative",
+            r"\\SERVER\share",
+            r"\\?\C:\games",
+            "ü",
+        ]
+        .map(PathBuf::from)
+        .to_vec();
+        b.fresh.push(OsString::from_wide(&[0xd800]).into());
+        let mut expected = std::collections::BTreeSet::from(
+            [
+                "nested", "sibling", "file", "relative", "unc", "verbatim", "unicode", "lossy",
+                "away",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(b.fresh_games([&away].into_iter()), expected);
+
+        // The same selection is checked again as each batch arrives.
+        b.fresh
+            .extend((0..240).rev().map(|i| PathBuf::from(format!(r"E:\{i}.gb"))));
+        for i in 0..240 {
+            b.kept
+                .known
+                .insert(format!(r"E:\{i}.GB").into(), known(Some(i.to_string())));
+            expected.insert(i.to_string());
+            if i % 24 == 23 {
+                assert_eq!(b.fresh_games([&away].into_iter()), expected);
+            }
+        }
+        let known = std::mem::take(&mut b.kept.known);
+        assert_eq!(b.fresh_games([&away].into_iter()), ["away".into()].into());
+        b.kept.known = known;
+        b.fresh.push(PathBuf::new());
+        expected.insert("outside".into());
+        assert_eq!(b.fresh_games([&away].into_iter()), expected);
+    });
+}
+
+#[gpui::test]
 fn games_that_are_given_are_found_wherever_they_are(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let place = games(&own, 2);

@@ -535,7 +535,34 @@ impl Board {
 
     /// The games in what the person has just given. `all`: those that there are now.
     fn fresh_games<'a>(&self, all: impl Iterator<Item = &'a Found>) -> BTreeSet<String> {
-        let is_fresh = |path: &PathBuf| self.fresh.iter().any(|f| esde::is_in(path, f));
+        let Some((first, rest)) = self.fresh.split_first() else {
+            return BTreeSet::new();
+        };
+        // As in esde::is_in, compare components only after normalizing both paths.
+        // Avoid indexing a large selection for a single game or when the first folder covers all.
+        let few_games = self.kept.known.len() <= 1 && matches!(all.size_hint().1, Some(0 | 1));
+        let first = esde::known_by(first);
+        let roots = std::cell::LazyCell::new(|| {
+            let mut roots: Vec<PathBuf> = rest.iter().map(|p| esde::known_by(p).into()).collect();
+            roots.sort_unstable();
+            // In component order a folder is followed by all its descendants.
+            // Drop them so only the last root at or before a path can match.
+            roots.dedup_by(|path, root| path.starts_with(root));
+            roots
+        });
+        let is_fresh = |path: &PathBuf| {
+            let path = PathBuf::from(esde::known_by(path));
+            if path.starts_with(&first) {
+                return true;
+            }
+            if few_games {
+                return rest.iter().any(|p| path.starts_with(esde::known_by(p)));
+            }
+            let end = roots.partition_point(|root| root <= &path);
+            roots[..end]
+                .last()
+                .is_some_and(|root| path.starts_with(root))
+        };
         let known = self.kept.known.iter().filter(|(path, _)| is_fresh(path));
         let known = known.filter_map(|(_, k)| k.id.clone());
         let away = all.filter(|f| f.away.is_some() && is_fresh(&f.path));
