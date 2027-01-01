@@ -98,7 +98,9 @@ pub fn ids(folder: &Folder, setup: &Setup) -> BTreeSet<String> {
     };
     let known = folder.read().known.into_iter();
     let own = known.filter(|(path, known)| is_there(path, known));
-    let away = esde::games(setup, true).into_iter().map(|g| g.id);
+    let away = esde::games(setup, true, &folder.copies())
+        .into_iter()
+        .map(|g| g.id);
     own.filter_map(|(_, k)| k.id).chain(away).collect()
 }
 
@@ -137,14 +139,14 @@ fn run(
     news: &Mail<News>,
 ) {
     let files = find::all(places);
-    let others = away(setup);
+    let others = away(setup, folder);
     let is_known = |known: &BTreeMap<PathBuf, Known>, f: &File| {
         let known = known.get(&f.path);
         known.is_some_and(|k| (k.size, k.changed) == (f.size, f.changed))
     };
-    let tell = |known: &BTreeMap<PathBuf, Known>, all| {
+    let tell = |known: &BTreeMap<PathBuf, Known>, others: &[Found], all| {
         let mut games = games(&files, known);
-        games.extend_from_slice(&others);
+        games.extend_from_slice(others);
         games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.id.clone()));
         news.send(News::Games {
             games: games.clone(),
@@ -158,7 +160,7 @@ fn run(
     let new: Vec<_> = files.iter().filter(|f| !is_known(&known, f)).collect();
     if !new.is_empty() && !(known.is_empty() && others.is_empty()) {
         // Those of the last time, at once.
-        tell(&known, false);
+        tell(&known, &others, false);
     }
     for (count, file) in new.into_iter().enumerate() {
         if !goes() {
@@ -180,10 +182,10 @@ fn run(
             },
         );
         if count % 24 == 23 {
-            tell(&known, false);
+            tell(&known, &others, false);
         }
     }
-    let mut games = tell(&known, true);
+    let mut games = tell(&known, &others, true);
     // Those that have a picture already are quick.
     games.sort_by_key(|g| g.away.is_none());
     for game in games {
@@ -220,10 +222,14 @@ fn run(
             news.send(News::Cover(game.id, Some(cover)));
         }
     }
+    // It may take long, and until then such a game is there twice.
+    if esde::read_copies(setup, folder, goes) && goes() {
+        tell(&known, &away(setup, folder), true);
+    }
 }
 
-fn away(setup: &Setup) -> Vec<Found> {
-    let games = esde::games(setup, false).into_iter();
+fn away(setup: &Setup, folder: &Folder) -> Vec<Found> {
+    let games = esde::games(setup, false, &folder.copies()).into_iter();
     let found = |mut game: esde::Game| {
         // One that is no picture is as good as none.
         let shape = game.away.art.as_deref().and_then(art_shape);

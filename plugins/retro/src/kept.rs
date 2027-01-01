@@ -11,6 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::carry::Pair;
+use crate::esde::Copies;
 use crate::hands::Chosen;
 use crate::picture::{pack, unpack, Picture};
 
@@ -138,6 +139,7 @@ const FRONT: &str = "front.json";
 /// The emulators that the person showed.
 const EMULATORS: &str = "shown.json";
 const MOVES: &str = "moves.json";
+const COPIES: &str = "copies.json";
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +296,24 @@ impl Folder {
         put(&self.0.join(EMULATORS), &all)
     }
 
+    /// What was found of large games that may be copies. It is read again when it is lost.
+    pub fn copies(&self) -> Copies {
+        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
+        let kept = fs::read(self.0.join(COPIES)).ok().and_then(read);
+        kept.unwrap_or_default()
+    }
+
+    pub fn put_copies(&self, tells: String, same: bool) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.copies();
+        if all.len() >= 2000 {
+            all.clear();
+        }
+        all.insert(tells, same);
+        let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
+        put(&self.0.join(COPIES), &all)
+    }
+
     /// Writes down that the files of a game go to other places, before the first of them does. One file is always whole.
     pub fn begin_move(&self, files: &[Pair]) -> io::Result<()> {
         self.change_moves(|moves| {
@@ -313,16 +333,21 @@ impl Folder {
         let mut apart = Vec::new();
         let _ = self.change_moves(|moves| {
             moves.retain(|files| {
+                // It is over when all of it is in one place. What is on a drive that is not there now may still be apart.
+                let is_whole = files.iter().all(|(from, _)| from.is_file())
+                    || files.iter().all(|(_, to)| to.is_file());
                 let is_old = |(from, to): &Pair| from.is_file() && !to.exists();
                 let is_new = |(from, to): &&Pair| to.is_file() && !from.exists();
                 let new = files.iter().filter(is_new).map(|(_, to)| to.clone());
                 let new: Vec<_> = new.collect();
-                let is_apart = files.iter().any(is_old) && !new.is_empty();
-                if is_apart {
+                if files.iter().any(is_old) {
                     apart.extend(new);
                 }
-                is_apart
+                !is_whole
             });
+            // Those that were deleted since are never whole again.
+            let many = moves.len().saturating_sub(50);
+            moves.drain(..many);
         });
         apart
     }
@@ -614,6 +639,19 @@ pub mod tests {
         fs::rename(&files[0].0, &files[0].1).unwrap();
         for _ in 0..2 {
             assert_eq!(folder.apart(), [files[0].1.clone()]);
+        }
+        // The drive is taken out, and comes again.
+        let (out, aside) = (own.0.join("psx"), own.0.join("aside"));
+        fs::create_dir(&aside).unwrap();
+        for (one, other) in [(0, 1), (1, 0)] {
+            let of = |n| match n {
+                0 => [out.join("A.cue"), files[1].0.clone()],
+                _ => ["A.cue", "A.bin"].map(|f| aside.join(f)),
+            };
+            for (from, to) in of(one).iter().zip(of(other)) {
+                fs::rename(from, to).unwrap();
+            }
+            assert_eq!(folder.apart().len(), one, "{one}");
         }
         fs::rename(&files[0].1, &files[0].0).unwrap();
         assert!(folder.apart().is_empty() && !own.0.join("own").join(MOVES).exists());

@@ -19,7 +19,7 @@ use ft_plugin_guest::outlive;
 use sha2::{Digest, Sha256};
 
 use crate::find::{self, EmuDeck};
-use crate::kept::Shown;
+use crate::kept::{Folder, Shown};
 use crate::setup::{self, Setup};
 use crate::win;
 
@@ -57,9 +57,9 @@ const LINKS: [&str; 4] = ["lnk", "url", "bat", "cmd"];
 const DEEP: usize = 6;
 /// The folder that EmuDeck has ES-DE in.
 const THEIRS: &str = "EmulationStation-DE";
-/// Of how many files, and how large, a game may be that is read to see whether another one is a copy of it.
+/// Of how many files a game may be for another one to be a copy of it, and how large when it is read at once to see that.
 const PARTS: usize = 200;
-const READ: u64 = 64 << 20;
+const READ: u64 = if cfg!(test) { 4 << 20 } else { 64 << 20 };
 const MANY: usize = 5000;
 /// How many files of one console are looked at. A disc may be in a hundred of them.
 const FILES: usize = 50_000;
@@ -762,76 +762,146 @@ pub fn shown(setup: &Setup, system: &str, rom: &Path, program: &Path) -> Option<
     })
 }
 
-/// Whether two that have the same place in two folders are one game: a disc with all of its files. Only when all of both was read:
-/// one that is there twice does less harm than one that is not to be seen.
-fn is_copy(one: &Path, other: &Path) -> bool {
-    let whole = |path: &Path| {
-        let mut all = vec![path.to_path_buf()];
-        let mut at = 0;
-        while let Some(path) = all.get(at).cloned() {
-            let more = match path.is_dir() {
-                true => {
-                    let inside: io::Result<Vec<_>> = fs::read_dir(&path).ok()?.collect();
-                    let mut inside: Vec<_> = inside.ok()?.iter().map(|e| e.path()).collect();
-                    inside.sort();
-                    inside
-                }
-                false => made_of(&path),
-            };
-            for path in more {
-                if !all.contains(&path) {
-                    all.push(path);
-                }
-            }
-            if all.len() > PARTS {
-                return None;
-            }
-            at += 1;
-        }
-        Some(all)
-    };
-    let long = |all: &[PathBuf]| -> Option<u64> {
-        let long = |p: &PathBuf| {
-            fs::metadata(p)
-                .ok()
-                .map(|a| if a.is_dir() { 0 } else { a.len() })
-        };
-        all.iter().map(long).sum()
-    };
-    let (Some(one), Some(other)) = (whole(one), whole(other)) else {
-        return false;
-    };
-    let same = |(one, other): (&PathBuf, &PathBuf)| {
-        called(one) == called(other) && is_same(one, other).unwrap_or(false)
-    };
-    one.len() == other.len()
-        && long(&one).is_some_and(|l| l <= READ && Some(l) == long(&other))
-        && one.iter().zip(&other).all(same)
+/// What was found of large games that may be one: by what tells the two, whether they are.
+pub type Copies = BTreeMap<String, bool>;
+
+/// Two that have the same place in two folders.
+enum Alike {
+    /// A disc with all of its files is the same in both.
+    Copies,
+    Not,
+    /// It takes long to see. What tells the two as they are now, and their files.
+    Maybe(String, [Vec<PathBuf>; 2]),
 }
 
-/// Whether two files have the same in them, or are two folders.
-fn is_same(one: &Path, other: &Path) -> io::Result<bool> {
-    if one.is_dir() || other.is_dir() {
-        return Ok(one.is_dir() && other.is_dir());
+/// A game with all of its files. None when there are too many, or when one cannot be asked for.
+fn whole(path: &Path) -> Option<Vec<PathBuf>> {
+    let mut all = vec![path.to_path_buf()];
+    let mut at = 0;
+    while let Some(path) = all.get(at).cloned() {
+        let more = match path.is_dir() {
+            true => {
+                let inside: io::Result<Vec<_>> = fs::read_dir(&path).ok()?.collect();
+                let mut inside: Vec<_> = inside.ok()?.iter().map(|e| e.path()).collect();
+                inside.sort();
+                inside
+            }
+            false => made_of(&path),
+        };
+        for path in more {
+            if !all.contains(&path) {
+                all.push(path);
+            }
+        }
+        if all.len() > PARTS {
+            return None;
+        }
+        at += 1;
     }
-    let open = |path| fs::File::open(path).map(|f| BufReader::with_capacity(1 << 16, f));
-    let (mut one, mut other) = (open(one)?, open(other)?);
-    loop {
-        let (a, b) = (one.fill_buf()?, other.fill_buf()?);
-        let long = a.len().min(b.len());
-        if a[..long] != b[..long] {
+    Some(all)
+}
+
+/// Only what was read to its end is taken for a copy: one that is there twice does less harm than one that is not to be seen.
+fn alike(one: &Path, other: &Path, copies: &Copies) -> Alike {
+    let long = |p: &PathBuf| {
+        let about = fs::metadata(p).ok()?;
+        Some((if about.is_dir() { 0 } else { about.len() }, about))
+    };
+    let (Some(one), Some(other)) = (whole(one), whole(other)) else {
+        return Alike::Not;
+    };
+    if one.len() != other.len() {
+        return Alike::Not;
+    }
+    let (mut all, mut tells) = (0, String::new());
+    for (one, other) in one.iter().zip(&other) {
+        let (Some((a, first)), Some((b, second))) = (long(one), long(other)) else {
+            return Alike::Not;
+        };
+        if a != b || called(one) != called(other) {
+            return Alike::Not;
+        }
+        all += a;
+        for (path, about) in [(one, first), (other, second)] {
+            tells += &format!("{}\n{a} {:?}\n", known_by(path), about.modified().ok());
+        }
+    }
+    if all <= READ {
+        return match is_same(&one, &other, &|| true) {
+            Ok(true) => Alike::Copies,
+            _ => Alike::Not,
+        };
+    }
+    let tells = id(&tells);
+    match copies.get(&tells) {
+        Some(true) => Alike::Copies,
+        Some(false) => Alike::Not,
+        None => Alike::Maybe(tells, [one, other]),
+    }
+}
+
+/// Whether the files of two games have the same in them. An error when one cannot be read, or when it is not wanted any more.
+fn is_same(one: &[PathBuf], other: &[PathBuf], goes: &dyn Fn() -> bool) -> io::Result<bool> {
+    let open = |path| fs::File::open(path).map(|f| BufReader::with_capacity(1 << 20, f));
+    for (one, other) in one.iter().zip(other) {
+        if one.is_dir() || other.is_dir() {
+            if one.is_dir() && other.is_dir() {
+                continue;
+            }
             return Ok(false);
         }
-        if long == 0 {
-            return Ok(a.is_empty() && b.is_empty());
+        let (mut one, mut other) = (open(one)?, open(other)?);
+        loop {
+            if !goes() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let (a, b) = (one.fill_buf()?, other.fill_buf()?);
+            let long = a.len().min(b.len());
+            if a[..long] != b[..long] || a.is_empty() != b.is_empty() {
+                return Ok(false);
+            }
+            if long == 0 {
+                break;
+            }
+            one.consume(long);
+            other.consume(long);
         }
-        one.consume(long);
-        other.consume(long);
+    }
+    Ok(true)
+}
+
+/// Reads the large games that may be one, as long as it `goes`, and writes down what was found. Whether some are. Those on the
+/// network are not read: that would take it up for long.
+pub fn read_copies(setup: &Setup, folder: &Folder, goes: &dyn Fn() -> bool) -> bool {
+    let (mut found, mut tried) = (false, BTreeSet::new());
+    loop {
+        let (_, seen) = all(setup, false, &folder.copies());
+        let is_near = |files: &Vec<PathBuf>| files.iter().all(|f| !win::is_far(f));
+        let maybe = seen.maybe.into_iter();
+        let maybe: Vec<_> = maybe
+            .filter(|(tells, files)| files.iter().all(is_near) && tried.insert(tells.clone()))
+            .collect();
+        if maybe.is_empty() {
+            return found;
+        }
+        for (tells, [one, other]) in maybe {
+            let same = is_same(&one, &other, goes);
+            if !goes() {
+                return found;
+            }
+            // One that another program has just now is looked at the next time.
+            let Ok(same) = same else { continue };
+            found |= folder.put_copies(tells, same).is_ok() && same;
+        }
     }
 }
 
 /// All games in those folders that are not played in the panel. `near`: without those on the network.
-pub fn games(setup: &Setup, near: bool) -> Vec<Game> {
+pub fn games(setup: &Setup, near: bool, copies: &Copies) -> Vec<Game> {
+    all(setup, near, copies).0
+}
+
+fn all(setup: &Setup, near: bool, copies: &Copies) -> (Vec<Game>, Seen) {
     let desk = Desk::of(setup);
     let mut all: Vec<Game> = Vec::new();
     let mut seen = Seen::default();
@@ -841,10 +911,10 @@ pub fn games(setup: &Setup, near: bool) -> Vec<Game> {
         }
         let folders = desk.folders(&system, &setup.own).into_iter();
         for folder in folders.filter(|f| !(near && win::is_far(f))) {
-            add(&desk, &system, &folder, &mut all, &mut seen);
+            add(&desk, &system, &folder, copies, &mut all, &mut seen);
         }
     }
-    all
+    (all, seen)
 }
 
 fn id(of: &str) -> String {
@@ -857,10 +927,19 @@ struct Seen {
     files: BTreeSet<String>,
     /// By what they are called in their folder. Two that are called the same may be two games.
     games: BTreeMap<String, Vec<PathBuf>>,
+    /// Those of which it is not known yet whether they are copies.
+    maybe: Vec<(String, [Vec<PathBuf>; 2])>,
 }
 
 /// The games of one console that are in this folder. Each is there once, wherever it is as well.
-fn add(desk: &Desk, system: &System, folder: &Path, all: &mut Vec<Game>, seen: &mut Seen) {
+fn add(
+    desk: &Desk,
+    system: &System,
+    folder: &Path,
+    copies: &Copies,
+    all: &mut Vec<Game>,
+    seen: &mut Seen,
+) {
     let found = look_in(folder, &system.kinds);
     if found.is_empty() {
         return;
@@ -894,7 +973,16 @@ fn add(desk: &Desk, system: &System, folder: &Path, all: &mut Vec<Game>, seen: &
         );
         let same = seen.games.entry(named.clone()).or_default();
         // A copy in another folder is the same game.
-        if same.iter().any(|other| is_copy(other, &path)) {
+        let maybe = &mut seen.maybe;
+        let mut is_copy = |other: &PathBuf| match alike(other, &path, copies) {
+            Alike::Copies => true,
+            Alike::Not => false,
+            Alike::Maybe(tells, files) => {
+                maybe.push((tells, files));
+                false
+            }
+        };
+        if same.iter().any(&mut is_copy) {
             continue;
         }
         // One in the person's own folders is known by its whole place: whatever else is there or goes, it stays the same one.
@@ -1272,7 +1360,7 @@ pub mod tests {
     }
 
     fn games(deck: &EmuDeck) -> Vec<Game> {
-        super::games(&deck.into(), false)
+        super::games(&deck.into(), false, &Copies::new())
     }
 
     fn roms(deck: &EmuDeck) -> PathBuf {
@@ -1492,7 +1580,7 @@ pub mod tests {
             own: ["mine", "more", "apart/ps2"].map(|p| own.0.join(p)).into(),
             ..Setup::default()
         };
-        let games = super::games(&setup, false);
+        let games = super::games(&setup, false, &Copies::new());
         let about = games
             .iter()
             .map(|g| (g.away.system.as_str(), g.name.as_str()));
@@ -1568,7 +1656,7 @@ pub mod tests {
             own: all.map(|f| own.0.join(f)).into(),
             ..Setup::default()
         };
-        let games = super::games(&setup, false);
+        let games = super::games(&setup, false, &Copies::new());
         let of = |system: &str| -> Vec<_> {
             let of = games.iter().filter(|g| g.away.system == system);
             let folder = |g: &Game| {
@@ -1590,7 +1678,7 @@ pub mod tests {
             own: vec![own.0.join("two"), own.0.join("three")],
             ..Setup::default()
         };
-        let left = super::games(&setup, false);
+        let left = super::games(&setup, false, &Copies::new());
         let of = |games: &[Game], folder: &str| {
             let mut all = games.iter().filter(|g| is_in(&g.path, &own.0.join(folder)));
             all.find(|g| g.away.system == "psx" || folder == "three")
@@ -1612,9 +1700,38 @@ pub mod tests {
         }
         let is = |one: &str, other: &str| {
             let of = |folder: &str| own.0.join(folder).join("Game");
-            is_copy(&of(one), &of(other))
+            matches!(alike(&of(one), &of(other), &Copies::new()), Alike::Copies)
         };
         assert!(is("a", "b") && !is("a", "c"));
+    }
+
+    /// They are both there until they were read, which is done once.
+    #[test]
+    fn large_copies_are_one_game_once_they_were_read() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        for (name, last) in [("one", 1), ("two", 1), ("three", 2)] {
+            let path = own.0.join(name).join("psp/Disc.iso");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut all = vec![0; READ as usize + 9];
+            *all.last_mut().unwrap() = last;
+            fs::write(path, all).unwrap();
+        }
+        let setup = Setup {
+            own: ["one", "two", "three"].map(|f| own.0.join(f)).into(),
+            ..Setup::default()
+        };
+        let count = || super::games(&setup, false, &folder.copies()).len();
+        assert_eq!(count(), 3);
+        // It is given up when something else comes first, and nothing is taken for known.
+        assert!(!read_copies(&setup, &folder, &|| false));
+        assert_eq!((count(), folder.copies().len()), (3, 0));
+        assert!(read_copies(&setup, &folder, &|| true));
+        assert_eq!(count(), 2);
+        assert!(!read_copies(&setup, &folder, &|| panic!()));
+        // Another one in its place is looked at again.
+        fs::write(own.0.join("two/psp/Disc.iso"), vec![3; READ as usize + 9]).unwrap();
+        assert_eq!(count(), 3);
     }
 
     #[test]
@@ -1679,7 +1796,7 @@ pub mod tests {
             ..(&deck).into()
         };
         let names = |setup: &Setup| -> Vec<_> {
-            let games = super::games(setup, false).into_iter();
+            let games = super::games(setup, false, &Copies::new()).into_iter();
             games.map(|g| g.name).collect()
         };
         // It was not told of a folder, and has none of its own.
