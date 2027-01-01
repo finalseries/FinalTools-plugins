@@ -1033,7 +1033,12 @@ fn everything_is_pressed() {
         };
         let columns: Vec<Word> = match is_services {
             true => services::table::COLUMNS.iter().map(|f| f.name()).collect(),
-            false => links::table::COLUMNS.iter().map(|f| f.name()).collect(),
+            // What is only where one is looked at closer has no title to press.
+            false => {
+                let all = links::table::COLUMNS.iter().map(|f| f.name());
+                all.filter(|name| ![words::OF_PID, words::LINK_LOCAL].contains(name))
+                    .collect()
+            }
         };
         for column in &columns {
             for _ in 0..2 {

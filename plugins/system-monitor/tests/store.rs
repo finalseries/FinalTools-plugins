@@ -379,6 +379,37 @@ fn links() -> Value {
     Value::from(all)
 }
 
+/// What goes over some of these within a second, in KB: received and sent.
+fn flows() -> Value {
+    let own = "192.0.2.24";
+    let owner = |file: &str| {
+        let is = |p: &Program| p.file.ends_with(file);
+        first(PROGRAMS.iter().position(is).unwrap())
+    };
+    let all = [
+        (false, 50112, ("203.0.113.10", 443), 740, 21, "Harbor.exe"),
+        (false, 50113, ("203.0.113.10", 443), 12, 960, "Harbor.exe"),
+        (false, 50127, ("198.51.100.7", 443), 318, 41, "Harbor.exe"),
+        (true, 5353, ("198.51.100.77", 443), 2300, 64, "Harbor.exe"),
+        (
+            false,
+            50204,
+            ("198.51.100.42", 443),
+            61,
+            1065,
+            "Cloudbox.exe",
+        ),
+        (false, 50218, ("198.51.100.90", 993), 41, 3, "Mail.exe"),
+        (false, 50233, ("203.0.113.120", 443), 2, 1, "Chat.exe"),
+        (false, 50251, ("203.0.113.33", 443), 320, 4, "Tune.exe"),
+    ];
+    let each = all.map(|(udp, port, remote, received, sent, file)| {
+        json!({"udp": udp, "owner": owner(file), "local": [own, port], "remote": remote,
+            "received": received * 1024, "sent": sent * 1024})
+    });
+    json!(each)
+}
+
 /// The one of the tests with names people may read.
 fn history(folder: &Path) {
     const COMPUTER: Computer = Computer {
@@ -529,6 +560,9 @@ fn pages_are_looked_at() {
                 place.wish("as-released");
                 place.wish_with("processes.json", &processes().to_string());
                 place.wish_with("links.json", &links().to_string());
+                if !parts.contains(&"as-person") {
+                    place.wish_with("flows.json", &flows().to_string());
+                }
                 let mut made = computer();
                 if parts.contains(&"asleep") {
                     let name: Vec<u16> = "示例移动硬盘 2 TB".encode_utf16().collect();

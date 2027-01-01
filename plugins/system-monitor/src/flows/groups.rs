@@ -14,7 +14,7 @@ use crate::source::Shown;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Name {
     /// As all processes of one program are called.
-    Program(String),
+    Program(Arc<str>),
     Address(IpAddr, u32),
     /// It is not certain which process has this number.
     Number(u32),
@@ -26,7 +26,7 @@ impl Name {
     pub fn of(link: &Link) -> Name {
         match (link.by, link.remote(), &link.host) {
             (By::Address, Some(end), _) => Name::Address(end.address, end.zone),
-            (_, _, Host::Of(_, name)) => Name::Program(name.shown().to_lowercase()),
+            (_, _, Host::Of(..)) => Name::Program(link.program.clone()),
             (_, _, Host::Unsure(pid, _)) => Name::Number(*pid),
             _ => Name::Nobody,
         }
@@ -117,7 +117,7 @@ pub mod tests {
     use crate::flows::{Flow, Sums, Tally};
     use crate::hosts::Doubt;
     use crate::links::tests::{end, key};
-    use crate::links::Key;
+    use crate::links::{program_of, Key};
     use crate::metrics::identity::{Identity, Sequence};
     use crate::metrics::outside::{Outside, LONG};
     use crate::source::Lack;
@@ -129,14 +129,20 @@ pub mod tests {
             created: Some(1),
             sequence: Sequence::Known(1),
         };
+        let mut program = Arc::default();
         let host = match name {
-            Some(name) => Host::Of(id, Arc::new(Outside::of(name, LONG))),
+            Some(name) => {
+                let name = Outside::of(name, LONG);
+                program = program_of(&name);
+                Host::Of(id, Arc::new(name))
+            }
             None => Host::Unsure(key.owner, Doubt::Gone),
         };
         Arc::new(Link {
             key,
             state: None,
             host,
+            program,
             times: 1,
             by: By::default(),
             speed: Shown::Unavailable(Lack::Administrator),

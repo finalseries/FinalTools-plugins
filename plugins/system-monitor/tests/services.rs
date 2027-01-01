@@ -1366,7 +1366,7 @@ fn ten_thousand_do_not_hold_the_person_up() {
                 &|| chosen(&person).is_some_and(|(at, _)| at == 1),
             );
             let title = match page == words::LINKS {
-                true => words::LINK_LOCAL,
+                true => words::LINK_REMOTE,
                 false => words::SERVICE_NAME,
             };
             let name = t(title);

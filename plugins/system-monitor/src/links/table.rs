@@ -239,7 +239,7 @@ impl Query {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Number(u64),
-    Text(String),
+    Text(Arc<str>),
     End(End),
     /// As fast as that, and by the name among those that are as fast: that from A to Z although the fastest is first.
     Fast(u64, Reverse<Name>),
@@ -279,7 +279,10 @@ impl Listable for Arc<Link> {
             Received => Place::Number(self.speed.value()?.received as u64),
             Sent => Place::Number(self.speed.value()?.sent as u64),
             Speed => fast(self.speed.value(), self),
-            _ => Place::Text(self.host.name()?.shown().to_lowercase()),
+            _ => {
+                self.host.name()?;
+                Place::Text(self.program.clone())
+            }
         })
     }
 
