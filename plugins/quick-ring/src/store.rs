@@ -4,21 +4,22 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lang::{tr, trf, Text};
 use serde::{Deserialize, Serialize};
 
 const NAME: &str = "settings.json";
 /// Where shortcuts are kept too.
 const KEPT: &str = "items";
 /// The places of the ring in the order they are filled, in degrees from the top on, and what each is called.
-pub const WAYS: [(u16, &str); 8] = [
-    (0, "上"),
-    (90, "右"),
-    (180, "下"),
-    (270, "左"),
-    (45, "右上"),
-    (135, "右下"),
-    (225, "左下"),
-    (315, "左上"),
+pub const WAYS: [(u16, Text); 8] = [
+    (0, Text::new("上", "Top")),
+    (90, Text::new("右", "Right")),
+    (180, Text::new("下", "Bottom")),
+    (270, Text::new("左", "Left")),
+    (45, Text::new("右上", "Top right")),
+    (135, Text::new("右下", "Bottom right")),
+    (225, Text::new("左下", "Bottom left")),
+    (315, Text::new("左上", "Top left")),
 ];
 /// More would not be read on the ring.
 const LONG: usize = 40;
@@ -52,6 +53,93 @@ pub struct Program {
     /// The name of its file, in small letters: it may be somewhere else tomorrow.
     pub file: String,
     pub name: String,
+}
+
+/// What the system said. Its own words are in the language of Windows, so only what it was is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reason(ErrorKind, Option<i32>);
+
+impl From<io::Error> for Reason {
+    fn from(e: io::Error) -> Reason {
+        Reason(e.kind(), e.raw_os_error())
+    }
+}
+
+impl Reason {
+    fn says(self) -> String {
+        /// `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
+        const IN_USE: [i32; 2] = [32, 33];
+        match (self.0, self.1) {
+            (_, Some(code)) if IN_USE.contains(&code) => {
+                tr!("文件正被别的程序占用", "another app is using the file").into()
+            }
+            (ErrorKind::PermissionDenied, _) => tr!("没有权限", "you don’t have permission").into(),
+            (ErrorKind::NotFound, _) => tr!("找不到文件", "the file can’t be found").into(),
+            (ErrorKind::StorageFull, _) => tr!("磁盘满了", "the disk is full").into(),
+            (_, Some(code)) => trf!("Windows 错误 {code}", "Windows error {code}"),
+            _ => tr!("出了意外的错误", "something unexpected went wrong").into(),
+        }
+    }
+}
+
+/// Why something was not done, or cannot be. It is kept as what it is and put into words as it is shown: the language may
+/// be another one by then.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    Plain(Text),
+    NoRing(Reason),
+    /// The keys, which another program has.
+    Taken(String),
+    Unsaved(Reason),
+    /// Its name, as in those below.
+    There(String),
+    NotPut(String, Reason),
+    Full,
+}
+
+impl From<Text> for Trouble {
+    fn from(text: Text) -> Trouble {
+        Trouble::Plain(text)
+    }
+}
+
+impl Trouble {
+    pub fn says(&self) -> String {
+        match self {
+            Trouble::Plain(text) => text.s().into(),
+            Trouble::NoRing(e) => trf!(
+                "现在没有圆环（{}）",
+                "The ring isn’t available right now ({})",
+                e.says()
+            ),
+            Trouble::Taken(keys) => trf!(
+                "{} 已被别的程序占用，换一个键",
+                "Another app is using {}. Choose a different shortcut.",
+                crate::keys::says(keys)
+            ),
+            Trouble::Unsaved(e) => trf!(
+                "设置没有保存（{}）",
+                "Couldn’t save the settings ({})",
+                e.says()
+            ),
+            Trouble::There(name) => trf!(
+                "「{name}」已经在圆环上了",
+                "“{name}” is already on the ring."
+            ),
+            Trouble::NotPut(name, e) => {
+                trf!(
+                    "「{name}」没有放上去（{}）",
+                    "Couldn’t add “{name}” ({})",
+                    e.says()
+                )
+            }
+            Trouble::Full => trf!(
+                "圆环上最多 {} 个，先移除一个",
+                "The ring holds up to {} items. Remove one first.",
+                WAYS.len()
+            ),
+        }
+    }
 }
 
 /// Something to open.
@@ -133,9 +221,12 @@ impl Store {
     }
 
     /// Both what counts and what is in the file, or neither.
-    pub fn change(&mut self, now: Settings) -> Result<(), String> {
+    pub fn change(&mut self, now: Settings) -> Result<(), Trouble> {
         if self.is_unread {
-            return Err("原来的设置读不出来，没有保存。重新打开 FinalTools 再试".into());
+            return Err(Text::new(
+                "原来的设置读不出来，没有保存。重新打开 FinalTools 再试",
+                "The existing settings couldn’t be read, so nothing was saved. Reopen FinalTools and try again."
+            ).into());
         }
         let write = || -> io::Result<()> {
             let file = self.folder.join(NAME);
@@ -143,7 +234,7 @@ impl Store {
             std::fs::write(&new, serde_json::to_vec_pretty(&now)?)?;
             std::fs::rename(&new, &file)
         };
-        write().map_err(|e| format!("设置没有保存（{e}）"))?;
+        write().map_err(|e| Trouble::Unsaved(e.into()))?;
         let was = std::mem::replace(&mut self.now, now);
         for copy in was.items.iter().flatten().filter_map(|i| i.copy.as_ref()) {
             let is_used = |i: &Item| i.copy.as_ref() == Some(copy);
@@ -155,20 +246,25 @@ impl Store {
     }
 
     /// On the first place that is free.
-    pub fn add(&mut self, name: &str, path: &Path) -> Result<(), String> {
+    pub fn add(&mut self, name: &str, path: &Path) -> Result<(), Trouble> {
         if self.now.has(path) {
-            return Err(format!("「{name}」已经在圆环上了"));
+            return Err(Trouble::There(name.into()));
         }
         let mut now = self.now.clone();
         let Some(place) = now.items.iter().position(Option::is_none) else {
-            return Err(format!("圆环上最多 {} 个，先移除一个", WAYS.len()));
+            return Err(Trouble::Full);
         };
         let kept = self.folder.join(KEPT);
         let end = path.extension().unwrap_or_default();
         let end = end.to_string_lossy().to_ascii_lowercase();
         let copy = |n: u32| format!("{n}.{end}");
         // One that could not be taken away is not another's.
-        let after = |n: u32| n.checked_add(1).ok_or("设置里的编号用完了，没有放上去");
+        let after = |n: u32| {
+            n.checked_add(1).ok_or(Text::new(
+                "设置里的编号用完了，没有放上去",
+                "Couldn’t add it. The settings have no more numbers for new items.",
+            ))
+        };
         while is_shortcut(path) && kept.join(copy(now.next)).exists() {
             now.next = after(now.next)?;
         }
@@ -178,7 +274,7 @@ impl Store {
         if let Some(copy) = &copy {
             let done = std::fs::create_dir_all(&kept);
             let done = done.and_then(|()| std::fs::copy(path, kept.join(copy)));
-            done.map_err(|e| format!("「{name}」没有放上去（{e}）"))?;
+            done.map_err(|e| Trouble::NotPut(name.into(), e.into()))?;
         }
         now.items[place] = Some(Item {
             number,
@@ -193,7 +289,7 @@ impl Store {
         })
     }
 
-    pub fn remove(&mut self, number: u32) -> Result<(), String> {
+    pub fn remove(&mut self, number: u32) -> Result<(), Trouble> {
         let mut now = self.now.clone();
         if let Some(place) = now.place(number) {
             now.items[place] = None;
@@ -201,10 +297,10 @@ impl Store {
         self.change(now)
     }
 
-    pub fn rename(&mut self, number: u32, name: &str) -> Result<(), String> {
+    pub fn rename(&mut self, number: u32, name: &str) -> Result<(), Trouble> {
         let name = named(name);
         if name.is_empty() {
-            return Err("要有一个名字".into());
+            return Err(Text::new("要有一个名字", "Enter a name.").into());
         }
         let mut now = self.now.clone();
         for item in now.items.iter_mut().flatten() {
@@ -216,7 +312,7 @@ impl Store {
     }
 
     /// Whatever was there comes to where this one was.
-    pub fn turn(&mut self, number: u32, to: usize) -> Result<(), String> {
+    pub fn turn(&mut self, number: u32, to: usize) -> Result<(), Trouble> {
         let mut now = self.now.clone();
         if let Some(from) = now.place(number).filter(|_| to < WAYS.len()) {
             now.items.swap(from, to);
@@ -266,6 +362,7 @@ pub fn name_of(path: &Path) -> String {
     };
     // A drive has none.
     let name = name.map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+    // One language: what each Windows adds to the name of a shortcut.
     let ends = [" - 快捷方式", " - 捷徑", " - Shortcut"];
     let short = ends.iter().find_map(|end| name.strip_suffix(end));
     short.unwrap_or(&name).to_owned()
@@ -308,7 +405,8 @@ pub mod tests {
         store
             .add("记事本", Path::new(r"shell:AppsFolder\Notepad"))
             .unwrap();
-        assert!(store.add("again", &game).unwrap_err().contains("已经在"));
+        let twice = store.add("again", &game).unwrap_err();
+        assert_eq!(twice, Trouble::There("again".into()));
         // The second goes to the top, and the first comes to where that was.
         let second = store.now.items[1].as_ref().unwrap().number;
         store.turn(second, 0).unwrap();
@@ -346,7 +444,7 @@ pub mod tests {
         let missing = store.now.items[1].as_ref().unwrap();
         assert_eq!(store.path(missing), missing.path);
         let full = store.add("y", &folder.0).unwrap_err();
-        assert!(full.contains("最多 8 个"));
+        assert_eq!(full, Trouble::Full);
 
         // None has a number that another had, even after a new start.
         let last = store.now.items.iter().flatten().map(|i| i.number).max();

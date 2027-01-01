@@ -23,11 +23,12 @@ use gpui::{
     ClipboardItem, Context, Div, ElementId, Font, FontFallbacks, FontWeight, Hsla, MouseDownEvent,
     SharedString, SpringAnimation, SpringConfig, Stateful, Subscription, Window, WindowControlArea,
 };
+use lang::{tr, trf, Lang};
 
 use crate::book::Book;
-use crate::keys::KEYS;
+use crate::keys::{self, KEYS};
 use crate::say::{self, Headline, Mark};
-use crate::state::{Device, PadId, Rate, State, HOLD};
+use crate::state::{Battery, Device, PadId, Rate, State, HOLD};
 use crate::svg::Sheet;
 use crate::theme;
 
@@ -440,9 +441,9 @@ impl View {
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(theme::dim())
-            .child("按住")
+            .child(tr!("按住", "Hold"))
             .child(key("Esc"))
-            .child("两秒关闭");
+            .child(tr!("两秒关闭", "for 2 seconds to close"));
         if self.is_in_panel() {
             return div()
                 .relative()
@@ -492,7 +493,11 @@ impl View {
         let says = div()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::ink())
-            .child(if locked { "已锁定" } else { "已解锁" });
+            .child(if locked {
+                tr!("已锁定", "Locked")
+            } else {
+                tr!("已解锁", "Unlocked")
+            });
         let lock = self
             .pressable("lock")
             .absolute()
@@ -510,12 +515,15 @@ impl View {
             .child(picture)
             .child(says.ml(px(3.)).mr(px(7.)));
         let lock = match locked {
-            true => lock.child("按住").child(key("Esc")).child("两秒解锁"),
+            true => lock
+                .child(tr!("按住", "Hold"))
+                .child(key("Esc"))
+                .child(tr!("两秒解锁", "for 2 seconds to unlock")),
             false => lock
                 .child(key("Esc"))
-                .child("关闭面板")
+                .child(tr!("关闭面板", "to close"))
                 .child(key("Enter").ml(px(7.)))
-                .child("继续"),
+                .child(tr!("继续", "to continue")),
         };
         lock.on_click(cx.listener(|view, _, window, cx| match view.locked {
             true => view.unlock(window, cx),
@@ -565,19 +573,20 @@ impl View {
         if !self.locked {
             return say::results(&self.state);
         }
-        let ends = match self.is_in_panel() {
-            true => "就解锁",
-            false => "就关闭窗口",
-        };
         match self.device {
             None => say::start(),
             Some(Device::Keyboard) if self.state.esc.is_some() => Headline {
                 mark: Mark::None,
-                title: "Esc 有反应".into(),
-                under: match self.leaving {
-                    true => format!("松开，{ends}"),
-                    false => format!("继续按住，{ends}"),
-                },
+                title: tr!("Esc 有反应", "Esc works").into(),
+                under: match (self.leaving, self.is_in_panel()) {
+                    (true, true) => tr!("松开，就解锁", "Release to unlock"),
+                    (true, false) => tr!("松开，就关闭窗口", "Release to close the window"),
+                    (false, true) => tr!("继续按住，就解锁", "Keep holding to unlock"),
+                    (false, false) => {
+                        tr!("继续按住，就关闭窗口", "Keep holding to close the window")
+                    }
+                }
+                .into(),
             },
             Some(device) => say::headline(device, &self.state),
         }
@@ -686,16 +695,23 @@ impl View {
         let small = keyboard::small(scale * 0.46).into_any_element();
         let mouse = mouse::picture(None, 160. * scale).into_any_element();
         let pad = pad::picture(None, 232. * scale).into_any_element();
-        let pad_name = div().flex().child("手柄").when(there, |d| {
-            d.child(div().text_color(theme::green()).child(" · 已连接"))
-        });
+        let pad_name = div()
+            .flex()
+            .child(tr!("手柄", "Controller"))
+            .when(there, |d| {
+                d.child(
+                    div()
+                        .text_color(theme::green())
+                        .child(tr!(" · 已连接", " · Connected")),
+                )
+            });
         div()
             .flex()
             .items_end()
             .gap(px(58. * scale))
             .mt(px(-6.))
-            .child(column(small, div().child("键盘")))
-            .child(column(mouse, div().child("鼠标")))
+            .child(column(small, div().child(tr!("键盘", "Keyboard"))))
+            .child(column(mouse, div().child(tr!("鼠标", "Mouse"))))
             .child(column(pad, pad_name))
     }
 
@@ -711,37 +727,52 @@ impl View {
                 .child(label)
         };
         let copy = if self.just_copied {
-            "已复制"
+            tr!("已复制", "Copied")
         } else {
-            "复制结果"
+            tr!("复制结果", "Copy Results")
         };
-        let list = if self.list { "返回" } else { "明细" };
+        let list = if self.list {
+            tr!("返回", "Back")
+        } else {
+            tr!("明细", "Details")
+        };
         let buttons = div()
             .flex_none()
             .flex()
             .gap(px(12.))
             .child(
-                button("again", "重新开始")
+                button("again", tr!("重新开始", "Start Over"))
                     .text_color(theme::dim())
                     .hover(|d| d.bg(theme::well()))
                     .on_click(cx.listener(|view, _, window, cx| view.again(window, cx))),
             )
             .child(
-                button("list", if self.locked { list } else { "继续检测" })
-                    .bg(theme::well())
-                    .hover(|d| d.bg(theme::hair()))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if view.locked {
-                            view.list ^= true;
-                            cx.notify();
-                        } else {
-                            view.lock(window, cx);
-                        }
-                    })),
+                button(
+                    "list",
+                    if self.locked {
+                        list
+                    } else {
+                        tr!("继续检测", "Keep Testing")
+                    },
+                )
+                .bg(theme::well())
+                .hover(|d| d.bg(theme::hair()))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if view.locked {
+                        view.list ^= true;
+                        cx.notify();
+                    } else {
+                        view.lock(window, cx);
+                    }
+                })),
             )
             .child(
                 button("copy", copy)
-                    .min_w(px(80.))
+                    // It stays as wide when it says that it was done.
+                    .min_w(px(match lang::current() {
+                        Lang::Zh => 80.,
+                        Lang::En => 112.,
+                    }))
                     .bg(theme::button())
                     .text_color(theme::white())
                     .font_weight(FontWeight::SEMIBOLD)
@@ -779,36 +810,63 @@ impl View {
     fn metrics(&self) -> Vec<Div> {
         let state = &self.state;
         if let Some(warning) = self.book.warning() {
-            return vec![metric(None, warning).text_color(theme::orange())];
+            return vec![metric(None, warning.into()).text_color(theme::orange())];
         }
         if self.device == Some(Device::Pad)
             && state
                 .pad()
                 .is_some_and(|p| p.there && self.failed_shake == Some(p.id))
         {
-            return vec![
-                metric(None, "手柄没有接受震动指令，请检查连接后重试").text_color(theme::orange())
-            ];
+            return vec![metric(
+                None,
+                tr!(
+                    "手柄没有接受震动指令，请检查连接后重试",
+                    "The controller didn’t vibrate. Check the connection and try again"
+                ),
+            )
+            .text_color(theme::orange())];
         }
         if !self.locked {
-            return vec![metric(None, "「注意」只是提醒，没按过的不算坏")];
+            return vec![metric(
+                None,
+                tr!(
+                    "「注意」只是提醒，没按过的不算坏",
+                    "“Check” is only a reminder. Not tested doesn’t mean broken"
+                ),
+            )];
         }
         match self.device {
             None if self.is_in_panel() => vec![metric(
                 None,
-                "锁定时，所有按键都归检测，不会打字，也不会切换窗口。不记录内容，不联网",
+                tr!(
+                    "锁定时，所有按键都归检测，不会打字，也不会切换窗口。不记录内容，不联网",
+                    "While locked, keys are only for testing. They don’t type or switch windows. Nothing is recorded or sent online"
+                ),
             )],
-            None => vec![metric(None, "只在这个窗口最前面时检测，不记录内容，不联网")],
+            None => vec![metric(
+                None,
+                tr!(
+                    "只在这个窗口最前面时检测，不记录内容，不联网",
+                    "Tests only while this window is in front. Nothing is recorded or sent online"
+                ),
+            )],
             Some(Device::Keyboard) => {
                 let mut all = vec![
-                    metric(Some(part(say::on_board(state), KEYS.len())), "个键有反应"),
-                    metric(Some(number(state.keys.held())), "正按着"),
-                    metric(Some(number(state.most)), "最多同时按下"),
+                    metric(
+                        Some(part(say::on_board(state), KEYS.len())),
+                        tr!("个键有反应", "keys work"),
+                    ),
+                    metric(Some(number(state.keys.held())), tr!("正按着", "held now")),
+                    metric(Some(number(state.most)), tr!("最多同时按下", "most at once")),
                 ];
-                if let Some(first) = state.others.values().next() {
+                if let Some((code, virtual_key)) = state.others.iter().next() {
+                    let first = keys::other(*code, *virtual_key);
                     let more = match state.others.len() {
-                        1 => format!("{first} 也有反应"),
-                        n => format!("{first} 等 {n} 个键也有反应"),
+                        1 => trf!("{first} 也有反应", "{first} works, too"),
+                        n => trf!(
+                            zh: ("{first} 等 {n} 个键也有反应"),
+                            en: ("{first} and {} work, too", lang::count(n - 1, "other", "others"))
+                        ),
                     };
                     all.push(
                         div()
@@ -828,8 +886,18 @@ impl View {
             Some(Device::Mouse) => {
                 let clicks: u32 = state.mouse.buttons.iter().map(|(_, p)| p.times).sum();
                 vec![
-                    rate(&state.mouse.rate, "回报率，要一直移动才准", true),
-                    metric(Some(number(clicks as usize)), "次点击"),
+                    rate(
+                        &state.mouse.rate,
+                        tr!("回报率，要一直移动才准", "polling rate (keep moving the mouse)"),
+                        true,
+                    ),
+                    metric(
+                        Some(number(clicks as usize)),
+                        match clicks {
+                            1 => tr!("次点击", "click"),
+                            _ => tr!("次点击", "clicks"),
+                        },
+                    ),
                 ]
             }
             Some(Device::Pad) => {
@@ -838,19 +906,23 @@ impl View {
                 };
                 let seen = pad.buttons.iter().count();
                 let mut all = vec![
-                    metric(Some(part(seen, pad.all().len())), "个键有反应"),
+                    metric(Some(part(seen, pad.all().len())), tr!("个键有反应", "buttons work")),
                     rate(
                         &pad.rate,
                         if pad.parts.sticks.contains(&true) {
-                            "回报率，动一动摇杆"
+                            tr!("回报率，动一动摇杆", "polling rate (move a stick)")
                         } else {
-                            "回报率，按几下手柄键"
+                            tr!("回报率，按几下手柄键", "polling rate (press some buttons)")
                         },
                         false,
                     ),
                 ];
                 if let Some(battery) = say::battery(pad.battery) {
-                    all.push(metric(Some(div().child(battery)), "电量"));
+                    let label = match pad.battery {
+                        Battery::Wired => tr!("电量", "connection"),
+                        _ => tr!("电量", "battery"),
+                    };
+                    all.push(metric(Some(div().child(battery)), label));
                 }
                 all
             }
@@ -1017,7 +1089,11 @@ fn rate(rate: &Rate, none: &'static str, line: bool) -> Div {
         })
         .ml(px(6.))
     });
-    metric(Some(div().child(format!("{hertz} Hz"))), "回报率").children(line)
+    metric(
+        Some(div().child(format!("{hertz} Hz"))),
+        tr!("回报率", "polling rate"),
+    )
+    .children(line)
 }
 
 /// Words that lie on a drawing, with their middle at a place of it.

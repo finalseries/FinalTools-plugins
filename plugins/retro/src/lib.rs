@@ -48,6 +48,7 @@ mod plugin {
     use ft_plugin_guest::core::protocol::{Level, RecordOutcome, ToPlugin};
     use ft_plugin_guest::core::settings::{Page, Trouble, Value};
     use ft_plugin_guest::{Host, Plugin, Remote};
+    use lang::tr;
 
     use crate::app::{self, Ask};
     use crate::kept::{Folder, CANNOT};
@@ -105,7 +106,7 @@ mod plugin {
     fn open(place: &Path) -> Result<(), String> {
         match esde::open(&place.to_string_lossy()) {
             true => Ok(()),
-            false => Err("没能打开这个文件夹".into()),
+            false => Err(tr!("没能打开这个文件夹", "Couldn’t open this folder").into()),
         }
     }
 
@@ -126,7 +127,11 @@ mod plugin {
             }
             ASKS.store(false, Ordering::Release);
             let row = of.as_ref().map_or("add", |(row, _)| row);
-            tell(&folder, &remote, done.as_ref().err().map(|_| (row, CANNOT)));
+            tell(
+                &folder,
+                &remote,
+                done.as_ref().err().map(|_| (row, CANNOT.s())),
+            );
             if done.is_ok() && !chosen.is_empty() {
                 app::ask(Ask::Look(chosen));
             }
@@ -140,7 +145,13 @@ mod plugin {
         fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
             if !host.is_hosted() {
                 if matches!(message, ToPlugin::Open { .. }) {
-                    host.notify("复古游戏需要新一点的 FinalTools，请先更新", Level::Warning);
+                    host.notify(
+                        tr!(
+                            "复古游戏需要新一点的 FinalTools，请先更新",
+                            "Retro Games needs a newer version of FinalTools. Update it first."
+                        ),
+                        Level::Warning,
+                    );
                     host.close();
                 }
                 return;
@@ -169,7 +180,10 @@ mod plugin {
                 return Ok(folder.set_front(front).map_err(|_| CANNOT)?);
             }
             let wish = settings::wish(id, &folder, &Setup::here(&folder));
-            match wish.ok_or("这个文件夹已经不在列表里了")? {
+            match wish.ok_or(tr!(
+                "这个文件夹已经不在列表里了",
+                "This folder is no longer in the list"
+            ))? {
                 Wish::Add => ask(folder, host.remote(), None),
                 Wish::Change(place) => ask(folder, host.remote(), Some((id.into(), place))),
                 Wish::Next => {
@@ -190,6 +204,16 @@ mod plugin {
                 }
             }
             Ok(())
+        }
+
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
+        fn language(&mut self, language: &str, host: &mut Host) {
+            lang::told(language);
+            app::ask(Ask::Language);
+            tell(&Folder::new(host.data_dir()), &host.remote(), None);
         }
 
         fn theme(&mut self, dark: bool, _: &mut Host) {

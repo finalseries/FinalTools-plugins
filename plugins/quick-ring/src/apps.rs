@@ -46,10 +46,12 @@ pub fn installed() -> Vec<App> {
     };
     let is_wanted = |a: &App| {
         let name = a.name.to_lowercase();
+        // One language: what Windows and the makers of programs call it.
         !["卸载", "解除安裝", "uninstall"]
             .iter()
             .any(|w| name.contains(w))
     };
+
     let mut all: Vec<App> = win::programs()
         .into_iter()
         .map(app)

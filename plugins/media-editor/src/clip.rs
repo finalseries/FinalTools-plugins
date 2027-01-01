@@ -20,8 +20,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG
 const DIB: u32 = 8;
 
 /// Puts a picture there, for the window that has it.
-pub fn put(window: HWND, png: &[u8], dib: &[u8]) -> Result<(), String> {
-    let no = |e: windows::core::Error| format!("剪贴板用不了：{}", e.message());
+pub fn put(window: HWND, png: &[u8], dib: &[u8]) -> windows::core::Result<()> {
     // SAFETY: the clipboard is closed again on each way out, and only this thread has it in between.
     unsafe {
         // Another program may be reading it.
@@ -29,7 +28,7 @@ pub fn put(window: HWND, png: &[u8], dib: &[u8]) -> Result<(), String> {
         while let Err(e) = OpenClipboard(Some(window)) {
             tries += 1;
             if tries > 10 {
-                return Err(no(e));
+                return Err(e);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -37,7 +36,7 @@ pub fn put(window: HWND, png: &[u8], dib: &[u8]) -> Result<(), String> {
             .and_then(|()| give(RegisterClipboardFormatW(w!("PNG")), png))
             .and_then(|()| give(DIB, dib));
         let _ = CloseClipboard();
-        done.map_err(no)
+        done
     }
 }
 

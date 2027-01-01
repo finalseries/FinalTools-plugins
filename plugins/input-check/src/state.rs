@@ -574,8 +574,8 @@ impl Pad {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub keys: Presses<Code>,
-    /// What to call the keys that are not on the board.
-    pub others: BTreeMap<Code, String>,
+    /// The keys that are not on the board, and what Windows takes each for ([`crate::keys::other`]).
+    pub others: BTreeMap<Code, u16>,
     /// The most that were held at once.
     pub most: usize,
     pub esc: Option<Instant>,
@@ -593,7 +593,7 @@ impl State {
     }
 
     /// Each of these says whether there is something new to draw.
-    pub fn key_down(&mut self, code: Code, other: Option<String>, when: When) -> bool {
+    pub fn key_down(&mut self, code: Code, other: Option<u16>, when: When) -> bool {
         if !self.keys.down(code, when) {
             return false;
         }

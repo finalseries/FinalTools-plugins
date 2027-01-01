@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "released": "2027-01-01",
   "summary": "截图和照片改一下就能发出去",
   "category": "media",
@@ -14,7 +14,7 @@
     "原来的文件不变；导出的图不带拍摄时间、地点和相机信息"
   ],
   "changes": [
-    "第一版：先能改图片，剪视频随后加上"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -41,5 +41,30 @@
     { "file": "cover.png", "title": "盖住不想给人看的，再标上重点" },
     { "file": "crop.png", "title": "拉出想留下的那一块" },
     { "file": "export.png", "title": "存在原图旁边，原图不变" }
-  ]
+  ],
+  "en": {
+    "summary": "Touch up screenshots and photos, ready to send",
+    "features": [
+      "Drag in an image, or press Ctrl+V to paste a screenshot, and start",
+      "Cover things up: a solid color hides them for good, while pixelation only makes them hard to read",
+      "Crop freely or to 1:1, 4:3, or 16:9, and rotate",
+      "Draw, and add arrows, boxes, and text. You can move, recolor, or delete each one later",
+      "Enter the width you want, and the height follows",
+      "Copy the result straight into a chat, or export it as PNG or JPG",
+      "The original never changes, and exports leave out the date, location, and camera information"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "HEIC, AVIF, and camera RAW need their Windows extensions",
+    "network": "Doesn’t go online",
+    "running": "Ends when you close the window",
+    "cost": "Free",
+    "note": "Edits only images for now, not video. Animated images can’t be opened",
+    "shots": [
+      { "file": "cover-en.png", "title": "Cover what’s private, then point things out" },
+      { "file": "crop-en.png", "title": "Drag out the part you want to keep" },
+      { "file": "export-en.png", "title": "Saved next to the original, which never changes" }
+    ]
+  }
 }

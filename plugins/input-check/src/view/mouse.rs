@@ -2,8 +2,10 @@
 
 use gpui::prelude::*;
 use gpui::{black, div, linear_color_stop, linear_gradient, px, Background, Div, FontWeight};
+use lang::{tr, trf};
 
 use super::drawn;
+use crate::say;
 use crate::state::{Button, Mouse};
 use crate::svg::Sheet;
 use crate::theme;
@@ -92,9 +94,17 @@ pub fn stage(mouse: &Mouse, scale: f32) -> Div {
         }
     };
     let told = |button| match mouse.buttons.get(button) {
-        Some(p) if p.extra > 0 => ("出了两次".to_owned(), theme::orange(), theme::orange()),
-        Some(p) => (format!("{} 次", p.times), theme::ink(), theme::dim()),
-        None => ("还没测".into(), theme::dim(), theme::dim()),
+        Some(p) if p.extra > 0 => (
+            tr!("出了两次", "Registered twice").to_owned(),
+            theme::orange(),
+            theme::orange(),
+        ),
+        Some(p) => (say::clicks(p.times), theme::ink(), theme::dim()),
+        None => (
+            tr!("还没测", "Not tested").into(),
+            theme::dim(),
+            theme::dim(),
+        ),
     };
     let note = |name: &'static str, (says, ink, dim): (String, _, _), y: f32| {
         div()
@@ -120,21 +130,28 @@ pub fn stage(mouse: &Mouse, scale: f32) -> Div {
     let pressed = mouse.buttons.times(Button::Middle);
     let bad = mouse.slips > 0 || (mouse.buttons.get(Button::Middle)).is_some_and(|p| p.extra > 0);
     let wheel = match (turned, pressed) {
-        (0, 0) => ("还没测".to_owned(), theme::dim(), theme::dim()),
+        (0, 0) => (
+            tr!("还没测", "Not tested").to_owned(),
+            theme::dim(),
+            theme::dim(),
+        ),
         _ => {
-            let says = format!("上 {} 格，下 {} 格", mouse.up, mouse.down);
+            let says = say::turned(mouse);
             match bad {
                 true => (says, theme::orange(), theme::orange()),
                 false => (says, theme::ink(), theme::dim()),
             }
         }
     };
-    let wheel = note("滚轮和中键", wheel, 126.)
+    let wheel = note(tr!("滚轮和中键", "Wheel and middle"), wheel, 126.)
         .left(s(590.))
         .when(turned + pressed > 0, |d| {
             d.child(div().child(match mouse.slips {
-                0 => format!("按下 {pressed} 次"),
-                n => format!("往回跳了 {n} 次"),
+                0 => trf!(zh: ("按下 {pressed} 次"), en: ("{}", say::clicks(pressed))),
+                n => trf!(
+                    zh: ("往回跳了 {n} 次"),
+                    en: ("Jumped back {}", lang::count(n, "time", "times"))
+                ),
             }))
         });
     let id = Some("mouse-wires".into());
@@ -146,10 +163,10 @@ pub fn stage(mouse: &Mouse, scale: f32) -> Div {
                 .top(s(10.))
                 .child(picture(Some(mouse), 330. * scale)),
         )
-        .child(left("左键", Button::Left, 44.))
-        .child(left("前进", Button::Forward, 168.))
-        .child(left("后退", Button::Back, 210.))
-        .child(note("右键", told(Button::Right), 44.).left(s(590.)))
+        .child(left(tr!("左键", "Left"), Button::Left, 44.))
+        .child(left(tr!("前进", "Forward"), Button::Forward, 168.))
+        .child(left(tr!("后退", "Back"), Button::Back, 210.))
+        .child(note(tr!("右键", "Right"), told(Button::Right), 44.).left(s(590.)))
         .child(wheel)
 }
 

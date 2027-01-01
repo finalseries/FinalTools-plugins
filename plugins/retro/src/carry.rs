@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf};
+
 use crate::win::{create, delete, rename, take, Held};
 
 /// How much is written before it is asked again whether the person wants it to stop.
@@ -195,25 +197,54 @@ fn copy(mut old: &File, mut new: &File, way: &Way) -> io::Result<()> {
 pub fn why(trouble: &Trouble) -> String {
     let say = |all: &[PathBuf]| {
         let all: Vec<_> = all.iter().map(|p| p.display().to_string()).collect();
-        all.join("、")
+        all.join(lang::comma())
     };
     let e = match trouble {
-        Trouble::Stays => return "已经放好，但原来的那份删不掉，还留在原处".into(),
-        Trouble::Apart(all) => return format!("只移了一部分，请把这些移回来：{}", say(all)),
+        Trouble::Stays => {
+            return tr!(
+                "已经放好，但原来的那份删不掉，还留在原处",
+                "It was moved, but the original couldn’t be deleted and is still there"
+            )
+            .into()
+        }
+        Trouble::Apart(all) => {
+            return trf!(
+                "只移了一部分，请把这些移回来：{}",
+                "Only some files were moved. Move these back: {}",
+                say(all)
+            )
+        }
         Trouble::Left(all) => {
-            return format!("没有移成，原来的都在。那边多出来的请删掉：{}", say(all));
+            return trf!(
+                "没有移成，原来的都在。那边多出来的请删掉：{}",
+                "It wasn’t moved, and the originals are still there. Delete these extra copies: {}",
+                say(all)
+            );
         }
         Trouble::No(e) => e,
     };
     match e.kind() {
-        ErrorKind::AlreadyExists => "那边已经有同名的文件",
-        ErrorKind::Interrupted => "已停止，原来的文件没有动",
-        ErrorKind::StorageFull => "那边的磁盘放不下",
-        ErrorKind::NotFound => "找不到这个文件",
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => "没有权限移动它",
+        ErrorKind::AlreadyExists => tr!(
+            "那边已经有同名的文件",
+            "A file with the same name is already there"
+        ),
+        ErrorKind::Interrupted => tr!(
+            "已停止，原来的文件没有动",
+            "Stopped. The original files weren’t changed"
+        ),
+        ErrorKind::StorageFull => tr!("那边的磁盘放不下", "That disk doesn’t have enough space"),
+        ErrorKind::NotFound => tr!("找不到这个文件", "Couldn’t find the file"),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+            tr!("没有权限移动它", "You don’t have permission to move it")
+        }
         // Another program has it: `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`.
-        _ if matches!(e.raw_os_error(), Some(32 | 33)) => "它正被别的程序使用",
-        _ => "读写磁盘时出了错",
+        _ if matches!(e.raw_os_error(), Some(32 | 33)) => {
+            tr!("它正被别的程序使用", "Another app is using it")
+        }
+        _ => tr!(
+            "读写磁盘时出了错",
+            "Something went wrong while reading or writing the disk"
+        ),
     }
     .into()
 }

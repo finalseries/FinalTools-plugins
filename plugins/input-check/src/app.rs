@@ -13,6 +13,7 @@ use gpui::{
     px, size, App, Application, Bounds, Global, QuitMode, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
+use lang::{tr, Text};
 
 use crate::book::Book;
 use crate::ear::Ear;
@@ -22,13 +23,15 @@ use crate::view::{Panel, Tools, View, PANEL};
 use crate::win::{self, Place};
 use crate::{demo, theme};
 
-pub const TITLE: &str = "键鼠手柄检测";
+pub const TITLE: Text = Text::new("键鼠手柄检测", "Input Test");
 
 /// What another thread asks of the one with the window.
 enum Ask {
     /// The plug-in was chosen, and FinalTools is dark or not. With a panel for its window, the way to it.
     Show(bool, Option<Remote>),
     Theme(bool),
+    /// The person changed it: all that is shown is drawn in it.
+    Language,
     /// A key that FinalTools had no use for.
     Key(Event),
     /// The panel was closed.
@@ -63,6 +66,15 @@ impl Plugin for Guest {
             ToPlugin::Close if host.is_hosted() => Guest::send(Ask::Leave),
             _ => {}
         }
+    }
+
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        Guest::send(Ask::Language);
     }
 
     fn theme(&mut self, dark: bool, _: &mut Host) {
@@ -131,6 +143,16 @@ fn answer(ask: Ask, cx: &mut App) {
             }
             None => cx.quit(),
         },
+        Ask::Language => {
+            if let Some(shown) = shown {
+                let _ = shown.update(cx, |view, window, cx| {
+                    if !view.is_in_panel() {
+                        window.set_window_title(&TITLE);
+                    }
+                    cx.notify();
+                });
+            }
+        }
         Ask::Theme(dark) => {
             theme::set_dark(dark);
             if let Some(shown) = shown {
@@ -193,7 +215,13 @@ fn open(look: Option<String>, panel: Option<Remote>, cx: &mut App) {
         Err(_) => {
             cx.update(|cx| cx.remove_global::<Shown>());
             if let Some(remote) = lost {
-                remote.notify("没能打开检测，请再试一次", Level::Warning);
+                remote.notify(
+                    tr!(
+                        "没能打开检测，请再试一次",
+                        "Couldn’t open the test. Try again."
+                    ),
+                    Level::Warning,
+                );
                 remote.close();
             } else {
                 open_failed();
@@ -210,7 +238,7 @@ fn framed(bounds: Bounds<gpui::Pixels>, made_up: bool, bare: bool) -> WindowOpti
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(800.), px(560.))),
         titlebar: (!bare).then(|| TitlebarOptions {
-            title: Some(TITLE.into()),
+            title: Some(TITLE.s().into()),
             appears_transparent: true,
             ..Default::default()
         }),
@@ -238,16 +266,16 @@ fn stands(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
 }
 
 fn open_failed() {
-    use windows::core::w;
+    use windows::core::HSTRING;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
-    // SAFETY: both strings are static, and the application has no window yet.
+    let says = HSTRING::from(tr!(
+        "无法打开检测窗口，请重新启动插件",
+        "Couldn’t open the test window. Restart the extension."
+    ));
+    let title = HSTRING::from(TITLE.s());
+    // SAFETY: both strings are there for the call, and the application has no window yet.
     unsafe {
-        MessageBoxW(
-            None,
-            w!("无法打开检测窗口，请重新启动插件"),
-            w!("键鼠手柄检测"),
-            MB_ICONERROR,
-        );
+        MessageBoxW(None, &says, &title, MB_ICONERROR);
     }
 }
 
@@ -255,7 +283,10 @@ fn open_failed() {
 fn tools(book: &Book, panel: Option<Remote>, window: &gpui::Window) -> Tools {
     let ear = Ear::new(book.clone());
     if ear.is_none() {
-        book.warn(Some("无法启动键鼠检测，系统快捷键仍然有效"));
+        book.warn(Some(Text::new(
+            "无法启动键鼠检测，系统快捷键仍然有效",
+            "Couldn’t start the keyboard and mouse test. System shortcuts still work",
+        )));
     }
     let pads = Rc::new(Pads::new(book.clone()));
     let shaking = pads.clone();

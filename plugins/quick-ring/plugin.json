@@ -2,12 +2,16 @@
   "api": 2,
   "id": "quick-ring",
   "name": "快捷圆环",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "author": "FinalTools",
   "description": "连按两下 Ctrl，第二下按住不放（也可以改用快捷键），鼠标旁出现圆环，往应用的方向甩一下鼠标，松开就打开。最多放 8 个应用、游戏、文件夹或文件，方向固定，不用看也能选。装了「格式转换」的话，按住 Ctrl 拖文件也用这个圆环选格式。全屏玩游戏时自动让出按键。不联网，不记录。",
   "keywords": ["圆环", "快捷启动", "ring", "yuanhuan", "启动应用"],
   "entry": "quick-ring.exe",
   "background": true,
   "settings": true,
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "Quick Ring",
+    "description": "Press Ctrl twice and hold, or use a shortcut you choose, and a ring appears at the pointer. Flick the mouse toward an app and release to open it. The ring holds up to 8 apps, games, folders, or files, each in a fixed position, so you can choose without looking. With File Converter installed, drag files with Ctrl held to choose a format on the same ring. It stays out of the way in full-screen games. It doesn’t go online or keep records."
+  }
 }

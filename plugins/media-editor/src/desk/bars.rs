@@ -8,14 +8,62 @@ use gpui::{
 use super::*;
 use crate::icons;
 
-const TOOLS: [(Tool, &str, &str, &str); 7] = [
-    (Tool::Cut, "裁剪", icons::CROP, "留下要的部分，也可以旋转"),
-    (Tool::Pen, "画笔", icons::PEN, "随手画"),
-    (Tool::Arrow, "箭头", icons::ARROW, "按住 Shift 画直的"),
-    (Tool::Frame, "方框", icons::FRAME, "按住 Shift 画正方形"),
-    (Tool::Words, "文字", icons::WORDS, "点一下就能打字"),
-    (Tool::Cover, "遮挡", icons::COVER, "盖住不想给人看的地方"),
-    (Tool::Size, "尺寸", icons::SIZE, "改成多宽多高"),
+const TOOLS: [(Tool, Text, &str, Text); 7] = [
+    (
+        Tool::Cut,
+        Text::new("裁剪", "Crop"),
+        icons::CROP,
+        Text::new(
+            "留下要的部分，也可以旋转",
+            "Keep the part you want, or rotate the image",
+        ),
+    ),
+    (
+        Tool::Pen,
+        Text::new("画笔", "Draw"),
+        icons::PEN,
+        Text::new("随手画", "Draw freehand"),
+    ),
+    (
+        Tool::Arrow,
+        Text::new("箭头", "Arrow"),
+        icons::ARROW,
+        Text::new("按住 Shift 画直的", "Hold Shift to keep it straight"),
+    ),
+    (
+        Tool::Frame,
+        Text::new("方框", "Rectangle"),
+        icons::FRAME,
+        Text::new("按住 Shift 画正方形", "Hold Shift to draw a square"),
+    ),
+    (
+        Tool::Words,
+        Text::new("文字", "Text"),
+        icons::WORDS,
+        Text::new("点一下就能打字", "Click the image and type"),
+    ),
+    (
+        Tool::Cover,
+        Text::new("遮挡", "Redact"),
+        icons::COVER,
+        Text::new("盖住不想给人看的地方", "Cover what others shouldn’t see"),
+    ),
+    (
+        Tool::Size,
+        Text::new("尺寸", "Size"),
+        icons::SIZE,
+        Text::new("改成多宽多高", "Change the width and height"),
+    ),
+];
+
+/// Of the colours, for who does not see them.
+const NAMES: [Text; 6] = [
+    Text::new("红", "Red"),
+    Text::new("黄", "Yellow"),
+    Text::new("绿", "Green"),
+    Text::new("蓝", "Blue"),
+    Text::new("黑", "Black"),
+    Text::new("白", "White"),
 ];
 
 /// What a button says when the mouse rests on it.
@@ -58,6 +106,68 @@ fn lies<D: Styled>(d: D) -> D {
 
 fn row() -> Div {
     div().flex().flex_none().items_center()
+}
+
+impl Work {
+    /// Where its file goes, and what is in that.
+    pub(super) fn about(&self) -> String {
+        let path = self.path();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let more = if self.pasted.is_some() {
+            ""
+        } else {
+            EDITED.s()
+        };
+        let kind = if self.jpeg { "jpg" } else { "png" };
+        let name = format!("{stem}{more}.{kind}");
+        let place = match self.pasted.is_some() {
+            true => trf!(
+                "存成「{name}」，放在「图片」文件夹里。",
+                "Saves as “{name}” in your Pictures folder."
+            ),
+            false => trf!(
+                "存成「{name}」，放在原图旁边，原来的图不变。",
+                "Saves as “{name}” next to the original, which doesn’t change."
+            ),
+        };
+        let about = match (self.jpeg, self.source.clear) {
+            (true, true) => tr!("透明的地方会变成白色。", "Transparent areas turn white."),
+            _ => tr!(
+                "里面没有拍摄地点和相机信息。",
+                "It doesn’t include the location or camera information."
+            ),
+        };
+        format!("{place}{}{about}", lang::gap())
+    }
+
+    /// What is asked before it goes.
+    pub(super) fn lost_by(&self, next: &Next) -> String {
+        let then = match next {
+            Next::Close => tr!(
+                "关掉以后，改过的就没有了。",
+                "If you close it, your changes will be lost."
+            ),
+            Next::Open(_) => tr!(
+                "换一张以后，改过的就没有了。",
+                "If you open another image, your changes will be lost."
+            ),
+        };
+        let place = match self.pasted.is_some() {
+            true => tr!(
+                "导出的图会放在「图片」文件夹。",
+                "The exported image goes in your Pictures folder."
+            ),
+            false => tr!(
+                "导出的图会放在原图旁边。",
+                "The exported image goes next to the original."
+            ),
+        };
+        if self.is_copied() {
+            let copied = tr!("它只复制过。", "It was only copied.");
+            return format!("{copied}{}{then}\n{place}", lang::gap());
+        }
+        format!("{then}\n{place}")
+    }
 }
 
 impl Desk {
@@ -189,7 +299,7 @@ impl Desk {
         let open = self.sign(
             "open",
             icons::OPEN,
-            "打开图片（Ctrl+O）",
+            tr!("打开图片（Ctrl+O）", "Open Image (Ctrl+O)"),
             true,
             cx,
             |d, w, cx| d.choose(w, cx),
@@ -208,8 +318,8 @@ impl Desk {
             None => work.steps.now.size(),
         };
         let name = match work.pasted {
-            true => "刚贴上的图".into(),
-            false => work.path.file_name().unwrap_or_default().to_string_lossy(),
+            Some(_) => tr!("刚贴上的图", "Pasted image").into(),
+            None => work.place.file_name().unwrap_or_default().to_string_lossy(),
         };
         let name = div()
             .flex()
@@ -234,16 +344,22 @@ impl Desk {
         let busy = matches!(self.tool, Some(Tool::Cut | Tool::Size));
         let export = match busy || !free {
             true => self
-                .pill("export", "导出…", cx, |d, w, cx| d.show_export(w, cx))
+                .pill("export", tr!("导出…", "Export…"), cx, |d, w, cx| {
+                    d.show_export(w, cx)
+                })
                 .font_weight(FontWeight::SEMIBOLD)
                 .bg(theme::well()),
-            false => self.main("export", "导出…", cx, |d, w, cx| d.show_export(w, cx)),
+            false => self.main("export", tr!("导出…", "Export…"), cx, |d, w, cx| {
+                d.show_export(w, cx)
+            }),
         };
         bar.child(name)
             .when(!self.view.fits, |d| {
                 let near = (self.view.k * 100.).round();
                 let whole = self
-                    .pill("whole", "看整张", cx, |d, _, _| d.view.fits = true)
+                    .pill("whole", tr!("看整张", "Zoom to Fit"), cx, |d, _, _| {
+                        d.view.fits = true
+                    })
                     .text_color(theme::faint())
                     .tooltip(tip("Ctrl+0"));
                 let says = div().text_size(px(12.)).text_color(theme::faint());
@@ -252,7 +368,7 @@ impl Desk {
             .child(self.sign(
                 "undo",
                 icons::UNDO,
-                "撤销（Ctrl+Z）",
+                tr!("撤销（Ctrl+Z）", "Undo (Ctrl+Z)"),
                 can_undo,
                 cx,
                 |d, w, cx| d.back_or_on(false, w, cx),
@@ -260,17 +376,23 @@ impl Desk {
             .child(self.sign(
                 "redo",
                 icons::REDO,
-                "重做（Ctrl+Y）",
+                tr!("重做（Ctrl+Y）", "Redo (Ctrl+Y)"),
                 can_redo,
                 cx,
                 |d, w, cx| d.back_or_on(true, w, cx),
             ))
             .child(
-                self.pill("copy", "复制", cx, |d, w, cx| d.copy(w, cx))
+                self.pill("copy", tr!("复制", "Copy"), cx, |d, w, cx| d.copy(w, cx))
                     .when(!free, |d| d.text_color(theme::pale()))
-                    .tooltip(tip("复制改好的图，直接贴到聊天里（Ctrl+C）")),
+                    .tooltip(tip(tr!(
+                        "复制改好的图，直接贴到聊天里（Ctrl+C）",
+                        "Copy the edited image to paste into a chat (Ctrl+C)"
+                    ))),
             )
-            .child(export.tooltip(tip("存成新的文件，原来的不变（Ctrl+S）")))
+            .child(export.tooltip(tip(tr!(
+                "存成新的文件，原来的不变（Ctrl+S）",
+                "Save as a new file and keep the original (Ctrl+S)"
+            ))))
     }
 
     /// What there is to choose about the tool that is in the hand.
@@ -285,32 +407,47 @@ impl Desk {
             .text_color(theme::faint());
         match self.tool {
             Some(Tool::Cut) => {
-                let names = RATIOS.map(|r| r.0);
+                let names = RATIOS.map(|r| r.0.s());
                 line.child(
                     self.choices("ratio", &names, self.ratio, cx, |d, n, w, cx| {
                         d.ratio = n;
                         d.renew(w, cx);
                     }),
                 )
-                .child(self.pill("turn", "旋转 90°", cx, |d, w, cx| d.turn(w, cx)))
-                .child(self.main("cut", "完成", cx, |d, w, cx| d.finish_cut(w, cx)))
+                .child(self.pill(
+                    "turn",
+                    tr!("旋转 90°", "Rotate Right"),
+                    cx,
+                    |d, w, cx| d.turn(w, cx),
+                ))
+                .child(self.main("cut", tr!("完成", "Done"), cx, |d, w, cx| {
+                    d.finish_cut(w, cx)
+                }))
             }
             Some(Tool::Cover) => {
                 let says = match self.mosaic {
-                    false => "完全盖住，看不回来",
-                    true => "只是看不清，重要的内容请用实色",
+                    false => tr!(
+                        "完全盖住，看不回来",
+                        "Covered completely. What’s underneath can’t be recovered"
+                    ),
+                    true => tr!(
+                        "只是看不清，重要的内容请用实色",
+                        "Only harder to read. For anything important, use Solid"
+                    ),
                 };
                 let is = usize::from(self.mosaic);
-                line.child(
-                    self.choices("cover", &["实色", "马赛克"], is, cx, |d, n, _, _| {
-                        d.mosaic = n == 1
-                    }),
-                )
+                line.child(self.choices(
+                    "cover",
+                    &[tr!("实色", "Solid"), tr!("马赛克", "Pixelate")],
+                    is,
+                    cx,
+                    |d, n, _, _| d.mosaic = n == 1,
+                ))
                 .child(says)
             }
             Some(Tool::Size) => {
                 let size = self.typed_size(cx).or_else(|| self.look().map(Look::size));
-                let high = size.map_or(String::new(), |s| format!("×　{}", s.1));
+                let high = size.map_or(String::new(), |s| trf!("×　{}", "×  {}", s.1));
                 let part = |d: &mut Desk, by: f32, w: &mut Window, cx: &mut Context<Desk>| {
                     if let Some(size) = d.look().map(Look::size) {
                         d.widen_to(((size.0 as f32 * by).round() as u32).max(1), w, cx);
@@ -325,19 +462,30 @@ impl Desk {
                     .border_color(theme::line())
                     .bg(theme::bar())
                     .child(self.wide.clone());
-                line.child("宽")
+                line.child(WIDTH.s())
                     .child(field)
                     .child(div().min_w(px(64.)).child(high))
                     .child(self.pill("half", "50%", cx, move |d, w, cx| part(d, 0.5, w, cx)))
                     .child(self.pill("most", "75%", cx, move |d, w, cx| part(d, 0.75, w, cx)))
-                    .child(self.main("size", "改好", cx, |d, w, cx| d.widen(w, cx)))
+                    .child(self.main("size", tr!("改好", "Resize"), cx, |d, w, cx| {
+                        d.widen(w, cx)
+                    }))
             }
             None if self.chosen().is_none() => {
                 let marks = self.look().map_or(0, |l| l.marks.len());
                 let says = match (self.picked, marks) {
-                    (Some(_), _) => "拖动移到别处，按 Delete 删掉",
-                    (None, 0) => "滚轮放大缩小，Ctrl+V 换一张",
-                    (None, _) => "拖动可以移动画好的东西，按 Delete 删掉",
+                    (Some(_), _) => tr!(
+                        "拖动移到别处，按 Delete 删掉",
+                        "Drag to move it, or press Delete to delete it"
+                    ),
+                    (None, 0) => tr!(
+                        "滚轮放大缩小，Ctrl+V 换一张",
+                        "Scroll to zoom. Press Ctrl+V to open another image"
+                    ),
+                    (None, _) => tr!(
+                        "拖动可以移动画好的东西，按 Delete 删掉",
+                        "Drag anything you’ve added to move it, or press Delete to delete it"
+                    ),
                 };
                 line.child(says)
             }
@@ -349,7 +497,7 @@ impl Desk {
         let is = self.chosen().map_or(COLORS[self.color], |m| m.color);
         let each = COLORS.iter().enumerate().map(|(n, [r, g, b])| {
             let hex = u32::from_be_bytes([0, *r, *g, *b]);
-            let name = ["红", "黄", "绿", "蓝", "黑", "白"][n];
+            let name = NAMES[n].s();
             let ring = if COLORS[n] == is {
                 theme::accent()
             } else {
@@ -387,7 +535,11 @@ impl Desk {
             Some(mark) => matches!(mark.shape, Shape::Words { .. }),
             None => self.tool == Some(Tool::Words),
         };
-        let name = if words { "大小" } else { "粗细" };
+        let name = if words {
+            tr!("大小", "Size")
+        } else {
+            tr!("粗细", "Thickness")
+        };
         let knob = BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.3));
         // What the mouse is over is where the knob can be, and a little more to take hold of.
         let line = div()
@@ -436,6 +588,7 @@ impl Desk {
             .iter()
             .enumerate()
             .map(|(n, (tool, name, data, says))| {
+                let name = name.s();
                 let is = self.tool == Some(*tool);
                 let color = if is { gpui::white() } else { theme::text() };
                 self.button(("tool", n), name, cx, move |d, w, cx| {
@@ -451,9 +604,9 @@ impl Desk {
                 .text_color(color)
                 .when(is, |d| d.bg(theme::accent()))
                 .when(!is, |d| d.hover(|d| d.bg(theme::hover())))
-                .tooltip(tip(*says))
+                .tooltip(tip(says.s()))
                 .child(icon(data, color))
-                .child(*name)
+                .child(name)
             });
         let each: Vec<_> = each.collect();
         lies(row().gap(px(2.)).p(px(5.)).rounded(px(14.)).children(each))
@@ -468,7 +621,9 @@ impl Desk {
             .items_center()
             .justify_center();
         if self.opening.is_some() {
-            return middle.text_color(theme::faint()).child("正在打开…");
+            return middle
+                .text_color(theme::faint())
+                .child(tr!("正在打开…", "Opening…"));
         }
         middle.child(
             div()
@@ -487,16 +642,24 @@ impl Desk {
                         .mt(px(14.))
                         .text_size(px(17.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("拖一张图片进来"),
+                        .child(tr!("拖一张图片进来", "Drag an image here")),
                 )
                 .child(
                     div()
                         .mt(px(4.))
                         .mb(px(20.))
                         .text_color(theme::faint())
-                        .child("也可以按 Ctrl+V 贴上刚截的图"),
+                        .child(tr!(
+                            "也可以按 Ctrl+V 贴上刚截的图",
+                            "Or press Ctrl+V to paste a screenshot"
+                        )),
                 )
-                .child(self.main("choose", "选择文件", cx, |d, w, cx| d.choose(w, cx))),
+                .child(self.main(
+                    "choose",
+                    tr!("选择文件", "Choose File…"),
+                    cx,
+                    |d, w, cx| d.choose(w, cx),
+                )),
         )
     }
 
@@ -550,23 +713,12 @@ impl Desk {
         match self.card.as_ref()? {
             Card::Export => {
                 let work = self.work.as_ref()?;
-                let stem = work.path.file_stem().unwrap_or_default().to_string_lossy();
-                let more = if work.pasted { "" } else { "-编辑" };
-                let kind = if work.jpeg { "jpg" } else { "png" };
-                let place = match work.pasted {
-                    true => "放在「图片」文件夹里。",
-                    false => "放在原图旁边，原来的图不变。",
-                };
-                let about = match (work.jpeg, work.source.clear) {
-                    (true, true) => "透明的地方会变成白色。",
-                    _ => "里面没有拍摄地点和相机信息。",
-                };
                 let is = usize::from(work.jpeg);
                 let form = div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("格式")
+                    .child(tr!("格式", "Format"))
                     .child(self.choices("form", &["PNG", "JPG"], is, cx, |d, n, _, _| {
                         if let Some(work) = &mut d.work {
                             work.jpeg = n == 1;
@@ -576,8 +728,10 @@ impl Desk {
                     .my(px(14.))
                     .text_size(px(12.))
                     .text_color(theme::faint())
-                    .child(format!("存成「{stem}{more}.{kind}」，{place}{about}"));
-                let save = self.main("save", "导出", cx, |d, w, cx| d.save(w, cx));
+                    .child(work.about());
+                let save = self.main("save", tr!("导出", "Export"), cx, |d, w, cx| {
+                    d.save(w, cx)
+                });
                 let card = card.right(px(10.)).top(px(46.)).w(px(300.));
                 Some(
                     card.child(form)
@@ -588,33 +742,32 @@ impl Desk {
             }
             Card::Lose(next) => {
                 let work = self.work.as_ref()?;
-                let copied = if work.is_copied() {
-                    "它只复制过。"
-                } else {
-                    ""
+                let says = work.lost_by(next);
+                let export = match next {
+                    Next::Close => tr!("导出并关掉", "Export and Close"),
+                    Next::Open(_) => tr!("导出再换", "Export and Continue"),
                 };
-                let place = if work.pasted {
-                    "「图片」文件夹"
-                } else {
-                    "原图旁边"
-                };
-                let (then, lose, export) = match next {
-                    Next::Close => ("关掉", "不要了", "导出并关掉"),
-                    Next::Open(_) => ("换一张", "不要了", "导出再换"),
-                };
-                let says = format!("{copied}{then}以后，改过的就没有了。\n导出的图会放在{place}。");
                 let export = self.main("first", export, cx, |d, w, cx| d.export_first(w, cx));
-                let stay = self.pill("stay", "继续改", cx, |d, _, _| d.card = None);
+                let stay = self.pill("stay", tr!("继续改", "Keep Editing"), cx, |d, _, _| {
+                    d.card = None
+                });
                 let lose = self
-                    .pill("lose", lose, cx, |d, w, cx| d.lose(w, cx))
+                    .pill("lose", tr!("不要了", "Discard"), cx, |d, w, cx| {
+                        d.lose(w, cx)
+                    })
                     .text_color(theme::danger());
-                let card = card.relative().w(px(360.)).p(px(20.));
+                // The three buttons are beside each other, and longer in English.
+                let wide = match lang::current() {
+                    lang::Lang::Zh => 360.,
+                    lang::Lang::En => 440.,
+                };
+                let card = card.relative().w(px(wide)).p(px(20.));
                 let card = card
                     .child(
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("这张图还没有导出"),
+                            .child(tr!("这张图还没有导出", "This image hasn’t been exported")),
                     )
                     .child(
                         div()
@@ -650,18 +803,21 @@ impl Desk {
         let saving = self.saving.is_some() && self.card.is_none();
         let busy = saving || (self.opening.is_some() && self.work.is_some());
         let (text, file, bad) = match &self.note {
-            _ if busy && saving => ("正在处理…".into(), None, false),
-            _ if busy => ("正在打开…".into(), None, false),
-            Some(note) => (note.text.clone(), note.file.clone(), note.bad),
+            _ if busy && saving => (tr!("正在处理…", "Processing…").into(), None, false),
+            _ if busy => (tr!("正在打开…", "Opening…").into(), None, false),
+            Some(note) => ((note.says)(), note.file.clone(), note.bad),
             None => return None,
         };
         let show = file.map(|file| {
-            self.button("show", "在文件夹里显示", cx, move |_, _, cx| {
-                cx.reveal_path(&file)
-            })
+            self.button(
+                "show",
+                tr!("在文件夹里显示", "Show in File Explorer"),
+                cx,
+                move |_, _, cx| cx.reveal_path(&file),
+            )
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::accent())
-            .child("在文件夹里显示")
+            .child(tr!("在文件夹里显示", "Show in File Explorer"))
         });
         let line = lies(row())
             .occlude()

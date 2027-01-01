@@ -23,6 +23,8 @@ use ft_plugin_guest::core::protocol::ToPlugin;
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
 
+use lang::tr;
+
 use hub::{Claim, Word};
 pub use win::{open, OPEN};
 
@@ -72,7 +74,15 @@ impl Plugin for QuickRing {
     }
 
     fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
         let _ = self.words.send(Word::Dark(host.dark()));
+    }
+
+    fn language(&mut self, language: &str, host: &mut Host) {
+        lang::told(language);
+        let _ = self.words.send(Word::Language);
+        let page = self.settings(host);
+        host.settings(page);
     }
 
     fn theme(&mut self, dark: bool, _: &mut Host) {
@@ -91,11 +101,15 @@ impl Plugin for QuickRing {
             return done;
         }
         if claim.is_first() {
-            return Err("没有保存，请再试一次".into());
+            return Err(tr!("没有保存，请再试一次", "Couldn’t save this. Try again.").into());
         }
         // It is being done.
         let done = answered.recv_timeout(LAST);
-        done.unwrap_or(Err("还没有回应。关掉这一页再打开，看看有没有保存".into()))
+        done.unwrap_or(Err(tr!(
+            "还没有回应。关掉这一页再打开，看看有没有保存",
+            "No response yet. Close this page and open it again to see whether it was saved."
+        )
+        .into()))
     }
 
     fn quit(&mut self, _: &mut Host) {

@@ -30,11 +30,12 @@ use ft_plugin_guest::core::ui::{Event, Kind, Node, Tree};
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{Context, PathPromptOptions, RenderImage, SharedString, Task};
+use lang::{tr, trf, Text};
 use own_window::hosted::{Stand, LARGE};
 
 use crate::esde;
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
-use crate::kept::{Case, Face, Folder, Kept};
+use crate::kept::{Case, Face, Folder, Kept, CANNOT};
 use crate::library::{self, search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
@@ -256,7 +257,8 @@ pub struct Board {
     slides: Option<bool>,
     laid: Rc<RefCell<pages::Laid>>,
 
-    said: Option<SharedString>,
+    /// Made into words each time it is drawn: the language may be another one meanwhile.
+    said: Option<Box<dyn Fn() -> SharedString>>,
     unsaid: Task<()>,
     /// The games that were handed to their emulators, and when.
     starts: BTreeMap<Arc<str>, Instant>,
@@ -421,12 +423,21 @@ impl Board {
         cx.notify();
     }
 
-    pub fn say(&mut self, words: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn say<T: Into<SharedString>>(
+        &mut self,
+        words: impl Fn() -> T + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.say_for(SAID, words, cx);
     }
 
-    fn say_for(&mut self, long: Duration, words: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.said = Some(words.into());
+    fn say_for<T: Into<SharedString>>(
+        &mut self,
+        long: Duration,
+        words: impl Fn() -> T + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.said = Some(Box::new(move || words().into()));
         self.unsaid = cx.spawn(async move |board, cx| {
             cx.background_executor().timer(long).await;
             let _ = board.update(cx, |board, cx| {
@@ -437,11 +448,15 @@ impl Board {
         cx.notify();
     }
 
+    fn said(&self) -> Option<SharedString> {
+        self.said.as_ref().map(|words| words())
+    }
+
     /// Whether it is on the disk.
     fn write(&mut self, cx: &mut Context<Self>) -> bool {
         let done = self.folder.write(&self.kept).is_ok();
         if !done {
-            self.say("没能记住这次的改动，磁盘可能满了或不能写入", cx);
+            self.say(|| CANNOT.s(), cx);
         }
         done
     }
@@ -518,14 +533,18 @@ impl Board {
             News::Started(id, Err(trouble)) => {
                 self.starts.remove(&id);
                 match trouble {
-                    esde::Trouble::Words(words) => self.say(words, cx),
+                    esde::Trouble::Words(words) => self.say(move || words.s(), cx),
                     esde::Trouble::NoEmulator => self.open_needs(id, cx),
                 }
             }
             News::Spot(new, kept) => {
-                let words = match kept && self.add_spot(new) {
-                    true => "已存下这里",
-                    false => "没能存下这里，磁盘可能满了或不能写入",
+                let kept = kept && self.add_spot(new);
+                let words = move || match kept {
+                    true => tr!("已存下这里", "Saved"),
+                    false => tr!(
+                        "没能存下这里，磁盘可能满了或不能写入",
+                        "Couldn’t save. The disk may be full or read-only"
+                    ),
                 };
                 self.say(words, cx);
             }
@@ -611,14 +630,30 @@ impl Board {
             .filter(|n| fresh.contains(&*self.games[*n].id))
             .collect();
         match new[..] {
-            [] => self.say("里面没有能玩的游戏", cx),
+            [] => self.say(
+                || {
+                    tr!(
+                        "里面没有能玩的游戏",
+                        "No games that can be played were found"
+                    )
+                },
+                cx,
+            ),
             [one] => {
                 self.go_to(one);
-                self.say(format!("已加入「{}」", self.games[one].found.name), cx);
+                let name = self.games[one].found.name.clone();
+                self.say(move || trf!("已加入「{name}」", "Added “{name}”"), cx);
             }
             [first, ..] => {
                 self.go_to(first);
-                self.say(format!("已加入 {} 个游戏", new.len()), cx);
+                let count = new.len();
+                let words = move || {
+                    trf!(
+                        zh: ("已加入 {count} 个游戏"),
+                        en: ("Added {}", lang::count(count, "game", "games"))
+                    )
+                };
+                self.say(words, cx);
             }
         }
         self.say_trouble(cx);
@@ -644,13 +679,15 @@ impl Board {
 
     /// For whoever has no folder for games yet. It is opened, for them to put some into it.
     fn make_folder(&mut self, cx: &mut Context<Self>) {
+        // It is called as in the language of now.
+        self.look_around();
         match settings::make(&self.folder, self.setup.made.clone()) {
             Ok(made) => {
                 self.other_places(Vec::new(), cx);
                 crate::tell(&self.folder, &self.remote, None);
                 self.open_outside(&made.to_string_lossy(), cx);
             }
-            Err(words) => self.say(words, cx),
+            Err(words) => self.say(move || words.s(), cx),
         }
     }
 
@@ -688,7 +725,10 @@ impl Board {
         self.write(cx);
         let left = self.games.iter().filter(|g| g.id != id);
         self.take(left.map(|g| g.found.clone()).collect());
-        self.say("已从游戏库移除。文件和存档都还在，再拖进来就回来了", cx);
+        self.say(|| tr!(
+            "已从游戏库移除。文件和存档都还在，再拖进来就回来了",
+            "Removed from the library. The file and saves are still there. To bring the game back, drag it in again"
+        ), cx);
         self.changed(cx);
     }
 
@@ -833,7 +873,8 @@ impl Board {
             return;
         }
         self.starts.insert(id.clone(), Instant::now());
-        self.say_for(STARTS, starting(&found.name, setup.deck.is_some()), cx);
+        let (name, deck) = (found.name.clone(), setup.deck.is_some());
+        self.say_for(STARTS, move || starting(&name, deck), cx);
         let news = self.news.clone();
         let test = self.test;
         std::thread::spawn(move || {
@@ -857,12 +898,14 @@ impl Board {
     }
 
     /// It could not begin. Its file may be another one, or gone. So it is read again, whatever is known of it.
-    fn fails(&mut self, game: usize, words: String, cx: &mut Context<Self>) {
+    fn fails(&mut self, game: usize, words: Option<Text>, cx: &mut Context<Self>) {
         self.kept.known.remove(&self.games[game].found.path);
         self.session = None;
         self.leave(cx);
         self.look_for_games();
-        self.say(words, cx);
+        if let Some(words) = words {
+            self.say(move || words.s(), cx);
+        }
     }
 
     pub fn begin(&mut self, game: usize, from: From, cx: &mut Context<Self>) {
@@ -901,7 +944,7 @@ impl Board {
         });
         self.plays(cx);
         if let Some(words) = trouble {
-            self.say(words, cx);
+            self.say(move || words.s(), cx);
         }
     }
 
@@ -943,7 +986,7 @@ impl Board {
                 State::Loads | State::Goes => {}
                 State::Fails => {
                     let game = session.game;
-                    return self.fails(game, now.trouble.unwrap_or_default(), cx);
+                    return self.fails(game, now.trouble, cx);
                 }
                 State::Stands => {
                     let new = now.seconds - session.counted;
@@ -959,7 +1002,7 @@ impl Board {
             }
         }
         if let Some(words) = trouble {
-            self.say(words, cx);
+            self.say(move || words.s(), cx);
         }
     }
 
@@ -1000,7 +1043,7 @@ impl Board {
     }
 
     /// Ends the game, if there is one. All of it is written down after this, or it is said what could not be.
-    fn end_session(&mut self) -> Option<String> {
+    fn end_session(&mut self) -> Option<Text> {
         let session = self.session.take()?;
         let play = session.play?;
         if self.page == Page::Play {
@@ -1036,7 +1079,7 @@ impl Board {
             self.greet(cx);
         }
         if let Some(words) = trouble {
-            self.say(words, cx);
+            self.say(move || words.s(), cx);
         }
         self.grows = false;
         (self.spots, self.cases) = (false, false);
@@ -1144,10 +1187,18 @@ impl Board {
         };
         let id = self.games[session.game].id.clone();
         if self.folder.put_face(&id, Face::Cover, &picture).is_err() {
-            return self.say("没能换封面，磁盘可能满了或不能写入", cx);
+            return self.say(
+                || {
+                    tr!(
+                        "没能换封面，磁盘可能满了或不能写入",
+                        "Couldn’t change the cover. The disk may be full or read-only"
+                    )
+                },
+                cx,
+            );
         }
         self.faces.put((id, Face::Cover), Some(picture));
-        self.say("已设为封面", cx);
+        self.say(|| tr!("已设为封面", "Cover changed"), cx);
     }
 
     /// From the beginning. Where it was left is kept as a spot, for whoever did not mean it.
@@ -1156,7 +1207,7 @@ impl Board {
         // If it is played now, where it is comes to the disk with this.
         if let Some(words) = self.end_session() {
             self.leave(cx);
-            return self.say(words, cx);
+            return self.say(move || words.s(), cx);
         }
         let id = self.games[game].id.clone();
         let broken = io::ErrorKind::InvalidData;
@@ -1164,7 +1215,7 @@ impl Board {
             Ok(Some(moment)) => match fits(&self.order(game, From::Start), &moment) {
                 Ok(true) => Ok(Some(moment)),
                 Ok(false) => Err(broken.into()),
-                Err(words) => return self.fails(game, words.into(), cx),
+                Err(words) => return self.fails(game, Some(words), cx),
             },
             left => left,
         };
@@ -1175,7 +1226,15 @@ impl Board {
         });
         let Ok(left) = left else {
             self.leave(cx);
-            return self.say("读不出上次停下的地方，所以没有从头开始", cx);
+            return self.say(
+                || {
+                    tr!(
+                        "读不出上次停下的地方，所以没有从头开始",
+                        "Couldn’t read where you left off, so the game didn’t start over"
+                    )
+                },
+                cx,
+            );
         };
         let kept = left.is_some();
         if let Some(moment) = left {
@@ -1191,12 +1250,28 @@ impl Board {
             let put = self.folder.put_spot(&new.id, number, &moment, &new.picture);
             if put.is_err() || !self.add_spot(new) {
                 self.leave(cx);
-                return self.say("没能先存下原来的进度，所以没有从头开始", cx);
+                return self.say(
+                    || {
+                        tr!(
+                            "没能先存下原来的进度，所以没有从头开始",
+                            "Couldn’t save your old progress first, so the game didn’t start over"
+                        )
+                    },
+                    cx,
+                );
             }
         }
         self.begin(game, From::Start, cx);
         if kept {
-            self.say("已从头开始，原来的进度在「存档」里", cx);
+            self.say(
+                || {
+                    tr!(
+                        "已从头开始，原来的进度在「存档」里",
+                        "Started over. Your old progress is in Saves"
+                    )
+                },
+                cx,
+            );
         }
     }
 
@@ -1596,11 +1671,13 @@ impl Board {
 }
 
 fn starting(name: &str, deck: bool) -> String {
-    let more = match deck {
-        true => "。EmuDeck 可能会先同步存档，要等一会儿",
-        false => "…",
-    };
-    format!("正在打开「{name}」{more}")
+    match deck {
+        true => trf!(
+            "正在打开「{name}」。EmuDeck 可能会先同步存档，要等一会儿",
+            "Opening “{name}”. EmuDeck may sync your saves first"
+        ),
+        false => trf!("正在打开「{name}」…", "Opening “{name}”…"),
+    }
 }
 
 /// News that is there already, for when nobody waits for more.

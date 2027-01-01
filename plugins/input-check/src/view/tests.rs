@@ -393,39 +393,101 @@ fn the_paths_of_the_lock_are_whole() {
 /// Every view is drawn, with all sizes of window.
 #[gpui::test]
 fn all_of_it_is_drawn(cx: &mut TestAppContext) {
-    for look in [
-        "start",
-        "keyboard",
-        "keyboard,fine",
-        "keyboard,list",
-        "mouse",
-        "mouse,list",
-        "pad",
-        "pad,other",
-        "pad,list",
-        "pad,none",
-        "start,panel",
-        "keyboard,panel",
-        "open,panel",
-        "open,fine,panel",
-    ] {
-        let book = Book::default();
-        crate::demo::fill(&book, look);
-        let tools = Tools {
-            panel: look.contains("panel").then(Panel::default),
-            ..Tools::default()
-        };
-        let (_, cx) =
-            cx.add_window_view(|window, cx| View::new(book, tools, Some(look), window, cx));
-        for (w, h) in [
-            (800., 560.),
-            (940., 620.),
-            PANEL,
-            (2560., 1400.),
-            (300., 200.),
-        ] {
-            cx.simulate_resize(gpui::size(px(w), px(h)));
-            cx.run_until_parked();
-        }
+    for look in LOOKS {
+        draw(look, cx);
     }
+}
+
+/// What [`crate::demo`] can show.
+const LOOKS: [&str; 14] = [
+    "start",
+    "keyboard",
+    "keyboard,fine",
+    "keyboard,list",
+    "mouse",
+    "mouse,list",
+    "pad",
+    "pad,other",
+    "pad,list",
+    "pad,none",
+    "start,panel",
+    "keyboard,panel",
+    "open,panel",
+    "open,fine,panel",
+];
+
+fn draw(look: &'static str, cx: &mut TestAppContext) {
+    let book = Book::default();
+    crate::demo::fill(&book, look);
+    let tools = Tools {
+        panel: look.contains("panel").then(Panel::default),
+        ..Tools::default()
+    };
+    let (_, cx) = cx.add_window_view(|window, cx| View::new(book, tools, Some(look), window, cx));
+    for (w, h) in [
+        (800., 560.),
+        (940., 620.),
+        PANEL,
+        (2560., 1400.),
+        (300., 200.),
+    ] {
+        cx.simulate_resize(gpui::size(px(w), px(h)));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
+    use crate::{demo, keys, say};
+    lang::with(Lang::En, || {
+        for look in LOOKS {
+            let book = Book::default();
+            demo::fill(&book, look);
+            let state = &book.read();
+            let all = {
+                let of = |d| {
+                    let (head, rows) = (say::headline(d, state), say::rows(d, state));
+                    let rows = rows.iter().map(|r| format!("{} / {}", r.name, r.under));
+                    format!(
+                        "{} / {}\n{}",
+                        head.title,
+                        head.under,
+                        rows.collect::<Vec<_>>().join("\n")
+                    )
+                };
+                let results = say::results(state);
+                let ends = format!("{} / {}", results.title, results.under);
+                [Device::ALL.map(of).join("\n"), ends, say::text(state)].join("\n")
+            };
+            assert!(!lang::has_chinese(&all), "{look}: {all}");
+            draw(look, cx);
+        }
+        let says = |look: &str| {
+            let book = Book::default();
+            demo::fill(&book, look);
+            say::text(&book.read())
+        };
+        let keyboard = says("keyboard");
+        for text in [
+            "[Keyboard] E key sometimes registers twice (",
+            " presses, 2 extra, only 18 ms apart)",
+            "Not in the picture: Volume Up)",
+            "\nMost keys held at once: ",
+        ] {
+            assert!(keyboard.contains(text), "{text} in {keyboard}");
+        }
+        let mouse = says("mouse");
+        for text in [
+            "Back button: Check (12 presses, 1 extra, ",
+            "Right button: OK (11 clicks)",
+            "Scroll wheel: OK (18 up, 15 down)",
+        ] {
+            assert!(mouse.contains(text), "{text} in {mouse}");
+        }
+        assert!(says("pad").contains("Right stick button"));
+        assert_eq!(keys::other(0xe030, 0xaf), "Volume Up");
+        assert_eq!(keys::other(0xe0ab, 0xff), "Key E0AB");
+        let names = KEYS.iter().map(|k| keys::name(k.code)).collect::<String>();
+        assert!(!lang::has_chinese(&names), "{names}");
+    });
 }

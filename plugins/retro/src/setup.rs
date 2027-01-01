@@ -4,21 +4,23 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use lang::Text;
+
 use crate::find::{self, EmuDeck};
 use crate::kept::{Folder, Shown};
 use crate::sort::CONSOLES;
 use crate::{esde, settings, win};
 
 /// What is played in the panel, by ES-DE's names.
-const PLAYED_HERE: [(&str, &str); 3] = [
-    ("gba", "Game Boy Advance"),
-    ("gb", "Game Boy"),
-    ("gbc", "Game Boy Color"),
+const PLAYED_HERE: [(&str, Text); 3] = [
+    ("gba", Text::same("Game Boy Advance")),
+    ("gb", Text::same("Game Boy")),
+    ("gbc", Text::same("Game Boy Color")),
 ];
 
 /// The folders in one that is laid out by consoles, and what each is for. By ES-DE's names, so that it is the same one that every
 /// other program of this kind knows.
-pub fn folders() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub fn folders() -> impl Iterator<Item = (&'static str, Text)> {
     let others = CONSOLES
         .iter()
         .map(|(folder, called, _)| (*folder, *called));

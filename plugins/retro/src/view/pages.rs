@@ -8,6 +8,7 @@ use gpui::{
     Bounds, BoxShadow, ClickEvent, Context, Div, ExternalPaths, Font, FontFallbacks, FontWeight,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Stateful, Window,
 };
+use lang::{tr, trf, Lang};
 
 use own_window::hosted::LARGE;
 
@@ -56,6 +57,11 @@ pub fn title(size: f32) -> Div {
         .line_height(px((size * 1.25).round()))
 }
 
+/// One that ends in dots where there is no more room. What is cut off begins a little under its line: a g goes there.
+fn one_line(size: f32) -> Div {
+    title(size).truncate().pb(px(4.)).mb(px(-4.))
+}
+
 /// Measures where an element is, for the pointer.
 fn measure(to: impl FnOnce(Bounds<Pixels>) + 'static) -> impl IntoElement {
     canvas(move |bounds, _, _| to(bounds), |_, (), _, _| {})
@@ -90,7 +96,7 @@ impl Render for Board {
         if more {
             window.request_animation_frame();
         }
-        let said = self.said.clone().map(|words| {
+        let said = self.said().map(|words| {
             layer()
                 .flex()
                 .justify_center()
@@ -144,7 +150,7 @@ impl Board {
                 .justify_center()
                 .text_size(px(16.))
                 .text_color(theme::dim())
-                .child("正在读取游戏…")
+                .child(tr!("正在读取游戏…", "Loading games…"))
                 .into_any_element();
         }
         let dusk = (self.dusk.clone(), super::stage::night(&self.dusk));
@@ -157,9 +163,17 @@ impl Board {
         let there = self.roms.clone();
         let hint: SharedString = match &there {
             Some(roms) => {
-                format!("哪台主机的都行，会帮你放进对的文件夹：{}", roms.display()).into()
+                trf!(
+                    "哪台主机的都行，会帮你放进对的文件夹：{}",
+                    "Drop in games for any console. Each goes in the right folder: {}",
+                    roms.display()
+                )
+                .into()
             }
-            None => "GBA、GB、GBC 直接在这里玩，PSP、PS2 等用你电脑上的模拟器打开".into(),
+            None => tr!(
+                "GBA、GB、GBC 直接在这里玩，PSP、PS2 等用你电脑上的模拟器打开",
+                "GBA, GB, and GBC games play right here. PSP, PS2, and others open in an emulator on this PC"
+            ).into(),
         };
         layer()
             .child(picture)
@@ -180,7 +194,7 @@ impl Board {
                     .justify_end()
                     .pb(px(22.))
                     .text_color(gpui::white())
-                    .child(title(44.).child("把游戏拖进来"))
+                    .child(title(44.).child(tr!("把游戏拖进来", "Drag your games here")))
                     .child(
                         div()
                             .mt(px(6.))
@@ -194,17 +208,27 @@ impl Board {
                             .flex()
                             .gap(px(10.))
                             .child(
-                                main("files", parts::file, "选择文件…", On::Game)
-                                    .on_click(cx.listener(|b, _, _, cx| b.choose(false, cx))),
+                                main(
+                                    "files",
+                                    parts::file,
+                                    tr!("选择文件…", "Choose Files…"),
+                                    On::Game,
+                                )
+                                .on_click(cx.listener(|b, _, _, cx| b.choose(false, cx))),
                             )
                             .child(
-                                other("folder", parts::grid, Some("选择文件夹…".into()), On::Game)
-                                    .on_click(cx.listener(|b, _, _, cx| b.choose(true, cx))),
+                                other(
+                                    "folder",
+                                    parts::grid,
+                                    Some(tr!("选择文件夹…", "Choose Folder…").into()),
+                                    On::Game,
+                                )
+                                .on_click(cx.listener(|b, _, _, cx| b.choose(true, cx))),
                             )
                             .child({
                                 let words = match there {
-                                    Some(_) => "打开游戏文件夹",
-                                    None => "建一个文件夹",
+                                    Some(_) => tr!("打开游戏文件夹", "Open Games Folder"),
+                                    None => tr!("建一个文件夹", "Create Folder"),
                                 };
                                 other("place", parts::folder, Some(words.into()), On::Game)
                                     .on_click(cx.listener(move |b, _, _, cx| match &there {
@@ -228,7 +252,10 @@ impl Board {
                             .hover(|d| d.bg(On::Game.well().0))
                             .active(|d| d.opacity(0.75))
                             .on_click(cx.listener(|b, _, _, cx| b.open_consoles(cx)))
-                            .child("添加 PSP、PS2 等其他主机的游戏")
+                            .child(tr!(
+                                "添加 PSP、PS2 等其他主机的游戏",
+                                "Add games for PSP, PS2, and other consoles"
+                            ))
                             .child(icon(parts::onward, 15., gpui::white())),
                     )
                     .child(
@@ -236,7 +263,10 @@ impl Board {
                             .mt(px(16.))
                             .text_size(px(12.5))
                             .text_color(gpui::white().opacity(0.68))
-                            .child("请用你自己的游戏文件。存档只留在这台电脑上。"),
+                            .child(tr!(
+                                "请用你自己的游戏文件。存档只留在这台电脑上。",
+                                "Use your own game files. Saves stay on this PC."
+                            )),
                     ),
             )
             .into_any_element()
@@ -280,17 +310,19 @@ impl Board {
         let kept = kept.filter(|k| k.played > 0);
         if let Some(away) = &self.games[game].found.away {
             // How long it was played only its emulator knows.
-            let last = kept.map(|k| when::say(when::clock(k.played), when::clock(when::now())));
-            let last = last.map_or("还没打开过".into(), |last| format!("上次打开 {last}"));
+            let last = kept.map(|k| when::inside(when::clock(k.played), when::clock(when::now())));
+            let last = last.map_or(tr!("还没打开过", "Not opened yet").into(), |last| {
+                trf!("上次打开 {last}", "Last opened {last}")
+            });
             return format!("{} · {last}", self.called(&away.console)).into();
         }
         match kept {
             Some(kept) => {
                 let (then, now) = (when::clock(kept.played), when::clock(when::now()));
-                let (last, long) = (when::say(then, now), when::long(kept.seconds));
-                format!("上次玩到 {last} · {long}").into()
+                let (last, long) = (when::inside(then, now), when::long(kept.seconds));
+                trf!("上次玩到 {last} · {long}", "Last played {last} · {long}").into()
             }
-            None => "还没玩过".into(),
+            None => tr!("还没玩过", "Not played yet").into(),
         }
     }
 
@@ -299,11 +331,11 @@ impl Board {
             return layer().into_any_element();
         };
         let begins = if self.games[game].is_away() {
-            "打开"
+            tr!("打开", "Open")
         } else if self.was_left(game) {
-            "继续"
+            tr!("继续", "Continue")
         } else {
-            "开始"
+            tr!("开始", "Play")
         };
         let spots = self.count_spots(game);
         let name = self.games[game].found.name.clone();
@@ -311,8 +343,12 @@ impl Board {
             .absolute()
             .left(px(36.))
             .bottom(px(26.))
-            .w(px(540.))
-            .child(title(25.).truncate().child(name))
+            // The buttons beside it are wider in English.
+            .w(px(match lang::current() {
+                Lang::Zh => 540.,
+                Lang::En => 450.,
+            }))
+            .child(one_line(25.).child(name))
             .child(
                 div()
                     .text_size(px(14.5))
@@ -335,11 +371,16 @@ impl Board {
                 )),
             )
             .child(
-                other("consoles", parts::pad, Some("主机".into()), On::Library)
-                    .on_click(cx.listener(|board, _, _, cx| board.open_consoles(cx))),
+                other(
+                    "consoles",
+                    parts::pad,
+                    Some(tr!("主机", "Consoles").into()),
+                    On::Library,
+                )
+                .on_click(cx.listener(|board, _, _, cx| board.open_consoles(cx))),
             )
             .when(spots > 0, |d| {
-                let words = format!("存档 {spots}").into();
+                let words = saves(spots).into();
                 d.child(
                     other("spots", parts::spots, Some(words), On::Library)
                         .on_click(cx.listener(|board, _, _, cx| board.open_spots(cx))),
@@ -380,19 +421,40 @@ impl Board {
         type Does = fn(&mut Board, &mut Context<Board>);
         type Line = (&'static str, &'static str, &'static str, Does);
         let played = self.game().is_some_and(|g| self.was_left(g));
-        let over: Option<Line> = Some(("over", parts::again, "从头开始", Board::start_over));
+        let over: Option<Line> = Some((
+            "over",
+            parts::again,
+            tr!("从头开始", "Start Over"),
+            Board::start_over,
+        ));
         let groups: [Vec<Line>; 4] = [
             over.filter(|_| played).into_iter().collect(),
             vec![
-                ("files", parts::file, "添加游戏…", |b, cx| {
-                    b.choose(false, cx)
-                }),
-                ("folder", parts::folder, "添加文件夹…", |b, cx| {
-                    b.choose(true, cx)
-                }),
+                (
+                    "files",
+                    parts::file,
+                    tr!("添加游戏…", "Add Games…"),
+                    |b, cx| b.choose(false, cx),
+                ),
+                (
+                    "folder",
+                    parts::folder,
+                    tr!("添加文件夹…", "Add Folder…"),
+                    |b, cx| b.choose(true, cx),
+                ),
             ],
-            vec![("keys", parts::keys, "按键…", Board::open_keys)],
-            vec![("away", parts::remove, "从游戏库移除", Board::remove)],
+            vec![(
+                "keys",
+                parts::keys,
+                tr!("按键…", "Controls…"),
+                Board::open_keys,
+            )],
+            vec![(
+                "away",
+                parts::remove,
+                tr!("从游戏库移除", "Remove from Library"),
+                Board::remove,
+            )],
         ];
         let mut lines = Vec::new();
         for group in groups.into_iter().filter(|g| !g.is_empty()) {
@@ -435,19 +497,20 @@ impl Board {
                 .justify_center()
                 .pb(px(24.))
                 .child(icon(parts::look, 46., theme::dim()))
-                .child(
-                    title(24.)
-                        .mt(px(16.))
-                        .max_w(px(760.))
-                        .truncate()
-                        .child(format!("没有找到「{}」", self.text)),
-                )
+                .child(one_line(24.).mt(px(16.)).max_w(px(760.)).child(trf!(
+                    "没有找到「{}」",
+                    "No results for “{}”",
+                    self.text
+                )))
                 .child(
                     div()
                         .mt(px(5.))
                         .text_size(px(15.))
                         .text_color(theme::dim())
-                        .child("试试游戏名里的几个字，或主机名，比如 PSP"),
+                        .child(tr!(
+                            "试试游戏名里的几个字，或主机名，比如 PSP",
+                            "Try part of the game’s name, or a console such as PSP"
+                        )),
                 )
                 .into_any_element();
         }
@@ -533,16 +596,16 @@ impl Board {
                             div()
                                 .text_size(px(15.))
                                 .text_color(theme::dim())
-                                .child(format!("{count} 个游戏")),
+                                .child(trf!(
+                                    zh: ("{count} 个游戏"),
+                                    en: ("{}", lang::count(count, "game", "games"))
+                                )),
                         ),
                 ),
-            None => layer().child(
-                title(26.)
-                    .absolute()
-                    .left(px(44.))
-                    .top(px(25.))
-                    .child(format!("{count} 个结果")),
-            ),
+            None => layer().child(title(26.).absolute().left(px(44.)).top(px(25.)).child(trf!(
+                zh: ("{count} 个结果"),
+                en: ("{}", lang::count(count, "result", "results"))
+            ))),
         };
         // A row that is cut off fades out: there is more below.
         let ground = theme::ground();
@@ -598,7 +661,7 @@ impl Board {
                 .text_color(gpui::white())
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("4 倍速")
+                .child(tr!("4 倍速", "4× speed"))
         });
         layer().children(fast).into_any_element()
     }
@@ -623,11 +686,18 @@ impl Board {
         let strong = self.grown;
         let scrubs = self.slides == Some(true);
         let words = match ago {
-            _ if !begun => "上次停下的地方".into(),
-            0 => "已暂停".into(),
-            n => format!("{n} 秒前"),
+            _ if !begun => tr!("上次停下的地方", "Where you left off").into(),
+            0 => tr!("已暂停", "Paused").into(),
+            n => trf!(
+                zh: ("{n} 秒前"),
+                en: ("{} ago", lang::count(n, "second", "seconds"))
+            ),
         };
-        let goes = if ago > 0 { "从这里继续" } else { "继续" };
+        let goes = if ago > 0 {
+            tr!("从这里继续", "Continue Here")
+        } else {
+            tr!("继续", "Continue")
+        };
         let middle = if self.cases {
             self.case_row(window, cx)
         } else if self.spots {
@@ -654,7 +724,7 @@ impl Board {
             .gap(px(6.))
             .when(begun, |d| {
                 d.child(
-                    named("save", parts::save, "存下这里")
+                    named("save", parts::save, tr!("存下这里", "Save"))
                         .on_click(cx.listener(|b, _, _, cx| b.keep_spot(cx))),
                 )
             })
@@ -663,8 +733,8 @@ impl Board {
                     "spots",
                     parts::spots,
                     match spots {
-                        0 => "存档".to_string(),
-                        n => format!("存档 {n}"),
+                        0 => tr!("存档", "Saves").to_string(),
+                        n => saves(n),
                     },
                 )
                 .on_click(cx.listener(|b, _, _, cx| {
@@ -673,12 +743,12 @@ impl Board {
                 })),
             )
             .child(
-                named("over", parts::again, "从头开始")
+                named("over", parts::again, tr!("从头开始", "Start Over"))
                     .on_click(cx.listener(|b, _, _, cx| b.start_over(cx))),
             )
             .when(begun, |d| {
                 d.child(
-                    named("cover", parts::cover, "设为封面")
+                    named("cover", parts::cover, tr!("设为封面", "Set Cover"))
                         .on_click(cx.listener(|b, _, _, cx| b.set_cover(cx))),
                 )
             });
@@ -690,15 +760,15 @@ impl Board {
             .gap(px(6.))
             .child(self.volume(cx))
             .child(
-                named("cases", parts::shell, "外壳")
+                named("cases", parts::shell, tr!("外壳", "Shell"))
                     .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
             )
             .child(
-                named("keys", parts::keys, "按键")
+                named("keys", parts::keys, tr!("按键", "Controls"))
                     .on_click(cx.listener(|b, _, _, cx| b.open_keys(cx))),
             )
             .child(
-                named("wall", parts::grid, "游戏库")
+                named("wall", parts::grid, tr!("游戏库", "Library"))
                     .on_click(cx.listener(|b, _, _, cx| b.leave(cx))),
             );
         let go = div()
@@ -924,7 +994,7 @@ impl Board {
                 vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.5))]
             };
             div()
-                .id(case.name())
+                .id(("case", case as usize))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -973,7 +1043,10 @@ impl Board {
                     .text_size(px(11.))
                     .line_height(px(16.))
                     .text_color(gpui::white().opacity(0.45))
-                    .child("「真机样子」的图由 mezzb 绘制，来自 libretro，CC BY 4.0"),
+                    .child(tr!(
+                        "「真机样子」的图由 mezzb 绘制，来自 libretro，CC BY 4.0",
+                        "“Photo” artwork by mezzb, from libretro, CC BY 4.0"
+                    )),
             )
             .into_any_element()
     }
@@ -993,7 +1066,10 @@ impl Board {
         let spots = self.kept.games.get(&*id).map(|k| k.spots.clone());
         let spots = spots.unwrap_or_default();
         if spots.is_empty() {
-            let words = "还没有存档。点「存下这里」就有了";
+            let words = tr!(
+                "还没有存档。点「存下这里」就有了",
+                "No saves yet. Click Save to keep this moment"
+            );
             return row
                 .pb(px(150.))
                 .text_size(px(16.))
@@ -1076,6 +1152,12 @@ impl Board {
                         div()
                             .text_size(px(if high > 60. { 12.5 } else { 10.5 }))
                             .line_height(px(18.))
+                            // In English it is longer than the small pictures are wide.
+                            .when(high < 60. && lang::current() == Lang::En, |d| {
+                                d.w(px(high * self.games[game].ratio()))
+                                    .h(px(36.))
+                                    .text_center()
+                            })
                             .child(name),
                     ),
             );
@@ -1159,15 +1241,26 @@ impl Board {
             }
         }
         let (head, words): (SharedString, SharedString) = match ask {
-            None => ("按键".into(), "点哪个，就换哪个".into()),
+            None => (
+                tr!("按键", "Controls").into(),
+                tr!("点哪个，就换哪个", "Click a button to change it").into(),
+            ),
             Some(button) => (
                 if self.asks.pad {
-                    "按一下手柄上的键"
+                    tr!("按一下手柄上的键", "Press a button on the controller")
                 } else {
-                    "按一下新的键"
+                    tr!("按一下新的键", "Press the new key")
                 }
                 .into(),
-                format!("给「{}」换一个，Esc 不换", button.name()).into(),
+                trf!(
+                    zh: ("给「{}」换一个，Esc 不换", button.name()),
+                    en: (
+                        "Choose a new {} for {}. Press Esc to cancel",
+                        if self.asks.pad { "button" } else { "key" },
+                        button.name()
+                    )
+                )
+                .into(),
             ),
         };
         let choice = |id: &'static str, words: &'static str, pad: bool| {
@@ -1227,17 +1320,17 @@ impl Board {
                             .p(px(3.))
                             .rounded_full()
                             .bg(theme::well())
-                            .child(choice("keyboard", "键盘", false))
-                            .child(choice("pad", "手柄", true)),
+                            .child(choice("keyboard", tr!("键盘", "Keyboard"), false))
+                            .child(choice("pad", tr!("手柄", "Controller"), true)),
                     ),
             )
             .child(
-                link("reset", "恢复默认")
+                link("reset", tr!("恢复默认", "Restore Defaults"))
                     .left(px(44.))
                     .on_click(cx.listener(|b, _, _, cx| b.reset_keys(cx))),
             )
             .child(
-                link("done", "完成")
+                link("done", tr!("完成", "Done"))
                     .right(px(44.))
                     .text_color(theme::accent())
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1286,6 +1379,10 @@ fn cross(up: f32) -> AnyElement {
         // The shadow of the second is not on the first.
         .child(bar(168.5, 260., 65., 100.).rounded(px(0.)))
         .into_any_element()
+}
+
+fn saves(n: usize) -> String {
+    trf!(zh: ("存档 {n}"), en: ("{}", lang::count(n, "Save", "Saves")))
 }
 
 fn groove() -> Div {

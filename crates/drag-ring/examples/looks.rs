@@ -1,11 +1,13 @@
 //! Writes pictures of the ring into the folder it is given: at several sizes of the screen, all it can be. Those of what is
-//! opened are first.
+//! opened are first. With `FT_PLUGIN_LANGUAGE=en` they are in English, as they are of the plug-ins.
 
 #[cfg(windows)]
 fn main() {
     use drag_ring::look::{Motion, Painter, Scene};
     use drag_ring::{Part, Say};
     let to = std::path::PathBuf::from(std::env::args_os().nth(1).expect("a folder"));
+    let is_english = std::env::var("FT_PLUGIN_LANGUAGE").is_ok_and(|l| l == "en");
+    let of = |zh: &'static str, en: &'static str| if is_english { en } else { zh };
     let part = |(name, note, way): &(&str, &str, u16)| Part {
         id: 0,
         name: (*name).into(),
@@ -16,20 +18,20 @@ fn main() {
     let four = [
         ("JPG", "", 0),
         ("PNG", "", 90),
-        ("PDF", "合成 1 份", 180),
-        ("PDF", "各 1 份", 270),
+        ("PDF", of("合成 1 份", "One file"), 180),
+        ("PDF", of("各 1 份", "One each"), 270),
     ];
     let pdf = [
-        ("JPG", "每页 1 张", 0),
-        ("PNG", "每页 1 张", 90),
-        ("PDF", "拆成单页", 270),
+        ("JPG", of("每页 1 张", "1 per page"), 0),
+        ("PNG", of("每页 1 张", "1 per page"), 90),
+        ("PDF", of("拆成单页", "By page"), 270),
     ];
     let six = [
         ("JPG", "", 0),
         ("WebP", "", 45),
         ("PNG", "", 90),
-        ("PDF", "合成 1 份", 180),
-        ("PDF", "各 1 份", 270),
+        ("PDF", of("合成 1 份", "One file"), 180),
+        ("PDF", of("各 1 份", "One each"), 270),
         ("GIF", "", 315),
     ];
     let done = |what: &str, then: &str| Say::Done {
@@ -48,15 +50,19 @@ fn main() {
     let film = [
         ("MP4", "", 0),
         ("GIF", "", 90),
-        ("MP3", "只留声音", 180),
+        ("MP3", of("只留声音", "Audio only"), 180),
         ("WebM", "", 270),
     ];
     let word = [
         ("MD", "Markdown", 0),
-        ("HTML", "网页", 90),
+        ("HTML", of("网页", "Web page"), 90),
         ("TXT", "", 180),
     ];
-    let notes = [("Word", "", 0), ("HTML", "网页", 90), ("TXT", "", 180)];
+    let notes = [
+        ("Word", "", 0),
+        ("HTML", of("网页", "Web page"), 90),
+        ("TXT", "", 180),
+    ];
     type Row<'a> = (
         &'a [(&'a str, &'a str, u16)],
         usize,
@@ -75,32 +81,60 @@ fn main() {
             &four,
             12,
             Some(0),
-            Some(going(Some((5, 12)), 5.0 / 12.0, "转成 JPG")),
-        ),
-        (&four, 1, Some(0), Some(going(None, 0.0, "转成 JPG"))),
-        (&four, 1, Some(0), Some(done("已转成 JPG", "打开文件夹"))),
-        (
-            &four,
-            1,
-            Some(0),
-            Some(failed("PDF 有密码", "先去掉密码再转")),
+            Some(going(
+                Some((5, 12)),
+                5.0 / 12.0,
+                of("转成 JPG", "Converting to JPG"),
+            )),
         ),
         (
             &four,
             1,
             Some(0),
-            Some(failed("没有转成", "这台电脑还不能解码 HEIC")),
+            Some(going(None, 0.0, of("转成 JPG", "Converting to JPG"))),
+        ),
+        (
+            &four,
+            1,
+            Some(0),
+            Some(done(
+                of("已转成 JPG", "Converted to JPG"),
+                of("打开文件夹", "Open folder"),
+            )),
+        ),
+        (
+            &four,
+            1,
+            Some(0),
+            Some(failed(
+                of("PDF 有密码", "Locked PDF"),
+                of("先去掉密码再转", "Remove its password"),
+            )),
+        ),
+        (
+            &four,
+            1,
+            Some(0),
+            Some(failed(
+                of("没有转成", "Couldn’t convert"),
+                of("这台电脑还不能解码 HEIC", "No HEIC support"),
+            )),
         ),
         (&film, 1, Some(0), None),
         (&film, 1, None, None),
-        (&film, 1, Some(0), Some(going(None, 0.37, "转成 MP4"))),
+        (
+            &film,
+            1,
+            Some(0),
+            Some(going(None, 0.37, of("转成 MP4", "Converting to MP4"))),
+        ),
         (
             &film,
             1,
             Some(0),
             Some(Say::Ask {
-                what: "还缺 FFmpeg".into(),
-                then: "点这里下载 37 MB".into(),
+                what: of("还缺 FFmpeg", "Needs FFmpeg").into(),
+                then: of("点这里下载 37 MB", "Download 37 MB").into(),
             }),
         ),
         (&word, 1, Some(0), None),
@@ -122,14 +156,14 @@ fn main() {
         drag_ring::Icon::new(png.info().width, png.info().height, dots)
     };
     let programs = [
-        ("手柄检测", "input-check", 0),
-        ("音乐", "roon", 90),
-        ("系统监控", "system-monitor", 180),
-        ("AI 生图", "imagegen", 270),
-        ("复古游戏", "retro", 45),
-        ("磁盘空间分析工具", "disk-space", 135),
+        (of("手柄检测", "Input Test"), "input-check", 0),
+        (of("音乐", "Music"), "roon", 90),
+        (of("系统监控", "System Monitor"), "system-monitor", 180),
+        (of("AI 生图", "AI Images"), "imagegen", 270),
+        (of("复古游戏", "Retro Games"), "retro", 45),
+        (of("磁盘空间分析工具", "Disk Space"), "disk-space", 135),
         ("LocalSend", "localsend", 225),
-        ("文件编辑器", "editor", 315),
+        (of("文件编辑器", "File Editor"), "editor", 315),
     ];
     let programs = programs.map(|(name, id, way)| Part {
         icon: icon(id),
@@ -137,9 +171,9 @@ fn main() {
     });
     let mut painter = Painter::default();
     for scale in [1.0, 1.5, 2.0] {
-        let of = |n: usize, many: usize| (many, Some(n));
+        let one = |n: usize, many: usize| (many, Some(n));
         let mut scenes = vec![(8, None), (3, Some(1))];
-        scenes.extend((0..8).map(|n| of(n, 8)));
+        scenes.extend((0..8).map(|n| one(n, 8)));
         for (n, (many, chosen)) in scenes.into_iter().enumerate() {
             let parts = &programs[..many];
             let motion = Motion::opened(chosen.map(|c| (c, parts[c].way)));

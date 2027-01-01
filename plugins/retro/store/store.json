@@ -1,5 +1,5 @@
 {
-  "version": "0.4.1",
+  "version": "0.5.0",
   "released": "2027-01-01",
   "summary": "在面板里玩你自己的复古游戏，回车就接着上次玩",
   "category": "media",
@@ -15,11 +15,7 @@
     "PSP、PS2、NDS 等主机的游戏也在同一面墙上，在「主机」页按主机分开放，用你电脑上的模拟器打开；还没有模拟器，会告诉你装哪个。有 EmuDeck 会自动接上，没有也能玩"
   ],
   "changes": [
-    "修好很多 GBA 游戏一直有爆音的问题",
-    "电脑忙的时候，声音不再断断续续",
-    "快进时的声音更干净，暂停和继续时不再「啪」一声",
-    "用 ES-DE 当界面时，收起面板再打开，马上就是离开时的样子，不用重新等它启动",
-    "装了 EmuDeck 的话，第一次打开 ES-DE 也快很多"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "feature",
@@ -104,5 +100,33 @@
     { "file": "pause.png", "title": "玩错了，往回倒一点再继续" },
     { "file": "consoles.png", "title": "其他主机的游戏也放进来" },
     { "file": "far.png", "title": "缩小就能看到全部游戏" }
-  ]
+  ],
+  "en": {
+    "summary": "Your own retro games in the panel. Press Enter to pick up where you left off",
+    "features": [
+      "GBA, GB, and GBC games play right in the panel. Just drag in the files, even zipped ones",
+      "All your games are on one photo wall that you can drag and zoom. With 15 or more, it goes on forever in every direction",
+      "Your place is kept automatically. Close the panel to pause, and press Enter next time to continue from there",
+      "Made a mistake? Go back to any point in the last minute and continue from there",
+      "Games play inside a handheld whose buttons light up as you press them. While paused, switch to a photo of a real one, or no shell for a larger picture",
+      "Save any moment, up to 12 for each game. Hold Tab to fast-forward",
+      "Play with a keyboard or an Xbox controller, and change the controls as you like",
+      "PSP, PS2, NDS, and other games share the wall, sorted by console under Consoles. They open in your emulators, with or without EmuDeck. If one is missing, you’re told which to install"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "FinalTools 0.18.0 or later, and your own game files. Games for other consoles also need an emulator. If you don’t have one, you’re told which to install",
+    "network": "Doesn’t go online. Saves stay on this PC. Your browser opens an emulator’s website only when you click its button. Whether other emulators go online is up to them",
+    "running": "The game pauses and keeps your place when you close the panel or switch to another app. ES-DE then waits where you left it for up to half an hour",
+    "cost": "Free",
+    "note": "No games included. Contains mGBA (MPL-2.0). Shell art: mezzb / libretro (CC BY 4.0, cropped). Screenshots show homebrew such as Skyland and Tobu Tobu Girl. Other covers are made up",
+    "shots": [
+      { "file": "wall-en.png", "title": "All your games on one photo wall" },
+      { "file": "play-en.png", "title": "Play right in the panel" },
+      { "file": "pause-en.png", "title": "Made a mistake? Go back a little and continue" },
+      { "file": "consoles-en.png", "title": "Games for other consoles fit in, too" },
+      { "file": "far-en.png", "title": "Zoom out to see every game" }
+    ]
+  }
 }

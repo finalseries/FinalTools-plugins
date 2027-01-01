@@ -1,5 +1,5 @@
 {
-  "version": "0.1.1",
+  "version": "0.2.0",
   "released": "2027-01-01",
   "summary": "连按两下 Ctrl，甩一下鼠标就打开应用",
   "category": "system",
@@ -14,8 +14,7 @@
     "也可以改用 Alt+Q 这样的快捷键；方向和名字都可以改"
   ],
   "changes": [
-    "默认改成连按两下 Ctrl，第二下按住不放，不再和游戏的 Alt+Q 冲突；自己选过按键的不变",
-    "新增「不启动圆环的程序」，适合用窗口模式玩的游戏"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -51,5 +50,30 @@
       "file": "files.png",
       "title": "按住 Ctrl 拖文件，选一个格式"
     }
-  ]
+  ],
+  "en": {
+    "summary": "Press Ctrl twice and flick the mouse to open an app",
+    "features": [
+      "Press Ctrl twice and hold, flick the mouse toward an app, and release to open it",
+      "Up to 8 apps, games, folders, or files, each in a fixed position. Once you know them, you don’t need to look",
+      "Choose from the icons on your desktop, type a name, or drag an icon into the panel",
+      "Shortcuts to games from Steam and other stores work, too",
+      "Turns off in full-screen games and comes back when you leave them. For games in a window, add them to the list of apps without the ring",
+      "With File Converter installed, drag files with Ctrl held to choose a format on the same ring",
+      "You can use a shortcut such as Alt+Q instead, and change positions and names"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "To convert files by dragging, install File Converter 0.4.0 or later",
+    "network": "Doesn’t go online. Doesn’t record what you open or which keys you press",
+    "running": "Waits in the background for you to press Ctrl twice or hold your shortcut. You can turn it off in Management Center › My Extensions",
+    "cost": "Free",
+    "note": "The ring may not respond while a window that runs as administrator is in front",
+    "shots": [
+      { "file": "ring-en.png", "title": "Flick the mouse toward an app" },
+      { "file": "panel-en.png", "title": "Choose which apps go on the ring" },
+      { "file": "files-en.png", "title": "Drag files with Ctrl held to choose a format" }
+    ]
+  }
 }

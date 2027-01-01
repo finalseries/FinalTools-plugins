@@ -12,6 +12,7 @@ use gpui::{
     px, App, Bounds, ClipboardEntry, Context, Entity, ExternalPaths, FocusHandle, Focusable,
     KeyDownEvent, PathPromptOptions, Pixels, Point, SharedString, Subscription, Task, Window,
 };
+use lang::{tr, trf, Text};
 use line_field::{Colors, Field, Said};
 
 use crate::cut;
@@ -37,12 +38,16 @@ const COLORS: [[u8; 3]; 6] = [
     [0x11, 0x11, 0x11],
     [0xff, 0xff, 0xff],
 ];
+/// What a new file's name has after the original's.
+const EDITED: Text = Text::new("-编辑", "-edited");
+const WIDTH: Text = Text::new("宽", "Width");
+const WORDS: Text = Text::new("图片上的文字", "Text on the image");
 const WIDTHS: (f32, f32) = (2., 20.);
-const RATIOS: [(&str, Option<f32>); 4] = [
-    ("自由", None),
-    ("1:1", Some(1.)),
-    ("4:3", Some(4. / 3.)),
-    ("16:9", Some(16. / 9.)),
+const RATIOS: [(Text, Option<f32>); 4] = [
+    (Text::new("自由", "Freeform"), None),
+    (Text::same("1:1"), Some(1.)),
+    (Text::same("4:3"), Some(4. / 3.)),
+    (Text::same("16:9"), Some(16. / 9.)),
 ];
 /// Other programs take a picture from the clipboard as a whole, and more of it than this is more than most can hold.
 const MOST_COPIED: u64 = 100_000_000;
@@ -82,9 +87,10 @@ enum Card {
 struct Work {
     source: Arc<Source>,
     steps: Steps,
-    /// The file, or the one it would have been.
-    path: PathBuf,
-    pasted: bool,
+    /// The file, or for what was pasted the folder it goes to.
+    place: PathBuf,
+    /// When it was pasted.
+    pasted: Option<String>,
     /// As it is in a file.
     filed: Look,
     /// As it was when it was last copied, and the number the clipboard had then.
@@ -93,6 +99,17 @@ struct Work {
 }
 
 impl Work {
+    /// The file, or the one it would have been. What was pasted is called that in the language that is shown.
+    fn path(&self) -> PathBuf {
+        match &self.pasted {
+            Some(when) => {
+                let name = trf!("截图 {when}.png", "Screenshot {when}.png");
+                self.place.join(name)
+            }
+            None => self.place.clone(),
+        }
+    }
+
     fn is_copied(&self) -> bool {
         self.copied.as_ref().is_some_and(|c| c.0 == self.steps.now)
     }
@@ -117,7 +134,8 @@ struct Typing {
 
 /// Something said for a moment.
 struct Note {
-    text: SharedString,
+    /// Asked for each time it is drawn: the language may be another one by then.
+    says: Box<dyn Fn() -> SharedString>,
     /// The file it is about.
     file: Option<PathBuf>,
     bad: bool,
@@ -178,7 +196,7 @@ impl Desk {
             selection: theme::selection(),
             caret: theme::accent(),
         };
-        let wide = cx.new(|cx| Field::new("", "宽", 13., colors, cx).named("宽"));
+        let wide = cx.new(|cx| Field::new("", WIDTH.s(), 13., colors, cx).named(WIDTH.s()));
         let said = cx.subscribe_in(&wide, window, |desk, _, said, window, cx| match said {
             Said::Enter => desk.widen(window, cx),
             Said::Escape => desk.pick(None, window, cx),
@@ -214,6 +232,16 @@ impl Desk {
         }
     }
 
+    /// The language is another one.
+    pub fn language(&mut self, cx: &mut Context<Self>) {
+        self.wide
+            .update(cx, |f, cx| f.rename(WIDTH.s(), WIDTH.s(), cx));
+        if let Some(typing) = &self.typing {
+            typing.field.update(cx, |f, cx| f.rename("", WORDS.s(), cx));
+        }
+        cx.notify();
+    }
+
     fn look(&self) -> Option<&Look> {
         self.work.as_ref().map(|w| &w.steps.now)
     }
@@ -224,17 +252,25 @@ impl Desk {
         self.work.as_ref().is_some_and(new)
     }
 
-    fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.tell(text.into(), None, false, cx);
-    }
-
-    fn warn(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.tell(text.into(), None, true, cx);
-    }
-
-    fn tell(
+    fn say<T: Into<SharedString>>(
         &mut self,
-        text: SharedString,
+        says: impl Fn() -> T + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.tell(says, None, false, cx);
+    }
+
+    fn warn<T: Into<SharedString>>(
+        &mut self,
+        says: impl Fn() -> T + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.tell(says, None, true, cx);
+    }
+
+    fn tell<T: Into<SharedString>>(
+        &mut self,
+        says: impl Fn() -> T + 'static,
         file: Option<PathBuf>,
         bad: bool,
         cx: &mut Context<Self>,
@@ -248,7 +284,7 @@ impl Desk {
             });
         });
         self.note = Some(Note {
-            text,
+            says: Box::new(move || says().into()),
             file,
             bad,
             _gone: gone,
@@ -260,7 +296,15 @@ impl Desk {
     pub fn open(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) {
         if let What::File(path) = &what {
             if convert_core::kind(path) == Some(Kind::Video) {
-                return self.warn("现在还只能改图片，剪视频随后加上", cx);
+                return self.warn(
+                    || {
+                        tr!(
+                            "现在还只能改图片，剪视频随后加上",
+                            "Only images can be edited for now. Video editing is coming later"
+                        )
+                    },
+                    cx,
+                );
             }
         }
         self.hold = None;
@@ -276,14 +320,18 @@ impl Desk {
 
     fn begin(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) {
         self.card = None;
-        let (pasted, path) = match &what {
-            What::File(path) => (false, path.clone()),
+        let (pasted, place) = match &what {
+            What::File(path) => (None, path.clone()),
             What::Bytes(_) => {
-                let name = format!("截图 {}.png", clip::now());
-                (true, self.pictures.clone().unwrap_or_default().join(name))
+                let folder = self.pictures.clone().unwrap_or_default();
+                (Some(clip::now()), folder)
             }
         };
-        let name = path.clone();
+        // What was pasted is a picture, whatever the folder is called.
+        let name = match pasted {
+            Some(_) => place.join("pasted.png"),
+            None => place.clone(),
+        };
         let read = cx.background_executor().spawn(async move {
             let photo = match what {
                 What::File(path) => photo::read(&path),
@@ -304,7 +352,7 @@ impl Desk {
                         let was = desk.work.replace(Work {
                             source,
                             steps: Steps::new(look.clone()),
-                            path,
+                            place,
                             pasted,
                             filed: look,
                             copied: None,
@@ -314,16 +362,22 @@ impl Desk {
                         desk.typing = None;
                         desk.pick(None, window, cx);
                         if count > 1 {
-                            desk.say(format!("这个文件里有 {count} 张图，打开的是第一张"), cx);
+                            desk.say(move || trf!(
+                                "这个文件里有 {count} 张图，打开的是第一张",
+                                "This file has {count} images. The first one is open"
+                            ), cx);
                         }
                         desk.after = None;
                         // Something else may be on the clipboard by now, such as this picture.
                         if let Some(was) = was.filter(|w| w.is_copied() && !w.is_filed()) {
                             desk.before = Some(was);
-                            desk.say("上一张只复制过，没有导出。按 Ctrl+Z 可以回去", cx);
+                            desk.say(|| tr!(
+                                "上一张只复制过，没有导出。按 Ctrl+Z 可以回去",
+                                "The last image was copied but not exported. Press Ctrl+Z to go back to it"
+                            ), cx);
                         }
                     }
-                    Err(why) => desk.warn(cannot_open(&why, &name), cx),
+                    Err(why) => desk.warn(move || cannot_open(&why, &name), cx),
                 }
                 cx.notify();
             });
@@ -336,7 +390,7 @@ impl Desk {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择图片".into()),
+            prompt: Some(tr!("选择图片", "Choose Image").into()),
         });
         cx.spawn_in(window, async move |desk, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
@@ -366,7 +420,10 @@ impl Desk {
         match (file, bytes) {
             (Some(file), _) => self.open(What::File(file), window, cx),
             (_, Some(bytes)) => self.open(What::Bytes(bytes), window, cx),
-            _ => self.say("剪贴板里没有图片", cx),
+            _ => self.say(
+                || tr!("剪贴板里没有图片", "There’s no image on the clipboard"),
+                cx,
+            ),
         }
     }
 
@@ -551,7 +608,15 @@ impl Desk {
     fn widen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.typed_size(cx) {
             Some((to, _)) => self.widen_to(to, window, cx),
-            None => self.warn("宽要写成数字，比如 1280", cx),
+            None => self.warn(
+                || {
+                    tr!(
+                        "宽要写成数字，比如 1280",
+                        "Enter the width as a number, such as 1280"
+                    )
+                },
+                cx,
+            ),
         }
     }
 
@@ -561,7 +626,10 @@ impl Desk {
         }
         self.step(|look| look.widen(to));
         if let Some((w, h)) = self.look().map(Look::size) {
-            self.say(format!("现在是 {w} × {h}"), cx);
+            self.say(
+                move || trf!("现在是 {w} × {h}", "The image is now {w} × {h}"),
+                cx,
+            );
         }
         self.view.fits = true;
         self.renew(window, cx);
@@ -638,7 +706,7 @@ impl Desk {
                 caret: theme::accent(),
             }
         };
-        let field = cx.new(|cx| Field::new(&text, "", 20., colors, cx).named("图片上的文字"));
+        let field = cx.new(|cx| Field::new(&text, "", 20., colors, cx).named(WORDS.s()));
         field.update(cx, |f, cx| f.go_on(cx));
         window.focus(&field.focus_handle(cx), cx);
         let said = cx.subscribe_in(&field, window, |desk, _, said, window, cx| match said {
@@ -724,11 +792,15 @@ impl Desk {
         let (Some((source, look)), Some(work)) = (self.ready(window, cx), &self.work) else {
             return cx.notify();
         };
-        if work.pasted && self.pictures.is_none() {
-            return self.warn("找不到「图片」文件夹，没有存。可以先复制", cx);
+        if work.pasted.is_some() && self.pictures.is_none() {
+            return self.warn(|| tr!("找不到「图片」文件夹，没有存。可以先复制", "Not saved, because the Pictures folder couldn’t be found. Copy the image instead"), cx);
         }
-        let (path, jpeg) = (work.path.clone(), work.jpeg);
-        let more = if work.pasted { "" } else { "-编辑" };
+        let (path, jpeg) = (work.path(), work.jpeg);
+        let more = if work.pasted.is_some() {
+            ""
+        } else {
+            EDITED.s()
+        };
         let (of, kept) = (source.clone(), look.clone());
         let made = cx.background_executor().spawn(async move {
             let dots = paint::whole_picture(&source, &look);
@@ -745,11 +817,12 @@ impl Desk {
                         if let Some(work) = desk.of(&of) {
                             work.filed = kept;
                         }
-                        let name = file.file_name().unwrap_or_default().to_string_lossy();
-                        let text = format!("已存成「{name}」").into();
-                        desk.tell(text, Some(file), false, cx);
+                        let name = file.file_name().unwrap_or_default();
+                        let name = name.to_string_lossy().into_owned();
+                        let says = move || trf!("已存成「{name}」", "Saved as “{name}”");
+                        desk.tell(says, Some(file), false, cx);
                     }
-                    Err(why) => desk.warn(cannot_save(&why), cx),
+                    Err(why) => desk.warn(move || cannot_save(&why), cx),
                 }
                 desk.go_on(window, cx);
             });
@@ -780,7 +853,15 @@ impl Desk {
         };
         let (w, h) = look.size();
         if u64::from(w) * u64::from(h) > MOST_COPIED {
-            return self.warn("这张图太大，别的程序贴不进去，请用导出", cx);
+            return self.warn(
+                || {
+                    tr!(
+                        "这张图太大，别的程序贴不进去，请用导出",
+                        "This image is too large to paste into other apps. Export it instead"
+                    )
+                },
+                cx,
+            );
         }
         let (of, kept) = (source.clone(), look.clone());
         let made = cx.background_executor().spawn(async move {
@@ -792,16 +873,24 @@ impl Desk {
             let made: Result<_, Failed> = made.await;
             let _ = desk.update_in(cx, |desk, window, cx| {
                 desk.saving = None;
-                let made = made.map_err(|why| cannot_save(&why));
-                match made.and_then(|(png, dib)| put(&png, &dib, window, cx)) {
-                    Ok(()) => {
+                match made.map(|(png, dib)| put(&png, &dib, window, cx)) {
+                    Ok(Ok(())) => {
                         let number = number(cx);
                         if let Some(work) = desk.of(&of) {
                             work.copied = Some((kept, number));
                         }
-                        desk.say("已复制，可以直接贴到聊天里", cx);
+                        desk.say(
+                            || {
+                                tr!(
+                                    "已复制，可以直接贴到聊天里",
+                                    "Copied. You can paste it into a chat"
+                                )
+                            },
+                            cx,
+                        );
                     }
-                    Err(why) => desk.warn(why, cx),
+                    Ok(Err(why)) => desk.warn(move || cannot_copy(why), cx),
+                    Err(why) => desk.warn(move || cannot_save(&why), cx),
                 }
                 desk.go_on(window, cx);
             });
@@ -877,15 +966,16 @@ impl Focusable for Desk {
     }
 }
 
-fn put(png: &[u8], dib: &[u8], window: &Window, cx: &mut App) -> Result<(), String> {
+/// An error has the number Windows gave it, if it gave one.
+fn put(png: &[u8], dib: &[u8], window: &Window, cx: &mut App) -> Result<(), Option<u32>> {
     // Tests have a clipboard of their own.
     if cfg!(test) {
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec());
         cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
         return Ok(());
     }
-    let window = clip::window(window).ok_or("剪贴板用不了")?;
-    clip::put(window, png, dib)
+    let window = clip::window(window).ok_or(None)?;
+    clip::put(window, png, dib).map_err(|why| Some(why.code().0 as u32))
 }
 
 /// Another one each time something else is on the clipboard.
@@ -902,24 +992,61 @@ fn number(cx: &App) -> u64 {
     }
 }
 
+/// Why a file cannot be used. What Windows says of it is in Windows' language, so only its number is shown.
+fn reason(why: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    /// Another program has it open: `ERROR_SHARING_VIOLATION`.
+    const IN_USE: i32 = 32;
+    match (why.kind(), why.raw_os_error()) {
+        (_, Some(IN_USE)) => tr!("文件正被别的程序占用", "another app is using it").into(),
+        (ErrorKind::PermissionDenied, _) => tr!("没有权限", "you don’t have permission").into(),
+        (ErrorKind::NotFound, _) => tr!("找不到它", "it can’t be found").into(),
+        (ErrorKind::StorageFull, _) => tr!("磁盘满了", "the disk is full").into(),
+        (_, Some(number)) => trf!("Windows 错误 {number}", "Windows error {number}"),
+        _ => tr!("出了意外的错误", "something unexpected went wrong").into(),
+    }
+}
+
 fn cannot_open(why: &Failed, path: &Path) -> String {
     match why {
-        Failed::Moves => "会动的图片还不能在这里改".into(),
-        Failed::TooLarge => "这张图太大，打不开".into(),
-        Failed::Damaged => "这张图坏了，打不开".into(),
-        Failed::File(why) => format!("读不了这个文件：{why}"),
+        Failed::Moves => tr!("会动的图片还不能在这里改", "Animated images can’t be edited here yet").into(),
+        Failed::TooLarge => tr!("这张图太大，打不开", "This image is too large to open").into(),
+        Failed::Damaged => tr!("这张图坏了，打不开", "This image is damaged and can’t be opened").into(),
+        Failed::File(why) => trf!("读不了这个文件：{}", "Couldn’t read this file: {}", reason(why)),
         _ if convert_core::kind(path) == Some(Kind::Picture) => {
-            "Windows 打不开这种图片，可能要先在微软商店安装对应的扩展".into()
+            tr!("Windows 打不开这种图片，可能要先在微软商店安装对应的扩展", "Windows can’t open this kind of image. You might need an extension from Microsoft Store").into()
         }
-        _ => "这不是图片，打不开".into(),
+        _ => tr!("这不是图片，打不开", "This isn’t an image, so it can’t be opened").into(),
+    }
+}
+
+/// What Windows says of it is in Windows' language too.
+fn cannot_copy(why: Option<u32>) -> String {
+    /// Another program has it: `ERROR_ACCESS_DENIED`.
+    const TAKEN: u32 = 0x8007_0005;
+    match why {
+        Some(TAKEN) => tr!(
+            "剪贴板用不了：正被别的程序占用",
+            "The clipboard isn’t available: another app is using it"
+        )
+        .into(),
+        Some(number) => trf!(
+            "剪贴板用不了：Windows 错误 0x{number:08X}",
+            "The clipboard isn’t available: Windows error 0x{number:08X}"
+        ),
+        None => tr!("剪贴板用不了", "The clipboard isn’t available").into(),
     }
 }
 
 fn cannot_save(why: &Failed) -> String {
     match why {
-        Failed::TooLarge => "图片太大，存不成这种格式".into(),
-        Failed::File(why) => format!("没有存成：{why}"),
-        why => format!("没有存成：{why}"),
+        Failed::TooLarge => tr!(
+            "图片太大，存不成这种格式",
+            "This image is too large for this format"
+        )
+        .into(),
+        Failed::File(why) => trf!("没有存成：{}", "Couldn’t save the image: {}", reason(why)),
+        why => trf!("没有存成：{why}", "Couldn’t save the image: {why}"),
     }
 }
 

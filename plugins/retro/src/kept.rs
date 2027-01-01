@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use lang::{tr, Text};
 use serde::{Deserialize, Serialize};
 
 use crate::carry::Pair;
@@ -64,9 +65,9 @@ impl Case {
 
     pub fn name(self) -> &'static str {
         match self {
-            Case::Drawn => "画的掌机",
-            Case::Photo => "真机样子",
-            Case::Bare => "不要外壳",
+            Case::Drawn => tr!("画的掌机", "Illustrated"),
+            Case::Photo => tr!("真机样子", "Photo"),
+            Case::Bare => tr!("不要外壳", "No Shell"),
         }
     }
 }
@@ -153,7 +154,10 @@ pub enum Front {
 }
 
 /// When they could not be changed, for the person.
-pub const CANNOT: &str = "没能记住这次的改动，磁盘可能满了或不能写入";
+pub const CANNOT: Text = Text::new(
+    "没能记住这次的改动，磁盘可能满了或不能写入",
+    "Couldn’t save this change. The disk may be full or read-only",
+);
 
 /// One after the other.
 static CHANGES: Mutex<()> = Mutex::new(());

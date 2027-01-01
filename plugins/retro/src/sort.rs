@@ -6,34 +6,36 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
+use lang::Text;
+
 use crate::esde::{self, Home};
 use crate::find;
 use crate::setup::Setup;
 
 /// The consoles that people have games of, by ES-DE's names and as they are called here, the most common ones first. The files that
 /// are for nothing else are called so.
-pub const CONSOLES: [(&str, &str, &[&str]); 21] = [
-    ("psp", "PSP", &["cso"]),
-    ("ps2", "PS2", &[]),
-    ("psx", "PS1", &[]),
-    ("nds", "NDS", &["nds"]),
-    ("n3ds", "3DS", &["cci"]),
-    ("gc", "GameCube", &[]),
-    ("wii", "Wii", &["wbfs"]),
-    ("wiiu", "Wii U", &["wua", "wux"]),
-    ("n64", "N64", &["n64", "z64", "v64"]),
-    ("snes", "超级任天堂", &["sfc", "smc"]),
-    ("nes", "红白机", &["nes"]),
-    ("megadrive", "世嘉 MD", &["smd"]),
-    ("dreamcast", "Dreamcast", &["gdi", "cdi"]),
-    ("saturn", "世嘉土星", &[]),
-    ("megacd", "Mega-CD", &[]),
-    ("mastersystem", "Master System", &["sms"]),
-    ("gamegear", "Game Gear", &["gg"]),
-    ("pcengine", "PC Engine", &["pce"]),
-    ("arcade", "街机", &[]),
-    ("xbox", "Xbox", &[]),
-    ("ps3", "PS3", &[]),
+pub const CONSOLES: [(&str, Text, &[&str]); 21] = [
+    ("psp", Text::same("PSP"), &["cso"]),
+    ("ps2", Text::same("PS2"), &[]),
+    ("psx", Text::same("PS1"), &[]),
+    ("nds", Text::same("NDS"), &["nds"]),
+    ("n3ds", Text::same("3DS"), &["cci"]),
+    ("gc", Text::same("GameCube"), &[]),
+    ("wii", Text::same("Wii"), &["wbfs"]),
+    ("wiiu", Text::same("Wii U"), &["wua", "wux"]),
+    ("n64", Text::same("N64"), &["n64", "z64", "v64"]),
+    ("snes", Text::new("超级任天堂", "SNES"), &["sfc", "smc"]),
+    ("nes", Text::new("红白机", "NES"), &["nes"]),
+    ("megadrive", Text::new("世嘉 MD", "Mega Drive"), &["smd"]),
+    ("dreamcast", Text::same("Dreamcast"), &["gdi", "cdi"]),
+    ("saturn", Text::new("世嘉土星", "Sega Saturn"), &[]),
+    ("megacd", Text::same("Mega-CD"), &[]),
+    ("mastersystem", Text::same("Master System"), &["sms"]),
+    ("gamegear", Text::same("Game Gear"), &["gg"]),
+    ("pcengine", Text::same("PC Engine"), &["pce"]),
+    ("arcade", Text::new("街机", "Arcade"), &[]),
+    ("xbox", Text::same("Xbox"), &[]),
+    ("ps3", Text::same("PS3"), &[]),
 ];
 /// Files that only what is in them tells of. Whatever else it is, it is no game.
 const READ: [&str; 4] = ["3ds", "gen", "md", "gcm"];
@@ -60,7 +62,7 @@ const INSIDE: usize = 4000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Console {
     pub system: String,
-    pub called: &'static str,
+    pub called: Text,
     pub folder: PathBuf,
 }
 
@@ -259,14 +261,14 @@ fn is_own(kind: &str) -> bool {
 /// The consoles that take such a file.
 fn consoles(homes: &[Home], kind: &str) -> Vec<Console> {
     let is_disc = DISCS.contains(&kind);
-    let of = |(system, called, _): &(&str, &'static str, _)| {
+    let of = |(system, called, _): &(&str, Text, _)| {
         if is_disc && CARTRIDGES.contains(system) {
             return None;
         }
         let home = homes.iter().find(|h| h.system == *system)?;
         home.kinds.iter().any(|k| k == kind).then(|| Console {
             system: home.system.clone(),
-            called,
+            called: *called,
             folder: home.folder.clone(),
         })
     };
@@ -643,7 +645,10 @@ pub mod tests {
             ]
         );
         let psp = &sorted.batches[0].consoles[0];
-        assert_eq!((psp.called, &psp.folder), ("PSP", &deck.games.join("psp")));
+        assert_eq!(
+            (psp.called.s(), &psp.folder),
+            ("PSP", &deck.games.join("psp"))
+        );
         let asks = |s: &str| sorted.batches[2].consoles.iter().any(|c| c.system == s);
         assert!(asks("ps2") && !asks("gamegear"));
 

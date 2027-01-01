@@ -3,6 +3,8 @@
 
 use std::sync::LazyLock;
 
+use lang::{tr, trf, Text};
+
 /// What a switch sends: its scan code, with `E0` before it for the keys that came after the first PC's.
 pub type Code = u16;
 
@@ -87,10 +89,10 @@ pub fn on_board(code: Code) -> Option<&'static Key> {
 /// What to call a key of the board in a sentence, where nobody sees where it is.
 pub fn name(code: Code) -> String {
     let side = match code {
-        0x1d | 0x2a | 0x38 | 0xe05b => "左 ",
-        0xe01d | 0x36 | 0xe038 | 0xe05c => "右 ",
-        0x37 | 0x47..=0x53 | 0xe035 | 0xe01c => "小键盘 ",
-        0x39 => return "空格".into(),
+        0x1d | 0x2a | 0x38 | 0xe05b => tr!("左 ", "Left "),
+        0xe01d | 0x36 | 0xe038 | 0xe05c => tr!("右 ", "Right "),
+        0x37 | 0x47..=0x53 | 0xe035 | 0xe01c => tr!("小键盘 ", "Numpad "),
+        0x39 => return tr!("空格", "Space").into(),
         _ => "",
     };
     let cap = match code {
@@ -101,32 +103,37 @@ pub fn name(code: Code) -> String {
 }
 
 /// The keys that are on some keyboards beside those of the board, by the number Windows has for what they do.
-pub fn beside(virtual_key: u16) -> Option<String> {
-    let name = match virtual_key {
+fn beside(virtual_key: u16) -> Option<String> {
+    let name: Text = match virtual_key {
         0x7c..=0x87 => return Some(format!("F{}", virtual_key - 0x7c + 13)),
-        0xad => "静音",
-        0xae => "音量 −",
-        0xaf => "音量 +",
-        0xb0 => "下一首",
-        0xb1 => "上一首",
-        0xb2 => "停止播放",
-        0xb3 => "播放",
-        0xa6 => "网页后退",
-        0xa7 => "网页前进",
-        0xa8 => "刷新",
-        0xa9 => "停止",
-        0xaa => "搜索",
-        0xab => "收藏夹",
-        0xac => "主页",
-        0xb4 => "邮件",
-        0xb5 => "媒体",
-        0xb6 => "我的电脑",
-        0xb7 => "计算器",
-        0x5f => "睡眠",
-        0xe2 => "左 Shift 旁边的键",
+        0xad => Text::new("静音", "Mute"),
+        0xae => Text::new("音量 −", "Volume Down"),
+        0xaf => Text::new("音量 +", "Volume Up"),
+        0xb0 => Text::new("下一首", "Next Track"),
+        0xb1 => Text::new("上一首", "Previous Track"),
+        0xb2 => Text::new("停止播放", "Stop"),
+        0xb3 => Text::new("播放", "Play"),
+        0xa6 => Text::new("网页后退", "Browser Back"),
+        0xa7 => Text::new("网页前进", "Browser Forward"),
+        0xa8 => Text::new("刷新", "Browser Refresh"),
+        0xa9 => Text::new("停止", "Browser Stop"),
+        0xaa => Text::new("搜索", "Browser Search"),
+        0xab => Text::new("收藏夹", "Browser Favorites"),
+        0xac => Text::new("主页", "Browser Home"),
+        0xb4 => Text::new("邮件", "Mail"),
+        0xb5 => Text::new("媒体", "Media"),
+        0xb6 => Text::new("我的电脑", "This PC"),
+        0xb7 => Text::new("计算器", "Calculator"),
+        0x5f => Text::new("睡眠", "Sleep"),
+        0xe2 => Text::new("左 Shift 旁边的键", "Key Next to Left Shift"),
         _ => return None,
     };
     Some(name.into())
+}
+
+/// What to call a key that is not on the board: [`beside`] has a name for it, or there is only its code.
+pub fn other(code: Code, virtual_key: u16) -> String {
+    beside(virtual_key).unwrap_or_else(|| trf!("键 {code:X}", "Key {code:X}"))
 }
 
 /// Which switch it was, from what Windows' hook tells: the scan code, whether `E0` came before it, and the key it takes it

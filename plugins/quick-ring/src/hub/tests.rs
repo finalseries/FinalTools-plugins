@@ -106,7 +106,7 @@ fn what_is_dropped_is_on_the_ring() {
     let (done, _done) = channel();
     hub.hear(Word::Open(Remote::default(), done));
     assert!(rows(&hub, panel::ITEMS).is_empty());
-    drops(&mut hub, &notepad());
+    lang::with(lang::Lang::Zh, || drops(&mut hub, &notepad()));
     assert_eq!(rows(&hub, panel::ITEMS)[0].title, "notepad");
     assert_eq!(rows(&hub, panel::ITEMS)[0].right, "往上");
     assert!(rows(&hub, panel::ITEMS)[0].icon.is_some());
@@ -114,7 +114,7 @@ fn what_is_dropped_is_on_the_ring() {
     assert!(part.icon.is_some() && (part.id, part.way) == (0, 0));
     // Twice is told.
     drops(&mut hub, &notepad());
-    assert!(hub.trouble.as_ref().unwrap().contains("已经在"));
+    assert!(matches!(&hub.trouble, Some(Trouble::There(name)) if name == "notepad"));
 
     // A name that is typed, and Enter.
     let Ok(Word::Found(all)) = heard.recv_timeout(Duration::from_secs(20)) else {
@@ -181,11 +181,55 @@ fn what_is_dropped_is_on_the_ring() {
     assert!(hub.pictures.is_empty());
 }
 
+fn told(hub: &Hub) -> Option<&str> {
+    let tree = hub.panel.as_ref()?.drawn.as_ref()?;
+    match &tree.find("trouble")?.kind {
+        Kind::Text { text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+/// Whatever is done meanwhile, and in the language that the person has now.
+#[test]
+fn that_there_is_no_ring_is_said_for_as_long_as_it_is_so() {
+    let folder = Folder::new("none");
+    let _com = win::begin();
+    let (mut hub, _heard) = hub(&folder);
+    // `ERROR_NOT_ENOUGH_QUOTA`, which Windows has words for in its own language.
+    hub.begin(Err(std::io::Error::from_raw_os_error(1816)));
+    lang::with(lang::Lang::Zh, || {
+        hub.hear(Word::Open(Remote::default(), channel().0));
+        assert_eq!(told(&hub), Some("现在没有圆环（Windows 错误 1816）"));
+    });
+    lang::with(lang::Lang::En, || {
+        hub.hear(Word::Language);
+        hub.draw();
+        let none = Some("The ring isn’t available right now (Windows error 1816)");
+        assert_eq!(told(&hub), none);
+        // What went wrong last comes first, in either language, and that again once something went well.
+        drops(&mut hub, &folder.0);
+        drops(&mut hub, &folder.0);
+        let name = name_of(&folder.0);
+        let there = format!("“{name}” is already on the ring.");
+        assert_eq!(told(&hub), Some(&*there));
+        lang::with(lang::Lang::Zh, || {
+            hub.hear(Word::Language);
+            hub.draw();
+            assert_eq!(told(&hub), Some(&*format!("「{name}」已经在圆环上了")));
+        });
+        drops(&mut hub, &notepad());
+        assert_eq!(told(&hub), none);
+    });
+}
+
 #[test]
 fn what_is_set_wrong_is_told_and_not_kept() {
     let folder = Folder::new("set");
     let (mut hub, _heard) = hub(&folder);
-    let mut wrong = |id: &str, value: Value| hub.set(id, &value).unwrap_err();
+    let mut wrong = |id: &str, value: Value| {
+        let why = hub.set(id, &value).unwrap_err();
+        lang::with(lang::Lang::Zh, || why.says())
+    };
     assert!(wrong("keys", Value::Text("ctrl+c".into())).contains("Alt"));
     assert!(wrong("keys", Value::Text(String::new())).contains("要有一个键"));
     assert!(wrong("not7", Value::On(true)).contains("没有找到"));
@@ -292,11 +336,12 @@ fn keys_that_others_have_are_passed_over() {
     hub.set(page::PRESS, &together).unwrap();
     assert_eq!(Store::open(&folder.0).now.keys, "");
     let (answer, answered) = channel();
-    hub.hear(Word::Page(answer));
+    lang::with(lang::Lang::Zh, || hub.hear(Word::Page(answer)));
     let row = answered.recv().unwrap().row(page::KEYS).cloned().unwrap();
     assert!(row.detail.contains("占用") && !row.off);
     let taken = Value::Text(keys::TOGETHER[0].into());
-    assert!(hub.set(page::KEYS, &taken).unwrap_err().contains("占用"));
+    let taken = hub.set(page::KEYS, &taken).unwrap_err();
+    assert_eq!(taken, Trouble::Taken(keys::TOGETHER[0].into()));
     assert_eq!(hub.store.now.keys, "");
     // As soon as there is one it is that, once it is kept: here a folder is in the way of the file.
     drop(others);
@@ -329,17 +374,21 @@ fn store_shots() {
         copy: None,
     };
     let on_it = [
-        ("手柄检测", "input-check"),
-        ("音乐", "roon"),
-        ("系统监控", "system-monitor"),
-        ("AI 生图", "imagegen"),
-        ("复古游戏", "retro"),
+        (lang::tr!("手柄检测", "Input Test"), "input-check"),
+        (lang::tr!("音乐", "Music"), "roon"),
+        (lang::tr!("系统监控", "System Monitor"), "system-monitor"),
+        (lang::tr!("AI 生图", "AI Images"), "imagegen"),
+        (lang::tr!("复古游戏", "Retro Games"), "retro"),
     ];
     let mut settings = crate::store::Settings::default();
     for (n, app) in on_it.map(app).into_iter().enumerate() {
         settings.items[n] = Some(item((n, app)));
     }
-    let more = [("磁盘空间", "disk-space"), ("文件编辑器", "editor")].map(app);
+    let more = [
+        (lang::tr!("磁盘空间", "Disk Space"), "disk-space"),
+        (lang::tr!("文件编辑器", "File Editor"), "editor"),
+    ]
+    .map(app);
     let mut sent = Vec::new();
     let look = Look {
         settings: &settings,
@@ -378,4 +427,79 @@ fn the_ring_opens_what_it_showed() {
     hub.set("way0", &Value::Chosen("1".into())).unwrap();
     ear.opens(0);
     assert!(matches!(heard.recv(), Ok(Word::Opens(item)) if item.name == "a"));
+}
+
+#[test]
+fn all_of_it_is_in_english_too() {
+    use crate::apps::App;
+    use crate::panel::Look;
+    let folder = Folder::new("english");
+    lang::with(lang::Lang::En, || {
+        let (mut hub, _heard) = hub(&folder);
+        let program = Program {
+            file: "game.exe".into(),
+            name: "Game".into(),
+        };
+        let paint = App {
+            name: "Paint".into(),
+            path: notepad(),
+        };
+        let mut shown = Vec::new();
+        for count in 0..3 {
+            if count > 0 {
+                hub.store
+                    .add(&format!("App {count}"), &folder.0.join(count.to_string()))
+                    .unwrap();
+            }
+            let now = &mut hub.store.now;
+            now.not_in = vec![program.clone(); count];
+            for (keys, launch, has_files) in [
+                ("", true, false),
+                ("", false, false),
+                ("alt+q", true, true),
+                (keys::TWICE, true, true),
+            ] {
+                (now.keys, now.launch) = (keys.into(), launch);
+                let page = page::of(now, None, has_files, &[(0, &program)]);
+                assert_eq!(page.check(0), Ok(()));
+                shown.push(format!("{page:?}"));
+                for (typed, more, is_looking) in [
+                    ("", &[][..], false),
+                    ("x", &[], true),
+                    ("x", &[], false),
+                    ("x", &[(0, &paint)], false),
+                ] {
+                    let look = Look {
+                        settings: now,
+                        typed,
+                        more,
+                        is_looking,
+                        trouble: None,
+                        has_files,
+                    };
+                    shown.push(format!("{:?}", panel::of(&look, |_| None)));
+                }
+            }
+        }
+        for typed in ["ctrl+c", "alt+?", "alt+nothing"] {
+            shown.push(keys::read(typed).unwrap_err().into());
+        }
+        // Once more is told.
+        let again = hub.store.add("App 1", &folder.0.join("1"));
+        shown.push(again.unwrap_err().says());
+        let shown = shown.join("\n");
+        let chinese = shown.lines().find(|l| lang::has_chinese(l));
+        assert_eq!(chinese, None);
+        for text in [
+            "Press Ctrl twice and hold, flick the mouse toward an app",
+            "Hold Alt+Q, flick",
+            "\"1 app\"",
+            "\"2 apps\"",
+            "\"1 item on the ring\"",
+            "\"2 items on the ring\"",
+        ] {
+            assert!(shown.contains(text), "{text}");
+        }
+        assert_eq!(keys::how("ctrl+alt+space"), "Hold Ctrl+Alt+Space");
+    });
 }

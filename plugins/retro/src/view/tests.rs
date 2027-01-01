@@ -73,6 +73,11 @@ impl Person<'_> {
         self.board.read_with(self.cx, |b, _| what(b))
     }
 
+    /// Whether this is in what is said, in Chinese.
+    fn reads(&mut self, what: &str) -> bool {
+        self.is(|b| reads(b, what))
+    }
+
     fn until(&mut self, what: impl Fn(&Board) -> bool) {
         let began = Instant::now();
         loop {
@@ -136,6 +141,16 @@ impl Person<'_> {
     }
 }
 
+fn said_in_chinese(board: &Board) -> String {
+    lang::with(lang::Lang::Zh, || board.said())
+        .unwrap_or_default()
+        .into()
+}
+
+fn reads(board: &Board, what: &str) -> bool {
+    said_in_chinese(board).contains(what)
+}
+
 fn games(own: &Temporary, count: u8) -> PathBuf {
     let place = own.0.join("games");
     fs::create_dir_all(&place).unwrap();
@@ -169,12 +184,12 @@ fn games_are_given_found_and_taken_away(cx: &mut TestAppContext) {
     let mut person = Person::new(&own, cx);
     assert!(person.is(|b| b.games.is_empty()));
     person.gives(own.0.join("nothing"));
-    assert!(person.is(|b| b.said.clone().unwrap().contains("没有认得出来的游戏")));
+    assert!(person.reads("没有认得出来的游戏"));
 
     let place = games(&own, 3);
     person.gives(place.clone());
     assert_eq!(person.is(|b| b.games.len()), 3);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("3 个游戏")));
+    assert!(person.reads("3 个游戏"));
     assert_eq!(person.name(), "Game 00");
 
     person.types("02");
@@ -213,7 +228,7 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
         b.keep_spot(cx);
     });
     person.until(|b| b.said.is_some());
-    assert!(person.is(|b| b.said.clone().unwrap().contains("已存下")));
+    assert!(person.reads("已存下"));
     person.does(|b, cx| b.set_cover(cx));
     person.press("enter");
     person.plays();
@@ -234,7 +249,7 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     // The same while it stands.
     assert_eq!(person.is(|b| b.page), Page::Pause);
     person.does(|b, cx| b.start_over(cx));
-    assert!(person.is(|b| b.said.clone().unwrap().contains("原来的进度")));
+    assert!(person.reads("原来的进度"));
     person.plays();
     assert_eq!(folder.read().games[&id].spots.len(), 3);
     person.does(|b, cx| b.forget_spot(3, cx));
@@ -366,7 +381,7 @@ fn the_oldest_spot_stays_until_the_new_one_is_written(cx: &mut TestAppContext) {
         b.keep_spot(cx);
     });
     person.until(|b| b.said.is_some());
-    assert!(person.is(|b| b.said.clone().unwrap().contains("没能存下")));
+    assert!(person.reads("没能存下"));
     assert_eq!(person.is(|b| (b.count_spots(0), first(b))), (SPOTS, 1));
     assert!(folder.spot(&id, 1).is_some());
 
@@ -380,7 +395,7 @@ fn the_oldest_spot_stays_until_the_new_one_is_written(cx: &mut TestAppContext) {
     let next = own.0.join("own/games").join(&id).join("spot-15.moment");
     fs::create_dir_all(next.join("in the way")).unwrap();
     person.does(|b, cx| b.start_over(cx));
-    assert!(person.is(|b| b.said.clone().unwrap().contains("没有从头开始")));
+    assert!(person.reads("没有从头开始"));
     assert_eq!(person.is(|b| (b.page, first(b))), (Page::Wall, 2));
     assert!(folder.spot(&id, 2).is_some());
 }
@@ -408,7 +423,7 @@ fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
     fs::write(game.join("left.moment"), b"no moment").unwrap();
     person.press("enter");
     person.until(|b| b.page == Page::Wall);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("从头开始")));
+    assert!(person.reads("从头开始"));
     person.does(|b, cx| b.start_over(cx));
     person.plays();
     let aside = |n| fs::read(game.join(format!("left-broken-{n}.moment"))).unwrap();
@@ -439,7 +454,7 @@ fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
     let left = folder.left(&id).unwrap();
     fs::remove_file(person.is(|b| b.games[0].found.path.clone())).unwrap();
     person.does(|b, cx| b.start_over(cx));
-    assert!(person.is(|b| b.said.clone().unwrap().contains("打不开")));
+    assert!(person.reads("打不开"));
     assert_eq!(folder.left(&id).unwrap(), left);
     assert_eq!(folder.read().games[&id].spots, spots);
 }
@@ -541,7 +556,7 @@ fn games_that_are_given_are_found_wherever_they_are(cx: &mut TestAppContext) {
     let other = own.0.join("other/Another.gb");
     fs::rename(place.join("Game 00.gb"), &other).unwrap();
     person.gives(other);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("Another")));
+    assert!(person.is(|b| b.said().unwrap().contains("Another")));
     assert_eq!(person.is(|b| b.games.len()), 2);
 
     // While one is played, it is said when the wall is there again.
@@ -551,9 +566,9 @@ fn games_that_are_given_are_found_wherever_they_are(cx: &mut TestAppContext) {
     fs::write(&new, tiny::gb(9)).unwrap();
     person.does(|b, cx| b.add(vec![new], cx));
     person.until(|b| b.done);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("回到游戏库")));
+    assert!(person.reads("回到游戏库"));
     person.press("escape");
-    assert!(person.is(|b| b.said.clone().unwrap().contains("已加入「New」")));
+    assert!(person.reads("已加入「New」"));
     assert_eq!(person.name(), "New");
 }
 
@@ -592,7 +607,15 @@ fn a_game_that_is_gone_says_so(cx: &mut TestAppContext) {
     fs::remove_file(place.join("Game 00.gb")).unwrap();
     person.press("enter");
     person.until(|b| b.page == Page::Wall);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("移走")));
+    assert!(person.reads("移走"));
+    // Why it did not start stays to be read when the language is another one.
+    lang::with(lang::Lang::En, || {
+        let said = person.is(|b| b.said().unwrap());
+        assert_eq!(
+            said,
+            "Couldn’t open this game’s file. It may have been moved"
+        );
+    });
 }
 
 #[gpui::test]
@@ -740,7 +763,7 @@ fn folders_are_made_and_changed_beside_the_panel(cx: &mut TestAppContext) {
     person.does(|b, cx| b.other_places(vec![more], cx));
     person.until(|b| b.done);
     assert_eq!(person.is(|b| b.games.len()), 3);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
+    assert!(person.reads("2 个游戏"));
     folder.forget_place(&made).unwrap();
     person.does(|b, cx| b.other_places(Vec::new(), cx));
     person.until(|b| b.done);
@@ -876,7 +899,7 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     let (file, aside) = (deck.games.join("psp/Tower & Sea.iso"), own.0.join("aside"));
     fs::rename(&file, &aside).unwrap();
     person.press("enter");
-    person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("移走")));
+    person.until(|b| reads(b, "移走"));
     assert!(person.is(|b| b.starts.is_empty() && b.games[sea].played == 0));
     assert!(folder.read().games.get(&*id).is_none_or(|g| g.played == 0));
     fs::rename(&aside, &file).unwrap();
@@ -899,7 +922,8 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     person.types("");
     assert!(person.is(|b| b.page == Page::Wall && b.game() == Some(sea)));
     assert!(person.is(|b| !b.was_left(sea) && b.others(sea).is_empty()));
-    assert!(person.is(|b| b.about(sea).starts_with("PlayStation Portable · 上次打开 ")));
+    let about = lang::with(lang::Lang::Zh, || person.is(|b| b.about(sea)));
+    assert!(about.starts_with("PlayStation Portable · 上次打开 "));
 
     // As near as it gets, the wheel does not open another window.
     person.does(|b, cx| b.zoom(NEAR, cx));
@@ -919,7 +943,7 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     assert_eq!(person.is(|b| b.games.len()), 7);
     person.gives(deck.games.join("psp/Tower & Sea.iso"));
     assert_eq!(person.is(|b| b.games.len()), 8);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("已加入「Tower")));
+    assert!(person.reads("已加入「Tower"));
 
     // One of the three is played here as ever.
     person.types("mine");
@@ -964,7 +988,7 @@ fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
     person.press("escape");
     person.until(|b| b.page == Page::Wall && b.games.len() == 2);
     assert!(!disc.is_file() && deck.games.join("ps2/Sea.iso").is_file());
-    person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("2 个游戏")));
+    person.until(|b| reads(b, "2 个游戏"));
     // Nothing of it is a folder of the person's.
     assert!(Folder::new(&own.0.join("own")).places().is_empty());
 
@@ -975,7 +999,7 @@ fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
     person.until(|b| b.page == Page::Sort);
     person.press("enter");
     person.until(|b| b.page == Page::Wall);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("同名")));
+    assert!(person.reads("同名"));
     assert_eq!(fs::read(&again).unwrap(), b"another");
     let there = fs::read(deck.games.join("psp/Tower.cso")).unwrap();
     assert_eq!(there, b"Tower.cso");
@@ -1000,7 +1024,7 @@ fn a_move_that_was_cut_off_is_told_of(cx: &mut TestAppContext) {
     folder.begin_move(&files).unwrap();
     let mut person = Person::new(&own, cx);
     person.until(|b| b.said.is_some());
-    let said = person.is(|b| b.said.clone().unwrap());
+    let said = person.is(said_in_chinese);
     assert!(said.contains("上次") && said.contains("psx"), "{said}");
 }
 
@@ -1021,7 +1045,7 @@ fn everything_that_was_not_moved_is_told_of(cx: &mut TestAppContext) {
     person.until(|b| b.sorting.is_at("NDS"));
     person.press("enter");
     person.until(|b| b.page == Page::Wall);
-    let said = person.is(|b| b.said.clone().unwrap());
+    let said = person.is(said_in_chinese);
     assert!(said.contains("One") && said.contains("还有 1 个"), "{said}");
     assert!(games.iter().all(|g| fs::read(g).unwrap() == b"new"));
 
@@ -1030,11 +1054,35 @@ fn everything_that_was_not_moved_is_told_of(cx: &mut TestAppContext) {
         b.sorting.goes_wrong();
         b.say_trouble(cx);
     });
-    let said = person.is(|b| b.said.clone().unwrap());
+    let said = person.is(|b| b.said().unwrap());
     assert!(
         said.contains("X:\\one") && said.contains("X:\\two"),
         "{said}"
     );
+    lang::with(lang::Lang::En, || {
+        let said = person.is(|b| b.said().unwrap());
+        assert!(
+            said.starts_with("“B”: Only some files were moved."),
+            "{said}"
+        );
+        assert!(said.contains("X:\\one, X:\\two") && !lang::has_chinese(&said));
+    });
+}
+
+/// The folder that is made is called as in the language of now. The person was asked in another one.
+#[gpui::test]
+fn what_was_asked_before_goes_where_the_games_are_read_from(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let game = own.0.join("Tower.cso");
+    fs::write(&game, "x").unwrap();
+    let mut person = Person::new(&own, cx);
+    person.does(|b, cx| b.add(vec![game.clone()], cx));
+    person.until(|b| b.sorting.is_at("PSP"));
+    person.does(|b, _| b.setup.made = Some(own.0.join("Documents/other")));
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall && b.games.len() == 1);
+    assert!(own.0.join("Documents/games/psp/Tower.cso").is_file());
+    assert!(!own.0.join("Documents/other").exists());
 }
 
 #[gpui::test]
@@ -1053,7 +1101,7 @@ fn a_folder_that_was_taken_out_meanwhile_stays_out(cx: &mut TestAppContext) {
     folder.add_places(std::slice::from_ref(&place)).unwrap();
     person.does(|b, cx| b.other_places(vec![place.clone()], cx));
     person.until(|b| b.games.len() == 2);
-    assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
+    assert!(person.reads("2 个游戏"));
 }
 
 /// Without EmuDeck: the game goes to a folder that is made for it, and is played with the emulator that the person has.
@@ -1084,7 +1132,7 @@ fn whoever_has_no_emudeck_plays_all_the_same(cx: &mut TestAppContext) {
     fs::write(&program, "").unwrap();
     person.does(|b, cx| b.show_emulator(vec![other], cx));
     person.until(|b| b.said.is_some());
-    assert!(person.is(|b| b.said.clone().unwrap().contains("PPSSPP")));
+    assert!(person.is(|b| b.said().unwrap().contains("PPSSPP")));
     assert!(person.is(|b| b.setup.shown.is_empty()));
     person.does(|b, cx| b.show_emulator(vec![program.clone()], cx));
     person.until(|b| b.needs.as_ref().is_some_and(|n| n.ready));
@@ -1103,4 +1151,81 @@ fn whoever_has_no_emudeck_plays_all_the_same(cx: &mut TestAppContext) {
     person.until(|b| b.page == Page::Needs);
     person.press("escape");
     assert!(person.is(|b| b.page == Page::Wall && b.needs.is_none()));
+}
+
+/// The main pages and what is said on them.
+#[gpui::test]
+fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let own = Temporary::new();
+        let place = games(&own, 3);
+        let mut person = Person::new(&own, cx);
+        let said = |person: &mut Person| {
+            let said = person.is(|b| b.said().unwrap_or_default());
+            assert!(!lang::has_chinese(&said), "{said}");
+            said
+        };
+        person.does(|b, cx| b.open_consoles(cx));
+        person.press("escape");
+        let empty = own.0.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        person.gives(empty);
+        assert_eq!(said(&mut person), "No games were recognized");
+        person.gives(place);
+        // The look at the folder before may end only now, and is not the one that is waited for.
+        person.until(|b| b.said().is_some_and(|said| said == "Added 3 games"));
+        assert_eq!(person.is(|b| b.about(0)), "Not played yet");
+        person.types("nothing is called so");
+        assert!(person.is(|b| b.matches.is_empty()));
+        person.types("");
+
+        person.press("enter");
+        person.plays();
+        person.does(|b, cx| {
+            b.said = None;
+            b.keep_spot(cx);
+        });
+        person.until(|b| b.said.is_some());
+        assert_eq!(said(&mut person), "Saved");
+        person.does(|b, cx| (b.spots, _) = (true, cx.notify()));
+        person.does(|b, cx| b.open_cases(cx));
+        person.does(|b, cx| b.set_cover(cx));
+        assert_eq!(said(&mut person), "Cover changed");
+        person.does(|b, cx| b.open_keys(cx));
+        person.does(|b, cx| (b.asks.ask, _) = (Some(Button::Fast), cx.notify()));
+        person.press("escape");
+        person.does(|b, cx| b.leave(cx));
+        let about = person.is(|b| b.about(b.game().unwrap()));
+        // The time itself is told in `when`: here it may be midnight meanwhile.
+        assert!(about.starts_with("Last played ") && about.ends_with(" · Less than 1 min played"));
+        person.does(|b, cx| b.start_over(cx));
+        assert!(said(&mut person).starts_with("Started over."));
+        person.does(|b, cx| b.leave(cx));
+
+        // One of another console, which nothing here plays, and two that could not be moved.
+        for system in ["psp", "snes", "x68000"] {
+            person.does(|b, cx| {
+                b.page = Page::Wall;
+                b.games[0].found.away = Some(crate::esde::Away {
+                    system: system.into(),
+                    console: "Sharp X68000".into(),
+                    art: None,
+                });
+                let id = b.games[0].id.clone();
+                b.open_needs(id, cx);
+            });
+            person.does(|b, cx| b.pretends_to_find(cx));
+        }
+        person.does(|b, cx| {
+            b.sorting.goes_wrong();
+            b.say_trouble(cx);
+        });
+        assert_eq!(
+            said(&mut person),
+            "“B”: Only some files were moved. Move these back: X:\\one, X:\\two. \
+             “A”: A file with the same name is already there"
+        );
+        assert!(!lang::has_chinese(&super::starting("A", true)));
+        assert_eq!(super::starting("A", false), "Opening “A”…");
+    });
 }

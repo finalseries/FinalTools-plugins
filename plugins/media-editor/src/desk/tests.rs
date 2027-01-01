@@ -172,6 +172,107 @@ fn what_is_drawn_is_seen_and_kept(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let folder = Folder::new("english");
+        let note = |desk: &Entity<Desk>, cx: Cx| {
+            let note = desk.update(cx, |d, _| (d.note.as_ref().unwrap().says)().to_string());
+            assert!(!lang::has_chinese(&note), "{note}");
+            note
+        };
+        let (desk, cx) = with(&folder, cx);
+        let about = desk.update(cx, |d, _| d.work.as_ref().unwrap().about());
+        let says = "Saves as “a-edited.png” next to the original, which doesn’t change. \
+            It doesn’t include the location or camera information.";
+        assert_eq!(about, says);
+        for tool in [
+            Tool::Cut,
+            Tool::Pen,
+            Tool::Arrow,
+            Tool::Frame,
+            Tool::Words,
+            Tool::Cover,
+            Tool::Size,
+        ] {
+            pick(&desk, tool, cx);
+        }
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("enter");
+        let says = "Enter the width as a number, such as 1280";
+        assert_eq!(note(&desk, cx), says);
+        cx.update(|window, cx| desk.update(cx, |d, cx| d.widen_to(200, window, cx)));
+        assert_eq!(note(&desk, cx), "The image is now 200 × 150");
+        let asks = desk.update(cx, |d, _| d.work.as_ref().unwrap().lost_by(&Next::Close));
+        let says = "If you close it, your changes will be lost.\n\
+            The exported image goes next to the original.";
+        assert_eq!(asks, says);
+        cx.update(|window, cx| desk.update(cx, |d, cx| d.pick(None, window, cx)));
+        assert!(!cx.simulate_close());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape ctrl-s enter");
+        until(&desk, cx, |d| d.saving.is_none());
+        assert_eq!(note(&desk, cx), "Saved as “a-edited.png”");
+        assert_eq!(folder.names(), ["a-edited.png", "a.png"]);
+        for name in ["film.mp4", "text.txt", "half.png", "gone.heic"] {
+            let file = folder.0.join(name);
+            fs::write(&file, b"?").unwrap();
+            take(&desk, What::File(file), cx);
+            note(&desk, cx);
+        }
+    });
+}
+
+/// What is typed next takes the place of what is selected in the field for the width, as before.
+#[gpui::test]
+fn another_language_takes_nothing_away(cx: &mut TestAppContext) {
+    let folder = Folder::new("tongue");
+    let (desk, cx) = with(&folder, cx);
+    pick(&desk, Tool::Size, cx);
+    cx.simulate_input("290");
+    cx.simulate_keystrokes("left shift-left");
+    desk.update(cx, |d, cx| d.language(cx));
+    cx.run_until_parked();
+    cx.simulate_input("0");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(look(&desk, cx).size(), (200, 150));
+}
+
+/// And what is said for a moment, good or bad, is in the language in use, as the button beside it is.
+#[gpui::test]
+fn what_was_said_is_said_in_the_language_in_use(cx: &mut TestAppContext) {
+    let folder = Folder::new("said");
+    let (desk, cx) = with(&folder, cx);
+    let note = |desk: &Entity<Desk>, cx: Cx, says: [&str; 2]| {
+        desk.update(cx, |d, _| {
+            let now = &d.note.as_ref().unwrap().says;
+            assert_eq!(now(), says[0]);
+            assert_eq!(lang::with(lang::Lang::En, now), says[1]);
+        });
+    };
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.widen_to(200, window, cx)));
+    note(
+        &desk,
+        cx,
+        ["现在是 200 × 150", "The image is now 200 × 150"],
+    );
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.save(window, cx)));
+    until(&desk, cx, |d| d.saving.is_none());
+    note(&desk, cx, ["已存成「a-编辑.png」", "Saved as “a-编辑.png”"]);
+    let file = folder.0.join("half.png");
+    fs::write(&file, b"?").unwrap();
+    take(&desk, What::File(file), cx);
+    let says = [
+        "Windows 打不开这种图片，可能要先在微软商店安装对应的扩展",
+        "Windows can’t open this kind of image. You might need an extension from Microsoft Store",
+    ];
+    note(&desk, cx, says);
+    let taken = cannot_copy(Some(0x8007_0005));
+    assert_eq!(taken, "剪贴板用不了：正被别的程序占用");
+    let other = cannot_copy(Some(0x8007_0006));
+    assert_eq!(other, "剪贴板用不了：Windows 错误 0x80070006");
+}
+
+#[gpui::test]
 fn what_was_done_is_undone_and_done_again(cx: &mut TestAppContext) {
     let folder = Folder::new("undone");
     let (desk, cx) = with(&folder, cx);
@@ -330,6 +431,11 @@ fn what_is_pasted_goes_to_the_folder_for_pictures(cx: &mut TestAppContext) {
     let copied = photo::of_bytes(image.bytes().to_vec()).unwrap();
     assert_eq!(copied.rgba[..4], [17, 17, 17, 255]);
 
+    // Its name is in the language there is then.
+    let about = |d: &mut Desk| d.work.as_ref().unwrap().about();
+    let english = || desk.update(cx, |d, _| about(d));
+    let english = lang::with(lang::Lang::En, english);
+    assert!(english.starts_with("Saves as “Screenshot 20"), "{english}");
     cx.simulate_keystrokes("ctrl-s enter");
     until(&desk, cx, |d| d.saving.is_none());
     let names = folder.names();
@@ -345,7 +451,7 @@ fn nobody_loses_what_they_did_without_a_word(cx: &mut TestAppContext) {
     let (desk, cx) = with(&folder, cx);
     let other = folder.picture("b.png");
     take(&desk, What::File(other.clone()), cx);
-    let name = |d: &mut Desk| d.work.as_ref().unwrap().path.clone();
+    let name = |d: &mut Desk| d.work.as_ref().unwrap().path();
     assert_eq!(desk.update(cx, |d, _| name(d)), other);
 
     pick(&desk, Tool::Pen, cx);
@@ -492,7 +598,8 @@ fn what_was_only_copied_can_be_had_again(cx: &mut TestAppContext) {
     // Nobody is asked, and it is not lost.
     take(&desk, What::File(other.clone()), cx);
     assert!(look(&desk, cx).marks.is_empty());
-    assert!(desk.update(cx, |d, _| d.note.as_ref().unwrap().text.contains("Ctrl+Z")));
+    assert!(desk.update(cx, |d, _| (d.note.as_ref().unwrap().says)()
+        .contains("Ctrl+Z")));
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(look(&desk, cx), was);
 
@@ -538,7 +645,7 @@ fn what_would_be_lost_is_exported_from_the_question(cx: &mut TestAppContext) {
     assert!(desk.update(cx, |d, _| d.card.is_some()));
     cx.simulate_keystrokes("enter");
     until(&desk, cx, |d| {
-        d.saving.is_none() && d.opening.is_none() && d.work.as_ref().unwrap().path == other
+        d.saving.is_none() && d.opening.is_none() && d.work.as_ref().unwrap().path() == other
     });
     assert_eq!(folder.names(), ["a-编辑.png", "a.png", "b.png"]);
 
@@ -555,7 +662,7 @@ fn what_would_be_lost_is_exported_from_the_question(cx: &mut TestAppContext) {
     assert!(!cx.simulate_close());
     cx.simulate_keystrokes("enter");
     until(&desk, cx, |d| d.saving.is_none() && d.card.is_some());
-    assert!(desk.update(cx, |d, _| d.work.as_ref().unwrap().path == other));
+    assert!(desk.update(cx, |d, _| d.work.as_ref().unwrap().path() == other));
     assert_eq!(look(&desk, cx).marks.len(), 1);
     cx.simulate_keystrokes("enter");
     for _ in 0..500 {
@@ -603,6 +710,16 @@ fn no_other_picture_comes_while_there_is_a_question(cx: &mut TestAppContext) {
     assert!(desk.update(cx, |d, _| d.card.is_some() && d.opening.is_none()));
 }
 
+/// The folder it is to lie in says nothing of what it is.
+#[gpui::test]
+fn what_was_pasted_and_cannot_be_read_is_a_picture_all_the_same(cx: &mut TestAppContext) {
+    let folder = Folder::new("unread");
+    let (desk, cx) = open(&folder, cx);
+    take(&desk, What::Bytes(b"no picture".to_vec()), cx);
+    let note = desk.update(cx, |d, _| (d.note.as_ref().unwrap().says)());
+    assert!(!note.contains("这不是图片"), "{note}");
+}
+
 #[gpui::test]
 fn without_a_folder_for_pictures_nothing_is_written(cx: &mut TestAppContext) {
     let folder = Folder::new("nowhere");
@@ -610,7 +727,7 @@ fn without_a_folder_for_pictures_nothing_is_written(cx: &mut TestAppContext) {
     desk.update(cx, |d, _| d.pictures = None);
     take(&desk, What::Bytes(white((40, 30))), cx);
     cx.simulate_keystrokes("ctrl-s enter");
-    let note = desk.update(cx, |d, _| d.note.as_ref().unwrap().text.clone());
+    let note = desk.update(cx, |d, _| (d.note.as_ref().unwrap().says)());
     assert!(note.contains("图片"), "{note}");
     assert!(folder.names().is_empty() && desk.update(cx, |d, _| d.saving.is_none()));
 }
@@ -647,7 +764,7 @@ fn what_cannot_be_opened_says_why(cx: &mut TestAppContext) {
         let file = folder.0.join(name);
         fs::write(&file, bytes).unwrap();
         take(&desk, What::File(file), cx);
-        let note = desk.update(cx, |d, _| d.note.as_ref().unwrap().text.clone());
+        let note = desk.update(cx, |d, _| (d.note.as_ref().unwrap().says)());
         assert!(note.contains(says), "{name}: {note}");
         // What was there still is.
         assert_eq!(look(&desk, cx).size(), (400, 300));
@@ -680,4 +797,19 @@ fn it_is_seen_from_near(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-0");
     cx.run_until_parked();
     assert_eq!(desk.update(cx, |d, _| d.view.k), 0.5);
+}
+
+#[test]
+fn what_windows_says_of_a_file_is_not_shown() {
+    for number in [2, 5, 32, 112, 1117] {
+        let why = Failed::File(std::io::Error::from_raw_os_error(number));
+        let (zh, en) = (
+            lang::with(lang::Lang::Zh, || cannot_save(&why)),
+            lang::with(lang::Lang::En, || cannot_open(&why, Path::new("a.png"))),
+        );
+        assert!(
+            zh.starts_with("没有存成：") && !lang::has_chinese(&en),
+            "{zh} {en}"
+        );
+    }
 }

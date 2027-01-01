@@ -1,5 +1,6 @@
 //! Where the threads that listen and the window meet.
 
+use lang::Text;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -14,7 +15,7 @@ pub struct Book {
     told: Arc<AtomicBool>,
     news: Mail<()>,
     controls: Arc<Mutex<Vec<[f32; 4]>>>,
-    warning: Arc<Mutex<Option<&'static str>>>,
+    warning: Arc<Mutex<Option<Text>>>,
     vibration: Arc<Mutex<Option<(u32, bool)>>>,
 }
 
@@ -32,12 +33,12 @@ impl Book {
             .any(|&[left, top, right, bottom]| x >= left && x < right && y >= top && y < bottom)
     }
 
-    pub fn warn(&self, message: Option<&'static str>) {
+    pub fn warn(&self, message: Option<Text>) {
         *self.warning.lock().unwrap_or_else(PoisonError::into_inner) = message;
         self.notify();
     }
 
-    pub fn warning(&self) -> Option<&'static str> {
+    pub fn warning(&self) -> Option<Text> {
         *self.warning.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

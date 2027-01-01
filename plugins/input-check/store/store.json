@@ -1,6 +1,6 @@
 {
-  "version": "0.2.5",
-  "released": "2026-12-30",
+  "version": "0.3.0",
+  "released": "2027-01-01",
   "summary": "碰一下，就知道键盘、鼠标、手柄有没有毛病",
   "category": "system",
   "online": false,
@@ -14,7 +14,7 @@
     "结论只有正常、注意、还没测；一键复制结果，方便发给客服"
   ],
   "changes": [
-    "在任务管理器和音量合成器里显示自己的名称和图标"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -43,5 +43,32 @@
     { "file": "mouse.png", "title": "鼠标按键、滚轮和回报率" },
     { "file": "results.png", "title": "解锁后，三份结果并排" },
     { "file": "dark.png", "title": "深色" }
-  ]
+  ],
+  "en": {
+    "summary": "Touch your keyboard, mouse, or controller to see if anything’s wrong",
+    "features": [
+      "Shows whichever device you touch. Nothing to choose, and no steps to follow",
+      "Locks when it opens, so even Win and Alt+Tab are only for testing. Hold Esc for 2 seconds to unlock and see all three results side by side",
+      "Keyboard: whether each key works, whether it registers twice, and how many you can hold at once",
+      "Mouse: five buttons, whether the wheel jumps back, and the polling rate",
+      "Controller: buttons, triggers, polling rate, battery, and vibration on each side",
+      "Sticks: whether they drift when you let go, and how round a full turn is",
+      "Results are just OK, Check, or Not tested. Copy them with one click to send to support"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "Xbox controllers can be tested in full. Other controllers show only button numbers and sticks, and can’t vibrate",
+    "network": "Doesn’t go online or record what you press",
+    "running": "Ends when you close the panel. Tests only while locked",
+    "cost": "Free",
+    "note": "Windows can’t detect the Fn key or the Xbox button on a controller, so they can’t be tested",
+    "shots": [
+      { "file": "keyboard-en.png", "title": "Keys that register twice are marked" },
+      { "file": "pad-en.png", "title": "See whether the sticks return to center" },
+      { "file": "mouse-en.png", "title": "Mouse buttons, wheel, and polling rate" },
+      { "file": "results-en.png", "title": "Unlock to see all three results side by side" },
+      { "file": "dark-en.png", "title": "Dark" }
+    ]
+  }
 }

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{div, px, Animation, AnimationExt, Background, Context, Div, FontWeight, Hsla};
+use lang::tr;
 
 use super::{drawn, label, View};
 use crate::say;
@@ -252,7 +253,10 @@ impl View {
                 return div().w(s(150.));
             }
             let stick = &pad.sticks[side];
-            let shake = ["左边震一下", "右边震一下"][side];
+            let shake = match side {
+                0 => tr!("左边震一下", "Vibrate Left"),
+                _ => tr!("右边震一下", "Vibrate Right"),
+            };
             let ink = |d: Div, other| {
                 d.text_color(match stick.drifts() {
                     true => theme::orange(),
@@ -272,7 +276,7 @@ impl View {
                 .items_center()
                 .text_size(s(13.))
                 .child(scope(side, stick, scale))
-                .child(ink(name, theme::ink()).child(["左摇杆", "右摇杆"][side]))
+                .child(ink(name, theme::ink()).child(say::STICKS[side].s()))
                 .child(ink(says, theme::dim()).child(say::stick(stick)))
                 .when_some(slot.filter(|_| pad.there), |d, slot| {
                     // Another pad has other buttons: one is not pressed on the one and let go on the other.

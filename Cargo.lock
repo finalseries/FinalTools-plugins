@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "input-check"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "media-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "convert-core",
  "ft-plugin-guest",
@@ -4102,7 +4102,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quick-ring"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "drag-ring",
  "ft-common",
@@ -4479,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "retro"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "ft-plugin-guest",

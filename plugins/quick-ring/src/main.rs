@@ -5,7 +5,10 @@
 fn main() {
     let mut words = std::env::args_os().skip(1);
     match (words.next(), words.next()) {
-        (Some(open), Some(what)) if open == quick_ring::OPEN => quick_ring::open(&what),
+        (Some(open), Some(what)) if open == quick_ring::OPEN => {
+            lang::inherit();
+            quick_ring::open(&what)
+        }
         _ => ft_plugin_guest::run::<quick_ring::QuickRing>(),
     }
 }
