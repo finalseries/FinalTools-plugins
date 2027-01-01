@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{div, relative, rems, AnyElement, Context, Div, SharedString, Window};
+use gpui::{div, rems, AnyElement, Context, Div, Role, SharedString, Window};
 
-use super::super::controls::{Kind, Region};
+use super::super::controls::{dot, together, Dot, Kind, Region};
 use super::super::going::HasHost;
-use super::super::listed::{Beside, Column, Fate, Item, List, Pane, Words};
+use super::super::icons;
+use super::super::listed::{Beside, Column, Does, Fate, Item, List, Pane, Words};
 use super::super::processes::Pause;
 use super::super::values::whole_of;
 use super::super::view::words_of;
@@ -16,7 +17,7 @@ use super::{lacking, OfServices};
 use crate::processes::field::{Cell, Part, State as Lacking};
 use crate::services::hub::Row;
 use crate::services::table::{cell, has_trigger, name_of, state, Field, Only, Query, ALL, COLUMNS};
-use crate::services::Service;
+use crate::services::{Is, Service};
 use crate::source::Shown;
 use crate::theme::{color, Palette};
 use crate::words::{self, Word};
@@ -50,7 +51,8 @@ impl Column for Field {
     }
 }
 
-const ONLY: [(&str, Only, Word); 2] = [
+const ONLY: [(&str, Only, Word); 3] = [
+    ("all", Only::All, words::SERVICES_ALL),
     ("running", Only::Running, words::SERVICES_ONLY_RUNNING),
     ("stopped", Only::Stopped, words::SERVICES_ONLY_STOPPED),
 ];
@@ -66,6 +68,7 @@ impl Pane for OfServices {
     const FIELDS: &'static str = "services-fields";
     const WORDS: Words = Words {
         title: words::SERVICES,
+        short: words::SERVICES_SEARCH_SHORT,
         hint: words::SERVICES_SEARCH,
         count: words::SERVICES_COUNT,
         found: words::SERVICES_FOUND,
@@ -77,6 +80,15 @@ impl Pane for OfServices {
         nothing_chosen: words::SERVICE_NOTHING_CHOSEN,
     };
     const COLUMNS: &'static [Field] = &COLUMNS;
+    const SHOWN: &'static [Field] = &[
+        Field::Display,
+        Field::Process,
+        Field::Pid,
+        Field::Start,
+        Field::State,
+    ];
+    const UNDER: Option<Field> = Some(Field::Name);
+    const ROW: f32 = 3.;
     const ALL: &'static [Field] = &ALL;
     const LINES: [&'static [Field]; 2] = [
         &[Field::Display],
@@ -88,7 +100,7 @@ impl Pane for OfServices {
             Field::Name,
         ],
     ];
-    const ROOM: f32 = 54.;
+    const ROOM: f32 = 48.;
     const STAYS: bool = true;
     const RETURNS: bool = true;
 
@@ -122,12 +134,11 @@ impl Pane for OfServices {
 
     fn wide(of: Div, field: Field) -> Div {
         match field {
-            Field::State => of.flex_none().w(rems(5.5)),
-            Field::Start => of.flex_none().w(rems(12.5)),
-            Field::Pid => of.flex_none().w(rems(6.5)),
-            Field::Process => of.flex_basis(relative(0.2)).flex_grow(1.).min_w_0(),
-            Field::Name => of.flex_basis(relative(0.25)).flex_grow(1.).min_w_0(),
-            _ => of.flex_basis(relative(0.35)).flex_grow(1.).min_w_0(),
+            Field::State => of.flex_none().w(rems(6.)),
+            Field::Start => of.flex_none().w(rems(12.)),
+            Field::Pid => of.flex_none().w(rems(6.)),
+            Field::Process => of.flex_none().w(rems(10.)),
+            _ => of.flex_1().min_w_0(),
         }
     }
 
@@ -137,7 +148,7 @@ impl Pane for OfServices {
     }
 
     fn filter(shell: &Shell) -> Option<String> {
-        let mut all = ONLY.iter();
+        let mut all = ONLY[1..].iter();
         let (_, _, word) = all.find(|(_, only, _)| *only == shell.services.only)?;
         Some(word.text().to_string())
     }
@@ -166,19 +177,44 @@ impl Pane for OfServices {
         }
     }
 
-    fn above(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
-        let mut all: Vec<AnyElement> = Vec::new();
-        for (key, only, word) in ONLY {
-            let kind = Kind::Check(shell.services.only == only);
-            let does = move |this: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
-                this.only_services(only, cx);
-            };
-            let id = format!("services-only-{key}");
-            let region = Some(Region::Page);
-            let check = shell.control(id, word.text(), kind, region, cx, does);
-            all.push(check.into_any_element());
+    /// Not where it stands above the rest: there its state is among the values.
+    /// Nor of one that is gone, or of which it is not known.
+    fn mark(_: &Shell, row: &Row, field: Field, fate: Fate, colors: Palette) -> Option<AnyElement> {
+        let of = match row.of.is {
+            Is::Running => Dot::On,
+            Is::Stopped => Dot::Off,
+            _ => Dot::Between,
+        };
+        (field == Field::Display && fate == Fate::Here).then(|| dot(of, colors).into_any_element())
+    }
+
+    fn headline(shell: &Shell) -> SharedString {
+        let all = shell.services.page.table.all();
+        if all.is_empty() {
+            return Self::nothing(shell).text();
         }
-        all.extend(shell.service_buttons("services-", false, cx));
+        let count = all.iter().filter(|row| row.of.is == Is::Running).count();
+        words::SERVICES_HEADLINE.with(&[&count.to_string()])
+    }
+
+    fn remark() -> Word {
+        words::SERVICES_REMARK
+    }
+
+    fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        shell.service_buttons("services-", false, cx)
+    }
+
+    fn above(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        let only = ONLY.iter().map(|(key, only, word)| {
+            let is = shell.services.only == *only;
+            let does = move |this: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                this.only_services(*only, cx);
+            };
+            (*key, *word, is, Box::new(does) as Does)
+        });
+        let only = shell.only_view::<OfServices>(words::SERVICES_ONLY, only.collect(), cx);
+        let mut all: Vec<AnyElement> = vec![only];
         all.push(shell.pause_button::<OfServices>(Shell::pause_services, cx));
         let paused = shell.paused_in::<OfServices>();
         all.extend(paused.map(|p| shell.band("services-paused", p).into_any_element()));
@@ -287,15 +323,39 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let go = self.go_button::<OfServices>(prefix, is_closer, cx);
-        let place = self.button_or_why(
+        let place = self.tool_or_why(
             format!("{prefix}place"),
             words::OPEN_PLACE.text(),
+            icons::folder,
             self.file_of_service(is_closer).err(),
-            Region::Page,
             cx,
             move |this, _, cx| this.open_place_of_service(is_closer, cx),
         );
         vec![go, place.into_any_element()]
+    }
+
+    /// Which of them are shown.
+    pub(in super::super) fn only_view<P: Pane>(
+        &self,
+        name: Word,
+        all: Vec<(&'static str, Word, bool, Does)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = all.len();
+        let all = all.into_iter().enumerate();
+        let all = all.map(|(n, (key, word, is, does))| {
+            let id = format!("{}-only-{key}", P::KEY);
+            let (kind, region) = (Kind::Choice(is), Some(Region::Page));
+            self.control(id, word.text(), kind, region, cx, does)
+                .aria_position_in_set(n)
+        });
+        together(self.colors())
+            .id(SharedString::from(format!("{}-only", P::KEY)))
+            .role(Role::RadioGroup)
+            .aria_label(name.text())
+            .aria_size_of_set(count)
+            .children(all.collect::<Vec<_>>())
+            .into_any_element()
     }
 
     /// Rests, or goes on.
@@ -309,7 +369,9 @@ impl Shell {
             false => words::PAUSE,
         };
         let id = format!("{}-pause", P::KEY);
-        self.button(id, word.text(), Region::Page, cx, does)
+        let is_paused = P::of(self).pause == Pause::Yes;
+        let picture = if is_paused { icons::play } else { icons::pause };
+        self.tool(id, word.text(), picture, is_paused, cx, does)
             .into_any_element()
     }
 
@@ -336,10 +398,13 @@ impl Shell {
             .flex_shrink(4.)
             .items_center()
             .overflow_hidden()
-            .px_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(color(colors.edge))
+            .px(rems(0.4))
+            .rounded_full()
+            .map(|d| match colors.contrast {
+                true => d.border_1().border_color(color(colors.edge)),
+                false => d.bg(color(colors.fill)),
+            })
+            .text_color(color(colors.faint))
             .text_xs()
             .children(word)
             // There may be a hundred, so the pointer can go there and scroll them (SM-EDGE-811).

@@ -32,10 +32,29 @@ pub fn build(package: &str) -> PathBuf {
         return exe.into();
     }
 
+    let said = cargo(package, "--bins");
+    said.lines()
+        .filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"'))
+        .map(|(exe, _)| exe.replace(r"\\", r"\").into())
+        .next_back()
+        .expect("cargo names the program")
+}
+
+/// The release DLL of `package`, built where [`build`] puts the programs: beside them, as in a package.
+pub fn build_dll(package: &str) -> PathBuf {
+    let said = cargo(package, "--lib");
+    let mut names = said.split('"').filter(|n| n.ends_with(".dll"));
+    let dll = names.next_back().expect("cargo names the DLL");
+    dll.replace(r"\\", r"\").into()
+}
+
+/// What cargo says of a release build of the `kind` of targets, among it where they are, which a target chosen in its settings
+/// changes.
+fn cargo(package: &str, kind: &str) -> String {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
-        .args(["build", "--locked", "--release", "--bins", "-p", package])
+        .args(["build", "--locked", "--release", kind, "-p", package])
         .args(["--target-dir", "target/plugins"])
         .args(["--message-format", "json-render-diagnostics"])
         .current_dir(workspace())
@@ -52,13 +71,7 @@ pub fn build(package: &str) -> PathBuf {
     }
     let built = command.output().expect("cargo runs");
     assert!(built.status.success(), "{package} builds");
-    // Where cargo says it is, which a target chosen in its settings changes.
-    let said = String::from_utf8(built.stdout).unwrap();
-    said.lines()
-        .filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"'))
-        .map(|(exe, _)| exe.replace(r"\\", r"\").into())
-        .next_back()
-        .expect("cargo names the program")
+    String::from_utf8(built.stdout).unwrap()
 }
 
 /// Whether `CARGO_...` is a setting of cargo's own that the one running the test was given (CARGO_HOME,

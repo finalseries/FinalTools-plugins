@@ -300,11 +300,11 @@ fn where_there_is_no_value_nothing_is_drawn() {
     let of_share = |most: f64| vec![(vec![most], "%")];
     let rates = |a: f64, b: f64| (vec![a, b], " KB/s");
     let network = || vec![rates(3. * MB, 1. * MB)];
-    let sizes = (vec![4. * GB, 1. * GB], " KB");
+    let size = |most: f64| (vec![most], " KB");
     let mut on_disk = of_share(0.25);
     on_disk.push(rates(20. * MB, 5. * MB));
     let mut on_card = of_share(0.5);
-    on_card.push(sizes);
+    on_card.extend([size(4. * GB), size(1. * GB)]);
     for (name, charts) in [
         (t(words::PROCESSOR), of_share(0.5)),
         (t(words::MEMORY), vec![(vec![0.5, 0.5], "%")]),
@@ -578,9 +578,11 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
             let spoken = samples.get(n).map(|(_, spoken)| *spoken);
             let spoken = spoken.unwrap_or(name);
             let said: String = row.name.split_whitespace().collect::<Vec<_>>().join(" ");
-            let expected = format!("{spoken}，{value}");
-            let expected: String = expected.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert_eq!(said, expected);
+            let name: Vec<_> = spoken.split_whitespace().collect();
+            // Before it is which one it is, and behind it at once what it does.
+            let (before, after) = said.split_once(&format!("{}，", name.join(" "))).unwrap();
+            assert!(before.is_empty() || before.ends_with('，'), "{said}");
+            assert!(after.starts_with(value), "{said}");
         }
     }
     // With the keyboard, which is quicker than to look for each.
@@ -600,7 +602,10 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
         let Some(name) = names.get(n) else { continue };
         let spoken = samples.get(n).map_or(name.as_str(), |(_, spoken)| *spoken);
         until(&format!("{name:?} as the title of row {at}"), LONG, || {
-            title(&person.things()).filter(|t| t == spoken)
+            let of = title(&person.things())?;
+            // Before it is which one of its kind it is.
+            let is_it = of == spoken || of.ends_with(&format!("，{spoken}"));
+            is_it.then_some(())
         });
         // The curves are told of without it.
         for said in curves(&person.things()) {
@@ -703,7 +708,7 @@ fn everything_is_done_with_the_keyboard_alone() {
         person.key(DOWN);
         person.key(DOWN);
         until("the disk", LONG, || {
-            chosen().filter(|r| r.name.starts_with("Made disk，"))
+            chosen().filter(|r| r.name.contains("，Made disk，"))
         });
         // The interfaces that are no hardware.
         let button = words::VIRTUAL_COUNT.with(&["1"]);
@@ -742,9 +747,9 @@ fn everything_is_done_with_the_keyboard_alone() {
         // The other range, and each of the processors.
         goes_on(&t(words::ITEMS));
         person.key(HOME);
-        goes_on(&t(words::RANGE_1));
+        goes_on(&t(words::RANGE_1_SHORT));
         person.key(TAB);
-        person.waits_at(&t(words::RANGE_10));
+        person.waits_at(&t(words::RANGE_10_SHORT));
         person.key(SPACE);
         person.waits_for(&words::RANGE_IS.with(&["10 分钟"]), LONG);
         goes_on(&t(words::EACH_ALL));
@@ -781,8 +786,9 @@ fn values_are_not_read_out_and_what_is_removed_is_once() {
         let all = person.things();
         let row = all
             .iter()
-            .find(|r| r.chosen == Some(true) && r.name.starts_with("Same"));
-        let row = row.unwrap().name.split('，').nth(1).unwrap().to_owned();
+            .find(|r| r.chosen == Some(true) && r.name.contains(&first(1)));
+        let row = row.unwrap().name.split_once(&format!("{}，", first(1)));
+        let row = row.unwrap().1.split(" · ").next().unwrap().to_owned();
         let beside = fact(&all, &t(words::ACTIVE)).unwrap();
         assert!(beside.starts_with(&row), "{row} {beside}");
         pause(170);
@@ -895,7 +901,7 @@ fn little_nothing_and_no_value_are_told_apart() {
             person
                 .row(&name)?
                 .name
-                .ends_with(&format!("，{share}"))
+                .contains(&format!("{name}，{share} · "))
                 .then_some(())
         });
     }
@@ -1180,10 +1186,10 @@ fn peaks_and_gaps_are_there_after_ten_minutes_elsewhere() {
         assert!(peak.is_some(), "no peak at {from}: {line:?}");
     }
     // The other range begins nothing anew.
-    person.presses(&t(words::RANGE_1));
+    person.presses(&t(words::RANGE_1_SHORT));
     let short = drawn_at(&person, &place, began, 0, words::USAGE);
     assert!(short.lines[0].runs[0][0].0 < short.at - 58.);
-    person.presses(&t(words::RANGE_10));
+    person.presses(&t(words::RANGE_10_SHORT));
     let whole = drawn_at(&person, &place, began, 0, words::USAGE);
     assert!(whole.lines[0].runs.iter().flatten().any(|p| p.0 < 5.));
     has_peak();
@@ -1246,10 +1252,10 @@ fn another_rate_changes_nothing_that_was_and_makes_no_gap() {
         }
         before = now;
         // Where each has a place of its own.
-        person.presses(&t(words::RANGE_1));
+        person.presses(&t(words::RANGE_1_SHORT));
         pause(300);
         let now = times(&drawn_now(&place, began, 1)[0]);
-        person.presses(&t(words::RANGE_10));
+        person.presses(&t(words::RANGE_10_SHORT));
         let last = &now[now.len() - 11..];
         let mean = (last[10] - last[0]) / 10.;
         println!("every {n} s: {mean:.3} s");
@@ -1285,7 +1291,7 @@ fn the_history_and_the_curves_leave_each_other_alone() {
     let file = place.data(r"history\minutes-0000000000.bin");
     let recorded = until("the first", seconds(125), || std::fs::read(&file).ok());
     person.presses(&t(words::PERFORMANCE));
-    for range in [words::RANGE_1, words::RANGE_10] {
+    for range in [words::RANGE_1_SHORT, words::RANGE_10_SHORT] {
         person.presses(&t(range));
         pause(300);
     }

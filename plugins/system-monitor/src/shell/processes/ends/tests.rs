@@ -243,7 +243,7 @@ fn what_the_question_says(cx: &mut TestAppContext) {
     targets.push(target(9, "c.exe", 2));
     targets[2].whose = Whose::System;
     let tree = Plan::given(Op::Tree(id(1)), targets, 3, 4);
-    press(&shell, cx, "processes-end-tree");
+    press_tree(&shell, cx);
     assert_eq!(planned(&shell, cx, Ok(tree)), Op::Tree(id(1)));
     let asked = shell.update(cx, |s, _| s.asked_to_end().unwrap());
     assert_eq!(&*asked.title, "结束进程树？共 3 个进程");
@@ -450,6 +450,14 @@ fn a_question_nobody_has_seen_yet_has_no_answer(cx: &mut TestAppContext) {
     assert_eq!(confirmed(&shell, cx), 1);
 }
 
+/// It is beside what is known of the process.
+fn press_tree(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    if shell.update(cx, |s, _| s.processes.closer.is_none()) {
+        press(shell, cx, "processes-look");
+    }
+    press(shell, cx, "closer-end-tree");
+}
+
 #[gpui::test]
 fn what_cannot_be_chosen_says_why(cx: &mut TestAppContext) {
     let stage = Stage::new();
@@ -460,7 +468,7 @@ fn what_cannot_be_chosen_says_why(cx: &mut TestAppContext) {
     tab_to(&shell, cx, LIST);
     // 4 has none below it.
     key(cx, "end");
-    press(&shell, cx, "processes-end-tree");
+    press_tree(&shell, cx);
     let not = |why: Word| words::END_NOT.with(&["结束进程树", &why.text()]);
     assert_eq!(word(&shell, cx), not(words::END_ALONE).as_str());
     // By the menu it is the same.
@@ -482,7 +490,7 @@ fn what_cannot_be_chosen_says_why(cx: &mut TestAppContext) {
         give(&shell, cx, old(sequence));
         tab_to(&shell, cx, LIST);
         key(cx, "home");
-        press(&shell, cx, "processes-end-tree");
+        press_tree(&shell, cx);
         assert_eq!(word(&shell, cx), not(why).as_str());
     }
     // One alone can be ended all the same.

@@ -9,6 +9,8 @@ use ft_plugin_guest::core::strip::MAX_LENGTH;
 /// Who has them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Site {
+    /// FinalLyrics.
+    Library,
     Amll,
     #[default]
     Lrclib,
@@ -17,6 +19,7 @@ pub enum Site {
 impl Site {
     pub fn name(self) -> &'static str {
         match self {
+            Site::Library => "FinalLyrics",
             Site::Amll => "AMLL",
             Site::Lrclib => "lrclib.net",
         }
@@ -26,7 +29,8 @@ impl Site {
 /// Who says what they mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Meant {
-    Amll,
+    /// Who has the words, or AMLL for those of lrclib.net.
+    Site,
     Claude,
 }
 
@@ -157,7 +161,7 @@ impl Sheet {
         Sheet {
             verses,
             from,
-            meant: meant.then_some(Meant::Amll),
+            meant: meant.then_some(Meant::Site),
         }
     }
 
@@ -680,7 +684,7 @@ mod tests {
         // Another tempo: only what it means.
         let slow = meant(&[(1_000, "one two"), (8_000, "three"), (19_000, "four")]);
         let own = sheet(&OWN).with(slow);
-        assert_eq!((own.from, own.meant), (Site::Lrclib, Some(Meant::Amll)));
+        assert_eq!((own.from, own.meant), (Site::Lrclib, Some(Meant::Site)));
         assert_eq!(
             own.verses
                 .iter()
@@ -735,7 +739,7 @@ mod tests {
             .iter_mut()
             .for_each(|v| v.sung = vec![(0, 0), (500, 2)]);
         let own = known.with(there.clone());
-        assert!(own.is_by_word() && own.from == Site::Lrclib && own.meant == Some(Meant::Amll));
+        assert!(own.is_by_word() && own.from == Site::Lrclib && own.meant == Some(Meant::Site));
         // Another text.
         let other = meant(&[(1_000, "a"), (2_000, "b"), (3_000, "c")]);
         assert_eq!(sheet(&OWN).with(other), sheet(&OWN));

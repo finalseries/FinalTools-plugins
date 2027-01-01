@@ -92,6 +92,24 @@ pub fn minute(milliseconds: i64) -> SharedString {
     at(milliseconds, 16)
 }
 
+/// Which day it is of those since 1970, by what the clock here says.
+fn day_of(here: i64) -> i64 {
+    here.div_euclid(86_400_000)
+}
+
+/// The same where the day matters more than its date: today, or yesterday, and the time.
+pub fn day(milliseconds: i64, now: i64) -> SharedString {
+    let text = minute(milliseconds);
+    // By the calendar of here: a day on which the clocks are set is not 24 hours long.
+    let days_ago = day_of(local(now)) - day_of(local(milliseconds));
+    let word = match days_ago {
+        0 => words::TODAY_AT,
+        1 => words::YESTERDAY_AT,
+        _ => return text,
+    };
+    word.with(&[text.get(11..).unwrap_or_default()])
+}
+
 pub fn second(milliseconds: i64) -> SharedString {
     at(milliseconds, 19)
 }
@@ -305,7 +323,8 @@ pub fn most_memory(strips: &Strips, index: &Index, (first, end): (u64, u64)) -> 
 }
 
 /// What one of the busiest is called, and which one it is.
-pub fn program(of: &Program, index: &Index) -> (Part, SharedString) {
+/// The last is the same without when it was made, which only rarely tells two apart.
+pub fn program(of: &Program, index: &Index) -> (Part, SharedString, SharedString) {
     let boot = index.boots.iter().position(|b| *b == of.boot);
     let boot = boot.map_or(words::WHY_UNKNOWN.text(), |n| {
         words::BUSY_BOOT.with(&[&(n + 1).to_string()])
@@ -316,7 +335,9 @@ pub fn program(of: &Program, index: &Index) -> (Part, SharedString) {
     };
     let rest = [of.pid.to_string().into(), created(of.created), boot];
     let rest: Vec<&str> = rest.iter().map(SharedString::as_str).collect();
-    (name, words::BUSY_ONE.with(&[rest[0], rest[1], rest[2]]))
+    let short = words::BUSY_SHORT.with(&[rest[0], rest[2]]);
+    let whole = words::BUSY_ONE.with(&[rest[0], rest[1], rest[2]]);
+    (name, whole, short)
 }
 
 /// From when to when, how much, and how large.
@@ -367,6 +388,21 @@ pub fn part(what: What, first: u64, count: u64, index: &Index) -> SharedString {
 mod tests {
     use super::*;
     use crate::history::track::Track;
+
+    #[test]
+    fn the_day_before_is_that_of_the_calendar() {
+        let now = time::now();
+        let clock = |of: i64| minute(of).get(11..).unwrap_or_default().to_owned();
+        assert_eq!(day(now, now), words::TODAY_AT.with(&[&clock(now)]));
+        // About noon of the day before, so that it is that day also where the clocks were set since.
+        let before = now - local(now).rem_euclid(86_400_000) - 43_200_000;
+        assert_eq!(
+            day(before, now),
+            words::YESTERDAY_AT.with(&[&clock(before)])
+        );
+        let long_ago = now - 10 * 86_400_000;
+        assert_eq!(day(long_ago, now), minute(long_ago));
+    }
 
     #[test]
     fn amounts_are_in_hours_and_gaps_in_the_two_largest_units() {

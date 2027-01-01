@@ -2,6 +2,7 @@
 //! of each. [`series`] has what a reading says about the time, [`plot`] where that is drawn, [`units`] how it is written.
 
 pub mod items;
+pub mod most;
 pub mod plot;
 pub mod series;
 #[cfg(test)]
@@ -19,14 +20,16 @@ use crate::metrics::disks::{Disk, Kind, Space};
 use crate::metrics::hub::{Hub, Row};
 use crate::metrics::outside::Outside;
 use crate::metrics::rate::Sum;
+use crate::metrics::sys::card::Engine;
 use crate::metrics::sys::computer::Memory;
 use crate::metrics::sys::plug::{Plugged, Volume};
-use crate::processes::field::{Cell, Part, State};
+use crate::processes::field::{card_name, engine_name, Cell, Part, State};
+use crate::processes::is_separate;
 use crate::source::{Lack, Read, Shown};
 use crate::words::{self, Word};
-use items::{Class, Fact, Item, Key};
+use items::{Class, Face, Fact, Item, Key, Place};
 use series::{Point, Series, Summary, Why, KEPT};
-use units::{bits_a_second, bytes, bytes_a_second, percent};
+use units::{bits_a_second, bytes, bytes_a_second, count, degrees, percent};
 
 /// How long the curves are (SM-REQ-617).
 pub const RANGES: [Duration; 2] = [Duration::from_secs(60), KEPT];
@@ -65,7 +68,40 @@ pub struct Chart {
     pub name: SharedString,
     pub lines: Vec<(usize, SharedString)>,
     pub axis: Axis,
+    /// What is at the top, where that is known: more there cannot be.
+    pub most: Option<f64>,
+    pub part: Chapter,
 }
+
+/// What a chart is beside the others of its item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chapter {
+    Main,
+    /// One of many that are alike.
+    Each,
+    /// What is told besides.
+    Side,
+}
+
+/// Which curves of an item there are: one for all of it, one for each of its parts (SM-REQ-604), or that of one engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Whole,
+    Each,
+    Engine(Engine),
+}
+
+/// Those of a card, in the order in which they are among its lines.
+pub const ENGINES: [Engine; 5] = [
+    Engine::Draw,
+    Engine::Copy,
+    Engine::Encode,
+    Engine::Decode,
+    Engine::Other,
+];
+/// Where the first of them is there.
+const ENGINE_LINE: usize = 3;
 
 /// What a row of the list is.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +115,7 @@ pub enum Entry {
     Virtual(usize),
 }
 
+#[derive(Clone)]
 pub struct Model {
     /// By class, and in each in the order in which they came.
     items: Vec<Item>,
@@ -158,16 +195,44 @@ fn both(parts: [(Word, Cell); 2]) -> Cell {
     all
 }
 
+/// A value, and what is said behind it in small.
+fn with_small<T>(of: Shown<T>, text: impl FnOnce(T) -> (SharedString, SharedString)) -> Cell {
+    match of {
+        Shown::Value(value) => {
+            let (text, small) = text(value);
+            vec![Part::Own(text), Part::Small(small)]
+        }
+        other => cell(other, |_| SharedString::default()),
+    }
+}
+
 /// In bytes and in bits a second (SM-REQ-608).
 fn flow(of: Shown<f64>) -> Cell {
-    cell(of, |n| {
-        words::BOTH_RATES.with(&[&bytes_a_second(n), &bits_a_second(n)])
-    })
+    let small = |n| words::BESIDE.with(&[&bits_a_second(n)]);
+    with_small(of, |n| (bytes_a_second(n), small(n)))
+}
+
+/// Each with a dot before it. What there is no value of is only said where it is the first.
+fn dotted(parts: impl IntoIterator<Item = Cell>) -> Cell {
+    let is_state = |cell: &Cell| matches!(cell[..], [Part::State(_)]);
+    let mut all: Cell = Vec::new();
+    for part in parts {
+        if all.is_empty() {
+            all = part;
+            if is_state(&all) {
+                return all;
+            }
+        } else if !is_state(&part) {
+            all.push(Part::Own(words::DOT.text()));
+            all.extend(part);
+        }
+    }
+    all
 }
 
 fn with_missing(mut cell: Cell, missing: usize) -> Cell {
     // Where there is no sum at all, that says it.
-    if missing > 0 && matches!(cell[..], [Part::Own(_)]) {
+    if missing > 0 && matches!(cell[..], [Part::Own(_), ..]) {
         cell.push(Part::Missing(missing));
     }
     cell
@@ -176,6 +241,9 @@ fn with_missing(mut cell: Cell, missing: usize) -> Cell {
 fn letter(of: &Volume) -> SharedString {
     words::VOLUME.with(&[&of.letter.to_string()])
 }
+
+/// The disks a volume is on, what there is to say of it, and its letter.
+type OnDisks = (Vec<Plugged>, Fact, char);
 
 impl Model {
     /// Takes down what has been read since the last time, whether anybody looks or not (SM-REQ-618).
@@ -366,10 +434,7 @@ impl Model {
             }
             let item = self.item(key, now);
             if let Some(read) = item.unread(row.last) {
-                let of = |part: fn(&Load) -> f64| point(row.shown.map(part));
-                let usage = point(row.shown.and_then(|l| l.usage));
-                let points = vec![usage, of(|l| l.dedicated as f64), of(|l| l.shared as f64)];
-                item.series.push(read, points, 0);
+                item.series.push(read, points_of_card(row.shown), 0);
             }
             let id = item.id;
             if !is_waited_for {
@@ -421,6 +486,7 @@ impl Model {
         let (list_of_volumes, volumes) = self.volumes(hub, now);
         let disks = hub.disks_there(now);
         let cards = hub.cards_there(now);
+        let running = hub.memory.shown(now).map(|m| *m);
         if cards.iter().any(|r| r.last.is_none()) && self.lists[2] == Shown::Value(()) {
             self.lists[2] = Shown::Reading;
         }
@@ -435,9 +501,9 @@ impl Model {
             let (main, facts, points) = match &item.key {
                 Key::Processors => {
                     let of = hub.processors.shown(now);
-                    of_processors(of, &self.seats)
+                    of_processors(of, running, &self.seats)
                 }
-                Key::Memory => of_memory(hub.memory.shown(now).map(|m| *m)),
+                Key::Memory => of_memory(running),
                 Key::Disk(key) => {
                     let of = disks.iter().find(|r| r.of == key);
                     let of = of.map_or(Shown::Reading, |r| r.shown);
@@ -481,22 +547,95 @@ impl Model {
                 }
                 Key::Card(key) => {
                     let of = cards.iter().find(|r| r.of.plugged == *key);
-                    of_card(of.map_or(Shown::Reading, |r| r.shown))
+                    let known = &self.items[n].engines;
+                    of_card(of.map_or(Shown::Reading, |r| r.shown), known)
                 }
                 Key::Battery => {
                     let of = hub.battery.shown(now);
                     of_battery(of.and_then(|b| b.map_or(Shown::Reading, Shown::Value)))
                 }
             };
+            let face = self.face_of(&self.items[n], hub, now, &volumes);
             let item = &mut self.items[n];
+            if let Key::Card(key) = &item.key {
+                let of = cards.iter().find(|r| r.of.plugged == *key);
+                item.card = cards.iter().position(|r| r.of.plugged == *key);
+                if let Some(load) = of.and_then(|r| r.shown.value()) {
+                    let about = &load.about;
+                    item.engines = load.engines.iter().map(|(engine, _)| *engine).collect();
+                    item.most = [about.dedicated, about.shared].map(|n| n.map(|n| n as f64));
+                }
+            }
+            item.face = face;
             item.main = main;
             item.facts = facts;
             item.now = points.into_iter().map(Result::err).collect();
         }
     }
 
+    /// By what it is known here. What is not known now is as it was.
+    fn face_of(&self, of: &Item, hub: &Hub, now: Instant, volumes: &[OnDisks]) -> Face {
+        let own = |text: SharedString| vec![Part::Own(text)];
+        let mut face = Face {
+            title: own(of.class().name_of_one(&of.key).text()),
+            side: None,
+            model: self.title(of),
+        };
+        match &of.key {
+            Key::Processors => {
+                let chip = hub.processors.shown(now).map(|p| p.chip.name.clone());
+                face.model = match chip.value() {
+                    Some(name) => name.map_or(Vec::new(), |name| vec![Part::Outside(name)]),
+                    None => of.face.model.clone(),
+                };
+            }
+            Key::Memory => {
+                let total = hub.memory.shown(now).map(|m| bytes(m.total as f64));
+                face.model = total.value().map_or(Vec::new(), own);
+            }
+            Key::Disk(key) => {
+                let all = hub.disks_there(now);
+                let disk = all.iter().find(|r| r.of == key);
+                let number = disk.and_then(|r| r.shown.and_then(|d| d.number).value());
+                match number {
+                    Some(n) => face.title = own(words::DISK_NUMBER.with(&[&n.to_string()])),
+                    None if !of.face.title.is_empty() => face.title = of.face.title.clone(),
+                    None => (),
+                }
+                let letters = volumes.iter().filter(|v| v.0.contains(key));
+                let letters: Vec<_> = letters.map(|v| format!("{}:", v.2)).collect();
+                face.side = (!letters.is_empty()).then(|| letters.join(" ").into());
+            }
+            Key::Total => {
+                let of = hub.network.shown(now).value();
+                let count = of.map(|all| all.each.iter().filter(|n| n.is_hardware).count());
+                let text = |n: usize| own(words::TOTAL_OF.with(&[&n.to_string()]));
+                face.model = count.map_or(Vec::new(), text);
+            }
+            Key::Network(key, _) => {
+                let all = hub.network.shown(now).value();
+                let one = all.and_then(|all| all.each.iter().find(|n| n.key == *key));
+                let kind = one.map(|n| n.kind.clone()).filter(|kind| !kind.is_empty());
+                face.title = face.model;
+                face.model = kind.map_or(Vec::new(), |kind| vec![Part::Outside(kind)]);
+            }
+            Key::Card(key) => {
+                let all = hub.cards_there(now);
+                let place = all.iter().position(|r| r.of.plugged == *key);
+                if let Some(n) = place {
+                    face.title = own(card_name(n));
+                    let load = all[n].shown.value();
+                    face.side =
+                        load.map_or(of.face.side.clone(), |load| Some(kind_of_card(load).text()));
+                }
+            }
+            Key::Battery => face.model.clear(),
+        }
+        face
+    }
+
     /// Each volume with a letter and the disks it is on. Those of which that is not known are in `lost`, with the reason.
-    fn volumes(&mut self, hub: &Hub, now: Instant) -> (Shown<()>, Vec<(Vec<Plugged>, Fact)>) {
+    fn volumes(&mut self, hub: &Hub, now: Instant) -> (Shown<()>, Vec<OnDisks>) {
         self.lost.clear();
         let mut all = Vec::new();
         let rows = hub.volumes(now);
@@ -504,7 +643,7 @@ impl Model {
         for row in rows.value().unwrap_or_default() {
             let space = of_space(row.shown);
             match hub.disks_of(row.of) {
-                Some(on) => all.push((on, Fact::new(letter(row.of), space))),
+                Some(on) => all.push((on, Fact::new(letter(row.of), space), row.of.letter)),
                 None => {
                     let cell = match row.shown {
                         // It says why itself.
@@ -525,6 +664,18 @@ impl Model {
     fn title_of_disk(&self, of: &Plugged) -> Cell {
         let of = self.items.iter().find(|i| i.key == Key::Disk(of.clone()));
         of.map_or_else(|| vec![Part::Own(words::DISK.text())], |i| self.title(i))
+    }
+
+    /// Of one that is not chosen, up to `at`.
+    pub fn stretches_of(
+        &self,
+        key: &Key,
+        line: usize,
+        range: Duration,
+        at: Instant,
+    ) -> Vec<series::Stretch> {
+        let item = self.items.iter().find(|i| i.key == *key);
+        item.map_or(Vec::new(), |i| i.series.stretches(line, range, at, None))
     }
 
     pub fn at(&self) -> Instant {
@@ -644,21 +795,29 @@ impl Model {
         &self.lost
     }
 
-    /// The charts of an item. `each`: one for each logical processor, instead of one for all (SM-REQ-604).
-    pub fn charts(&self, of: &Item, each: bool) -> Vec<Chart> {
+    pub fn charts(&self, of: &Item, view: View) -> Vec<Chart> {
         let one = |name: Word, line, axis| Chart {
             name: name.text(),
             lines: vec![(line, name.text())],
             axis,
+            most: None,
+            part: Chapter::Main,
         };
         let two = |name: Word, lines: [(usize, Word); 2], axis| Chart {
             name: name.text(),
             lines: lines.map(|(n, w)| (n, w.text())).to_vec(),
             axis,
+            most: None,
+            part: Chapter::Main,
+        };
+        let beside = |chart: Chart, most: Option<f64>| Chart {
+            most,
+            part: Chapter::Side,
+            ..chart
         };
         let flows = |a, b| [(a, words::RECEIVED), (b, words::SENT)];
         match of.key {
-            Key::Processors if each && !self.seats.is_empty() => {
+            Key::Processors if view == View::Each && !self.seats.is_empty() => {
                 let has_groups = self.seats.iter().any(|s| s.0 > 0);
                 let mut seats: Vec<_> = self.seats.iter().enumerate().collect();
                 seats.sort_by_key(|(_, seat)| **seat);
@@ -666,6 +825,8 @@ impl Model {
                     name: seat_name(*seat, has_groups),
                     lines: vec![(n + 1, words::USAGE.text())],
                     axis: Axis::Share,
+                    most: None,
+                    part: Chapter::Each,
                 };
                 seats.into_iter().map(chart).collect()
             }
@@ -678,18 +839,38 @@ impl Model {
                 let lines = [(1, words::DISK_READ), (2, words::DISK_WRITTEN)];
                 vec![
                     one(words::ACTIVE, 0, Axis::Share),
-                    two(words::DISK_CURVE, lines, Axis::Rate),
+                    beside(two(words::DISK_CURVE, lines, Axis::Rate), None),
                 ]
             }
             Key::Total | Key::Network(..) => {
                 vec![two(words::NETWORK_CURVE, flows(0, 1), Axis::Rate)]
             }
             Key::Card(_) => {
-                let lines = [(1, words::DEDICATED), (2, words::SHARED)];
-                vec![
-                    one(words::USAGE, 0, Axis::Share),
-                    two(words::CARD_CURVE, lines, Axis::Size),
-                ]
+                let place = |of| ENGINES.iter().position(|e| *e == of).unwrap_or_default();
+                let engine = |of| one(engine_name(of), ENGINE_LINE + place(of), Axis::Share);
+                let each = of.facts.iter().filter_map(|fact| match fact.place {
+                    Place::Engine(engine) => Some(engine),
+                    _ => None,
+                });
+                let mut all: Vec<Chart> = match view {
+                    View::Engine(of) => vec![engine(of)],
+                    View::Each => each
+                        .map(|of| Chart {
+                            part: Chapter::Each,
+                            ..engine(of)
+                        })
+                        .collect(),
+                    View::Whole => Vec::new(),
+                };
+                if all.is_empty() {
+                    all.push(one(words::USAGE, 0, Axis::Share));
+                }
+                let memory = [(1, words::DEDICATED), (2, words::SHARED)];
+                all.extend(
+                    memory
+                        .map(|(line, name)| beside(one(name, line, Axis::Size), of.most[line - 1])),
+                );
+                all
             }
             Key::Battery => Vec::new(),
         }
@@ -727,15 +908,21 @@ impl Model {
     }
 
     /// All that is copied of an item, line by line (SM-REQ-635).
-    pub fn copied(&self, of: &Item, range: Duration, each: bool) -> Vec<Cell> {
+    pub fn copied(&self, of: &Item, range: Duration, view: View) -> Vec<Cell> {
         let own = |text: SharedString| vec![Part::Own(text)];
         let mut lines = vec![self.title(of)];
+        let has_model = matches!(of.key, Key::Processors | Key::Network(..));
+        if has_model && !of.face.model.is_empty() {
+            let mut line = own(words::IS.with(&[&words::OWN_MODEL.text(), ""]));
+            line.extend(of.face.model.iter().cloned());
+            lines.push(line);
+        }
         for fact in &of.facts {
             let mut line = own(words::IS.with(&[&fact.name, ""]));
             line.extend(fact.cell.iter().cloned());
             lines.push(line);
         }
-        let charts = self.charts(of, each);
+        let charts = self.charts(of, view);
         if !charts.is_empty() {
             let range = words::RANGE_IS.with(&[&units::long(range)]);
             lines.push(own(range));
@@ -744,7 +931,7 @@ impl Model {
             for (line, name) in &chart.lines {
                 let stretches = self.stretches(of, *line, range);
                 let summary = summary_text(&self.summary(of, &stretches, range), chart.axis);
-                let name = match each && of.key == Key::Processors {
+                let name = match chart.part == Chapter::Each {
                     true => {
                         let now = self.now(of, *line, &stretches, chart.axis);
                         words::SAID_WITH_MARK.with(&[&chart.name, &now])
@@ -812,37 +999,93 @@ pub fn why_text(of: Why) -> SharedString {
 
 type Said = (Cell, Vec<Fact>, Vec<Point>);
 
-fn of_processors(of: Shown<&Processors>, seats: &[(u16, u16)]) -> Said {
+/// A value that only some computers have is below where this one has none.
+fn main_or_rest(fact: Fact) -> Fact {
+    let is_not_there = matches!(
+        fact.cell[..],
+        [Part::State(State::Unavailable(Lack::NotProvided))]
+    );
+    match is_not_there {
+        true => fact,
+        false => fact.at(Place::Main),
+    }
+}
+
+fn of_processors(of: Shown<&Processors>, running: Shown<Memory>, seats: &[(u16, u16)]) -> Said {
     let all = of.and_then(|p| p.all);
     let usage = cell(all, percent);
-    let facts = vec![Fact::new(words::USAGE_ALL.text(), usage.clone()).about(words::USAGE_WHAT)];
+    let clock = cell(of.and_then(|p| p.clock), units::gigahertz);
+    let main = dotted([usage.clone(), clock.clone()]);
+    let running = running.map(|m| m.running);
+    let cores = of.and_then(|p| p.chip.cores);
+    let counted = |n: u32| words::COUNT.with(&[&n.to_string()]);
+    let facts = vec![
+        Fact::new(words::USAGE_ALL.text(), usage)
+            .about(words::USAGE_WHAT)
+            .at(Place::First),
+        main_or_rest(Fact::new(words::CLOCK.text(), clock)),
+        Fact::new(
+            words::PROCESS_COUNT.text(),
+            cell(running, |r| count(r.processes.into())),
+        )
+        .at(Place::Main),
+        Fact::new(
+            words::THREAD_COUNT.text(),
+            cell(running, |r| count(r.threads.into())),
+        )
+        .at(Place::Main),
+        Fact::new(words::UP.text(), cell(running, |r| units::up(r.up))).at(Place::Main),
+        Fact::new(
+            words::CORES.text(),
+            cell(cores, |c| match c.saving {
+                0 => counted(c.all),
+                saving => words::CORES_TWO_KINDS.with(&[&c.all.to_string(), &saving.to_string()]),
+            }),
+        ),
+        Fact::new(words::LOGICAL.text(), cell(cores, |c| counted(c.threads))),
+        Fact::new(
+            words::BASE_CLOCK.text(),
+            cell(
+                of.and_then(|p| match p.chip.base {
+                    Some(base) => Shown::Value(base),
+                    None => Shown::Unavailable(Lack::NotProvided),
+                }),
+                units::gigahertz,
+            ),
+        ),
+    ];
     let each = seats.iter().map(|seat| of.and_then(|p| of_seat(p, *seat)));
     let points = std::iter::once(all).chain(each).map(point).collect();
-    (usage, facts, points)
+    (main, facts, points)
 }
 
 fn of_memory(of: Shown<Memory>) -> Said {
     let used = of.map(|m| m.used() as f64 / m.total as f64);
     let committed = of.map(|m| m.committed as f64 / m.limit.max(1) as f64);
     let size = |part: fn(&Memory) -> u64| cell(of, |m| bytes(part(&m) as f64));
-    let with_share = |part: fn(&Memory) -> u64, share: Shown<f64>| {
-        cell(of.and_then(|m| share.map(|s| (m, s))), |(m, s)| {
-            words::WITH_SHARE.with(&[&bytes(part(&m) as f64), &percent(s)])
-        })
-    };
+    let amount = cell(of, |m| {
+        let (used, of) = units::out_of(m.used() as f64, m.total as f64);
+        format!("{used} {of}").into()
+    });
     let facts = vec![
-        Fact::new(words::MEMORY_USED.text(), with_share(Memory::used, used)),
-        Fact::new(words::MEMORY_FREE.text(), size(|m| m.available)),
-        Fact::new(words::MEMORY_TOTAL.text(), size(|m| m.total)),
+        Fact::new(words::USAGE.text(), cell(used, percent)).at(Place::First),
+        Fact::new(words::MEMORY_USED.text(), size(Memory::used)).at(Place::Main),
+        Fact::new(words::MEMORY_FREE.text(), size(|m| m.available)).at(Place::Main),
         Fact::new(
             words::COMMITTED.text(),
-            with_share(|m| m.committed, committed),
+            with_small(of, |m| {
+                let share = percent(m.committed as f64 / m.limit.max(1) as f64);
+                let small = words::BESIDE.with(&[&share]);
+                (bytes(m.committed as f64), small)
+            }),
         )
-        .about(words::COMMITTED_WHAT),
+        .about(words::COMMITTED_WHAT)
+        .at(Place::Main),
+        Fact::new(words::MEMORY_TOTAL.text(), size(|m| m.total)),
         Fact::new(words::COMMIT_LIMIT.text(), size(|m| m.limit)),
     ];
     (
-        cell(used, percent),
+        dotted([amount, cell(used, percent)]),
         facts,
         vec![point(used), point(committed)],
     )
@@ -856,6 +1099,7 @@ fn of_disk(of: Shown<&Disk>) -> Said {
         Kind::SolidState => words::SOLID_STATE.text(),
     });
     let size = cell(of.and_then(|d| d.size), |n| bytes(n as f64));
+    let warmth = cell(of.and_then(|d| d.temperature), |t| degrees(t.now));
     let mut facts = Vec::new();
     // Of one without a name, why there is none.
     let name = of.and_then(|d| d.name.as_ref().map(|_| ()));
@@ -866,14 +1110,28 @@ fn of_disk(of: Shown<&Disk>) -> Said {
         ));
     }
     facts.extend([
-        Fact::new(words::ACTIVE.text(), cell(active, percent)).about(words::ACTIVE_WHAT),
-        Fact::new(words::DISK_READ.text(), cell(read, bytes_a_second)),
-        Fact::new(words::DISK_WRITTEN.text(), cell(written, bytes_a_second)),
+        Fact::new(words::ACTIVE.text(), cell(active, percent))
+            .about(words::ACTIVE_WHAT)
+            .at(Place::First),
+        Fact::new(words::DISK_READ.text(), cell(read, bytes_a_second)).at(Place::Main),
+        Fact::new(words::DISK_WRITTEN.text(), cell(written, bytes_a_second)).at(Place::Main),
+        main_or_rest(Fact::new(words::TEMPERATURE.text(), warmth.clone())),
         Fact::new(words::DISK_KIND.text(), kind).stays(),
         Fact::new(words::DISK_SIZE.text(), size).stays(),
     ]);
+    if let Some(from) = of
+        .and_then(|d| d.temperature)
+        .value()
+        .and_then(|t| t.warning)
+    {
+        facts.push(Fact::new(
+            words::WARNS_AT.text(),
+            vec![Part::Own(degrees(from))],
+        ));
+    }
+    let both = read.and_then(|read| written.map(|written| read + written));
     (
-        cell(active, percent),
+        dotted([cell(active, percent), cell(both, bytes_a_second), warmth]),
         facts,
         vec![point(active), point(read), point(written)],
     )
@@ -890,8 +1148,10 @@ fn of_total(of: Shown<&Networks>) -> Said {
     if hardware == Shown::Value(0) {
         let none = || vec![Part::State(State::NoHardware)];
         let facts = vec![
-            Fact::new(words::RECEIVED.text(), none()).about(words::TOTAL_WHAT),
-            Fact::new(words::SENT.text(), none()),
+            Fact::new(words::RECEIVED.text(), none())
+                .about(words::TOTAL_WHAT)
+                .at(Place::First),
+            Fact::new(words::SENT.text(), none()).at(Place::Main),
         ];
         return (none(), facts, vec![Err(Why::NoHardware); 2]);
     }
@@ -904,8 +1164,9 @@ fn of_total(of: Shown<&Networks>) -> Said {
             words::RECEIVED.text(),
             with_missing(flow(a), missing(received)),
         )
-        .about(words::TOTAL_WHAT),
-        Fact::new(words::SENT.text(), with_missing(flow(b), missing(sent))),
+        .about(words::TOTAL_WHAT)
+        .at(Place::First),
+        Fact::new(words::SENT.text(), with_missing(flow(b), missing(sent))).at(Place::Main),
     ];
     (rates(a, b), facts, vec![point(a), point(b)])
 }
@@ -923,8 +1184,8 @@ fn of_network(received: Shown<f64>, sent: Shown<f64>, is_hardware: bool) -> Said
         false => words::VIRTUAL,
     };
     let facts = vec![
-        Fact::new(words::RECEIVED.text(), flow(received)),
-        Fact::new(words::SENT.text(), flow(sent)),
+        Fact::new(words::RECEIVED.text(), flow(received)).at(Place::First),
+        Fact::new(words::SENT.text(), flow(sent)).at(Place::Main),
         Fact::new(words::NETWORK_KIND.text(), vec![Part::Own(kind.text())]).stays(),
     ];
     (
@@ -934,16 +1195,135 @@ fn of_network(received: Shown<f64>, sent: Shown<f64>, is_hardware: bool) -> Said
     )
 }
 
-fn of_card(of: Shown<&Load>) -> Said {
-    let usage = of.and_then(|l| l.usage);
-    let (dedicated, shared) = (of.map(|l| l.dedicated as f64), of.map(|l| l.shared as f64));
-    let facts = vec![
-        Fact::new(words::USAGE.text(), cell(usage, percent)).about(words::CARD_WHAT),
-        Fact::new(words::DEDICATED.text(), cell(dedicated, bytes)),
-        Fact::new(words::SHARED.text(), cell(shared, bytes)),
+fn kind_of_card(of: &Load) -> Word {
+    match is_separate(of) {
+        true => words::CARD_SEPARATE,
+        false => words::CARD_BUILT_IN,
+    }
+}
+
+/// The share, both kinds of memory, and each engine: one the card has not is nothing that is missing.
+fn points_of_card(of: Shown<&Load>) -> Vec<Point> {
+    let mut points = vec![
+        point(of.and_then(|l| l.usage)),
+        point(of.map(|l| l.dedicated as f64)),
+        point(of.map(|l| l.shared as f64)),
     ];
-    let points = vec![point(usage), point(dedicated), point(shared)];
-    (cell(usage, percent), facts, points)
+    points.extend(ENGINES.map(|engine| {
+        point(of.and_then(|l| {
+            let one = l.engines.iter().find(|(of, _)| *of == engine);
+            one.map_or(Shown::Unavailable(Lack::NotProvided), |(_, share)| *share)
+        }))
+    }));
+    points
+}
+
+/// `known`: the engines it had when it last answered.
+fn of_card(of: Shown<&Load>, known: &[Engine]) -> Said {
+    let usage = of.and_then(|l| l.usage);
+    let load = of.value();
+    // One in the processor has next to nothing of its own.
+    let has_own = load.is_none_or(is_separate);
+    let memory = |used: fn(&Load) -> u64, most: Option<u64>| match most {
+        Some(most) => with_small(of.map(used), |used| {
+            let (number, whole) = units::out_of(used as f64, most as f64);
+            (number, format!(" {whole}").into())
+        }),
+        None => cell(of.map(used), |n| bytes(n as f64)),
+    };
+    let about = load.map(|l| l.about.clone());
+    let dedicated = memory(|l| l.dedicated, about.as_ref().and_then(|a| a.dedicated));
+    let shared = memory(|l| l.shared, about.as_ref().and_then(|a| a.shared));
+    let (first, second) = match has_own {
+        true => (Place::Main, Place::Rest),
+        false => (Place::Rest, Place::Main),
+    };
+    let mut facts = vec![
+        Fact::new(words::USAGE.text(), cell(usage, percent))
+            .about(words::CARD_WHAT)
+            .at(Place::First),
+        Fact::new(words::DEDICATED.text(), dedicated).at(first),
+        Fact::new(words::SHARED.text(), shared).at(second),
+    ];
+    let engines = match load {
+        Some(load) => load.engines.clone(),
+        None => {
+            let lacking = |engine: &Engine| (*engine, usage);
+            known.iter().map(lacking).collect()
+        }
+    };
+    for (engine, share) in engines {
+        let name = engine_name(engine).text();
+        facts.push(Fact::new(name, cell(share, percent)).at(Place::Engine(engine)));
+    }
+    if let Some(load) = load {
+        let kind = vec![Part::Own(kind_of_card(load).text())];
+        facts.push(Fact::new(words::NETWORK_KIND.text(), kind).stays());
+    }
+    let mut warmth = Vec::new();
+    match of.and_then(|l| l.sensors) {
+        Shown::Value(says) => {
+            let mut lacking = Vec::new();
+            let share = says
+                .power
+                .map(|n| vec![Part::Own(percent(n)), Part::Small(words::POWER_OF.text())]);
+            let own = |text: SharedString| vec![Part::Own(text)];
+            warmth = says
+                .temperature
+                .map(|n| own(degrees(n)))
+                .unwrap_or_default();
+            for (name, value, what) in [
+                (
+                    words::TEMPERATURE,
+                    says.temperature.map(|n| own(degrees(n))),
+                    None,
+                ),
+                (
+                    words::CARD_CLOCK,
+                    says.clock.map(|n| own(units::megahertz(n))),
+                    None,
+                ),
+                (words::POWER, share, Some(words::POWER_WHAT)),
+            ] {
+                let Some(value) = value else {
+                    lacking.push(name.text());
+                    continue;
+                };
+                let mut fact = Fact::new(name.text(), value).at(Place::Main);
+                fact.what = what;
+                facts.push(fact);
+            }
+            for (name, value) in [
+                (words::HOTTEST, says.hottest.map(degrees)),
+                (words::FASTEST, says.fastest.map(units::megahertz)),
+            ] {
+                facts.extend(value.map(|value| Fact::new(name.text(), own(value))));
+            }
+            if !lacking.is_empty() {
+                let none = vec![Part::State(State::Unavailable(Lack::NotProvided))];
+                let names: Vec<&str> = lacking.iter().map(SharedString::as_str).collect();
+                facts.push(Fact::new(names.join(&words::LIST.text()).into(), none));
+            }
+        }
+        // Once for all of them, as it is for those of them that one card has not.
+        other if load.is_some() => {
+            let why = vec![Part::State(state(why(&other)))];
+            let names = [words::TEMPERATURE, words::CARD_CLOCK, words::POWER];
+            let names = names.map(|name| name.text().to_string());
+            facts.push(Fact::new(names.join(&words::LIST.text()).into(), why));
+        }
+        _ => (),
+    }
+    let mut main = vec![cell(usage, percent)];
+    match load {
+        Some(load) if !has_own => {
+            let shared = bytes(load.shared as f64);
+            main.push(vec![Part::Own(words::SHARED_SHORT.with(&[&shared]))]);
+        }
+        _ if !warmth.is_empty() => main.push(warmth),
+        _ => (),
+    }
+    (dotted(main), facts, points_of_card(of))
 }
 
 fn of_battery(of: Shown<Battery>) -> Said {
@@ -957,8 +1337,8 @@ fn of_battery(of: Shown<Battery>) -> Said {
     main.push(Part::Own(words::SPACE.text()));
     main.extend(charge.iter().cloned());
     let facts = vec![
-        Fact::new(words::BATTERY_LEFT.text(), left),
-        Fact::new(words::BATTERY_STATE.text(), charge),
+        Fact::new(words::BATTERY_LEFT.text(), left).at(Place::First),
+        Fact::new(words::BATTERY_STATE.text(), charge).at(Place::Main),
     ];
     (main, facts, Vec::new())
 }
@@ -973,6 +1353,10 @@ impl Item {
             name: None,
             number: 0,
             gone: None,
+            face: Face::default(),
+            most: [None; 2],
+            card: None,
+            engines: Vec::new(),
             main: reading,
             facts: Vec::new(),
             now: Vec::new(),

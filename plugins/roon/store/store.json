@@ -1,6 +1,6 @@
 {
-  "version": "0.22.0",
-  "released": "2026-12-31",
+  "version": "0.23.0",
+  "released": "2027-01-01",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
     "看正在播放的歌曲和封面，暂停、切歌、随机、循环",
@@ -13,13 +13,12 @@
     "键盘和耳机上的播放、上一首、下一首键直接能用；也可以设全局快捷键"
   ],
   "changes": [
-    "设置搬到「管理中心 › 我的扩展 › 音乐」：歌词的来源、翻译和特效，长条的样子，快捷键，兼容播放模式，清空听歌记录",
-    "这一页需要比 0.17.0 更新的 FinalTools；旧版的设置还在「更多」里",
-    "来源、电视、小窗口、我的口味和登录边听边用，还在面板里",
-    "原来的设置照旧，不用重新设置"
+    "歌词先从 FinalLyrics 查：大多有逐字时间、中文翻译、注音、罗马拼音和副歌；没有这首歌才查 AMLL 和 lrclib.net",
+    "FinalLyrics 会收到歌名、歌手、专辑和时长。可以在「来源、翻译和特效」里关掉，其他来源照旧",
+    "在「接下来」或「猜你喜欢」里选一首来放，右边会自动换成它的歌词；加到歌单时不换"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
-  "network": "局域网的 Roon Server 和所选电视；YouTube、Google；查歌词连 lrclib.net（收到歌名、歌手、专辑、时长），可关；GitHub；请 Claude 时连 Anthropic",
+  "network": "局域网的 Roon Server 和电视；YouTube、Google；FinalLyrics、lrclib.net（会收到歌名、歌手、专辑、时长），可关；GitHub；用 Claude 时连它",
   "running": "会一直在后台运行，播放音乐、连着 Roon Server、等快捷键；可以关掉",
   "cost": "免费",
   "note": "不是 Roon Labs 或 YouTube 的产品。YouTube 没有公开的接口，改版后可能要等更新",

@@ -67,6 +67,13 @@ fn the_list_can_change_while_typing_and_enter_uses_the_visible_order() {
     hub.hear(Word::Found(vec![app("Tool A")]));
     hub.draw();
     assert_eq!(rows(&hub, panel::MORE)[0].title, "Tool A");
+    // A settings row keeps its number across both a new search list and a new panel.
+    let program = Program {
+        file: "other.exe".into(),
+        name: "Other".into(),
+    };
+    hub.programs.push(program.clone());
+    hub.set("not0", &Value::On(true)).unwrap();
     hub.hear(Word::Found(vec![
         app("Other"),
         app("Tool B"),
@@ -86,6 +93,9 @@ fn the_list_can_change_while_typing_and_enter_uses_the_visible_order() {
     hub.hear(Word::Input(text));
     hub.draw();
     assert!(rows(&hub, panel::MORE).is_empty());
+    assert_eq!(hub.store.now.not_in, [program]);
+    hub.set("not0", &Value::On(false)).unwrap();
+    assert!(hub.store.now.not_in.is_empty());
 }
 
 #[test]
@@ -178,7 +188,8 @@ fn what_is_set_wrong_is_told_and_not_kept() {
     let mut wrong = |id: &str, value: Value| hub.set(id, &value).unwrap_err();
     assert!(wrong("keys", Value::Text("ctrl+c".into())).contains("Alt"));
     assert!(wrong("keys", Value::Text(String::new())).contains("要有一个键"));
-    assert_eq!(hub.store.now.keys, keys::FIRST);
+    assert!(wrong("not7", Value::On(true)).contains("没有找到"));
+    assert_eq!(hub.store.now.keys, keys::TWICE);
     hub.set("keys", &Value::Text("win+f2".into())).unwrap();
     hub.set("files", &Value::On(false)).unwrap();
     // Whoever asked and gave up said that it was not kept.
@@ -193,6 +204,111 @@ fn what_is_set_wrong_is_told_and_not_kept() {
         ("win+f2", false, false)
     );
     assert!(!hub.now.lock().unwrap().files);
+}
+
+/// One test after another has the keys.
+static KEYS: Mutex<()> = Mutex::new(());
+
+fn quiet() -> Ring {
+    let ear = Ear {
+        words: channel().0,
+        now: Arc::default(),
+        held: Mutex::default(),
+    };
+    Ring::quiet(ear).unwrap()
+}
+
+/// Rings that have all of those keys, but for what other programs have, and the first that none of those has.
+fn all_taken() -> (Vec<Ring>, String) {
+    let mut first = String::new();
+    let all = keys::TOGETHER.iter().map(|typed| {
+        let ring = quiet();
+        let is_free = ring.hold(keys::read(typed).ok(), true, Vec::new());
+        if is_free && first.is_empty() {
+            first = (*typed).into();
+        }
+        ring
+    });
+    (all.collect(), first)
+}
+
+#[test]
+fn the_keys_are_what_was_chosen() {
+    let _mine = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let free = all_taken().1;
+    let folder = Folder::new("keys");
+    // 0.1.0 had others, which nobody chose, and those somebody did.
+    for (was, is_chosen, keys) in [("alt+w", false, keys::TWICE), ("alt+w", true, "alt+w")] {
+        let was = format!("{{\"keys\": \"{was}\", \"is_chosen\": {is_chosen}}}");
+        std::fs::write(folder.0.join("settings.json"), was).unwrap();
+        assert_eq!(Store::open(&folder.0).now.keys, keys);
+    }
+    let (mut hub, _heard) = hub(&folder);
+    let press = |hub: &mut Hub, which: &str| {
+        hub.set(page::PRESS, &Value::Chosen(which.into())).unwrap();
+        Store::open(&folder.0).now.keys
+    };
+    // What is there already stays.
+    assert_eq!(press(&mut hub, page::TOGETHER), "alt+w");
+    assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
+    assert_eq!(press(&mut hub, page::TOGETHER), "");
+    hub.ring = Some(quiet());
+    hub.set(page::LAUNCH, &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, free);
+
+    // While there is no ring nobody knows which are free: it is found out when there is one.
+    assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
+    hub.set(page::LAUNCH, &Value::On(false)).unwrap();
+    assert_eq!(press(&mut hub, page::TOGETHER), "");
+    hub.set(page::LAUNCH, &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, free);
+
+    // A program stays on the list while it is not open, under the same number.
+    let game = Program {
+        file: "no such game.exe".into(),
+        name: "Game".into(),
+    };
+    hub.programs.push(game.clone());
+    hub.set("not0", &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.not_in, [game]);
+    assert_eq!(hub.programs()[0], 0);
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let page = answered.recv().unwrap();
+    assert!(page.row("not0").is_some() && page.row("keys").is_some());
+    hub.set("not0", &Value::On(false)).unwrap();
+    assert!(hub.store.now.not_in.is_empty() && !hub.programs().contains(&0));
+}
+
+/// Others have all of those: the person can still say which.
+#[test]
+fn keys_that_others_have_are_passed_over() {
+    let _mine = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = Folder::new("taken");
+    let (mut hub, _heard) = hub(&folder);
+    let (others, free) = all_taken();
+    hub.ring = Some(quiet());
+    let together = Value::Chosen(page::TOGETHER.into());
+    hub.set(page::PRESS, &together).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, "");
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let row = answered.recv().unwrap().row(page::KEYS).cloned().unwrap();
+    assert!(row.detail.contains("占用") && !row.off);
+    let taken = Value::Text(keys::TOGETHER[0].into());
+    assert!(hub.set(page::KEYS, &taken).unwrap_err().contains("占用"));
+    assert_eq!(hub.store.now.keys, "");
+    // As soon as there is one it is that, once it is kept: here a folder is in the way of the file.
+    drop(others);
+    let way = folder.0.join("settings.json.new");
+    std::fs::create_dir(&way).unwrap();
+    assert_eq!(hub.holds().is_err(), !free.is_empty());
+    assert_eq!(hub.store.now.keys, "");
+    assert!(free.is_empty() || quiet().hold(keys::read(&free).ok(), true, Vec::new()));
+    std::fs::remove_dir(&way).unwrap();
+    hub.holds().unwrap();
+    assert_eq!(hub.store.now.keys, free);
+    assert_eq!(Store::open(&folder.0).now.keys, free);
 }
 
 #[test]

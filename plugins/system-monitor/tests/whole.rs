@@ -246,6 +246,56 @@ fn every_page_is_walked() {
     }
 }
 
+/// SM-REQ-108: what both processes take of all processors together, and of the memory, at each page and minimized. A screen
+/// reader is there all the time, which makes it no less.
+#[test]
+#[ignore = "for a release build, and nothing beside it"]
+fn no_page_takes_more_than_it_may() {
+    let long = seconds_of("SM_REST", 60);
+    let place = Place::new("takes");
+    let person = that_stays(&place);
+    // Or each process that is opened would be written down.
+    place.unwish("rights");
+    let both = [person.pid, person.resident];
+    let processors = std::thread::available_parallelism().unwrap().get() as f64;
+    let mut worst = Vec::new();
+    let mut takes = |what: &str, most: f64| {
+        // What is done only as the page comes is not what it takes to be there.
+        pause(8000);
+        let of_both = || both.map(person::processor_time).iter().sum::<Duration>();
+        let (before, began) = (of_both(), Instant::now());
+        let mut memory: f64 = 0.;
+        while began.elapsed() < long {
+            pause(1000);
+            memory = memory.max(both.map(person::private_working_set).iter().sum());
+        }
+        let used = (of_both() - before).as_secs_f64();
+        let share = used / began.elapsed().as_secs_f64() / processors * 100.;
+        println!("{what}: {share:.2}% of all processors, {memory:.0} MB");
+        if share > most || memory > 200. {
+            worst.push(what.to_owned());
+        }
+    };
+    for (page, word) in [
+        ("processes", words::PROCESSES),
+        ("performance", words::PERFORMANCE),
+        ("history", words::HISTORY_PAGE),
+        ("startup", words::STARTUP),
+        ("services", words::SERVICES),
+        ("links", words::LINKS),
+        ("settings", words::SETTINGS),
+    ] {
+        person.presses(&t(word));
+        takes(page, 2.);
+    }
+    person.presses(&t(words::PERFORMANCE));
+    // SAFETY: a call by value.
+    unsafe { ShowWindowAsync(person.window, SW_MINIMIZE).ok().unwrap() };
+    takes("minimized", 0.5);
+    assert!(worst.is_empty(), "too much: {worst:?}");
+    person.quits();
+}
+
 /// What was read out since the last time, whether or not anything in the list is another.
 fn tells_heard(person: &Person) {
     let said = person.hears();

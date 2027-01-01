@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use gpui::{Context, SharedString, Window};
 
-use super::controls::Region;
 use super::listed::Pane;
 use super::processes::Pause;
 use super::services::{lacking, OfServices};
@@ -88,11 +87,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         use gpui::IntoElement;
-        self.button_or_why(
+        self.tool_or_why(
             format!("{prefix}process"),
             words::GO_TO_PROCESS.text(),
+            super::icons::go,
             self.why_no_way::<P>(is_closer),
-            Region::Page,
             cx,
             move |this, _, cx| this.go_to_process::<P>(is_closer, cx),
         )

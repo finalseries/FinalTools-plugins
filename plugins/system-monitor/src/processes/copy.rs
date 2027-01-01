@@ -3,7 +3,7 @@
 use std::net::Ipv6Addr;
 use std::ops::Range;
 
-use super::field::{before, missing, Cell, Field, Part};
+use super::field::{before, members, missing, Cell, Field, Part};
 use crate::metrics::outside::{mark, Outside, LONG};
 use crate::words::{self, Word};
 
@@ -75,6 +75,8 @@ pub fn cell(cell: &Cell, names: &Names) -> Copied {
     for (n, part) in cell.iter().enumerate() {
         copied.text.push_str(&before(cell, n));
         match part {
+            Part::Small(text) | Part::Unseen(text) => copied.text.push_str(text),
+            Part::Members(count) => copied.text.push_str(&members(*count)),
             Part::Own(text) => copied.text.push_str(text),
             Part::Missing(count) => copied.text.push_str(&missing(*count)),
             Part::State(state) => copied.text.push_str(&state.text()),

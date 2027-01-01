@@ -30,17 +30,28 @@ pub const APPS: &str = r"shell:AppsFolder\";
 pub struct Settings {
     /// Whether the hotkey opens the ring, and which it is.
     pub launch: bool,
+    /// Empty until one of [`TOGETHER`](crate::keys::TOGETHER) is free, for who wants such.
     pub keys: String,
-    /// Whether the person said so. Until then it is one that no other program has.
+    /// Whether the person said so.
     pub is_chosen: bool,
     /// In a program that has the whole screen too.
     pub full: bool,
+    /// Where the keys open no ring.
+    pub not_in: Vec<Program>,
     /// Whether the ring opens for files that are dragged.
     pub files: bool,
     /// The number of the next one.
     next: u32,
     /// By their places.
     pub items: [Option<Item>; WAYS.len()],
+}
+
+/// A program the keys are left to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    /// The name of its file, in small letters: it may be somewhere else tomorrow.
+    pub file: String,
+    pub name: String,
 }
 
 /// Something to open.
@@ -60,9 +71,10 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             launch: true,
-            keys: crate::keys::FIRST.into(),
+            keys: crate::keys::TWICE.into(),
             is_chosen: false,
             full: false,
+            not_in: Vec::new(),
             files: true,
             next: 0,
             items: Default::default(),
@@ -104,6 +116,10 @@ impl Store {
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok());
         let mut now: Settings = now.unwrap_or_default();
+        if !now.is_chosen {
+            // 0.1.0 began with others.
+            now.keys = crate::keys::TWICE.into();
+        }
         for item in now.items.iter_mut().flatten() {
             // Only what is made here is opened or thrown away.
             item.copy = item.copy.take().filter(|c| is_copy(c));
@@ -233,7 +249,7 @@ pub fn is_shortcut(path: &Path) -> bool {
 }
 
 /// One line, and not too long.
-fn named(name: &str) -> String {
+pub fn named(name: &str) -> String {
     let name = name.chars().filter(|c| !c.is_control()).take(LONG);
     name.collect::<String>().trim().to_owned()
 }
