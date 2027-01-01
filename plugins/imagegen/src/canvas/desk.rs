@@ -53,6 +53,10 @@ use words::{Field, Said};
 /// How long after a change it is saved.
 const SAVE: Duration = Duration::from_millis(700);
 const STEPS: usize = 100;
+const NOT_SAVED: Text = Text::new(
+    "画布没存下来：看看磁盘是不是满了",
+    "Couldn’t save the canvas. Check whether your disk is full.",
+);
 
 /// What the mouse has hold of.
 #[derive(Clone, Debug)]
@@ -537,13 +541,7 @@ impl Desk {
         let kept = self.book().save(&self.path, &self.board).is_ok();
         if !kept && !self.warned {
             self.warned = true;
-            self.say(
-                Text::new(
-                    "画布没存下来：看看磁盘是不是满了",
-                    "Couldn’t save the canvas. Check whether your disk is full.",
-                ),
-                cx,
-            );
+            self.say(NOT_SAVED, cx);
         }
         self.dirty = !kept;
         self.warned &= !kept;
@@ -1242,13 +1240,7 @@ impl Desk {
         if let Ok(mut board) = book::read(path) {
             how(&mut board);
             if self.book().save(path, &board).is_err() {
-                self.say(
-                    Text::new(
-                        "画布没存下来：看看磁盘是不是满了",
-                        "Couldn’t save the canvas. Check whether your disk is full.",
-                    ),
-                    cx,
-                );
+                self.say(NOT_SAVED, cx);
             }
         }
     }
