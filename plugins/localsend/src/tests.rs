@@ -429,6 +429,45 @@ fn upload(accepted: &Accepted, file: &str) -> String {
 }
 
 #[test]
+fn a_slow_upload_shows_progress_before_the_first_write_and_rolls_it_back() {
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    use crate::proto::BASE;
+
+    let b = Side::new("乙", Some(Answer::Yes));
+    let mut raw = Raw::new(&b);
+    let accepted = raw.accepted(&[("slow.bin", 4096, None), ("b.txt", 1, None)]);
+    assert_eq!(raw.ask(&upload(&accepted, "b.txt"), b"b").0, 200);
+    let path = upload(&accepted, "slow.bin");
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
+    let config = raw.identity.client(None).unwrap();
+    let tls = rustls::ClientConnection::new(config, b.at().ip.into()).unwrap();
+    let mut wire = rustls::StreamOwned::new(tls, tcp);
+    write!(
+        wire,
+        "POST {BASE}{path} HTTP/1.1\r\nContent-Length: 4096\r\n\r\n"
+    )
+    .unwrap();
+    until("progress on the card", || {
+        wire.write_all(b"x").unwrap();
+        wire.flush().unwrap();
+        lock(&b.person.scene)
+            .cards
+            .iter()
+            .any(|card| matches!(card.face, Face::Coming { part, .. } if part > 0. && part < 1.))
+    });
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    let partial = b.folder.0.join("收到/slow.bin.part");
+    assert_eq!(partial.metadata().unwrap().len(), 0);
+    drop(wire);
+    assert_eq!(b.over(), failed("2 个里有 1 个没有收到"));
+    assert_eq!(b.hub.state().transfers[0].moved.load(Ordering::Relaxed), 1);
+    assert!(!partial.exists());
+    assert_eq!(b.got("slow.bin"), None);
+}
+
+#[test]
 fn a_chunked_upload_must_end_at_the_offered_size() {
     use std::io::{BufReader, Write};
     use std::net::TcpStream;
