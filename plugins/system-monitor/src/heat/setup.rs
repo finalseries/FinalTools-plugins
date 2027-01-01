@@ -329,6 +329,9 @@ fn stop() -> windows::core::Result<()> {
     // Each it has run in since: a window may have it begin anew between two looks.
     let mut all: Vec<(u32, Process)> = Vec::new();
     loop {
+        if Instant::now() > end {
+            return Err(late());
+        }
         let (state, number) = sys::state(own.0)?;
         if state == SERVICE_STOPPED {
             break;
@@ -342,6 +345,9 @@ fn stop() -> windows::core::Result<()> {
                     all.push((number, process));
                 }
             }
+            // Looked at once more before anything is said: only one that will be waited for is told to end.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
         // While it begins it takes no word, and it is told again once it does.
         if state != SERVICE_START_PENDING && state != SERVICE_STOP_PENDING {
@@ -351,9 +357,6 @@ fn stop() -> windows::core::Result<()> {
                 Err(e) if !is_between(&e) => return Err(e),
                 _ => {}
             }
-        }
-        if Instant::now() > end {
-            return Err(late());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
