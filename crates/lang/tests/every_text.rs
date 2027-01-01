@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::io::ErrorKind;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use proc_macro2::{Delimiter, LineColumn, Span, TokenStream, TokenTree};
@@ -378,7 +378,7 @@ fn follows(tokens: &[(usize, Token)], at: usize, begin: &[&str]) -> bool {
 }
 
 /// Whether the text at `at` is the first of `lang.say("中文", "English")`, each of which may be a `format!`. Other things are
-/// said as well, `bar.say("中文", cx)`, so there has to be a second text.
+/// said as well, `bar.say("中文", cx)`, so there has to be a second text, and something in it.
 fn is_said_in_two(tokens: &[(usize, Token)], at: usize) -> bool {
     let mut next = at + 1;
     if follows(tokens, at, &[".", "say", "(", "format", "!", "("]) {
@@ -400,7 +400,12 @@ fn is_said_in_two(tokens: &[(usize, Token)], at: usize) -> bool {
         } else {
             1
         };
-    plain(tokens, next) == "," && matches!(tokens.get(second), Some((_, Token::Text(_))))
+    let (Some((_, Token::Text(zh))), Some((_, Token::Text(en)))) =
+        (tokens.get(at), tokens.get(second))
+    else {
+        return false;
+    };
+    plain(tokens, next) == "," && lang::is_pair(zh, en)
 }
 
 /// Every literal that is off, with its line and what is wrong.
@@ -473,9 +478,21 @@ fn of_crate(folder: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Whether a crate is to have all its texts in both languages, also before its first pair.
-fn must(group: &str, name: &str) -> bool {
-    group == "plugins" && !NOT_YET.contains(&name)
+/// Whether a crate is to have all its texts in both languages, also before its first pair. One of those without English yet
+/// is, from when its `plugin.json` has an English name on.
+fn must(group: &str, name: &str, manifest: &str) -> bool {
+    group == "plugins" && (!NOT_YET.contains(&name) || manifest.contains("\"en\":"))
+}
+
+/// The path without its `..`, as [`sources`] finds the same file.
+fn straight(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part != Component::ParentDir || !out.pop() {
+            out.push(part);
+        }
+    }
+    out
 }
 
 /// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has nothing of `lang` yet.
@@ -519,7 +536,7 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
                 true => file.with_extension(""),
                 false => beside.to_path_buf(),
             };
-            let path = within.join(&module.path);
+            let path = straight(&within.join(&module.path));
             let path = if module.told {
                 path
             } else {
@@ -569,7 +586,8 @@ fn no_text_is_in_chinese_alone() {
             let name = folder.file_name().to_string_lossy().into_owned();
             // This one's own are the two words between texts.
             if name != "lang" && only.as_ref().is_none_or(|o| *o == name) {
-                let must = only.is_some() || must(group, &name);
+                let manifest = std::fs::read_to_string(folder.path().join("plugin.json"));
+                let must = only.is_some() || must(group, &name, &manifest.unwrap_or_default());
                 folders.push((folder.path(), must));
             }
         }
@@ -602,7 +620,11 @@ fn no_text_is_in_chinese_alone() {
 
 #[test]
 fn a_plug_in_without_any_english_is_found() {
-    assert!(must("plugins", "new") && !must("plugins", NOT_YET[0]) && !must("crates", "new"));
+    assert!(must("plugins", "new", "") && !must("crates", "new", ""));
+    let manifest = |more| format!("{{\n  \"name\": \"甲\"{more}\n}}");
+    assert!(!must("plugins", NOT_YET[0], &manifest("")));
+    let en = ",\n  \"en\": { \"name\": \"A\" }";
+    assert!(must("plugins", NOT_YET[0], &manifest(en)));
     let look = |sources: [&str; 2], must| {
         let files = ["src/lib.rs", "src/a.rs"].map(PathBuf::from);
         let files = files.into_iter().zip(sources.map(String::from));
@@ -681,6 +703,10 @@ fn the_files_of_tests_are_the_ones_of_the_module_they_are_in() {
         let named = &[named][..usize::from(root != named.0)];
         assert_eq!(found(&[&files[..], named].concat()), "丙", "{root}");
     }
+    // By way of the folder above.
+    let lib = "#[cfg(test)] #[path = \"../src/made.rs\"] mod made; mod a;";
+    let files = [("src/lib.rs", lib), ("src/made.rs", &a), ("src/a.rs", &b)];
+    assert_eq!(found(&files), "乙");
     // One that only has the name of a root.
     let files = [
         ("src/lib.rs", "#[cfg(test)] mod tests { mod main; } mod a;"),
@@ -710,6 +736,11 @@ fn what_is_said_is_a_pair_only_with_a_second_text() {
     assert_eq!(of("bar.say(\"甲\", cx)"), ["1 甲"]);
     assert_eq!(of("bar.say(format!(\"{}甲\", f(a)), cx)"), ["1 {}甲"]);
     assert_eq!(of("bar.say(\"甲\")"), ["1 甲"]);
+    for nothing in ["\"\"", "\" \"", "format!(\" \")"] {
+        assert_eq!(of(&format!("lang.say(\"甲\", {nothing})")), ["1 甲"]);
+        let source = format!("lang.say(format!(\"{{}}甲\", a), {nothing})");
+        assert_eq!(of(&source), ["1 {}甲"]);
+    }
 }
 
 #[test]
