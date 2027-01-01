@@ -42,8 +42,20 @@ pub fn attributes(answer: &[u8]) -> Option<Vec<Attribute>> {
 
 /// Whether the disk has platters that turn, in a `DEVICE_SEEK_PENALTY_DESCRIPTOR`.
 pub fn turns(answer: &[u8]) -> Option<bool> {
-    let size = u32::from_le_bytes(*answer.get(4..)?.first_chunk()?);
-    (size >= 9).then_some(*answer.get(8)? != 0)
+    let word = |at: usize| {
+        answer
+            .get(at..)?
+            .first_chunk()
+            .copied()
+            .map(u32::from_le_bytes)
+    };
+    let (version, size) = (word(0)?, word(4)?);
+    let holds = version == 12 && size == 12 && answer.len() >= 12;
+    match answer.get(8)? {
+        0 if holds => Some(false),
+        1 if holds => Some(true),
+        _ => None,
+    }
 }
 
 /// How much of an SSD's life is used, in percent, by the standard's own page of device statistics (07h). None when the disk
@@ -100,7 +112,8 @@ mod tests {
     fn a_disk_that_turns_says_so() {
         let of = |turns| [12, 0, 0, 0, 12, 0, 0, 0, turns, 0, 0, 0];
         assert_eq!((turns(&of(1)), turns(&of(0))), (Some(true), Some(false)));
-        assert_eq!((turns(&of(1)[..8]), turns(&[0; 12])), (None, None));
+        assert_eq!((turns(&of(1)[..9]), turns(&[0; 12])), (None, None));
+        assert_eq!((turns(&[0xff; 12]), turns(&of(2))), (None, None));
     }
 
     fn answer(ids: &[u8]) -> Vec<u8> {

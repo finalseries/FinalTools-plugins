@@ -3,7 +3,7 @@ fn main() {
     for part in ["src/shim.cpp", "src/mfc.h", "upstream"] {
         println!("cargo:rerun-if-changed={part}");
     }
-    // It is of Windows' own types all through.
+    // It is of Windows' own types all through. Without it `read` knows nothing.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }

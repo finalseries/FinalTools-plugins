@@ -551,7 +551,7 @@ fn an_ssd_on_sata_has_its_makers_numbers() {
     shown.act("copy");
     let copied = shown.fake.copied.lock().unwrap().join("");
     assert!(
-        copied.contains("B1 ") && copied.contains("已用寿命：5%"),
+        copied.contains("：80（现在 95 · 最差 95）") && copied.contains("已用寿命：5%"),
         "{copied}"
     );
 }
@@ -574,8 +574,7 @@ fn an_ssd_that_is_used_up_does_not_expect_to_fail() {
     });
     let shown = Shown::new(|f| f.add("Ssd", 'E', Says::Report(of)));
     let dial = shown.dial("Samsung SSD 870 EVO 1TB");
-    let said = (dial.label.as_str(), dial.note.as_str());
-    assert_eq!(said, ("已到估计寿命", "需留意"));
+    assert_eq!((dial.value.as_str(), judged(dial)), ("104", "需留意"));
 }
 
 /// Nobody knows what it hangs on: it is asked alone.

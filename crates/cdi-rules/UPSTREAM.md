@@ -12,6 +12,21 @@ Copyright (c) 2008-2023 hiyohiyo, under the MIT License (`upstream/LICENSE.txt`)
 
 Whoever gets a program with this in it gets the licence too: the plug-in's `LICENSE-CrystalDiskInfo`.
 
+## Where it contradicts itself
+
+Seen in 9.9.6. `upstream/` stays as it is: `src/shim.cpp` mends the first three, and each has a sample. When a newer version has
+mended one itself, take it out there.
+
+- Corsair Performance Pro with a firmware before 1.059 counts in ten minutes, but the rule looks for a name in small letters
+  after the model was put in capitals.
+- The NAND writes of F5 (Micron MU03, Kingston, Silicon Motion, SCY) lose what is above 32 bits before they are divided.
+- SanDisk Z400S 2.5 is to be read as Dell's, but the rule for Z400 comes before it and reads its life otherwise. Which one is
+  right nobody here can tell, so its life is not known.
+- SanDisk iSSD P4 has a rule that is never reached, as that for SSD P4 comes first and gives no life. That stands: nobody has
+  seen what the other rule says of a real one.
+
+`names.txt` has two names for some numbers of one maker. The first is taken, as CrystalDiskInfo does (`tests/samples.rs`).
+
 ## A newer version
 
 1. `sh crates/cdi-rules/upstream.sh <checkout of CrystalDiskInfo>` shows how the rules differ, and which other functions of

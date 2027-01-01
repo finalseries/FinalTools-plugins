@@ -22,6 +22,35 @@ struct Said {
     int nand;
 };
 
+// Where the rules contradict themselves (UPSTREAM.md). `upper` is the model.
+static bool is_old_corsair(const CString &upper, const CString &firmware) {
+    return upper.Find(L"CORSAIR PERFORMANCE PRO") == 0 && _tstof(firmware) < 1.059;
+}
+
+static void mend(CAtaSmart::ATA_SMART_INFO &disk, const CString &upper) {
+    if (upper.Find(L"Z400S 2.5") >= 0 && disk.DiskVendorId == CAtaSmart::SSD_VENDOR_SANDISK) disk.Life = -1;
+
+    ULONG64 per = 0;
+    switch (disk.DiskVendorId) {
+    case CAtaSmart::SSD_VENDOR_KINGSTON:
+        per = disk.HostReadsWritesUnit == CAtaSmart::HOST_READS_WRITES_32MB ? 32 : 0;
+        break;
+    case CAtaSmart::SSD_VENDOR_MICRON_MU03:
+    case CAtaSmart::SSD_VENDOR_SILICONMOTION:
+    case CAtaSmart::SSD_VENDOR_SCY:
+        per = 32;
+        break;
+    case CAtaSmart::SSD_VENDOR_RECADATA:
+        per = 1;
+        break;
+    }
+    for (DWORD i = 0; per && i < disk.AttributeCount; i++) {
+        if (disk.Attribute[i].Id != 0xF5) continue;
+        ULONG64 written = B8toB64le(disk.Attribute[i].RawValue) / per;
+        disk.NandWrites = written <= INT_MAX ? (INT)written : -1;
+    }
+}
+
 // Whether it could be done. `page` are the 512 bytes of the attributes.
 extern "C" bool cdi_rules_read(const wchar_t *model, const wchar_t *firmware, bool ssd, const BYTE *page, Said *said) {
     try {
@@ -38,10 +67,15 @@ extern "C" bool cdi_rules_read(const wchar_t *model, const wchar_t *firmware, bo
         disk.TemperatureMultiplier = 1.0;
         disk.DetectedTimeUnitType = disk.MeasuredTimeUnitType =
             rules.GetTimeUnitType(disk.Model, disk.FirmwareRev, 8, CAtaSmart::TRANSFER_MODE_SATA_600);
+        CString upper = disk.Model;
+        upper.MakeUpper();
+        if (is_old_corsair(upper, disk.FirmwareRev))
+            disk.DetectedTimeUnitType = disk.MeasuredTimeUnitType = CAtaSmart::POWER_ON_10_MINUTES;
         // Which maker's it is is told by its attributes, and what they mean by the maker.
         rules.FillSmartData(&disk);
         rules.CheckSsdSupport(disk);
         rules.FillSmartData(&disk);
+        mend(disk, upper);
 
         *said = {};
         wcsncpy_s(said->key, disk.SmartKeyName, _TRUNCATE);

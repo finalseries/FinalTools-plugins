@@ -14,7 +14,7 @@ pub struct Disk<'a> {
 }
 
 /// What the rules make of a page. What they do not know is none.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
     /// Whose attributes these are, as [`name`] takes it.
     pub key: String,
@@ -34,6 +34,7 @@ pub struct Reading {
 }
 
 /// As in shim.cpp.
+#[cfg(target_env = "msvc")]
 #[repr(C)]
 struct Said {
     key: [u16; 40],
@@ -47,6 +48,7 @@ struct Said {
     nand: i32,
 }
 
+#[cfg(target_env = "msvc")]
 extern "C" {
     fn cdi_rules_read(
         model: *const u16,
@@ -58,6 +60,13 @@ extern "C" {
     fn cdi_rules_ssd_general() -> i32;
 }
 
+/// Only Microsoft's compiler takes the rules (build.rs).
+#[cfg(not(target_env = "msvc"))]
+pub fn read(_: &Disk) -> Option<Reading> {
+    None
+}
+
+#[cfg(target_env = "msvc")]
 pub fn read(disk: &Disk) -> Option<Reading> {
     let wide = |text: &str| {
         text.encode_utf16()
@@ -100,7 +109,7 @@ pub fn read(disk: &Disk) -> Option<Reading> {
 }
 
 /// What an attribute is called in Chinese, if CrystalDiskInfo's translators have a name for it with this maker. It is never
-/// another maker's.
+/// another maker's. Where the file has two, it is the first, as CrystalDiskInfo itself takes it.
 pub fn name(key: &str, id: u8) -> Option<&'static str> {
     let names = include_str!("../upstream/names.txt");
     let id = format!("{id:02X}=");

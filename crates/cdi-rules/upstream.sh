@@ -5,25 +5,35 @@ set -eu
 from=$(cd "$1" && pwd)
 cd "$(dirname "$0")"
 new=$(mktemp -d)
-trap 'rm -rf "$new"' EXIT
-show() { git -C "$from" show "HEAD:$1" | tr -d '\r'; }
+raw=$(mktemp -d)
+trap 'rm -rf "$new" "$raw"' EXIT
+# Not in a pipe: there nobody would hear that the file is no longer there.
+take() {
+    git -C "$from" show "HEAD:$1" > "$raw/given"
+    tr -d '\r' < "$raw/given" > "$2"
+}
 
 git -C "$from" rev-parse HEAD > "$new/COMMIT"
 for file in LICENSE.txt AtaSmart.h SPTIUtil.h SlotSpeedGetter.h NVMeInterpreter.h StorageQuery.h; do
-    show "$file" > "$new/$file"
+    take "$file" "$new/$file"
 done
 rules='CAtaSmart::(IsSsd[A-Za-z0-9]+|IsSamsungEnterpriseModel|CheckSsdSupport|FillSmartData|GetPowerOnHours|GetTimeUnitType)\('
 # Whole functions, from their first line to the brace that is alone at the start of a line.
-show AtaSmart.cpp | RULES="^[A-Z]+ $rules" awk '
+take AtaSmart.cpp "$raw/rules"
+RULES="^[A-Z]+ $rules" awk '
     $0 ~ ENVIRON["RULES"] { on = 1 }
     on { print }
     on && /^}[ \t]*$/ { on = 0; print "" }
-' > "$new/rules.inc"
+' "$raw/rules" > "$new/rules.inc"
 # What the attributes are called, by the same names of sections as the rules give.
-show "Language/Simplified Chinese.lang" | awk '
+take "Language/Simplified Chinese.lang" "$raw/names"
+awk '
     /^\[/ { on = /^\[Smart/ }
     on && (/^\[/ || /^[0-9A-F][0-9A-F]=/) { print }
-' > "$new/names.txt"
+' "$raw/names" > "$new/names.txt"
+for file in "$new"/*; do
+    [ -s "$file" ] || { echo "Nothing was found for $(basename "$file")." >&2; exit 2; }
+done
 
 old=$(cat upstream/COMMIT 2>/dev/null || true)
 changed=0

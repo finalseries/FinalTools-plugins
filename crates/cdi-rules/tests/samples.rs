@@ -1,8 +1,15 @@
 //! What the rules say of some disks (UPSTREAM.md). Each has its model, its firmware and what it is, its attributes with their
 //! number, value, worst and raw, and after `=` what is made of it, which `CDI_SAMPLES=write` writes anew.
-#![cfg(windows)]
+#![cfg(all(windows, target_env = "msvc"))]
 
 use cdi_rules::{name, read, Disk, Page};
+
+const TWICE: [&str; 4] = [
+    "SmartMicronMU02 F5 累计编程 NAND 页数",
+    "SmartMicronMU02 F6 主机扇区写入总计",
+    "SmartMicronMU02 F7 主机编程页数",
+    "SmartOczVector F9 NAND 编程总计次数",
+];
 
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/samples.txt");
 
@@ -103,4 +110,22 @@ fn a_page_of_anything_is_survived() {
 fn a_name_is_of_that_maker() {
     assert_eq!(name("Smart", 5), Some("重新分配扇区数"));
     assert_eq!((name("SmartNobody", 5), name("Smart", 0)), (None, None));
+}
+
+/// Of two names for one number the first is taken. Which these are is seen here when a newer version has others.
+#[test]
+fn of_two_names_it_is_the_first() {
+    let names = include_str!("../upstream/names.txt");
+    let (mut key, mut twice) = ("", Vec::new());
+    for line in names.lines() {
+        if let Some(section) = line.strip_prefix('[') {
+            key = section.split(']').next().unwrap();
+        } else if let Some((id, other)) = line.split_once('=') {
+            let taken = name(key, u8::from_str_radix(id, 16).unwrap()).unwrap();
+            if taken != other.trim() {
+                twice.push(format!("{key} {id} {taken}"));
+            }
+        }
+    }
+    assert_eq!(twice, TWICE);
 }
