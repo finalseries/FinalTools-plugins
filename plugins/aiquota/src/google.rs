@@ -11,6 +11,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Lang};
 use serde::{Deserialize, Serialize};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -72,7 +73,12 @@ const MOST: usize = 1 << 20;
 const ESCAPE: u32 = 0x1b;
 /// The line over the page, in logical units: who asks for the password, and a way out.
 const HEAD: i32 = 40;
-const WAY_OUT: i32 = 88;
+fn way_out() -> i32 {
+    match lang::current() {
+        Lang::Zh => 88,
+        Lang::En => 124,
+    }
+}
 /// The panel is lower than a page of Google's, whose button to go on would be out of sight.
 const ZOOM: f64 = 0.8;
 
@@ -112,6 +118,16 @@ pub enum Missed {
 pub struct Page {
     pub window: u64,
     pub height: u32,
+}
+
+impl Page {
+    /// Has the line over it, and its title, say what they say in the language there is now.
+    pub fn language(self) {
+        let window = HWND(self.window as usize as *mut _);
+        // SAFETY: a message that only the window's own thread acts on, and that is not waited for. To a window that is gone
+        // it fails.
+        let _ = unsafe { PostMessageW(Some(window), AGAIN, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 /// How the page is shown, for the person to sign in.
@@ -611,6 +627,10 @@ thread_local! {
     static STATE: RefCell<Shown> = RefCell::default();
 }
 
+fn title() -> HSTRING {
+    tr!("登录 Google", "Sign In to Google").into()
+}
+
 /// As FinalTools' panel wants it: hidden, without a frame, and in no other. Unlike what else stands there it can have the
 /// keyboard, for the person types into it.
 fn own_window(dark: bool) -> Result<HWND> {
@@ -630,7 +650,7 @@ fn own_window(dark: bool) -> Result<HWND> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.lpszClassName,
-            w!("登录 Google"),
+            &title(),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
@@ -668,7 +688,7 @@ extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
         let mut all = RECT::default();
         // SAFETY: `all` outlives the call.
         let _ = unsafe { GetClientRect(window, &mut all) };
-        x >= all.right - scaled(window, WAY_OUT) && y < scaled(window, HEAD)
+        x >= all.right - scaled(window, way_out()) && y < scaled(window, HEAD)
     };
     match message {
         WM_SIZE | WM_DPICHANGED => {
@@ -695,6 +715,14 @@ extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
                 }
                 let _ = SetForegroundWindow(window);
             }
+        }
+        AGAIN => {
+            // SAFETY: the window is this thread's.
+            unsafe {
+                let _ = SetWindowTextW(window, &title());
+                let _ = InvalidateRect(Some(window), None, true);
+            }
+            return LRESULT(0);
         }
         WM_SETFOCUS => {
             let own = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.controller.clone()));
@@ -740,6 +768,8 @@ extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
 }
 
 const FRONT: u32 = WM_APP + 1;
+/// The language is another one.
+const AGAIN: u32 = WM_APP + 2;
 
 /// The line over the page: whose it is at the left, the way out at the right.
 fn paint(window: HWND) {
@@ -792,11 +822,14 @@ fn paint(window: HWND) {
             DrawTextW(on, &mut text, &mut line, how);
         };
         let whose = match host.as_str() {
-            "" => "正在打开 Google 登录页……".into(),
-            host => format!("登录 Google，用来查 Gemini 的额度 · {host}"),
+            "" => tr!("正在打开 Google 登录页……", "Opening Google’s sign-in page…").into(),
+            host => trf!(
+                "登录 Google，用来查 Gemini 的额度 · {host}",
+                "Sign in to Google to check your Gemini usage · {host}"
+            ),
         };
         say(&whose, faint, DT_LEFT);
-        say("取消登录", ink, DT_RIGHT);
+        say(tr!("取消登录", "Cancel Sign-In"), ink, DT_RIGHT);
         SelectObject(on, before);
         let _ = DeleteObject(font.into());
         let _ = EndPaint(window, &about);
@@ -809,6 +842,28 @@ mod tests {
     use crate::testing::Folder;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    /// It is never shown: only FinalTools' panel does that.
+    #[test]
+    fn the_windows_title_follows_the_language() {
+        let window = own_window(false).unwrap();
+        let page = Page {
+            window: window.0 as usize as u64,
+            height: 560,
+        };
+        let title = || {
+            let mut text = [0; 64];
+            page.language();
+            pump();
+            // SAFETY: the window is this thread's.
+            let length = unsafe { GetWindowTextW(window, &mut text) };
+            String::from_utf16_lossy(&text[..length as usize])
+        };
+        assert_eq!(title(), "登录 Google");
+        assert_eq!(lang::with(Lang::En, title), "Sign In to Google");
+        // SAFETY: as above, and nothing has it any more.
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
 
     #[test]
     fn a_page_that_asks_the_person_is_known() {

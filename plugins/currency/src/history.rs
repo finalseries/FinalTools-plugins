@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use lang::{tr, Lang};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,9 +40,9 @@ impl Span {
 
     pub fn name(self) -> &'static str {
         match self {
-            Span::Month => "30 天",
-            Span::Quarter => "90 天",
-            Span::Year => "1 年",
+            Span::Month => tr!("30 天", "30D"),
+            Span::Quarter => tr!("90 天", "90D"),
+            Span::Year => tr!("1 年", "1Y"),
         }
     }
 
@@ -174,6 +175,23 @@ pub fn date(at: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// A day as it is read: `2026-12-24` in Chinese, `Dec 24, 2026` in English. What is no day, as `3 hours ago`, stays.
+pub fn day_says(day: &str) -> String {
+    if lang::current() == Lang::Zh || !is_day(day) {
+        return day.into();
+    }
+    let number = |range: std::ops::Range<usize>| day[range].parse::<usize>().unwrap_or(1);
+    format!("{} {}, {}", month(number(5..7)), number(8..10), &day[..4])
+}
+
+/// As dates in English have it. 1 is January.
+pub fn month(month: usize) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS[month.clamp(1, 12) - 1]
+}
+
 /// The other way round: days since 1970.
 fn day_number(day: &str) -> Option<i64> {
     if !is_day(day) {
@@ -194,6 +212,15 @@ mod tests {
 
     fn money(code: &str) -> Money {
         by_code(code).unwrap()
+    }
+
+    #[test]
+    fn a_day_is_read_in_the_language_in_use() {
+        assert_eq!(day_says("2026-12-04"), "2026-12-04");
+        lang::with(Lang::En, || {
+            assert_eq!(day_says("2026-12-04"), "Dec 4, 2026");
+            assert_eq!(day_says("3 hours ago"), "3 hours ago");
+        });
     }
 
     #[test]

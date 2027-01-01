@@ -14,15 +14,19 @@ use gpui::{
     div, img, px, Bounds, ClickEvent, Context, Div, FontWeight, Image, ImageFormat, MouseDownEvent,
     MouseMoveEvent, Pixels, ScrollHandle, SharedString, Stateful, Task, Window,
 };
+use lang::{tr, trf, Lang, Text};
 use own_window::hosted::{Stand, LARGE};
 
 use super::{line, theme};
-use crate::book::{change, Ask, Book, Kind as Of, Trend};
+use crate::book::{change, Ask, Book, Kind as Of, NoTrend, Trend};
 use crate::flags::flag;
-use crate::history::Span;
+use crate::history::{day_says, Span};
 use crate::kept::{Chosen, Folder, MAX_COMMON, MIN_COMMON};
 use crate::money::all;
-use crate::panel::{unclear, Desktop, Pair, EXAMPLES, UNFINISHED, WAIT};
+use crate::panel::{
+    added, unclear, was, Desktop, Pair, CACHE_FAILED, EXAMPLES, NOT_COPIED, NOT_KEPT, NO_RATE,
+    STALE, UNFINISHED, WAIT,
+};
 use crate::rates::{exact, grouped, short};
 use crate::typed::{plain, read, Money, Typed};
 
@@ -33,9 +37,16 @@ const SAID: Duration = Duration::from_secs(3);
 /// How much it is of until an amount is typed.
 const MANY: f64 = 100.;
 
-/// The list, what is free around everything, the button between the cards, what is free on both sides of it and inside a
+/// How wide the list is. The names are longer in English.
+fn side() -> f32 {
+    match lang::current() {
+        Lang::Zh => 316.,
+        Lang::En => 348.,
+    }
+}
+
+/// What is free around everything, the button between the cards, what is free on both sides of it and inside a
 /// card, and the room for a number in the list.
-const SIDE: f32 = 316.;
 const PAD: f32 = 16.;
 const TURN: f32 = 36.;
 const GAP: f32 = 10.;
@@ -52,6 +63,30 @@ pub struct Begin {
     /// What a version that did not have a folder gave FinalTools to keep.
     pub record: Option<Vec<u8>>,
 }
+
+/// What was done, which is put into words as it is drawn: the language may be another one by then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Said {
+    Copied(Pair),
+    Added(Money),
+    /// It went wrong.
+    Not(Text),
+}
+
+impl Said {
+    pub fn words(self) -> String {
+        match self {
+            Said::Copied(pair) => pair.copied(),
+            Said::Added(money) => added(money),
+            Said::Not(why) => why.into(),
+        }
+    }
+}
+
+const FULL: Text = Text::new(
+    "常用货币已经放满了，先移除一种",
+    "Favorites are full. Remove one first",
+);
 
 /// The currencies that were typed: from which into which. Several for an unfinished word.
 type Named = (Vec<Money>, Vec<Money>);
@@ -75,7 +110,7 @@ pub struct Board {
     pub from: Money,
     pub to: Money,
     many: f64,
-    /// What was typed is no question: what is said of it.
+    /// What was typed is no question: the part of it that says nothing.
     pub wrong: Option<String>,
     /// More of the amount is to come, so that nothing is copied yet.
     unfinished: bool,
@@ -89,8 +124,7 @@ pub struct Board {
     drawn: Bounds<Pixels>,
     hover: Option<usize>,
     pub pinned: Option<usize>,
-    /// What was done, and whether it went wrong.
-    pub said: Option<(SharedString, bool)>,
+    pub said: Option<Said>,
     unsaid: Task<()>,
     flags: Vec<(Money, Arc<Image>)>,
     scroll: ScrollHandle,
@@ -122,7 +156,7 @@ impl Board {
                 return;
             }
         });
-        let (to, from) = (chosen.common[0], chosen.common[1]);
+        let (from, to) = chosen.start();
         let mut board = Board {
             remote,
             desktop,
@@ -200,7 +234,7 @@ impl Board {
         let mut named = Named::default();
         match read(&self.text, self.chosen.common[0]) {
             Typed::Nothing => {}
-            Typed::Unclear(part) => self.wrong = Some(unclear(&part)),
+            Typed::Unclear(part) => self.wrong = Some(part),
             Typed::Asked(asked) => {
                 let none = if asked.from.is_empty() { MANY } else { 1. };
                 self.many = asked.amount.unwrap_or(none);
@@ -228,14 +262,16 @@ impl Board {
         let common = &self.chosen.common;
         let before = match &self.settled {
             Some((two, true)) => return *two,
-            Some((two, _)) => *two,
-            None => (common[1], common[0]),
+            Some((two, _)) => Some(*two),
+            None => None,
         };
         let (from, to) = &self.named;
         let not_to = from.iter().find(|m| to.first() != Some(m));
         let Some(from) = not_to.or(from.first()).copied() else {
-            return before;
+            return before.unwrap_or(self.chosen.start());
         };
+        // One that is typed goes into the person's own.
+        let before = before.unwrap_or((common[1], common[0]));
         // Into itself is into nothing.
         let others = to.iter().chain([&before.1, &before.0]).chain(common);
         let to = others.copied().find(|m| *m != from);
@@ -306,8 +342,8 @@ impl Board {
         cx.notify();
     }
 
-    fn say(&mut self, text: impl Into<SharedString>, wrong: bool, cx: &mut Context<Self>) {
-        self.said = Some((text.into(), wrong));
+    fn say(&mut self, said: Said, cx: &mut Context<Self>) {
+        self.said = Some(said);
         self.unsaid = cx.spawn(async move |board, cx| {
             cx.background_executor().timer(SAID).await;
             let _ = board.update(cx, |board, cx| {
@@ -321,7 +357,7 @@ impl Board {
     fn choose(&mut self, how: impl FnOnce(&mut Chosen), cx: &mut Context<Self>) {
         how(&mut self.chosen);
         if !self.folder.keep_chosen(&self.chosen) {
-            self.say("没能记住这次的改动，关掉面板后会还原", true, cx);
+            self.say(Said::Not(NOT_KEPT), cx);
         }
         // The first is what is gone to by itself.
         if self.settled.is_none() {
@@ -419,9 +455,9 @@ impl Board {
 
     fn add(&mut self, money: Money, cx: &mut Context<Self>) {
         if self.chosen.common.len() >= MAX_COMMON {
-            return self.say("常用货币已经放满了，先移除一种", true, cx);
+            return self.say(Said::Not(FULL), cx);
         }
-        self.say(format!("{}已加入常用货币", money.name), false, cx);
+        self.say(Said::Added(money), cx);
         self.choose(|c| c.add(money), cx);
     }
 
@@ -438,9 +474,11 @@ impl Board {
         if let Some(text) = self.sought() {
             // The ones that begin with it before the ones that have it in them.
             let place = |m: &Money| {
-                let names = [plain(m.name), m.code.to_lowercase()];
+                let [zh, en] = m.name.both().map(plain);
+                let names = [zh, en, m.code.to_lowercase()];
                 let names = names.iter().map(String::as_str);
-                let mut names = names.chain(m.also.split_whitespace());
+                let names = names.chain(m.also.split_whitespace());
+                let mut names = names.chain(m.places.split(", ").filter(|p| !p.is_empty()));
                 match names.clone().any(|n| n.starts_with(&text)) {
                     true => 0,
                     false if names.any(|n| n.contains(&text)) => 1,
@@ -545,20 +583,19 @@ impl Board {
         };
         let result = pair.comes_to();
         match self.desktop.copy(&result) {
-            true => self.say(format!("已复制 {result}（{}）", pair.to.name), false, cx),
-            false => self.say("没能复制，请再试一次", true, cx),
+            true => self.say(Said::Copied(pair), cx),
+            false => self.say(Said::Not(NOT_COPIED), cx),
         }
     }
 
-    fn trend(&self) -> Result<Trend, String> {
-        let trend = self.book.trend(self.chosen.span, self.from, self.to);
-        trend.map_err(|why| why.says("按 Ctrl+R "))
+    fn trend(&self) -> Result<Trend, NoTrend> {
+        self.book.trend(self.chosen.span, self.from, self.to)
     }
 
     /// What is said under the two: how the rate is and of when, or why there is none.
     pub fn under(&self) -> String {
         if let Some(wrong) = &self.wrong {
-            return format!("{wrong} · {EXAMPLES}");
+            return format!("{} · {EXAMPLES}", unclear(wrong));
         }
         if self.unfinished {
             return UNFINISHED.into();
@@ -569,12 +606,12 @@ impl Board {
         let clock = |at| self.desktop.clock(at);
         let mut state = self.book.state(two.as_slice(), coins, true, &clock);
         if self.cache_failed {
-            state.push_str(" · 最新数据未能缓存");
+            state = format!("{state} · {CACHE_FAILED}");
         }
         match pair {
             Some(pair) => format!("{} · {state}", pair.at_rate()),
             None if self.book.rates.is_some() && !self.book.prices_coming() => {
-                format!("没有这种货币的汇率 · {state}")
+                format!("{NO_RATE} · {state}")
             }
             None => state,
         }
@@ -640,7 +677,9 @@ impl Board {
                     b.choose(|c| c.remove(m), cx)
                 }))
             })
-            .when(!common, |d| d.child(button("add", "＋", Board::add)))
+            .when(!common, |d| {
+                d.child(button("add", tr!("＋", "+"), Board::add))
+            })
     }
 
     fn row(&mut self, at: usize, money: Money, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -655,10 +694,13 @@ impl Board {
         let name = div()
             .flex_1()
             .min_w_0()
-            .child(div().text_size(px(14.)).truncate().child(money.name))
-            .child(soft(match editing && money == own {
-                true => format!("{} · 默认换成这种", money.code),
-                false => money.code.into(),
+            .child(div().text_size(px(14.)).truncate().child(money.name.s()))
+            .child(soft(match (editing && money == own, self.chosen.outward) {
+                (true, true) => trf!("{} · 默认货币", "{} · Default currency", money.code),
+                (true, false) => {
+                    trf!("{} · 默认换成这种", "{} · Default currency", money.code)
+                }
+                (false, _) => money.code.into(),
             }));
         let row = div()
             .id(("money", at))
@@ -725,6 +767,44 @@ impl Board {
             .on_click(cx.listener(move |board, _, _, cx| board.take(money, cx)))
     }
 
+    /// What is above the list: what it is of, what the rest of a row is, and what the button does.
+    pub fn heading(&self) -> (String, String, &'static str) {
+        let many = grouped(&exact(self.many));
+        let own = self.chosen.common[0];
+        let common = tr!("常用货币", "Favorites");
+        match &self.editing {
+            Some(_) => (
+                common.into(),
+                tr!(
+                    "↑ 放最前 · 打字找别的货币",
+                    "↑ moves to top · Type to find more"
+                )
+                .into(),
+                tr!("完成", "Done"),
+            ),
+            None => (
+                match self.into {
+                    _ if self.wrong.is_some() => common.into(),
+                    true => trf!(
+                        "{many} {}等于",
+                        "{many} {} in Each Currency",
+                        self.from.of(&many)
+                    ),
+                    false => trf!(
+                        "{many} 各等于多少{}",
+                        "{many} of Each in {}",
+                        self.to.of("2")
+                    ),
+                },
+                trf!(
+                    zh: ("小线：对{}近 30 天，部分币近 7 天", own.name),
+                    en: ("Lines: 30 days in {} (7 for some coins)", own.code)
+                ),
+                tr!("编辑", "Edit"),
+            ),
+        }
+    }
+
     fn side(&mut self, cx: &mut Context<Self>) -> Div {
         let listed = self.listed();
         let none = listed.is_empty();
@@ -733,24 +813,7 @@ impl Board {
             .enumerate()
             .map(|(at, money)| self.row(at, money, cx))
             .collect();
-        let many = grouped(&exact(self.many));
-        let own = self.chosen.common[0].name;
-        let (title, under, button) = match &self.editing {
-            Some(_) => (
-                "常用货币".into(),
-                "↑ 放最前 · 打字找别的货币".into(),
-                "完成",
-            ),
-            None => (
-                match self.into {
-                    _ if self.wrong.is_some() => "常用货币".into(),
-                    true => format!("{many} {}等于", self.from.name),
-                    false => format!("{many} 各等于多少{}", self.to.name),
-                },
-                format!("小线：对{own}近 30 天，部分币近 7 天"),
-                "编辑",
-            ),
-        };
+        let (title, under, button) = self.heading();
         let head = div()
             .flex_none()
             .px(px(10.))
@@ -773,7 +836,7 @@ impl Board {
             .child(small_button("edit", button).on_click(cx.listener(|b, _, _, cx| b.edit(cx))));
         div()
             .flex_none()
-            .w(px(SIDE))
+            .w(px(side()))
             .h_full()
             .pt(px(PAD))
             .flex()
@@ -792,7 +855,13 @@ impl Board {
                     .track_scroll(&self.scroll)
                     .children(rows)
                     .when(none, |d| {
-                        d.child(soft("没有找到，可以打代码或名称").px(px(10.)))
+                        d.child(
+                            soft(tr!(
+                                "没有找到，可以打代码或名称",
+                                "No matches. Try a code or a name"
+                            ))
+                            .px(px(10.)),
+                        )
                     }),
             )
     }
@@ -834,11 +903,11 @@ impl Board {
                             .min_w_0()
                             .truncate()
                             .text_size(px(14.))
-                            .child(money.name),
+                            .child(money.name.s()),
                     )
                     .child(soft(money.code).flex_none())
                     .when(into, |d| {
-                        let copy = small_button("copy", "复制").ml_auto();
+                        let copy = small_button("copy", tr!("复制", "Copy")).ml_auto();
                         d.child(match good {
                             true => copy.on_click(cx.listener(|b, _, _, cx| {
                                 cx.stop_propagation();
@@ -867,14 +936,11 @@ impl Board {
     pub fn past_says(&self) -> String {
         let trend = match self.trend() {
             Ok(trend) => trend,
-            Err(why) => return why,
+            Err(why) => return why.says().into(),
         };
         let marked = self.hover.or(self.pinned);
         match marked.and_then(|at| trend.points.get(at)) {
-            Some((when, rate)) => {
-                let rate = grouped(&short(*rate, 5));
-                format!("{when}　1 {} = {rate} {}", self.from.name, self.to.name)
-            }
+            Some((when, rate)) => was(when, *rate, self.from, self.to),
             None => trend.standing(),
         }
     }
@@ -929,20 +995,24 @@ impl Board {
             return all.child(head).child(chart);
         };
         let (rates, mean) = (trend.rates(), trend.mean);
-        let mut note = format!("虚线是平均 {}", grouped(&short(mean, 5)));
+        let mut note = trf!(
+            "虚线是平均 {}",
+            "Dashed line: average {}",
+            grouped(&short(mean, 5))
+        );
         if !trend.note().is_empty() {
             note = format!("{} · {note}", trend.note());
         }
         if self.book.stale_past(self.chosen.span) && matches!(trend.kind, Of::Days | Of::Weeks) {
-            note.push_str(" · 走势未更新，显示上次的历史数据");
+            note = format!("{note} · {STALE}");
         }
         let foot = div()
             .flex_none()
             .flex()
             .justify_between()
-            .child(soft(trend.points[0].0.clone()))
+            .child(soft(day_says(&trend.points[0].0)))
             .child(soft(note))
-            .child(soft(trend.points[trend.points.len() - 1].0.clone()));
+            .child(soft(day_says(&trend.points[trend.points.len() - 1].0)));
         let (me, count) = (cx.entity(), rates.len());
         let marked = self.hover.or(self.pinned);
         let line = line::large(rates, mean, marked, move |bounds, cx| {
@@ -973,22 +1043,30 @@ impl Board {
         all.child(head).child(chart).child(foot)
     }
 
+    /// What the keys do now.
+    pub fn keys(&self) -> &'static str {
+        if self.editing.is_some() {
+            tr!(
+                "↑↓ 选一种 · 回车加入或放最前 · Ctrl+D 移除 · Esc 完成",
+                "↑↓ to choose · Enter to add or move to top · Ctrl+D to remove · Esc when done"
+            )
+        } else if self.text.trim().is_empty() {
+            tr!(
+                "试试打 100 usd、1.5万日元、0.5 btc · 回车复制 · ↑↓ 换一种 · Tab 换另一边",
+                "Try 100 usd, 1.5k yen, or 0.5 btc · Enter to copy · ↑↓ to change · Tab to switch"
+            )
+        } else {
+            tr!(
+                "回车复制 · ↑↓ 换一种 · Tab 换另一边 · Ctrl+S 对调",
+                "Enter to copy · ↑↓ to change · Tab to switch sides · Ctrl+S to swap"
+            )
+        }
+    }
+
     fn foot(&self, cx: &mut Context<Self>) -> Div {
         let (said, wrong) = match &self.said {
-            Some((said, wrong)) => (said.clone(), *wrong),
-            None if self.editing.is_some() => {
-                let keys = "↑↓ 选一种 · 回车加入或放最前 · Ctrl+D 移除 · Esc 完成";
-                (keys.into(), false)
-            }
-            None if self.text.trim().is_empty() => {
-                let how =
-                    "试试打 100 usd、1.5万日元、0.5 btc · 回车复制 · ↑↓ 换一种 · Tab 换另一边";
-                (how.into(), false)
-            }
-            None => {
-                let keys = "回车复制 · ↑↓ 换一种 · Tab 换另一边 · Ctrl+S 对调";
-                (keys.into(), false)
-            }
+            Some(said) => (said.words(), matches!(said, Said::Not(_))),
+            None => (self.keys().into(), false),
         };
         div()
             .flex_none()
@@ -1003,14 +1081,14 @@ impl Board {
                     .when(wrong, |d| d.text_color(theme::danger())),
             )
             .child(
-                small_button("renew", "更新　Ctrl+R")
+                small_button("renew", tr!("更新　Ctrl+R", "Update  Ctrl+R"))
                     .on_click(cx.listener(|b, _, _, cx| b.renew(cx))),
             )
     }
 
     fn answer(&mut self, wide: f32, cx: &mut Context<Self>) -> Div {
         // Around it, and between it and the list.
-        let beside = SIDE + 3. * PAD + TURN + 2. * GAP;
+        let beside = side() + 3. * PAD + TURN + 2. * GAP;
         let room = (wide - beside) / 2. - 2. * CARD;
         let turn = div()
             .id("turn")

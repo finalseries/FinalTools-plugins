@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use lang::{tr, trf};
 use serde::{Deserialize, Serialize};
 
 /// In the order of their rings.
@@ -192,16 +193,17 @@ impl Limit {
         (left * 100 + all / 2).checked_div(all).map(|p| p as u8)
     }
 
+    /// As it stands beside its number. In English it goes before `limit`, too: `5-hour limit`.
     pub fn name(&self) -> String {
         match self.minutes {
-            0 => "目前".into(),
-            WEEK => "本周".into(),
+            0 => tr!("目前", "Current").into(),
+            WEEK => tr!("本周", "Weekly").into(),
             // A calendar month, whichever.
-            40_320..=44_640 => "本月".into(),
-            m if m % WEEK == 0 => format!("{} 周", m / WEEK),
-            m if m % 1_440 == 0 => format!("{} 天", m / 1_440),
-            m if m % 60 == 0 => format!("{} 小时", m / 60),
-            m => format!("{m} 分钟"),
+            40_320..=44_640 => tr!("本月", "Monthly").into(),
+            m if m % WEEK == 0 => trf!("{} 周", "{}-week", m / WEEK),
+            m if m % 1_440 == 0 => trf!("{} 天", "{}-day", m / 1_440),
+            m if m % 60 == 0 => trf!("{} 小时", "{}-hour", m / 60),
+            m => trf!("{m} 分钟", "{m}-minute"),
         }
     }
 }
@@ -280,19 +282,32 @@ impl Failure {
         match self {
             // Which of the two it is, the service does not always say.
             Failure::SignedOut if service.by_key() => {
-                format!("{program} 的密钥不能用，或没有 Go 订阅")
+                trf!(
+                    "{program} 的密钥不能用，或没有 Go 订阅",
+                    "{program} key doesn’t work, or has no Go subscription"
+                )
             }
-            Failure::SignedOut if service == Service::Gemini => {
-                "没有登录 Gemini，或登录过期了".into()
-            }
+            Failure::SignedOut if service == Service::Gemini => tr!(
+                "没有登录 Gemini，或登录过期了",
+                "Not signed in to Gemini, or the sign-in expired"
+            )
+            .into(),
             // Only signing in says so: it is what shows Google's page.
-            Failure::Missing if service == Service::Gemini => {
-                "这台电脑打不开 Google 的登录页，要先装好 Microsoft Edge WebView2".into()
-            }
-            Failure::Missing => format!("没有找到 {program}"),
-            Failure::SignedOut => format!("{program} 没有用订阅账号登录"),
-            Failure::Silent => format!("{program} 没有回应"),
-            Failure::Unknown => format!("没有从 {program} 查到额度"),
+            Failure::Missing if service == Service::Gemini => tr!(
+                "这台电脑打不开 Google 的登录页，要先装好 Microsoft Edge WebView2",
+                "Couldn’t open Google’s sign-in page. Install Microsoft Edge WebView2 first"
+            )
+            .into(),
+            Failure::Missing => trf!("没有找到 {program}", "Couldn’t find {program}"),
+            Failure::SignedOut => trf!(
+                "{program} 没有用订阅账号登录",
+                "{program} isn’t signed in to a plan"
+            ),
+            Failure::Silent => trf!("{program} 没有回应", "{program} didn’t respond"),
+            Failure::Unknown => trf!(
+                "没有从 {program} 查到额度",
+                "Couldn’t get usage from {program}"
+            ),
         }
     }
 }
@@ -314,6 +329,19 @@ mod tests {
             "本月",
             "90 分钟",
             "目前",
+        ];
+        assert_eq!(all, wanted);
+        let all = lang::with(lang::Lang::En, || {
+            [300, 1_440, 10_080, 20_160, 43_200, 90, 0].map(named)
+        });
+        let wanted = [
+            "5-hour",
+            "1-day",
+            "Weekly",
+            "2-week",
+            "Monthly",
+            "90-minute",
+            "Current",
         ];
         assert_eq!(all, wanted);
     }

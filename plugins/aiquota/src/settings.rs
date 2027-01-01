@@ -6,13 +6,15 @@ use ft_plugin_guest::core::settings::{
     Group, Kind, Page, Place, Preview, Style, Trouble, MAX_LABEL, MAX_NOTE,
 };
 
+use lang::{tr, trf, Lang, Text};
+
 use crate::draw::{self, Clock, LOOKS, ROWS};
 use crate::hub::{State, MOST};
 use crate::kept::{Remind, DAYS};
 use crate::service::{Account, Card, Failure, Service, ALL};
 
-/// What the panel is opened with to sign in to Google in it.
-pub const GEMINI: &str = "添加 Gemini 账号";
+/// What the panel is opened with to sign in to Google in it. It comes back in the language the page was in.
+pub const GEMINI: Text = Text::new("添加 Gemini 账号", "Add Gemini Account");
 
 /// Accounts that have a switch on the first page. More have a page of their own.
 const MANY: usize = 8;
@@ -34,35 +36,50 @@ pub fn page(state: &State, now: u64, dark: bool, clock: Clock) -> Page {
         .group(remind(state, logo, now, clock))
         .group(accounts.first(state));
     if accounts.many() {
-        page = page.page("shown", "显示的账号", accounts.by_service(state));
+        page = page.page(
+            "shown",
+            tr!("显示的账号", "Shown Accounts"),
+            accounts.by_service(state),
+        );
     }
-    page = page.page("add", "添加账号", add(state));
+    page = page.page("add", tr!("添加账号", "Add Account"), add(state));
     if !state.kept.added.is_empty() {
-        page = page.page("remove", "移除账号", remove(state));
+        page = page.page("remove", tr!("移除账号", "Remove Account"), remove(state));
     }
     // A row that is not there would be a fault of the page.
     let signed = state.signed.as_ref().filter(|s| s.failed);
     let trouble = signed.map(|s| Trouble {
         row: row(s.service),
-        text: cut(&s.note, MAX_NOTE),
+        text: cut(&s.note.words(), MAX_NOTE),
     });
     page.trouble = trouble.filter(|t| page.row(&t.row).is_some());
     page
 }
 
 fn unread() -> Group {
-    let text = "读不出来的文件会改名留在旁边，显示哪些账号和到期提醒从头设置。已添加的账号还在。";
+    let text = tr!(
+        "读不出来的文件会改名留在旁边，显示哪些账号和到期提醒从头设置。已添加的账号还在。",
+        "The file that can’t be read is renamed and kept. You’ll set which accounts to show and expiration reminders again. Accounts you added stay."
+    );
     Group::new()
         .row(
             "unread",
-            "读不了保存的设置",
+            tr!("读不了保存的设置", "Couldn’t read your saved settings"),
             Kind::Info {
                 value: String::new(),
                 level: Level::Error,
             },
         )
-        .detail("现在改了也保存不了")
-        .danger("restart", "重新设置…", text, "重新设置")
+        .detail(tr!(
+            "现在改了也保存不了",
+            "Changes can’t be saved right now"
+        ))
+        .danger(
+            "restart",
+            tr!("重新设置…", "Reset Settings…"),
+            text,
+            tr!("重新设置", "Reset"),
+        )
 }
 
 /// The switch and what it governs, under the ring as it will be.
@@ -110,14 +127,29 @@ fn remind(state: &State, logo: usize, now: u64, clock: Clock) -> Group {
     let look = LOOKS.iter().find(|l| l.0 == remind.look);
     Group::new()
         .preview(seen(Place::InputRow, remind))
-        .toggle("remind", "重置卡快到期时提醒", remind.on())
-        .segments("days", "提前几天", &days, remind.last)
-        .enabled(remind.on())
-        .styles("look", "样子", looks.into(), look.map_or("", |l| l.1))
-        .enabled(remind.on())
-        .note(
-            "ChatGPT 和 Claude 有时会送重置卡，用一张，额度就恢复到 100%。越接近到期，提醒越明显。",
+        .toggle(
+            "remind",
+            tr!("重置卡快到期时提醒", "Remind me before a reset credit expires"),
+            remind.on(),
         )
+        .segments(
+            "days",
+            tr!("提前几天", "Days before"),
+            &days,
+            remind.last,
+        )
+        .enabled(remind.on())
+        .styles(
+            "look",
+            tr!("样子", "Style"),
+            looks.into(),
+            look.map_or("", |l| l.1),
+        )
+        .enabled(remind.on())
+        .note(tr!(
+            "ChatGPT 和 Claude 有时会送重置卡，用一张，额度就恢复到 100%。越接近到期，提醒越明显。",
+            "ChatGPT and Claude sometimes give you a reset credit. Using one brings your limit back to 100%. The reminder stands out more as the expiration date gets closer."
+        ))
 }
 
 /// Those that can be seen, and the programs that would bring more.
@@ -142,14 +174,19 @@ impl Accounts {
     }
 
     fn first(&self, state: &State) -> Group {
-        let mut group = Group::titled("账号");
+        let mut group = Group::titled(tr!("账号", "Accounts"));
         if self.many() {
             let on = self.there.iter().filter(|a| is_on(state, **a)).count();
             let value = match self.there.len() {
-                all if all == on => format!("全部 {all} 个"),
-                all => format!("{all} 个里显示 {on} 个"),
+                all if all == on => trf!("全部 {all} 个", "All {all}"),
+                all => trf!("{all} 个里显示 {on} 个", "{on} of {all}"),
             };
-            group = group.link("shown", "显示的账号", "shown", &value);
+            group = group.link(
+                "shown",
+                tr!("显示的账号", "Shown accounts"),
+                "shown",
+                &value,
+            );
         } else {
             for account in &self.there {
                 let detail = said(state, *account).unwrap_or_else(|| draw::about(state, *account));
@@ -164,20 +201,36 @@ impl Accounts {
         }
         let added = state.kept.added.len();
         let value = match &state.signing {
-            Some(signing) => format!("正在添加 {}……", signing.account.service.name()),
-            None if added >= MOST => format!("最多 {MOST} 个"),
+            Some(signing) => trf!(
+                "正在添加 {}……",
+                "Adding {}…",
+                signing.account.service.name()
+            ),
+            None if added >= MOST => trf!("最多 {MOST} 个", "{MOST} at most"),
             None => String::new(),
         };
         let more = added < MOST || state.signing.is_some();
-        group = group.link("add", "添加账号", "add", &value).enabled(more);
+        group = group
+            .link("add", tr!("添加账号", "Add account"), "add", &value)
+            .enabled(more);
         if added > 0 {
-            group = group.link("remove", "移除账号", "remove", "");
+            group = group.link("remove", tr!("移除账号", "Remove account"), "remove", "");
         }
-        let missing = self.missing.join("、");
+        let missing = one_of(&self.missing);
         group.note(&match (self.there.is_empty(), missing.is_empty()) {
-            (true, _) => format!("装好并登录 {missing}，有哪个就显示哪个。"),
-            (_, true) => "关掉的账号不查询，输入栏和面板里也不显示。".into(),
-            _ => format!("关掉的账号不查询，输入栏和面板里也不显示。{missing} 装好并登录后，也会出现在这里。"),
+            (true, _) => trf!(
+                "装好并登录 {missing}，有哪个就显示哪个。",
+                "Install and sign in to {missing}, and it appears here."
+            ),
+            (_, true) => tr!(
+                "关掉的账号不查询，输入栏和面板里也不显示。",
+                "Accounts you turn off aren’t checked, and don’t appear in the launcher or the panel."
+            )
+            .into(),
+            _ => trf!(
+                "关掉的账号不查询，输入栏和面板里也不显示。{missing} 装好并登录后，也会出现在这里。",
+                "Accounts you turn off aren’t checked, and don’t appear in the launcher or the panel. Install and sign in to {missing}, and it appears here too."
+            ),
         })
     }
 
@@ -201,6 +254,17 @@ impl Accounts {
     }
 }
 
+/// `Codex、Grok CLI`; `Claude Code, Codex, or Grok CLI`.
+fn one_of(programs: &[&str]) -> String {
+    match (lang::current(), programs) {
+        (Lang::En, [one, other]) => format!("{one} or {other}"),
+        (Lang::En, [all @ .., last]) if !all.is_empty() => {
+            format!("{}, or {last}", all.join(", "))
+        }
+        _ => programs.join(tr!("、", ", ")),
+    }
+}
+
 fn is_on(state: &State, account: Account) -> bool {
     !state.kept.off.contains(&account)
 }
@@ -211,7 +275,11 @@ fn name(state: &State, account: Account) -> String {
     let whose = whose.filter(|w| !w.trim().is_empty());
     whose.unwrap_or_else(|| match account.added() {
         true => draw::nth(account),
-        false => format!("{} 登录的账号", account.service.program()),
+        false => trf!(
+            "{} 登录的账号",
+            "Account signed in to {}",
+            account.service.program()
+        ),
     })
 }
 
@@ -220,7 +288,10 @@ fn said(state: &State, account: Account) -> Option<String> {
     let failure = state.now(account).failure?;
     let words = (failure == Failure::SignedOut).then(|| failure.words(account.service))?;
     Some(if account.added() {
-        format!("{words}，请打开面板处理")
+        trf!(
+            "{words}，请打开面板处理",
+            "{words}. Open the panel to fix it"
+        )
     } else {
         words
     })
@@ -243,7 +314,7 @@ fn add(state: &State) -> Vec<Group> {
         let signed = state.signed.as_ref();
         let done = signed.filter(|s| !s.failed && s.service.by_key() == by_key);
         cut(
-            &done.map_or(note.into(), |s| format!("{}。", s.note)),
+            &done.map_or(note.into(), |s| trf!("{}。", "{}.", s.note.words())),
             MAX_NOTE,
         )
     };
@@ -252,12 +323,18 @@ fn add(state: &State) -> Vec<Group> {
     for service in others.filter(|s| state.takes_more(*s)) {
         let going = goes_on(service);
         let how = match service {
-            Service::Gemini => "在面板里登录 Google 账号",
-            Service::Antigravity => "会打开一个窗口，在浏览器里登录",
-            _ => "在浏览器里登录",
+            Service::Gemini => tr!(
+                "在面板里登录 Google 账号",
+                "Sign in to your Google account in the panel"
+            ),
+            Service::Antigravity => tr!(
+                "会打开一个窗口，在浏览器里登录",
+                "Opens a window, and you sign in using your browser"
+            ),
+            _ => tr!("在浏览器里登录", "Sign in using your browser"),
         };
         first = if by_press(service) {
-            let label = "登录".into();
+            let label = tr!("登录", "Sign In").into();
             let (busy, danger, confirm) = (going.is_some(), false, None);
             let kind = Kind::Button {
                 label,
@@ -267,7 +344,7 @@ fn add(state: &State) -> Vec<Group> {
             };
             first.row(&row(service), service.name(), kind)
         } else {
-            first.panel(&row(service), service.name(), GEMINI)
+            first.panel(&row(service), service.name(), GEMINI.s())
         };
         first = first
             .detail(going.map_or(how, draw::progress))
@@ -275,31 +352,42 @@ fn add(state: &State) -> Vec<Group> {
     }
     if let Some(signing) = signing.filter(|s| !s.account.service.by_key()) {
         first = first
-            .button("stop", "取消登录")
+            .button("stop", tr!("取消登录", "Cancel Sign-In"))
             .enabled(!signing.stopping());
     }
     let first = first.note(&note(
         false,
-        "命令行程序原来登录的账号不受影响。Claude 和 Grok 只能显示程序现在登录的那个。",
+        tr!(
+            "命令行程序原来登录的账号不受影响。Claude 和 Grok 只能显示程序现在登录的那个。",
+            "Accounts your command-line programs are signed in to aren’t affected. For Claude and Grok, only the account the program is signed in to now can be shown."
+        ),
     ));
     let key = goes_on(Service::OpenCode);
     let second = Group::titled("OpenCode Go")
         .row(
             "keys",
-            "获取 API 密钥",
+            tr!("获取 API 密钥", "Get an API key"),
             Kind::Button {
-                label: "打开网页".into(),
+                label: tr!("打开网页", "Open Website").into(),
                 danger: false,
                 busy: false,
                 confirm: None,
             },
         )
-        .secret("key", "API 密钥", false, "贴上后按 Enter")
+        .secret(
+            "key",
+            tr!("API 密钥", "API key"),
+            false,
+            tr!("贴上后按 Enter", "Paste it and press Enter"),
+        )
         .detail(key.map_or("", draw::progress))
         .enabled(signing.is_none())
         .note(&note(
             true,
-            "要有 OpenCode Go 订阅。密钥加密保存在这台电脑上，只用来查额度。",
+            tr!(
+                "要有 OpenCode Go 订阅。密钥加密保存在这台电脑上，只用来查额度。",
+                "Requires an OpenCode Go subscription. Your key is stored encrypted on this PC and used only to check your usage."
+            ),
         ));
     vec![first, second]
 }
@@ -309,20 +397,26 @@ fn remove(state: &State) -> Vec<Group> {
     let one = |same: &[Account]| {
         let service = same[0].service;
         let text = if service.by_key() {
-            "这台电脑上保存的密钥会删除。密钥本身还能用，要作废请到 opencode.ai。"
+            tr!(
+                "这台电脑上保存的密钥会删除。密钥本身还能用，要作废请到 opencode.ai。",
+                "The key stored on this PC will be deleted. The key itself still works. To revoke it, go to opencode.ai."
+            )
         } else {
-            "这台电脑上为它保存的登录会删除，账号本身不受影响。"
+            tr!(
+                "这台电脑上为它保存的登录会删除，账号本身不受影响。",
+                "The sign-in stored for it on this PC will be deleted. The account itself isn’t affected."
+            )
         };
         same.iter()
             .fold(Group::titled(service.name()), |group, account| {
                 // Whole, but for so much of the address as there is no room for.
-                let title = format!("移除 {}", name(state, *account));
+                let title = trf!("移除 {}", "Remove {}", name(state, *account));
                 let title = cut(&title, MAX_LABEL - 1);
                 group.danger(
                     &format!("remove.{account}"),
                     &format!("{}…", title.trim_end_matches('…')),
                     text,
-                    "移除",
+                    tr!("移除", "Remove"),
                 )
             })
     };

@@ -11,6 +11,7 @@ use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{App, Application, AsyncApp, QuitMode, WindowHandle};
+use lang::tr;
 use own_window::hosted::{self, LARGE};
 
 use crate::desktop::Windows;
@@ -33,6 +34,8 @@ pub enum Ask {
     Event(Event),
     Answered(RequestId, HttpOutcome, Vec<u8>),
     Theme(bool),
+    /// The texts are in another language now.
+    Language,
     /// The panel was closed.
     Leave,
     /// The process is about to end. The other end is dropped once nothing draws any more.
@@ -126,6 +129,7 @@ impl Desk {
                 theme::set_dark(dark);
                 self.tell(cx, |_, cx| cx.notify());
             }
+            Ask::Language => self.tell(cx, |_, cx| cx.notify()),
             Ask::Leave => self.leave(cx),
             Ask::End(_done) => {
                 self.leave(cx);
@@ -165,7 +169,11 @@ impl Desk {
         });
         if !stands {
             self.leave(cx);
-            remote.notify("没能打开汇率换算，请再试一次", Level::Warning);
+            let text = tr!(
+                "没能打开汇率换算，请再试一次",
+                "Couldn’t open Currency. Try again"
+            );
+            remote.notify(text, Level::Warning);
             remote.close();
         }
     }

@@ -11,6 +11,7 @@ use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_GAUGES, MAX_NOTICE, 
 use ft_plugin_guest::core::settings::{self as sheet, Value};
 use ft_plugin_guest::core::ui::{Event, MAX_SMALL_DIALS};
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 use shown_pictures::Pictures;
 
 use crate::ask::{Ask, Outcome, Said};
@@ -42,7 +43,35 @@ const RINGS: usize = 2;
 const AFTER: Duration = Duration::from_millis(50);
 /// Characters of a key: more than any has.
 const LONGEST_KEY: usize = 512;
-const BUSY: &str = "正在登录另一个账号，请先完成或取消";
+const BUSY: Text = Text::new(
+    "正在登录另一个账号，请先完成或取消",
+    "Another account is being signed in. Finish or cancel that first",
+);
+const NOT_NOW: Text = Text::new(
+    "设置保存不了，暂时不能添加账号",
+    "Couldn’t save settings, so accounts can’t be added right now",
+);
+const NOT_ADDED: Text = Text::new(
+    "设置保存不了，没有添加这个账号",
+    "Couldn’t save settings. The account wasn’t added",
+);
+const CANCELED: Text = Text::new("已取消登录", "Sign-in canceled");
+const AFTER_ALL: Text = Text::new(
+    "取消前已完成登录，额度已更新",
+    "Sign-in finished before it was canceled. Usage is up to date",
+);
+const IN_USE: Text = Text::new(
+    "正在查询这个账号，请稍后再移除",
+    "This account is being checked. Try removing it again later",
+);
+const NOT_REMOVED: Text = Text::new(
+    "设置保存不了，没有移除",
+    "Couldn’t save settings. The account wasn’t removed",
+);
+const FILES_LEFT: Text = Text::new(
+    "已移除，但有登录文件暂时删不掉，之后会再试",
+    "Removed, but some sign-in files couldn’t be deleted yet. They’ll be deleted later",
+);
 /// Where the person finds OpenCode's.
 const KEYS: &str = "https://opencode.ai/auth";
 /// Where Claude's cards are used.
@@ -106,11 +135,49 @@ impl Signing {
     }
 }
 
+/// What came of adding an account, signing in to one or removing it. It is put into words as it is drawn: the language may
+/// be another one by then.
+#[derive(Clone, Debug)]
+pub enum Note {
+    Is(Text),
+    Added(String),
+    Again(String),
+    /// With a service that does not say whose the account is.
+    AgainWith(Service),
+    /// It is another account's address.
+    Twice(String),
+    Not(Service),
+    Failed(Service, Failure),
+}
+
+impl Note {
+    pub fn words(&self) -> String {
+        match self {
+            Note::Is(text) => (*text).into(),
+            Note::Added(whose) => trf!("已添加 {whose}", "Added {whose}"),
+            Note::Again(mail) => trf!("已重新登录 {mail}", "Signed in again as {mail}"),
+            Note::AgainWith(service) => {
+                let name = service.name();
+                trf!("已重新登录 {name}", "Signed in to {name} again")
+            }
+            Note::Twice(mail) => trf!(
+                "{mail} 已经在列表里了，请换一个账号登录",
+                "{mail} is already in the list. Sign in with a different account"
+            ),
+            Note::Not(service) => {
+                let name = service.name();
+                trf!("{name} 没有登录成功", "Couldn’t sign in to {name}")
+            }
+            Note::Failed(service, failure) => failure.words(*service),
+        }
+    }
+}
+
 /// What came of a sign-in, for the settings.
 #[derive(Clone, Debug)]
 pub struct Signed {
     pub service: Service,
-    pub note: String,
+    pub note: Note,
     /// It is not an account more, though nobody gave it up.
     pub failed: bool,
 }
@@ -130,7 +197,7 @@ pub struct State {
     /// The account whose small card was pressed: it has a large one until the panel closes.
     pub picked: Option<Account>,
     /// What came of the last sign-in.
-    pub note: String,
+    pub note: Option<Note>,
     /// The same, where the person looks at the settings and did nothing since.
     pub signed: Option<Signed>,
     /// This FinalTools has a page for the settings, so the panel has none.
@@ -367,6 +434,15 @@ impl Hub {
 
     pub fn draw(&self) {
         self.show(&mut self.state());
+    }
+
+    /// The texts are in another language from here on.
+    pub fn language(&self) {
+        let mut state = self.state();
+        if let Some(page) = state.signing.as_ref().and_then(|s| s.page) {
+            page.language();
+        }
+        self.show(&mut state);
     }
 
     /// Under the lock, so that what is sent last is what is known last.
@@ -631,7 +707,11 @@ impl Hub {
         if state.unread {
             if id == "restart" {
                 let kept = self.store.restart(self.world.now());
-                state.begin(kept.ok_or("设置文件正被别的程序使用，请稍后再试")?);
+                let kept = kept.ok_or(tr!(
+                    "设置文件正被别的程序使用，请稍后再试",
+                    "The settings file is in use by another app. Try again later"
+                ))?;
+                state.begin(kept);
             }
             return Ok(());
         }
@@ -662,7 +742,11 @@ impl Hub {
         if let ("key", Value::Text(key)) = (id, value) {
             let key = key.trim();
             if !may_be_key(key) {
-                return Err("这不像 API 密钥，请回到 opencode.ai 再复制一次".into());
+                return Err(tr!(
+                    "这不像 API 密钥，请回到 opencode.ai 再复制一次",
+                    "That doesn’t look like an API key. Copy it again at opencode.ai"
+                )
+                .into());
             }
             let added = self.add(state, Service::OpenCode, Some(key.into()));
             state.view = view;
@@ -691,7 +775,7 @@ impl Hub {
             ("remove", Value::Pressed) if account.added() => {
                 // Its row is gone, and maybe the page it was on.
                 if let Some(note) = self.remove(state, account)? {
-                    self.remote.notify(note, Level::Info);
+                    self.remote.notify(note.s(), Level::Info);
                 }
             }
             _ => {}
@@ -702,7 +786,9 @@ impl Hub {
     /// The settings opened the panel with what is to be done in it.
     pub fn input(self: &Arc<Self>, text: &str) {
         let mut state = self.state();
-        if state.settings && text == settings::GEMINI && state.takes_more(Service::Gemini) {
+        // The language may be another one than when the page was sent.
+        let gemini = settings::GEMINI.both().contains(&text);
+        if state.settings && gemini && state.takes_more(Service::Gemini) {
             // One that goes on shows itself.
             let _ = self.add(&mut state, Service::Gemini, None);
             self.show(&mut state);
@@ -716,13 +802,21 @@ impl Hub {
             state.kept.off.insert(account);
         } else if state.kept.off.contains(&account) {
             if state.shown().len() >= state.room() {
-                return Err(format!("最多同时显示 {} 个，请先关掉一个", state.room()));
+                return Err(trf!(
+                    "最多同时显示 {} 个，请先关掉一个",
+                    "Up to {} can be shown at once. Turn one off first",
+                    state.room()
+                ));
             }
             state.kept.off.remove(&account);
         }
         if state.kept.off != before && !self.save(state) {
             state.kept.off = before;
-            return Err("设置保存不了，显示的账号没有改变".into());
+            return Err(tr!(
+                "设置保存不了，显示的账号没有改变",
+                "Couldn’t save settings. The accounts shown didn’t change"
+            )
+            .into());
         }
         Ok(())
     }
@@ -731,7 +825,11 @@ impl Hub {
         let before = std::mem::replace(&mut state.kept.remind, remind);
         if remind != before && !self.save(state) {
             state.kept.remind = before;
-            return Err("设置保存不了，提醒没有改变".into());
+            return Err(tr!(
+                "设置保存不了，提醒没有改变",
+                "Couldn’t save settings. The reminder didn’t change"
+            )
+            .into());
         }
         Ok(())
     }
@@ -750,7 +848,7 @@ impl Hub {
                 }
                 "edit" => {
                     state.view = View::Edit { more: false };
-                    state.note.clear();
+                    state.note = None;
                 }
                 "add" => state.view = View::Edit { more: true },
                 "less" => {
@@ -790,8 +888,7 @@ impl Hub {
                         "remove" => match state.account(id).filter(|a| a.added()) {
                             Some(account) if removing == Some(account) => {
                                 let removed = self.remove(&mut state, account);
-                                let note = removed.map(Option::unwrap_or_default);
-                                state.note = note.unwrap_or_else(|why| why).into();
+                                state.note = removed.unwrap_or_else(Some).map(Note::Is);
                             }
                             account => state.removing = account,
                         },
@@ -1049,7 +1146,10 @@ impl Hub {
         key: Option<String>,
     ) -> Result<(), String> {
         if state.kept.added.len() >= MOST {
-            return Err(format!("最多添加 {MOST} 个账号"));
+            return Err(trf!(
+                "最多添加 {MOST} 个账号",
+                "You can add up to {MOST} accounts"
+            ));
         }
         if state.signing.is_some() {
             return Err(BUSY.into());
@@ -1062,14 +1162,17 @@ impl Hub {
                 && !self.store.of(*account).exists()
         };
         let mut all = (2..=u8::MAX).map(|number| Account { service, number });
-        let account = all.find(free).ok_or("暂时不能再添加这一家的账号")?;
+        let account = all.find(free).ok_or(tr!(
+            "暂时不能再添加这一家的账号",
+            "Couldn’t add another account for this service right now"
+        ))?;
         // Until it is signed in, its folder is to go.
         state.kept.unwanted.insert(account);
         if !self.save(state) {
             state.kept.unwanted.remove(&account);
             state.view = View::Edit { more: false };
-            state.note = "设置保存不了，暂时不能添加账号".into();
-            return Err(state.note.clone());
+            state.note = Some(Note::Is(NOT_NOW));
+            return Err(NOT_NOW.into());
         }
         self.sign_in(state, account, key)
     }
@@ -1093,7 +1196,7 @@ impl Hub {
             passed: false,
             stop: stop.clone(),
         });
-        state.note.clear();
+        state.note = None;
         state.view = View::Edit { more: false };
         let hub = self.clone();
         std::thread::spawn(move || {
@@ -1133,7 +1236,6 @@ impl Hub {
         state.signing = None;
         // Under the lock, as it is set: what was given up until now is.
         let stopped = stop.load(Ordering::Relaxed);
-        let name = account.service.name();
         let new = !state.kept.added.contains(&account);
         let twice = |mail: &str| {
             let same = |(a, r): (&Account, &Reading)| {
@@ -1142,16 +1244,12 @@ impl Hub {
             state.kept.said.iter().any(same)
         };
         let (note, level) = match &said {
-            Ok(_) if new && stopped => ("已取消登录".into(), Level::Info),
+            Ok(_) if new && stopped => (Note::Is(CANCELED), Level::Info),
             Ok(said) if new && said.mail.as_deref().is_some_and(twice) => {
                 let mail = said.mail.as_deref().unwrap_or_default();
-                (
-                    format!("{mail} 已经在列表里了，请换一个账号登录"),
-                    Level::Warning,
-                )
+                (Note::Twice(mail.into()), Level::Warning)
             }
             Ok(said) => {
-                let mail = said.mail.as_deref().unwrap_or(name);
                 let before = state.kept.clone();
                 if new && state.shown().len() >= state.room() {
                     state.kept.off.insert(account);
@@ -1160,23 +1258,25 @@ impl Hub {
                 state.kept.unwanted.remove(&account);
                 if new && !self.save(&state) {
                     state.kept = before;
-                    ("设置保存不了，没有添加这个账号".into(), Level::Warning)
+                    (Note::Is(NOT_ADDED), Level::Warning)
                 } else {
-                    let note = if new {
-                        format!("已添加 {mail}")
-                    } else if stopped {
-                        "取消前已完成登录，额度已更新".into()
-                    } else {
-                        format!("已重新登录 {mail}")
+                    let note = match &said.mail {
+                        mail if new => {
+                            let name = account.service.name();
+                            Note::Added(mail.as_deref().unwrap_or(name).into())
+                        }
+                        _ if stopped => Note::Is(AFTER_ALL),
+                        Some(mail) => Note::Again(mail.clone()),
+                        None => Note::AgainWith(account.service),
                     };
                     (note, Level::Info)
                 }
             }
-            Err(_) if stopped => ("已取消登录".into(), Level::Info),
+            Err(_) if stopped => (Note::Is(CANCELED), Level::Info),
             Err(failure) if account.service.asked_here() => {
-                (failure.words(account.service), Level::Warning)
+                (Note::Failed(account.service, *failure), Level::Warning)
             }
-            Err(_) => (format!("{name} 没有登录成功"), Level::Warning),
+            Err(_) => (Note::Not(account.service), Level::Warning),
         };
         state.signed = Some(Signed {
             service: account.service,
@@ -1191,35 +1291,35 @@ impl Hub {
         // One that was begun in the settings is not what the panel is about.
         let elsewhere = state.settings && !matches!(state.view, View::Edit { .. });
         if !state.open || elsewhere {
-            if note.chars().count() > MAX_NOTICE {
+            let words = note.words();
+            if words.chars().count() > MAX_NOTICE {
                 let brief = match level {
-                    Level::Warning => "这个账号已经在列表里了，请换一个账号登录",
-                    _ if new => "已添加账号",
-                    _ => "已重新登录",
+                    Level::Warning => tr!(
+                        "这个账号已经在列表里了，请换一个账号登录",
+                        "This account is already in the list. Sign in with a different account"
+                    ),
+                    _ if new => tr!("已添加账号", "Account added"),
+                    _ => tr!("已重新登录", "Signed in again"),
                 };
                 self.remote.notify(brief, level);
             } else {
-                self.remote.notify(&note, level);
+                self.remote.notify(&words, level);
             }
             if !state.open && state.kept.added.contains(&account) {
                 state.view = View::Dials;
             }
         }
-        state.note = note;
+        state.note = Some(note);
         self.show(&mut state);
     }
 
     /// What there is to know of it, or why it is still there.
-    fn remove(
-        &self,
-        state: &mut State,
-        account: Account,
-    ) -> Result<Option<&'static str>, &'static str> {
+    fn remove(&self, state: &mut State, account: Account) -> Result<Option<Text>, Text> {
         // Its program may be at work in its folder.
         let busy = state.spending == Some(account) || state.now(account).busy;
         let signing = state.signing.as_ref().map(|s| s.account);
         if busy || signing == Some(account) {
-            return Err("正在查询这个账号，请稍后再移除");
+            return Err(IN_USE);
         }
         let before = state.kept.clone();
         let kept = &mut state.kept;
@@ -1230,12 +1330,12 @@ impl Hub {
         // Its sign-in goes only once nothing says that it is there.
         if !self.save(state) {
             state.kept = before;
-            return Err("设置保存不了，没有移除");
+            return Err(NOT_REMOVED);
         }
         state.now.remove(&account);
         self.sweep(state);
         let left = state.kept.unwanted.contains(&account);
-        Ok(left.then_some("已移除，但有登录文件暂时删不掉，之后会再试"))
+        Ok(left.then_some(FILES_LEFT))
     }
 }
 
@@ -2887,6 +2987,321 @@ mod tests {
         hub.state().six = false;
         hub.open();
         assert_eq!(settled(&hub).gauges.len(), GAUGES);
+    }
+
+    /// What the panel, the rings and the settings say, whatever it is about.
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        const KEYED: Account = Account {
+            service: Service::OpenCode,
+            number: 2,
+        };
+        let folder = Folder::new();
+        let both = |left| {
+            let five = Limit::new(300, left, Some(NOW + 3_600));
+            vec![five, Limit::new(WEEK, 61.0, Some(NOW + 5 * DAY))]
+        };
+        let many = Said {
+            limits: both(18.0),
+            ..with_card(24.0, &[("a", DAY), ("b", 9 * DAY)])
+        };
+        let world = world(&[
+            (CLAUDE, Ok(said("c@example.com", both(50.0)))),
+            (CODEX, Ok(many)),
+            (GROK, Err(Failure::Silent)),
+            (ANTIGRAVITY, Err(Failure::SignedOut)),
+            (SECOND, Err(Failure::Unknown)),
+            (KEYED, Err(Failure::SignedOut)),
+        ]);
+        let kept = r#"{"added":["agy-2","opencode-2"]}"#;
+        std::fs::write(folder.0.join("kept.json"), kept).unwrap();
+        let english = |what: &dyn std::fmt::Debug| {
+            let all = format!("{what:?}");
+            assert!(!lang::has_chinese(&all), "{all}");
+        };
+        // The panel in Chinese is open as the language changes.
+        let hub = stacked(&folder, &world);
+        hub.open();
+        settled(&hub);
+        lang::with(lang::Lang::En, || {
+            let look = || {
+                hub.draw();
+                let seen = seen();
+                english(&seen.gauges);
+                english(&seen.tree);
+                let state = hub.state();
+                let clock = |unix| hub.world.local(unix);
+                english(&settings::page(&state, hub.world.now(), false, &clock));
+                drop(state);
+                seen
+            };
+            let now = look();
+            let codex = &now.gauges[1];
+            let words = "ChatGPT: weekly 61%, 5-hour 18% left · Reset credit: 24 hours";
+            assert!(codex.text.starts_with(words), "{}", codex.text);
+            let card = codex.card.as_ref().unwrap();
+            let line = &card.lines[0];
+            assert_eq!(
+                [&*line.left, &line.right, &line.note],
+                ["Weekly", "61% left", "Resets in 5 days · 10% over pace"]
+            );
+            assert_eq!(card.foot, "Reset credit: 24 hours left");
+            let button = now.dials().iter().find_map(|d| d.buttons.first());
+            assert!(button.unwrap().label.starts_with("Reset ×2"));
+
+            for stacks in [false, true] {
+                let mut state = hub.state();
+                (state.stacks, state.settings) = (stacks, !stacks);
+                state.hosted = true;
+                drop(state);
+                for view in [
+                    View::Dials,
+                    View::Edit { more: false },
+                    View::Edit { more: true },
+                    View::Remind,
+                    View::Key {
+                        account: None,
+                        away: false,
+                    },
+                    View::Key {
+                        account: Some(KEYED),
+                        away: false,
+                    },
+                ] {
+                    hub.state().view = view;
+                    look();
+                }
+            }
+            hub.state().view = View::Dials;
+            press(&hub, CODEX, "card");
+            let asks = look();
+            assert_eq!(asks.dials()[0].title, "Use 1 Reset Credit?");
+            assert_eq!(
+                lines(&asks.dials()[0]),
+                [
+                    "Weekly limit 61% → 100%",
+                    "Reset credits 2 → 1",
+                    "This one expires Tomorrow 12:00"
+                ]
+            );
+            let outcomes = [
+                Outcome::Reset,
+                Outcome::Already,
+                Outcome::Nothing,
+                Outcome::NoCard,
+                Outcome::Gone,
+                Outcome::Elsewhere,
+                Outcome::Unsent,
+                Outcome::Unsure,
+            ];
+            for outcome in outcomes.map(Some).into_iter().chain([None]) {
+                if let View::Card(using) = &mut hub.state().view {
+                    (using.asked, using.outcome) = (true, outcome);
+                }
+                look();
+            }
+            for service in [
+                Service::Antigravity,
+                Service::ChatGpt,
+                Service::Gemini,
+                Service::OpenCode,
+            ] {
+                for (passed, stopped) in [(false, false), (true, false), (false, true)] {
+                    let mut state = hub.state();
+                    state.view = View::Edit { more: false };
+                    state.signing = Some(Signing {
+                        account: Account { service, number: 3 },
+                        page: None,
+                        passed,
+                        stop: Arc::new(AtomicBool::new(stopped)),
+                    });
+                    drop(state);
+                    look();
+                }
+            }
+            hub.state().signing = None;
+
+            // What goes wrong, and what came of a sign-in.
+            let wrong = hub.set("key", &Value::Text("no key".into()));
+            english(&wrong.unwrap_err());
+            let signed = |said: Result<Said, Failure>, stopped| {
+                hub.signed_in(SECOND, said, &AtomicBool::new(stopped));
+                english(&seen().notes);
+                english(&hub.state().note.as_ref().unwrap().words());
+                look();
+            };
+            let month = vec![Limit::new(43_200, 3.0, None), week(61.0)];
+            signed(Ok(said("b@example.com", month)), false);
+            let note = hub.state().note.clone().unwrap();
+            assert_eq!(note.words(), "Signed in again as b@example.com");
+            signed(Err(Failure::Silent), true);
+            signed(Err(Failure::Silent), false);
+            hub.state().stacks = false;
+            let cards = look().gauges.into_iter().filter_map(|g| g.card);
+            let low = cards.into_iter().find(|c| c.subtitle == "b@example.com");
+            assert_eq!(low.unwrap().foot, "Near monthly limit");
+            world.now.store(NOW + 3_000, Ordering::Relaxed);
+            look();
+            hub.state().unread = true;
+            look();
+            let none = State::default();
+            let clock = |unix| hub.world.local(unix);
+            english(&draw::panel(&none, NOW, false, &clock));
+            english(&settings::page(&none, NOW, false, &clock));
+        });
+    }
+
+    /// FinalTools cuts a line off where the card ends. The narrowest are five side by side; one alone is the widest.
+    #[test]
+    fn the_english_fits_on_the_cards() {
+        let folder = Folder::new();
+        let unused = Limit::new(WEEK, 90.0, Some(NOW + 23 * 3_600 + 59 * 60));
+        let low = vec![Limit::new(43_200, 3.0, None), week(61.0)];
+        let world = world(&[
+            (CLAUDE, Err(Failure::SignedOut)),
+            (CODEX, Ok(with_card(61.0, &[("one", 20 * 3_600)]))),
+            (GROK, Ok(said("", vec![unused]))),
+            (ANTIGRAVITY, Ok(said("a@example.com", low))),
+        ]);
+        let hub = hub(&folder, &world);
+        hub.open();
+        settled(&hub);
+        let clock = |unix| hub.world.local(unix);
+        let fits = |now| {
+            let seen = Seen {
+                tree: Some(draw::panel(&hub.state(), now, false, &clock)),
+                ..Seen::default()
+            };
+            for dial in seen.dials() {
+                let few = |text: &str, most: usize| {
+                    for line in text.split('\n') {
+                        assert!(line.chars().count() <= most, "{line:?}");
+                    }
+                };
+                few(&dial.label, 19);
+                few(&dial.note, 20);
+                few(&dial.foot, 18);
+                dial.buttons.iter().for_each(|b| few(&b.label, 13));
+            }
+            format!("{:?}", seen.tree)
+        };
+        lang::with(lang::Lang::En, || {
+            let all = fits(NOW);
+            for words in [
+                "a terminal, sign in,",
+                "Reset ×1",
+                "Plenty left to use",
+                "Near monthly limit",
+            ] {
+                assert!(all.contains(words), "{words}: {all}");
+            }
+            assert!(fits(NOW + DAY).contains("As of yesterday"));
+            let unknown = Some(Failure::Unknown);
+            hub.state().now.get_mut(&CLAUDE).unwrap().failure = unknown;
+            assert!(fits(NOW).contains("it’s up to date"));
+
+            press(&hub, CODEX, "card");
+            for outcome in [None, Some(Outcome::Unsure), Some(Outcome::Unsent)] {
+                if let View::Card(using) = &mut hub.state().view {
+                    using.outcome = outcome;
+                }
+                hub.draw();
+                let note = seen().dials()[0].note.clone();
+                assert!(!note.is_empty());
+                assert!(note.split('\n').all(|l| l.chars().count() <= 54), "{note}");
+            }
+        });
+    }
+
+    /// The panel and the settings say what came of it in the language there is then.
+    #[test]
+    fn what_was_said_follows_the_language() {
+        use lang::Lang;
+        let folder = Folder::new();
+        let world = world(&[(ANTIGRAVITY, Ok(said("a@example.com", vec![week(50.0)])))]);
+        let hub = stacked(&folder, &world);
+        hub.open();
+        settled(&hub);
+        click(&hub, "edit");
+        let both = || {
+            [Lang::Zh, Lang::En].map(|lang| {
+                lang::with(lang, || {
+                    hub.language();
+                    let words = seen().text("note").to_string();
+                    let state = hub.state();
+                    if let Some(signed) = &state.signed {
+                        assert_eq!(signed.note.words(), words);
+                        let clock = |unix| hub.world.local(unix);
+                        let page = settings::page(&state, NOW, false, &clock);
+                        assert!(format!("{page:?}").contains(&words), "{words}");
+                    }
+                    words
+                })
+            })
+        };
+        let signed = |account: Account, said: Result<Said, Failure>, stopped| {
+            hub.signed_in(account, said, &AtomicBool::new(stopped));
+            both()
+        };
+        let whose = |mail| Ok(said(mail, vec![week(61.0)]));
+        let key = Account {
+            service: Service::OpenCode,
+            number: 2,
+        };
+        for (is, zh, en) in [
+            (
+                signed(SECOND, Err(Failure::Silent), true),
+                "已取消登录",
+                "Sign-in canceled",
+            ),
+            (
+                signed(SECOND, Err(Failure::Silent), false),
+                "Antigravity 没有登录成功",
+                "Couldn’t sign in to Antigravity",
+            ),
+            (
+                signed(key, Err(Failure::SignedOut), false),
+                "OpenCode 的密钥不能用，或没有 Go 订阅",
+                "OpenCode key doesn’t work, or has no Go subscription",
+            ),
+            (
+                signed(SECOND, whose("a@example.com"), false),
+                "a@example.com 已经在列表里了，请换一个账号登录",
+                "a@example.com is already in the list. Sign in with a different account",
+            ),
+            (
+                signed(SECOND, whose("b@example.com"), false),
+                "已添加 b@example.com",
+                "Added b@example.com",
+            ),
+            (
+                signed(SECOND, whose("b@example.com"), false),
+                "已重新登录 b@example.com",
+                "Signed in again as b@example.com",
+            ),
+            (
+                signed(SECOND, whose(""), false),
+                "已重新登录 Antigravity",
+                "Signed in to Antigravity again",
+            ),
+            (
+                signed(SECOND, whose("b@example.com"), true),
+                "取消前已完成登录，额度已更新",
+                "Sign-in finished before it was canceled. Usage is up to date",
+            ),
+        ] {
+            assert_eq!(is, [zh, en]);
+        }
+
+        // Nothing can be kept.
+        hub.state().signed = None;
+        let blocked = folder.0.join("kept.json.new");
+        std::fs::create_dir(&blocked).unwrap();
+        click(&hub, "new.agy");
+        assert_eq!(both(), NOT_NOW.both());
+        click(&hub, "remove.agy-2");
+        click(&hub, "remove.agy-2");
+        assert_eq!(both(), NOT_REMOVED.both());
     }
 
     #[test]
