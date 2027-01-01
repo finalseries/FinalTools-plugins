@@ -150,8 +150,36 @@ fn what_is_set_wrong_is_told_and_not_kept() {
     assert!(!hub.now.lock().unwrap().files);
 }
 
+/// One test after another has the keys.
+static KEYS: Mutex<()> = Mutex::new(());
+
+fn quiet() -> Ring {
+    let ear = Ear {
+        words: channel().0,
+        now: Arc::default(),
+        held: Mutex::default(),
+    };
+    Ring::quiet(ear).unwrap()
+}
+
+/// Rings that have all of those keys, but for what other programs have, and the first that none of those has.
+fn all_taken() -> (Vec<Ring>, String) {
+    let mut first = String::new();
+    let all = keys::TOGETHER.iter().map(|typed| {
+        let ring = quiet();
+        let is_free = ring.hold(keys::read(typed).ok(), true, Vec::new());
+        if is_free && first.is_empty() {
+            first = (*typed).into();
+        }
+        ring
+    });
+    (all.collect(), first)
+}
+
 #[test]
 fn the_keys_are_what_was_chosen() {
+    let _mine = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let free = all_taken().1;
     let folder = Folder::new("keys");
     // 0.1.0 had others, which nobody chose, and those somebody did.
     for (was, is_chosen, keys) in [("alt+w", false, keys::TWICE), ("alt+w", true, "alt+w")] {
@@ -167,14 +195,17 @@ fn the_keys_are_what_was_chosen() {
     // What is there already stays.
     assert_eq!(press(&mut hub, page::TOGETHER), "alt+w");
     assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
-    assert_eq!(press(&mut hub, page::TOGETHER), keys::TOGETHER[0]);
+    assert_eq!(press(&mut hub, page::TOGETHER), "");
+    hub.ring = Some(quiet());
+    hub.set(page::LAUNCH, &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, free);
 
     // While there is no ring nobody knows which are free: it is found out when there is one.
     assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
     hub.set(page::LAUNCH, &Value::On(false)).unwrap();
     assert_eq!(press(&mut hub, page::TOGETHER), "");
     hub.set(page::LAUNCH, &Value::On(true)).unwrap();
-    assert_eq!(Store::open(&folder.0).now.keys, keys::TOGETHER[0]);
+    assert_eq!(Store::open(&folder.0).now.keys, free);
 
     // A program stays on the list while it is not open, under the same number.
     let game = Program {
@@ -196,26 +227,11 @@ fn the_keys_are_what_was_chosen() {
 /// Others have all of those: the person can still say which.
 #[test]
 fn keys_that_others_have_are_passed_over() {
+    let _mine = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new("taken");
     let (mut hub, _heard) = hub(&folder);
-    let ring = || {
-        let ear = Ear {
-            words: channel().0,
-            now: Arc::default(),
-            held: Mutex::default(),
-        };
-        Ring::quiet(ear).unwrap()
-    };
-    // Those that are not given are another program's already.
-    let others: Vec<_> = keys::TOGETHER
-        .iter()
-        .map(|typed| {
-            let ring = ring();
-            ring.hold(keys::read(typed).ok(), true, Vec::new());
-            ring
-        })
-        .collect();
-    hub.ring = Some(ring());
+    let (others, free) = all_taken();
+    hub.ring = Some(quiet());
     let together = Value::Chosen(page::TOGETHER.into());
     hub.set(page::PRESS, &together).unwrap();
     assert_eq!(Store::open(&folder.0).now.keys, "");
@@ -226,12 +242,17 @@ fn keys_that_others_have_are_passed_over() {
     let taken = Value::Text(keys::TOGETHER[0].into());
     assert!(hub.set(page::KEYS, &taken).unwrap_err().contains("占用"));
     assert_eq!(hub.store.now.keys, "");
-    // As soon as there is one it is that.
+    // As soon as there is one it is that, once it is kept: here a folder is in the way of the file.
     drop(others);
+    let way = folder.0.join("settings.json.new");
+    std::fs::create_dir(&way).unwrap();
+    assert_eq!(hub.holds().is_err(), !free.is_empty());
+    assert_eq!(hub.store.now.keys, "");
+    assert!(free.is_empty() || quiet().hold(keys::read(&free).ok(), true, Vec::new()));
+    std::fs::remove_dir(&way).unwrap();
     hub.holds().unwrap();
-    let found = Store::open(&folder.0).now.keys;
-    assert_eq!(found, hub.store.now.keys);
-    println!("{found:?}");
+    assert_eq!(hub.store.now.keys, free);
+    assert_eq!(Store::open(&folder.0).now.keys, free);
 }
 
 #[test]

@@ -431,7 +431,9 @@ impl Hub {
 
     /// The same, or with the first keys that no other program has where there are none yet. They stay empty if there is no such.
     fn hold_any(&mut self) -> Result<(), String> {
-        if !self.store.now.launch || !self.store.now.keys.is_empty() {
+        let settings = &self.store.now;
+        // Without a ring nobody knows which are free.
+        if self.ring.is_none() || !settings.launch || !settings.keys.is_empty() {
             return self.hold();
         }
         for keys in keys::TOGETHER {
@@ -449,7 +451,11 @@ impl Hub {
         let had = self.store.now.keys.is_empty();
         self.hold_any()?;
         if had && !self.store.now.keys.is_empty() {
-            return self.store.change(self.store.now.clone());
+            return self.store.change(self.store.now.clone()).inspect_err(|_| {
+                // It is looked for again the next time.
+                self.store.now.keys.clear();
+                let _ = self.hold();
+            });
         }
         Ok(())
     }
