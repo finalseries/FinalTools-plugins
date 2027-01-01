@@ -52,6 +52,8 @@ pub struct When {
     pub over: Option<u64>,
     /// Only for more than one file.
     pub several: bool,
+    /// Only for one file.
+    pub single: bool,
 }
 
 fn owned(extensions: &[&str]) -> Vec<String> {
@@ -92,6 +94,11 @@ impl Item {
 
     pub fn several(mut self) -> Item {
         self.when.several = true;
+        self
+    }
+
+    pub fn single(mut self) -> Item {
+        self.when.single = true;
         self
     }
 
@@ -153,6 +160,7 @@ fn some(items: &[Item], files: &[File], fits: &dyn Fn(u16) -> bool) -> Vec<Item>
         if is(&when.not)
             || !(when.only.is_empty() || is(&when.only))
             || when.several && files.len() < 2
+            || when.single && files.len() > 1
             || when
                 .over
                 .is_some_and(|o| files.iter().all(|f| f.bytes <= o))
@@ -199,6 +207,7 @@ mod tests {
                         Item::more("Smaller", small).only(&["jpg", "jpeg", "png"]),
                         Item::more("Into", into),
                         Item::new("Bare", 6).line(),
+                        Item::new("Look", 8).single(),
                     ],
                 },
                 Group {
@@ -236,13 +245,13 @@ mod tests {
             };
             says(&told.shown(&files.iter().map(file).collect::<Vec<_>>()))
         };
-        assert_eq!(shown(&[("jpg", 1)]), "Into(PNG) |Bare");
-        assert_eq!(shown(&[("jpeg", 3)]), "Smaller(1) Into(PNG) |Bare");
+        assert_eq!(shown(&[("jpg", 1)]), "Into(PNG) |Bare Look");
+        assert_eq!(shown(&[("jpeg", 3)]), "Smaller(1) Into(PNG) |Bare Look");
         assert_eq!(
             shown(&[("jpg", 9), ("png", 1)]),
             "Smaller(5 1) Into(JPG PNG |One) |Bare"
         );
-        assert_eq!(shown(&[("bmp", 9)]), "Into(JPG PNG) |Bare");
+        assert_eq!(shown(&[("bmp", 9)]), "Into(JPG PNG) |Bare Look");
         assert_eq!(shown(&[("pdf", 9)]), "Pages To JPG");
         assert_eq!(shown(&[("png", 9), ("pdf", 9)]), "Into(JPG |One)");
         assert_eq!(shown(&[("pdf", 9), ("png", 9)]), "Into(JPG |One)");
