@@ -1,31 +1,37 @@
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "released": "2027-01-01",
   "summary": "按住 Ctrl 拖文件，在圆环上选格式就转好",
   "features": [
     "先按住 Ctrl 再拖文件，鼠标旁出现圆环，拖到要的格式上放开就开始转",
-    "HEIC、WebP、AVIF、TIFF、相机 RAW 等图片转成 JPG、PNG 或 PDF",
-    "多个图片和 PDF 按文件名的顺序合成一个 PDF，保留链接、批注和书签",
-    "PDF 拆成单页，或每页转成一张图片",
-    "视频转成 MP4、WebM、GIF，或只留声音；音频转成 MP3、WAV、FLAC、M4A",
+    "HEIC、相机 RAW 等图片转成 JPG、PNG、PDF，也能转成 WebP、AVIF、HEIC、ICO、GIF、BMP、SVG",
+    "右键点图片：压缩、调整尺寸、旋转、文字识别、去除纯色背景、取色器、清除拍摄信息",
+    "右键点视频：压到 20 MB 等大小以下、调整尺寸、旋转，转成 MOV、MKV、AVI、FLV",
+    "视频转成 MP4、WebM、GIF，或只留声音；音频转成 MP3、WAV、FLAC、M4A 等",
+    "多个图片和 PDF 合成一个 PDF，保留链接和书签；PDF 拆成单页或转成图片",
     "Word、Markdown 和 TXT 互转，或转成网页",
-    "结果存在原文件旁边，不改原文件，也不覆盖任何文件",
-    "不用圆环也行：把文件拖进面板，或右键点文件，选「显示更多选项」›「文件工具」"
+    "结果存在原文件旁边，不改原文件，也不覆盖任何文件；也可以把文件拖进面板来转"
   ],
   "changes": [
-    "文件的右键菜单里多了「文件工具」：转换、压缩、调整尺寸、旋转、清除拍摄信息、合并和拆分 PDF",
-    "可以和「快捷圆环」一起用：同一个圆环既能打开应用，也能选格式；没装它时和以前一样"
+    "右键菜单里的「文件工具」改名「FinalTools」：右键点文件，选「显示更多选项」›「FinalTools」",
+    "视频可以压缩（智能，或不超过 50、25、20、5 MB）、调整尺寸和旋转",
+    "图片可以转成 WebP、AVIF、HEIC、ICO、GIF、BMP、SVG",
+    "视频可以转成 MOV、MKV、AVI、FLV；音频可以转成 AIFF、AAC、OGG、WMA",
+    "新的「文字识别」：把图片里的字存成 TXT，用 Windows 自带的识别，不联网",
+    "新的「去除纯色背景」：存成透明的 PNG",
+    "新的「取色器」：放大图片，点一下复制颜色",
+    "压缩和调整尺寸可以自己填数字"
   ],
   "needs": "HEIC、AVIF 和相机 RAW 要装微软商店里对应的扩展，没装时会说明",
-  "network": "平时不联网，文件不上传。只有第一次转视频或音频时，问过你才从 GitHub 下载 FFmpeg",
+  "network": "平时不联网，文件不上传。只有第一次处理视频、音频，或转成 WebP、AVIF 时，问过你才从 GitHub 下载 FFmpeg",
   "running": "在后台等你按住 Ctrl 拖文件；可以在「管理中心 › 我的扩展」里关掉",
   "cost": "免费",
-  "note": "以管理员身份运行的窗口里没有圆环",
+  "note": "以管理员身份运行的窗口里没有圆环和右键菜单",
   "shots": [
     { "file": "ring.png", "title": "按住 Ctrl 拖，选一个格式" },
     { "file": "film.png", "title": "视频转 MP4、GIF，或只留声音" },
     { "file": "words.png", "title": "Word 转 Markdown、网页、TXT" },
     { "file": "files.png", "title": "也可以拖进面板" },
-    { "file": "made.png", "title": "每个文件都看得到结果" }
+    { "file": "asked.png", "title": "取色器、调整尺寸和压缩视频" }
   ]
 }
