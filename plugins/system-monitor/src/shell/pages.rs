@@ -36,7 +36,8 @@ impl Shell {
             let word = words_of("locked", words::LOCKED.text());
             general.insert(0, div().child(word).into_any_element());
         }
-        let mut of_processes = of_processes;
+        let (mut of_processes, mut of_performance) = (of_processes, of_performance);
+        of_performance.push(self.heat_row(cx));
         of_processes.push(self.columns_item(cx).into_any_element());
         let mut others = vec![self.log_row(cx)];
         others.extend(self.kept_rows(cx));
@@ -390,6 +391,7 @@ impl Shell {
                     words::PRIVACY_LINKS.text(),
                     words::PRIVACY_BACKGROUND.text(),
                     words::PRIVACY_KEYS.text(),
+                    words::PRIVACY_HEAT.text(),
                 ],
             ))
             .child(self.part(words::PRIVACY_WHERE, vec![place.with(&[&self.shown_as])]))

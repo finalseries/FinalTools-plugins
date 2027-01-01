@@ -190,6 +190,7 @@ pub fn processors() -> Option<Result<Processors, Lack>> {
     };
     Some(Ok(Processors {
         clock: all.map(|share| 2_400_000_000 + (share * 2e9) as u64),
+        warmth: crate::heat::client::now(),
         all,
         each,
         chip: Arc::new(chip),

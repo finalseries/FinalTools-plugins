@@ -84,6 +84,7 @@ words! {
     LACK_SLEEP_UNKNOWN = "无法确认设备是否休眠";
     LACK_UNUSED = "现在没有程序在用它，为了不妨碍它休眠，没有读取";
     LACK_NOT_PROVIDED = "这台电脑不提供";
+    LACK_NOT_INSTALLED = "没有安装，可以在设置里安装";
     LACK_UNREASONABLE = "读到的数据不合理";
     LACK_UNKNOWN = "原因不明";
     LEFT_NETWORK = "文件在网络位置";
@@ -946,7 +947,7 @@ words! {
     UPDATE_WHAT = "在 FinalTools 的插件商店更新。系统监控自己不会检查新版，也不会连接网络。";
     RIGHTS = "权限";
     RIGHTS_NORMAL = "以一般权限运行。";
-    RIGHTS_WHAT = "插件版不提供“以管理员重新打开”：插件的程序文件放在一般权限可以修改的位置，从那里提高权限不安全。需要管理员身份才能读取的内容，会在原位置说明。结束进程时也一样：Windows 不让一般权限结束的进程，系统监控不会用其他方法结束它。";
+    RIGHTS_WHAT = "只有安装与移除处理器温度的驱动时，Windows 会问你是否允许，由另一个小程序去做。插件版不提供“以管理员重新打开”：插件的程序文件放在一般权限可以修改的位置，从那里提高权限不安全。需要管理员身份才能读取的内容，会在原位置说明。结束进程时也一样：Windows 不让一般权限结束的进程，系统监控不会用其他方法结束它。";
     INFO = "诊断信息";
     INFO_WHAT = "回报问题时可以附上。会先让你看到全部文字，确认后才放进剪贴板。";
     INFO_COPY = "复制诊断信息";
@@ -1174,11 +1175,50 @@ words! {
     PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了；和历史记录是两份独立的数据。";
     PRIVACY_LINKS = "服务和连接不保存：只在看着的时候读取，消失后没有记录。IP 地址只照样显示，不查询它属于谁，也不查成名称。";
     PRIVACY_BACKGROUND = "在后台时：没有开启历史记录时，只有任务栏的图标和快捷键，不读取进程、效能、服务或连接的数据，也不保存任何新的内容。开启历史记录时，每 10 秒读取一次记录需要的数据，每分钟保存一笔。";
+    PRIVACY_HEAT = "处理器温度：装了之后，系统监控向自己的小服务读取温度，只有一个数字。服务不接受指令、不联网，也不写任何文件。";
     PRIVACY_KEYS = "键盘：系统监控不监看键盘，也不记录按键。快捷键只向 Windows 登记你选的那一组，由 Windows 在它被按下时通知。选的组合保存在设置里，不写进诊断记录，也不放进诊断信息。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
     PRIVACY_CLIPBOARD = "复制与记录";
     PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”；要复制连接的远程地址，只能用详细资料里的“复制远程地址”。这两种都不进入 Windows 的剪贴板历史记录，也不同步到其他设备。服务的命令行和执行账号不能复制。";
+
+    // The temperature of the processor.
+    HEAT = "处理器温度";
+    HEAT_WHAT = "Windows 不提供处理器温度，要装一个驱动程序才读得到。安装会放进两样东西：开源的 PawnIO 驱动，和一个只报温度的小服务。服务只在系统监控开着时运行，不接受任何指令，也不联网。安装和移除时，Windows 都会问你是否允许。";
+    HEAT_INSTALL = "安装";
+    HEAT_REMOVE = "移除";
+    HEAT_INSTALLING = "正在安装。请在 Windows 的询问里选择是否允许";
+    HEAT_REMOVING = "正在移除。请在 Windows 的询问里选择是否允许";
+    HEAT_IMPOSSIBLE = "这台电脑的处理器不支持";
+    HEAT_MISSING = "没有安装";
+    HEAT_IS = "已安装，现在 {}";
+    HEAT_IS_THERE = "已安装，正在读取";
+    HEAT_SILENT = "已安装，但现在读不到：{}";
+    HEAT_INSTALLED = "处理器温度装好了，在效能页的处理器里看得到。";
+    HEAT_REMOVED = "处理器温度的服务移除了。PawnIO 驱动如果是随它装上的，也一起移除了；不是随它装上的，会留着。";
+    HEAT_RESTART = "已经完成，重新启动 Windows 之后才完全生效。";
+    HEAT_NOT_INSTALLED = "处理器温度没有装好：{}。其他功能照常使用，随时可以在设置里再装。";
+    HEAT_NOT_REMOVED = "处理器温度没有完全移除：{}。";
+    HEAT_REFUSED = "Windows 询问时没有允许";
+    HEAT_NOT_ADMINISTRATOR = "没有管理员权限";
+    HEAT_FILES = "写不进或删不掉它的文件";
+    HEAT_DRIVER = "PawnIO 驱动的安装程序没有成功";
+    HEAT_SERVICE = "Windows 不让服务停止或建立";
+    HEAT_BUSY = "另一次安装或移除还没有结束";
+    HEAT_KEPT_DRIVER = "服务已经移除，但 PawnIO 驱动没能移除。如果有别的程序正在用它，先关闭那个程序，再到 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_NOT_RESTORED = "中途失败，而且没能完全恢复成原来的样子。可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_NOT_RESTORED_RESTART = "中途失败，而且没能完全恢复成原来的样子。先重新启动 Windows，PawnIO 驱动才移除得完；之后可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_BACK_AT_RESTART = "中途失败，已经恢复成原来的样子，但 PawnIO 驱动要到重新启动 Windows 之后才移除完";
+    HEAT_UNSURE = "读不到 PawnIO 驱动是否在这台电脑上，所以没有动它";
+    /// How Windows calls it, among the programs and the services.
+    HEAT_PROGRAM = "系统监控的处理器温度";
+    HEAT_PROGRAM_WHAT = "系统监控开着时，把处理器的温度报给它。不做别的事，没人使用时自己结束。";
+    HEAT_ASK = "要显示处理器温度吗？";
+    HEAT_ASK_WHAT = "Windows 自己不提供处理器温度，要装一个驱动程序才读得到。会装上开源的 PawnIO 驱动，和一个只报温度的小服务；服务只在系统监控开着时运行。选“安装”之后，Windows 会问你是否允许，发布者显示为“未知”。不装也能照常使用其他功能，以后可以在设置里安装或移除。";
+    HEAT_LATER = "不安装";
+    HEAT_ASKED = "问过是否安装处理器温度";
+    HEAT_ASKED_NOT = "还没有";
+    HEAT_ASKED_YES = "问过了";
 
     // As the plug-in is removed.
     REMOVE_TITLE = "移除系统监控";
@@ -1197,6 +1237,12 @@ words! {
     REMOVE_OTHERS = "两种选择都不改变任何启动项。这台电脑如果有其他账号，它们也可能有由系统监控停用的启动项和自己的数据；这里没有列出，也不会删除。";
     REMOVE = "移除";
     REMOVE_DELETING = "正在删除数据";
+    REMOVE_HEAT = "处理器温度的服务和 PawnIO 驱动会一起移除，Windows 会问你是否允许。驱动如果不是随它装上的，会留着。";
+    REMOVE_HEAT_GOING = "正在移除处理器温度的服务和驱动。请在 Windows 的询问里选择是否允许";
+    REMOVE_HEAT_LEFT = "处理器温度还没有移除";
+    REMOVE_HEAT_LEFT_WHAT = "{}。可以再试一次；也可以先移除系统监控，之后在 Windows 设置的“应用”里移除“系统监控的处理器温度”。它留着时不会自己运行。";
+    REMOVE_HEAT_AGAIN = "再试一次";
+    REMOVE_ANYWAY = "照样移除系统监控";
     REMOVE_LEFT = "有数据没能删除";
     REMOVE_LEFT_WHAT = "系统监控会照常移除，但还有 {} 项留在 {}。其中可能有不是系统监控建立的文件，请看过之后自己删除：";
     REMOVE_LEFT_MORE = "还有 {} 项";

@@ -33,11 +33,12 @@ fn open(
         },
         mail: Mail::default(),
         answer: Box::new(move |go| to.set(Some(go))),
+        cools: |_| panic!("there is nothing of the temperature here"),
     };
     let (this, cx) = cx.add_window_view(|window, cx| Farewell::new(start, window, cx));
     cx.update(|window, _| window.activate_window());
     if let Some(found) = found {
-        this.update(cx, |t, _| t.mail.send(Letter::Found(found)));
+        this.update(cx, |t, _| t.mail.send(Letter::Found(found, false)));
     }
     cx.run_until_parked();
     (this, cx, said)
@@ -193,6 +194,41 @@ fn what_is_left_is_told_before_it_goes(cx: &mut TestAppContext) {
     assert_eq!(said.get(), Some(true));
 }
 
+/// What gives the temperature goes first, and nothing else has gone when that fails: the person can have it tried again, do
+/// without it, or keep all.
+#[gpui::test]
+fn the_temperature_goes_first_and_what_is_left_of_it_is_told(cx: &mut TestAppContext) {
+    for (way, expected) in [(AGAIN, None), (ANYWAY, Some(true)), (CANCEL, Some(false))] {
+        let temp = Temp::new();
+        let folder = Folder::new(temp.0.join("data"));
+        let (this, cx, said) = open(folder.clone(), None, cx);
+        this.update(cx, |t, _| {
+            t.cools = |_| Outcome::Refused;
+            t.deletes = true;
+            t.mail.send(Letter::Found(All::default(), true));
+        });
+        cx.run_until_parked();
+        wait(&this, cx);
+        key(cx, "enter");
+        let is_left = |cx: &mut VisualTestContext| {
+            this.update(cx, |t, _| t.step == Step::HeatLeft(Outcome::Refused))
+        };
+        until(cx, is_left);
+        assert_eq!((said.get(), at(&this, cx)), (None, AGAIN));
+        assert!(folder.path().join("settings.json").exists());
+        key(cx, "enter");
+        assert!(is_left(cx), "it has just come up");
+        go_to(&this, cx, way);
+        wait(&this, cx);
+        this.update(cx, |t, _| t.cools = |_| Outcome::Done);
+        key(cx, "enter");
+        until(cx, |_| said.get().is_some());
+        assert_eq!(said.get(), expected.or(Some(true)), "{way}");
+        let is_kept = folder.path().join("settings.json").exists();
+        assert_eq!(is_kept, way == CANCEL, "{way}");
+    }
+}
+
 /// Nobody can agree to what was not said yet.
 #[gpui::test]
 fn it_waits_for_what_stays_off(cx: &mut TestAppContext) {
@@ -207,7 +243,7 @@ fn it_waits_for_what_stays_off(cx: &mut TestAppContext) {
         items: many,
         has_more: true,
     };
-    this.update(cx, |t, _| t.mail.send(Letter::Found(all)));
+    this.update(cx, |t, _| t.mail.send(Letter::Found(all, false)));
     cx.run_until_parked();
     key(cx, "enter");
     assert_eq!(said.get(), None, "it has just come up");

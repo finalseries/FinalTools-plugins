@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::file::{Document, Unreadable, MOST};
-use super::{Changes, Item, Values};
+use super::{Changes, Item, Values, HEAT_ASKED_KEY};
 use crate::disk::{Content, Folder};
 use crate::originals::Originals;
 pub use crate::originals::{Failure, NotCleared, KEPT};
@@ -263,7 +263,8 @@ impl Store {
         }
     }
 
-    /// Every setting back to its default (SM-REQ-221). What is not known here is not touched.
+    /// Every setting back to its default (SM-REQ-221). What is not known here is not touched, and neither is what is no setting
+    /// but an answer: whoever did not want the driver is not asked for it again (SPEC-ADAPTATIONS.md C19).
     pub fn reset(&mut self, now: i64) -> Result<(), Failure> {
         let Now::Ready { document, .. } = &self.now else {
             return Err(Failure::InUse);
@@ -275,8 +276,9 @@ impl Store {
     }
 
     fn all_defaults(&self) -> Changes {
-        let default = |(n, item): (usize, &Item)| (n, item.default);
-        self.items.iter().enumerate().map(default).collect()
+        let settings = self.items.iter().enumerate();
+        let settings = settings.filter(|(_, item)| item.key != HEAT_ASKED_KEY);
+        settings.map(|(n, item)| (n, item.default)).collect()
     }
 
     /// Writes `new`, and what was there into the place of the one before. All that needs room on the disk is done before

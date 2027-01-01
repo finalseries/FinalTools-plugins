@@ -7,6 +7,7 @@ mod background;
 mod controls;
 pub mod farewell;
 mod going;
+mod heat;
 mod history;
 pub mod icons;
 mod links;
@@ -57,6 +58,7 @@ use aloud::{Aloud, NEWS_STAY};
 use background::Background;
 use controls::{Controls, Region};
 use going::Going;
+use heat::Heat;
 use history::{Asked, History};
 use links::{order_of_links, Links};
 use performance::Performance;
@@ -110,6 +112,10 @@ pub enum Letter {
     Ends(u64, stop::News),
     /// Whether all was kept, before the window closes.
     Kept(Result<(), Failure>),
+    /// What gives the temperature of the processor was found to be there, or not.
+    Heat,
+    /// It was put into place or taken away, or not.
+    HeatDone(crate::heat::ask::Verb, crate::heat::ask::Outcome),
     #[cfg(feature = "trial")]
     Trial,
 }
@@ -229,6 +235,8 @@ enum Question {
     End,
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
+    /// To put what gives the temperature of the processor into place. The only one that comes by itself, and once.
+    Heat,
 }
 
 struct Asking {
@@ -353,6 +361,7 @@ pub struct Shell {
     history: History,
     going: Going,
     background: Background,
+    heat: Heat,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -497,6 +506,7 @@ impl Shell {
             history: History::default(),
             going: Going::default(),
             background,
+            heat: Heat::default(),
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -526,6 +536,10 @@ impl Shell {
         shell.processes_opened(window, cx);
         shell.sync_keys();
         shell.tells_plan();
+        // Only as long as the window can be seen: one that begins minimized does not listen, and each change of that is told,
+        // too. The process that stays in the background is another one and never listens.
+        shell.heat_seen();
+        shell.heat_opened();
         if start.hello.to_background {
             shell.go_to_background(window, cx);
         }
@@ -605,6 +619,7 @@ impl Shell {
                 self.dress(window);
                 self.list_as_set(cx);
                 self.sync_keys();
+                self.offer_heat(window, cx);
                 if self.leaves_after_all(window) {
                     return;
                 }
@@ -631,7 +646,9 @@ impl Shell {
             Letter::Ends(number, news) => self.ends_news(number, news, window, cx),
             Letter::News(News::Minimized(is)) => {
                 self.minimized = is;
+                self.heat_seen();
                 self.begin_or_end_looking(window, cx);
+                self.offer_heat(window, cx);
             }
             Letter::News(_) => {
                 self.look = Look::now();
@@ -666,6 +683,8 @@ impl Shell {
                 }
             }
             Letter::Kept(result) => self.kept(result, window, cx),
+            Letter::Heat => self.offer_heat(window, cx),
+            Letter::HeatDone(verb, outcome) => self.heat_done(verb, outcome),
             #[cfg(feature = "trial")]
             // Twenty a second: without them the window is to be drawn as seldom as in what is shipped.
             Letter::Trial => return trial::look(self, cx),
@@ -879,7 +898,12 @@ impl Shell {
         self.close_popup(window, cx);
         let controls = self.controls.get_mut();
         let back = controls.focused(window);
-        let cancel = controls.handle(controls::CANCEL, cx);
+        // Nothing is lost by this one, and Windows asks again.
+        let first = match question {
+            Question::Heat => controls::CONFIRM,
+            _ => controls::CANCEL,
+        };
+        let first = controls.handle(first, cx);
         self.asked += 1;
         let number = self.asked;
         self.asking = Some(Asking {
@@ -889,7 +913,7 @@ impl Shell {
             back,
         });
         self.question_scroll.set_offset(gpui::Point::default());
-        window.focus(&cancel, cx);
+        window.focus(&first, cx);
         // It counts from when it can be seen, however long that takes: the second frame begins when the first is there.
         cx.on_next_frame(window, move |_, window, cx| {
             cx.on_next_frame(window, move |this, _, _| this.is_drawn(number));
@@ -919,6 +943,9 @@ impl Shell {
         let question = self.answered(window, cx);
         if let Some(Question::History(asked)) = &question {
             self.history_not_confirmed(asked);
+        }
+        if question == Some(Question::Heat) {
+            self.heat_answered(window, cx);
         }
         question
     }
@@ -975,6 +1002,10 @@ impl Shell {
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
+            Some(Question::Heat) => {
+                self.heat_answered(window, cx);
+                self.have_heat(crate::heat::ask::Verb::Install, window, cx);
+            }
             Some(Question::Leave(_)) => {
                 self.answered_before_the_end(true);
                 let ask = self.settings.drop_changes();

@@ -324,6 +324,7 @@ pub fn why(lack: Lack) -> Word {
         Lack::SleepUnknown => words::LACK_SLEEP_UNKNOWN,
         Lack::Unused => words::LACK_UNUSED,
         Lack::NotProvided => words::LACK_NOT_PROVIDED,
+        Lack::NotInstalled => words::LACK_NOT_INSTALLED,
         Lack::Unreasonable => words::LACK_UNREASONABLE,
         Lack::Unknown => words::LACK_UNKNOWN,
     }
