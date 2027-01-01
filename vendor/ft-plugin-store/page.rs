@@ -6,9 +6,12 @@
 //! This file stands alone: the plug-in repository's `ft-store` builds pages with a copy of it, so both sides hold one
 //! rule set.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 pub const MAX_SUMMARY: usize = 40;
 /// Any other line.
@@ -16,6 +19,10 @@ pub const MAX_LINE: usize = 100;
 pub const MAX_LINES: usize = 8;
 pub const MAX_SHOTS: usize = 5;
 pub const MAX_SHOT_TITLE: usize = 24;
+/// The same in English takes about twice the letters, on no more room.
+pub const MAX_SUMMARY_EN: usize = 80;
+pub const MAX_LINE_EN: usize = 200;
+pub const MAX_SHOT_TITLE_EN: usize = 48;
 /// The largest file of an icon and of a screenshot.
 pub const MAX_ICON: u64 = 1 << 20;
 pub const MAX_SHOT: u64 = 2 << 20;
@@ -48,6 +55,40 @@ pub struct Page {
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<Image>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<Shot>,
+    /// The same in English, for an interface that is not in Chinese.
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
+    pub en: Option<English>,
+}
+
+/// A part that is an object or is not there. A list would be read as the fields in their order.
+fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Null => Ok(None),
+        part @ Value::Object(_) => serde_json::from_value(part).map(Some).map_err(Error::custom),
+        _ => Err(Error::custom("not an object")),
+    }
+}
+
+/// A page's texts in English, and its screenshots where there are ones of the English interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct English {
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub needs: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub network: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub running: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cost: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<Shot>,
 }
@@ -84,17 +125,41 @@ impl Page {
     /// The first rule the page breaks. `asset` tells whether an address is a file on the plug-in repository's releases.
     pub fn check(&self, asset: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
         let rule = |holds: bool, part: &'static str| if holds { Ok(()) } else { Err(Refusal(part)) };
-        let lines = |lines: &[String]| lines.len() <= MAX_LINES && lines.iter().all(|l| is_line(l, MAX_LINE, true));
+        let lines = |lines: &[String], max: usize| lines.len() <= MAX_LINES && lines.iter().all(|l| is_line(l, max, true));
         let image = |i: &Image, max: u64| asset(&i.url) && i.url.ends_with(".png") && (1..=max).contains(&i.size) && is_hash(&i.sha256);
         rule(is_line(&self.summary, MAX_SUMMARY, true), "summary")?;
-        rule(lines(&self.features), "features")?;
-        rule(lines(&self.changes), "changes")?;
+        rule(lines(&self.features, MAX_LINE), "features")?;
+        rule(lines(&self.changes, MAX_LINE), "changes")?;
         rule(self.released.is_empty() || is_day(&self.released), "released")?;
         for (text, part) in [(&self.needs, "needs"), (&self.network, "network"), (&self.running, "running"), (&self.cost, "cost"), (&self.note, "note")] {
             rule(is_line(text, MAX_LINE, false), part)?;
         }
         rule(self.icon.as_ref().is_none_or(|i| image(i, MAX_ICON)), "icon")?;
-        rule(self.shots.len() <= MAX_SHOTS && self.shots.iter().all(|s| is_line(&s.title, MAX_SHOT_TITLE, true) && image(&s.image, MAX_SHOT)), "shots")
+        let shots = |shots: &[Shot], title: usize| shots.len() <= MAX_SHOTS && shots.iter().all(|s| is_line(&s.title, title, true) && image(&s.image, MAX_SHOT));
+        rule(shots(&self.shots, MAX_SHOT_TITLE), "shots")?;
+        let Some(en) = &self.en else { return Ok(()) };
+        let others = [&en.needs, &en.network, &en.running, &en.cost, &en.note];
+        let texts = is_line(&en.summary, MAX_SUMMARY_EN, true) && lines(&en.features, MAX_LINE_EN) && lines(&en.changes, MAX_LINE_EN) && others.iter().all(|l| is_line(l, MAX_LINE_EN, false));
+        rule(texts && shots(&en.shots, MAX_SHOT_TITLE_EN), "English")
+    }
+
+    /// The page with its English in place of the texts, where it has that. The screenshots stay where there are no others.
+    pub fn in_english(&self) -> Cow<'_, Page> {
+        let Some(en) = self.en.clone() else { return Cow::Borrowed(self) };
+        Cow::Owned(Page {
+            summary: en.summary,
+            features: en.features,
+            changes: en.changes,
+            released: self.released.clone(),
+            needs: en.needs,
+            network: en.network,
+            running: en.running,
+            cost: en.cost,
+            note: en.note,
+            icon: self.icon.clone(),
+            shots: if en.shots.is_empty() { self.shots.clone() } else { en.shots },
+            en: None,
+        })
     }
 }
 
@@ -156,6 +221,31 @@ mod tests {
         let least: Page = serde_json::from_str(r#"{"summary":"一句话","later":1}"#).unwrap();
         assert_eq!(least, Page { summary: "一句话".into(), ..Page::default() });
         assert_eq!(least.check(&|_| true), Ok(()));
+    }
+
+    #[test]
+    fn the_english_takes_the_place_of_the_texts() {
+        let shot = |title: &str| Shot { title: title.into(), image: image() };
+        let en = English { summary: "Play music without opening Roon".into(), needs: "Roon Server".into(), ..English::default() };
+        let both = Page { en: Some(en.clone()), ..page() };
+        assert_eq!(both.check(&|_| true), Ok(()));
+        let shown = both.in_english();
+        assert_eq!((shown.summary.as_str(), shown.released.as_str(), shown.icon.is_some()), ("Play music without opening Roon", "2026-12-20", true));
+        assert_eq!((shown.features.len(), shown.shots[0].title.as_str()), (0, "正在播放"), "no Chinese text, but the picture there is");
+        let own = Page { en: Some(English { shots: vec![shot("Now playing")], ..en.clone() }), ..page() };
+        assert_eq!(own.in_english().shots[0].title, "Now playing");
+        assert_eq!(*page().in_english(), page(), "one without English is as it is");
+        let long = |n: usize| "x".repeat(n);
+        for (off, held) in [
+            (English { summary: long(80), features: vec![long(200)], shots: vec![shot(&long(48))], ..en.clone() }, Ok(())),
+            (English { summary: String::new(), ..en.clone() }, Err(Refusal("English"))),
+            (English { summary: long(81), ..en.clone() }, Err(Refusal("English"))),
+            (English { changes: vec![long(201)], ..en.clone() }, Err(Refusal("English"))),
+            (English { note: "two\nlines".into(), ..en.clone() }, Err(Refusal("English"))),
+            (English { shots: vec![shot(&long(49))], ..en }, Err(Refusal("English"))),
+        ] {
+            assert_eq!(Page { en: Some(off), ..page() }.check(&|_| true), held);
+        }
     }
 
     #[test]
