@@ -318,8 +318,7 @@ impl Shell {
         if let Some(hub) = &self.reader.hub {
             let shown = Snapshot::read(hub, now).map(Arc::new);
             if let Shown::Value(snapshot) = &shown {
-                let every = self.interval();
-                self.processes.tiles.note(snapshot, every);
+                self.processes.tiles.note(snapshot);
             }
             self.show_processes(shown, cx);
             self.make_tiles(now);
@@ -345,6 +344,11 @@ impl Shell {
             Shown::Unavailable(lack) => Some(lack),
             _ => None,
         };
+        let last = self
+            .reader
+            .hub
+            .as_ref()
+            .and_then(|hub| hub.processes.last());
         let lost = processes.table.take(shown.value(), is_still, now);
         if processes.table.snapshot().is_none() {
             processes.last_chosen = was.clone();
@@ -352,7 +356,7 @@ impl Shell {
         if let Some(closer) = &mut processes.closer {
             match processes.table.snapshot() {
                 Some(snapshot) => closer.follow(snapshot),
-                None => closer.wait(lack),
+                None => closer.wait(lack, last),
             }
         }
         self.told_lost(lost, was, cx);

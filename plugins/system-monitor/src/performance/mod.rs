@@ -547,7 +547,8 @@ impl Model {
                 }
                 Key::Card(key) => {
                     let of = cards.iter().find(|r| r.of.plugged == *key);
-                    of_card(of.map_or(Shown::Reading, |r| r.shown))
+                    let known = &self.items[n].engines;
+                    of_card(of.map_or(Shown::Reading, |r| r.shown), known)
                 }
                 Key::Battery => {
                     let of = hub.battery.shown(now);
@@ -561,6 +562,7 @@ impl Model {
                 item.card = cards.iter().position(|r| r.of.plugged == *key);
                 if let Some(load) = of.and_then(|r| r.shown.value()) {
                     let about = &load.about;
+                    item.engines = load.engines.iter().map(|(engine, _)| *engine).collect();
                     item.most = [about.dedicated, about.shared].map(|n| n.map(|n| n as f64));
                 }
             }
@@ -1216,7 +1218,8 @@ fn points_of_card(of: Shown<&Load>) -> Vec<Point> {
     points
 }
 
-fn of_card(of: Shown<&Load>) -> Said {
+/// `known`: the engines it had when it last answered.
+fn of_card(of: Shown<&Load>, known: &[Engine]) -> Said {
     let usage = of.and_then(|l| l.usage);
     let load = of.value();
     // One in the processor has next to nothing of its own.
@@ -1242,9 +1245,16 @@ fn of_card(of: Shown<&Load>) -> Said {
         Fact::new(words::DEDICATED.text(), dedicated).at(first),
         Fact::new(words::SHARED.text(), shared).at(second),
     ];
-    for (engine, share) in load.map_or(&[][..], |l| &l.engines) {
-        let name = engine_name(*engine).text();
-        facts.push(Fact::new(name, cell(*share, percent)).at(Place::Engine(*engine)));
+    let engines = match load {
+        Some(load) => load.engines.clone(),
+        None => {
+            let lacking = |engine: &Engine| (*engine, usage);
+            known.iter().map(lacking).collect()
+        }
+    };
+    for (engine, share) in engines {
+        let name = engine_name(engine).text();
+        facts.push(Fact::new(name, cell(share, percent)).at(Place::Engine(engine)));
     }
     if let Some(load) = load {
         let kind = vec![Part::Own(kind_of_card(load).text())];
@@ -1295,10 +1305,12 @@ fn of_card(of: Shown<&Load>) -> Said {
                 facts.push(Fact::new(names.join(&words::LIST.text()).into(), none));
             }
         }
-        // That there is nothing at all is said of the first.
+        // Once for all of them, as it is for those of them that one card has not.
         other if load.is_some() => {
             let why = vec![Part::State(state(why(&other)))];
-            facts.push(Fact::new(words::TEMPERATURE.text(), why));
+            let names = [words::TEMPERATURE, words::CARD_CLOCK, words::POWER];
+            let names = names.map(|name| name.text().to_string());
+            facts.push(Fact::new(names.join(&words::LIST.text()).into(), why));
         }
         _ => (),
     }
@@ -1344,6 +1356,7 @@ impl Item {
             face: Face::default(),
             most: [None; 2],
             card: None,
+            engines: Vec::new(),
             main: reading,
             facts: Vec::new(),
             now: Vec::new(),

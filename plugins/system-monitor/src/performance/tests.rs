@@ -648,6 +648,20 @@ fn a_card_has_a_curve_for_each_engine_and_says_what_it_does_not_measure() {
     assert_eq!(told(&computer, item, line).pop(), Some((0, 1, Some(0.25))));
     let copied = computer.model.copied(item, SECOND * 60, decode);
     assert!(copied.iter().any(|l| text(l) == "3D：50%"), "{copied:?}");
+
+    // What is kept of the engines can be seen although the card does not answer now.
+    computer.read(2, Now::None(Lack::NoAnswer));
+    let item = computer.find("Card One");
+    let charts = computer.model.charts(item, View::Each);
+    let names: Vec<_> = charts.iter().map(|c| c.name.to_string()).collect();
+    assert_eq!(names, [&["3D", "视频解码"], &memory[..]].concat());
+    assert_eq!(computer.fact("Card One", "视频解码"), "无法取得");
+
+    // And none of what it measures is left out when that cannot be asked.
+    computer.sensors = Shown::Unavailable(Lack::NoAnswer);
+    computer.read(3, Now::Is(0.5));
+    let all = "温度、核心频率、功耗";
+    assert_eq!(computer.fact("Card One", all), "无法取得");
 }
 
 #[test]

@@ -136,7 +136,13 @@ impl Pane for OfStartup {
         }
     }
 
-    fn mark(shell: &Shell, row: &Row, field: Field, colors: Palette) -> Option<AnyElement> {
+    fn mark(
+        shell: &Shell,
+        row: &Row,
+        field: Field,
+        _: Fate,
+        colors: Palette,
+    ) -> Option<AnyElement> {
         (field == Field::Name).then(|| face(shell, row, 1.9, colors))
     }
 

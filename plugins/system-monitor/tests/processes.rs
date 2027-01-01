@@ -266,6 +266,8 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
     // What it is, and what there is of its file and its window, comes a little later.
     person.waits_for(TITLE, LONG);
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2"])]);
+    // Of each card only where there is one.
+    let mut all = Vec::new();
     for (view, rows) in [
         (words::VIEW_GROUPS, vec![members.to_string(), own.clone()]),
         (words::VIEW_LIST, vec![own.clone()]),
@@ -286,13 +288,22 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
                 .map(|l| l.split('\t').collect())
                 .collect();
             assert_eq!(lines.len(), 2, "{text}");
-            assert_eq!((lines[0].len(), lines[1].len()), (19, 19), "{text}");
+            let has = |f: &Field| !f.is_of_one_card() || lines[0].contains(&&*t(f.name()));
+            all = ALL.into_iter().filter(has).collect();
+            let fields: Vec<_> = COLUMNS
+                .iter()
+                .filter(|f| !f.is_private())
+                .filter(|f| has(f))
+                .collect();
+            let count = fields.len();
+            assert!(count >= 17, "{text}");
+            assert_eq!((lines[0].len(), lines[1].len()), (count, count), "{text}");
             let mut name = "a[U+202E]b <电脑名称> <IP 地址> x.exe".to_owned();
             if row != own {
                 name.push_str(&members);
             }
             assert_eq!(lines[1][0], name);
-            for (n, field) in COLUMNS.iter().filter(|f| !f.is_private()).enumerate() {
+            for (n, field) in fields.into_iter().enumerate() {
                 assert_eq!(lines[0][n], t(field.name()));
                 let word = words::COPY_CELL.with(&[&field.name().text()]);
                 let (_, text) = copies(&place, || menu(&word));
@@ -310,7 +321,8 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
 
     // One field at a time, with the keyboard alone.
     person.key(ENTER);
-    for (n, field) in ALL.into_iter().enumerate() {
+    let count = all.len();
+    for (n, field) in all.into_iter().enumerate() {
         let name = words::IS.with(&[&field.name().text(), ""]);
         until("field", LONG, || {
             let mut fields = person.rows().into_iter();
@@ -329,7 +341,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
         } else {
             is_clean(&copies(&place, press).1);
         }
-        if n + 1 < ALL.len() {
+        if n + 1 < count {
             person.goes_to(&t(words::DETAILS));
             person.key(DOWN);
         }

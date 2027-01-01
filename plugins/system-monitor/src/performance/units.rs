@@ -73,15 +73,7 @@ pub fn out_of(used: f64, whole: f64) -> (SharedString, SharedString) {
 }
 
 pub fn count(of: u64) -> SharedString {
-    let digits = of.to_string();
-    let mut out = String::new();
-    for (n, digit) in digits.chars().enumerate() {
-        if n > 0 && (digits.len() - n).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out.into()
+    crate::history::said::grouped(of).into()
 }
 
 /// `of` is in hertz.

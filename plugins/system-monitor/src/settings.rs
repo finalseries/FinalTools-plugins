@@ -60,7 +60,7 @@ pub const COLUMN: usize = 14;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 34] = [
+pub static ITEMS: [Item; 36] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -137,6 +137,8 @@ pub static ITEMS: [Item; 34] = [
             by("\"engine\"", Field::Engine),
             by("\"card0\"", Field::OfCard(0)),
             by("\"card1\"", Field::OfCard(1)),
+            by("\"card2\"", Field::OfCard(2)),
+            by("\"card3\"", Field::OfCard(3)),
             by("\"shared\"", Field::Borrowed),
             by("\"title\"", Field::Title),
             by("\"path\"", Field::Path),
@@ -320,6 +322,8 @@ pub static ITEMS: [Item; 34] = [
     column("processes_show_engine", Field::Engine, false),
     column("processes_show_card0", Field::OfCard(0), false),
     column("processes_show_card1", Field::OfCard(1), false),
+    column("processes_show_card2", Field::OfCard(2), false),
+    column("processes_show_card3", Field::OfCard(3), false),
     column("processes_show_shared", Field::Borrowed, false),
     column("processes_show_title", Field::Title, false),
     column("processes_show_path", Field::Path, false),
@@ -758,7 +762,7 @@ mod tests {
     fn a_page_can_be_shown_otherwise_while_they_are_locked_and_nothing_of_it_is_kept() {
         let mut settings = Settings::new(&ITEMS, State::Busy);
         assert!(settings.show_by(VIEW, 2).is_none());
-        assert!(settings.show_by(COLUMN + 15, 0).is_none());
+        assert!(settings.show_by(COLUMN + 17, 0).is_none());
         assert_eq!(settings.how().view, View::Tree);
         assert!(settings.columns().contains(&Field::Created) && !settings.has_changes());
         settings.answer(Answer::State(with(SORT, 0)));

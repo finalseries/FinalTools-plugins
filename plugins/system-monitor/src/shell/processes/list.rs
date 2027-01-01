@@ -103,11 +103,12 @@ impl Shell {
             others.push((field, whole, width(field)));
             whole += width(field);
         }
-        let name = width(Field::Name).min(room * 0.6);
-        // The names have all that the others leave, until the person says otherwise.
+        // The names have all that the others leave, until the person says otherwise; and never more than that, or than is
+        // needed for the others to be seen.
+        let most = (room * 0.6).max(room - whole);
         let name = match processes.widths.contains_key(Field::Name.key()) {
-            true => name,
-            false => name.max(room - whole),
+            true => width(Field::Name).min(most),
+            false => most.min(width(Field::Name).max(room - whole)),
         };
         let seen = (room - name).max(px(0.));
         Across {
@@ -825,7 +826,9 @@ impl Shell {
     /// The most that any row has of what they are in order by. None if that is not measured.
     fn most(&self, rows: &[Row]) -> Option<f64> {
         let field = self.processes.table.how().sort;
-        let all = rows.iter().filter_map(|row| amount_of(row, field));
+        // Of one that has ended nothing is shown any more.
+        let rows = rows.iter().filter(|row| !row.has_ended);
+        let all = rows.filter_map(|row| amount_of(row, field));
         all.reduce(f64::max).filter(|most| *most > 0.)
     }
 

@@ -248,7 +248,7 @@ impl Shell {
         };
         let shade = color(of_class(class(history.key.kind), colors.of));
         let range = self.range_of_history();
-        let mut said = vec![words::HISTORY_PAST.text(), range];
+        let mut said = vec![words::HISTORY_PAST.text(), range.clone()];
         for (line, _, text) in &seen.lines {
             said.push(words::IS.with(&[&line.name.text(), text]));
         }
@@ -343,7 +343,10 @@ impl Shell {
             .any(|what| matches!(what, What::Minutes { restarted, set } if restarted || set));
         let gaps = has_gaps.then(|| faint("history-gap", words::HISTORY_GAP_IS));
         let marks = has_marks.then(|| faint("history-marks", words::HISTORY_MARKS));
+        let range = words_of("history-range", range);
+        let range = div().text_xs().text_color(color(colors.faint)).child(range);
         self.card()
+            .child(range)
             .child(whole)
             .when(has_gaps || has_marks, |d| {
                 d.child(div().mt(rems(-0.5)).children(gaps).children(marks))

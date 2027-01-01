@@ -15,7 +15,7 @@ use super::super::icons::{self, icon};
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Notice, Page, Shell, Up};
-use super::{Busier, Move, PARTS};
+use super::{Busier, Measured, Move, PARTS};
 use crate::history::said::{self, size};
 use crate::history::shelf::Waits;
 use crate::history::talk::{Place, Stop};
@@ -374,6 +374,7 @@ impl Shell {
             n.stop.is_none() && n.place == Place::Ready && n.weighed.waits.is_none()
         });
         let is_wide = window.viewport_size().width / window.rem_size() >= WIDE;
+        let busiest = self.busiest_lines();
         let state = self.history_how_it_is(is_quiet, cx);
         let (first, last) = match is_quiet {
             true => (None, Some(state)),
@@ -385,9 +386,9 @@ impl Shell {
             .gap(rems(0.9))
             .children(first)
             .child(self.history_moves(cx))
-            .child(self.history_headline())
+            .child(self.history_headline(busiest.as_ref()))
             .child(self.history_curves(window, cx))
-            .children(self.history_busiest())
+            .children(busiest.map(|busiest| self.history_busiest(busiest)))
             .child(self.history_parts(is_wide, cx))
             .children(last)
             .into_any_element()
@@ -706,7 +707,10 @@ impl Shell {
     }
 
     /// When it is that is chosen, and who was busiest then; or what is shown (SM-REQ-1020).
-    fn history_headline(&self) -> AnyElement {
+    fn history_headline(
+        &self,
+        busiest: Option<&Result<Vec<Measured>, SharedString>>,
+    ) -> AnyElement {
         let colors = self.colors();
         let history = &self.history;
         let lines = self.spot_lines();
@@ -724,16 +728,10 @@ impl Shell {
             None => title,
             Some(time) => {
                 let when = said::day(time.at, crate::time::now());
-                let first = match self.busiest_lines() {
-                    // By the processor, which is the first of them.
-                    Some(Ok(all)) => {
-                        let mut rows = all.into_iter().next().map(|(_, rows, _)| rows);
-                        rows.as_mut()
-                            .and_then(|rows| rows.drain(..).next())
-                            .map(|one| one.name)
-                    }
-                    _ => None,
-                };
+                // By the processor, which is the first of them.
+                let first = busiest.and_then(|of| of.as_ref().ok()?.first());
+                let first = first.and_then(|(_, rows, _)| rows.first());
+                let first = first.map(|one| one.name.clone());
                 match first {
                     None => vec![Part::Own(when)],
                     Some(name) => {
@@ -785,9 +783,8 @@ impl Shell {
     }
 
     /// What was busiest in the minute that is chosen (SM-REQ-1008).
-    fn history_busiest(&self) -> Option<AnyElement> {
+    fn history_busiest(&self, busiest: Result<Vec<Measured>, SharedString>) -> AnyElement {
         let colors = self.colors();
-        let busiest = self.busiest_lines()?;
         let faint = || div().text_xs().text_color(color(colors.faint));
         let card = self
             .card()
@@ -796,7 +793,7 @@ impl Shell {
             Ok(all) => all,
             Err(why) => {
                 let why = words_of("history-no-busiest", why);
-                return Some(card.child(why).into_any_element());
+                return card.child(why).into_any_element();
             }
         };
         let shades = [colors.of.processor, colors.of.memory, colors.of.disk];
@@ -866,7 +863,7 @@ impl Shell {
                     .children(boot)
                     .child(self.faint("history-names", words::HISTORY_NOT_ALL.text())),
             );
-        Some(card.into_any_element())
+        card.into_any_element()
     }
 
     /// `part` is how much it was of the first of them.

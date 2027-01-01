@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gpui::SharedString;
 
 use super::items::{Item, Key};
-use crate::processes::field::{a_second, amount, bytes, percent, Field};
+use crate::processes::field::{a_second, amount, bytes, percent, Field, CARDS};
 use crate::processes::{Entry, Snapshot};
 
 /// So many are told of.
@@ -25,9 +25,9 @@ pub fn field_of(item: &Item, card: Option<usize>, cards: usize) -> Option<Field>
         Key::Memory => Field::Private,
         Key::Disk(_) => Field::Moved,
         Key::Total | Key::Network(..) => Field::Traffic,
-        // As the columns have it: where there is only one, or of a third, there is none for that card alone.
+        // As the columns have it: where there is only one there is none for that card alone.
         Key::Card(_) => match card? {
-            n if cards > 1 && n < 2 => Field::OfCard(n as u8),
+            n if cards > 1 && n < CARDS => Field::OfCard(n as u8),
             _ if cards == 1 => Field::Cards,
             _ => return None,
         },

@@ -79,13 +79,28 @@ pub fn find(stretches: &[Stretch], of: Instant) -> Option<&Stretch> {
     read.or_else(|| stretches.iter().find(over))
 }
 
-/// What two lines of one item are together, such as both directions of a network.
+/// What two lines of one item are together, such as both directions of a network. Where there is nothing of one of them there
+/// is no sum: what is left would be taken for all of it (SM-EDGE-308). Both are in the order of time.
 pub fn together(a: Vec<Stretch>, b: &[Stretch]) -> Vec<Stretch> {
+    let mut rest = b;
     let with = |mut one: Stretch| {
-        let other = b.iter().find(|b| (b.from, b.to) == (one.from, one.to));
-        if let (Ok(value), Some(Ok(more))) = (&mut one.what, other.map(|o| o.what)) {
-            value.value += more.value;
+        // One gap of the other may go on over several of these, and end at the moment something was read again.
+        let is_same = |o: &Stretch| (o.from, o.to) == (one.from, one.to);
+        while rest.len() > 1 && (rest[0].to < one.to || is_same(&rest[1])) {
+            rest = &rest[1..];
         }
+        let other = rest
+            .first()
+            .filter(|o| o.from <= one.from && one.to <= o.to);
+        one.what = match (one.what, other.map(|o| o.what)) {
+            (Ok(value), Some(Ok(more))) => Ok(Value {
+                value: value.value + more.value,
+                missing: value.missing.max(more.missing),
+            }),
+            (Ok(_), Some(Err(why))) => Err(why),
+            (Ok(_), None) => Err(Why::Reading),
+            (why, _) => why,
+        };
         one
     };
     a.into_iter().map(with).collect()
@@ -567,5 +582,37 @@ pub mod tests {
         let all = series.stretches(0, SECOND * 5, back + SECOND, None);
         let what: Vec<_> = all.iter().map(|s| s.what.map(|v| v.value)).collect();
         assert_eq!(what, [Err(Why::Gone), Ok(4.)]);
+    }
+
+    #[test]
+    fn a_sum_has_a_gap_where_one_of_the_two_has_one() {
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_secs(n);
+        let mut both = Series::new(start);
+        let lost = Err(Why::Lack(crate::source::Lack::NoAnswer));
+        let all = [
+            (1, Ok(1.), Ok(10.)),
+            (2, Ok(2.), lost),
+            (3, Ok(3.), lost),
+            (4, Ok(4.), Ok(40.)),
+            (5, lost, Ok(50.)),
+            // So late that it does not belong to the one before.
+            (30, Ok(6.), Ok(60.)),
+        ];
+        for (n, a, b) in all {
+            let read = Read {
+                at: at(n),
+                slept: 0,
+                gap: Duration::from_secs(3),
+            };
+            both.push(read, vec![a, b], 0);
+        }
+        let line = |n| both.stretches(n, Duration::from_secs(60), at(30), None);
+        let sum = together(line(0), &line(1));
+        let said: Vec<_> = sum.iter().map(|s| s.what.ok().map(|v| v.value)).collect();
+        assert_eq!(
+            said,
+            [Some(11.), None, None, Some(44.), None, None, Some(66.)]
+        );
     }
 }

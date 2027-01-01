@@ -49,8 +49,12 @@ pub enum Field {
 
 use Field::*;
 
+/// Of so many cards each can have a column of its own. The settings are the same on every computer, so there is an end to it;
+/// what is used of any more is in the column of all cards.
+pub const CARDS: usize = 4;
+
 /// Those that may be columns, in their order. The command line is none of them (SM-REQ-406).
-pub const COLUMNS: [Field; 21] = [
+pub const COLUMNS: [Field; 23] = [
     Name,
     Pid,
     Processor,
@@ -62,6 +66,8 @@ pub const COLUMNS: [Field; 21] = [
     Engine,
     OfCard(0),
     OfCard(1),
+    OfCard(2),
+    OfCard(3),
     Borrowed,
     Title,
     Path,
@@ -75,7 +81,7 @@ pub const COLUMNS: [Field; 21] = [
 ];
 
 /// All, in the order in which they are read of one process (SM-REQ-309).
-pub const ALL: [Field; 24] = [
+pub const ALL: [Field; 26] = [
     Name,
     Pid,
     Created,
@@ -86,6 +92,8 @@ pub const ALL: [Field; 24] = [
     Cards,
     OfCard(0),
     OfCard(1),
+    OfCard(2),
+    OfCard(3),
     Engine,
     Video,
     Borrowed,
@@ -115,7 +123,9 @@ impl Field {
             Video => words::OF_VIDEO,
             Engine => words::OF_ENGINE,
             OfCard(0) => words::OF_CARD_0,
-            OfCard(_) => words::OF_CARD_1,
+            OfCard(1) => words::OF_CARD_1,
+            OfCard(2) => words::OF_CARD_2,
+            OfCard(_) => words::OF_CARD_3,
             Borrowed => words::OF_BORROWED,
             Created => words::OF_CREATED,
             Parent => words::OF_PARENT,
@@ -172,7 +182,9 @@ impl Field {
             Video => "video",
             Engine => "engine",
             OfCard(0) => "card0",
-            OfCard(_) => "card1",
+            OfCard(1) => "card1",
+            OfCard(2) => "card2",
+            OfCard(_) => "card3",
             Borrowed => "shared",
             Created => "created",
             Parent => "parent",

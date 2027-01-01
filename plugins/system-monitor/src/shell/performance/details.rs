@@ -68,7 +68,6 @@ impl Shell {
             div().text_color(faint).child(word)
         });
         let has_curves = item.key != Key::Battery;
-        let is_card = matches!(item.key, Key::Card(_));
         let which = match &item.key {
             Key::Processors => Some(self.choices_view(EACH, false, cx).into_any_element()),
             Key::Card(_) => self.engines_view(item, cx),
@@ -107,9 +106,7 @@ impl Shell {
                     .children(self.most_view(item, cx))
                     .children(self.rest_view(item)),
             )
-            .when(has_curves || is_card, |d| {
-                d.child(self.explained_view(item, cx))
-            })
+            .when(has_curves, |d| d.child(self.explained_view(item, cx)))
             .into_any_element()
     }
 
@@ -523,12 +520,9 @@ impl Shell {
     fn rest_view(&self, item: &Item) -> Option<AnyElement> {
         let facts = item.facts.iter().enumerate();
         let facts = facts.filter(|(_, fact)| fact.place == Place::Rest);
-        let row = |id: Option<usize>, fact: &Fact| {
-            let row = match id {
-                Some(n) => self.fact(n, fact),
-                None => self.fact(1000, fact),
-            };
-            row.flex()
+        let row = |n: usize, fact: &Fact| {
+            self.fact(n, fact)
+                .flex()
                 .flex_wrap()
                 .justify_between()
                 .gap_x(rems(0.9))
@@ -541,7 +535,7 @@ impl Shell {
                 )
                 .child(self.in_full(&fact.cell).justify_end())
         };
-        let mut rows: Vec<_> = facts.map(|(n, fact)| row(Some(n), fact)).collect();
+        let mut rows: Vec<_> = facts.map(|(n, fact)| row(n, fact)).collect();
         let lost = self.performance.seen().lost();
         if matches!(item.key, Key::Disk(_)) && !lost.is_empty() {
             let title = words_of("performance-lost", words::VOLUME_LOST.text());
@@ -554,7 +548,7 @@ impl Shell {
             );
             let count = item.facts.len();
             let lost = lost.iter().enumerate();
-            rows.extend(lost.map(|(n, fact)| row(Some(count + n), fact)));
+            rows.extend(lost.map(|(n, fact)| row(count + n, fact)));
         }
         (!rows.is_empty()).then(|| {
             div()

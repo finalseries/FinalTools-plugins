@@ -137,6 +137,8 @@ words! {
     OF_ENGINE_WHAT = "用得最多的是哪一张显卡的哪一个引擎，例如 3D 或视频解码。";
     OF_CARD_0 = "GPU 0";
     OF_CARD_1 = "GPU 1";
+    OF_CARD_2 = "GPU 2";
+    OF_CARD_3 = "GPU 3";
     OF_BORROWED = "共享显存";
     OF_BORROWED_WHAT = "显卡向电脑借用的内存，所有显卡加在一起。";
     OF_CREATED = "建立时间";
@@ -512,6 +514,7 @@ words! {
     COLUMNS_CHOOSE = "选择栏位和栏宽";
     COLUMNS_CHOOSE_WHAT = "停在一栏上时，按左右方向键可以改变它的宽度；也可以用鼠标拖动列表里标题的右边缘。";
     COLUMN_WIDTH = "{}，宽 {}";
+    COLUMN_FIXED = "这一栏一直显示，只能改变宽度。";
 
     // What is started when the person signs in.
     STARTUP = "启动项";

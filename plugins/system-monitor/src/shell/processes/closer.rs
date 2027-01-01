@@ -21,7 +21,7 @@ use super::super::view::words_of;
 use super::super::{scroll_by, Down, End, Home, PageDown, PageUp, Shell, Up};
 use super::{name_of_process, time_of};
 use crate::metrics::outside::{mark, Outside};
-use crate::performance::series::{Series, Why};
+use crate::performance::series::{Point, Series, Why};
 use crate::processes::field::{card_name, cell, percent, Cell, Field, Part, State, ALL};
 use crate::processes::table::Of;
 use crate::processes::{Entry, Found, Snapshot};
@@ -79,10 +79,16 @@ impl Closer {
             Found::There(of) => {
                 self.of = of.clone();
                 self.fate = Fate::Here;
-                self.note(snapshot.at);
+                let point = match self.of.of.processor {
+                    Shown::Value(share) => Ok(share),
+                    Shown::Unavailable(lack) => Err(Why::Lack(lack)),
+                    Shown::Reading => Err(Why::Reading),
+                };
+                self.note(snapshot.read, point);
             }
             Found::Gone => self.fate = Fate::Ended(snapshot.clock),
             Found::Unsure(_) if self.fate == Fate::Here => {
+                self.note(snapshot.read, Err(Why::Lack(Lack::Unknown)));
                 self.of = Arc::new(self.of.without_now(Some(Lack::Unknown)));
                 self.fate = Fate::Unsure(snapshot.clock);
             }
@@ -90,25 +96,18 @@ impl Closer {
         }
     }
 
-    fn note(&mut self, at: Instant) {
-        if self.lately.last().is_some_and(|last| at <= last) {
-            return;
+    fn note(&mut self, read: Read, point: Point) {
+        if self.lately.last().is_none_or(|last| read.at > last) {
+            self.lately.push(read, vec![point], 0);
         }
-        let point = match self.of.of.processor {
-            Shown::Value(share) => Ok(share),
-            Shown::Unavailable(lack) => Err(Why::Lack(lack)),
-            Shown::Reading => Err(Why::Reading),
-        };
-        let read = Read {
-            at,
-            slept: 0,
-            gap: Duration::from_secs(15),
-        };
-        self.lately.push(read, vec![point], 0);
     }
 
     /// Nothing is known of any process, because of `lack` or since it is still to come.
-    pub fn wait(&mut self, lack: Option<Lack>) {
+    pub fn wait(&mut self, lack: Option<Lack>, last: Option<Read>) {
+        // What comes after it does not stand for the time until then.
+        if let (Some(lack), Some(last), false) = (lack, last, self.has_ended()) {
+            self.note(last, Err(Why::Lack(lack)));
+        }
         self.of = Arc::new(self.of.without_now(lack));
     }
 
@@ -433,13 +432,10 @@ impl Shell {
                         .h(px(4.))
                         .rounded_full()
                         .bg(shade.opacity(0.18))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .bg(shade)
-                                .when(part > 0., |d| d.w(relative(part)).min_w(px(3.))),
-                        ),
+                        .children((part > 0.).then(|| {
+                            let full = div().h_full().rounded_full().bg(shade);
+                            full.w(relative(part)).min_w(px(3.))
+                        })),
                 )
                 .child(
                     div()

@@ -178,13 +178,14 @@ impl Pane for OfServices {
     }
 
     /// Not where it stands above the rest: there its state is among the values.
-    fn mark(_: &Shell, row: &Row, field: Field, colors: Palette) -> Option<AnyElement> {
+    /// Nor of one that is gone, or of which it is not known.
+    fn mark(_: &Shell, row: &Row, field: Field, fate: Fate, colors: Palette) -> Option<AnyElement> {
         let of = match row.of.is {
             Is::Running => Dot::On,
             Is::Stopped => Dot::Off,
             _ => Dot::Between,
         };
-        (field == Field::Display).then(|| dot(of, colors).into_any_element())
+        (field == Field::Display && fate == Fate::Here).then(|| dot(of, colors).into_any_element())
     }
 
     fn headline(shell: &Shell) -> SharedString {

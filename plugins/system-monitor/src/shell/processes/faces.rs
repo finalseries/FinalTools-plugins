@@ -22,10 +22,25 @@ const MOST: usize = 512;
 /// A program by its place, and what its file says of itself.
 type Of<'a> = (&'a Arc<[u16]>, &'a Shown<Arc<About>>);
 
-type Made = HashMap<Arc<[u16]>, Option<Arc<RenderImage>>>;
+/// What was made of one icon, and who said that it is that.
+struct Face {
+    from: Arc<About>,
+    made: Option<Arc<RenderImage>>,
+}
+
+/// Of each place the icons of what was there, the last one at the end: a program may be replaced by another as long as the
+/// old one runs.
+type Made = HashMap<Arc<[u16]>, Vec<Face>>;
 
 #[derive(Default)]
 pub struct Faces(RefCell<Made>);
+
+fn icon_of(about: &About) -> Option<&Option<Icon>> {
+    match about {
+        About::Said(claims) => claims.icon.as_ref().value(),
+        _ => None,
+    }
+}
 
 /// The window wants blue first, and points have it so. None if it is no picture after all.
 fn drawn(of: &Icon) -> Option<Arc<RenderImage>> {
@@ -43,29 +58,33 @@ fn drawn(of: &Icon) -> Option<Arc<RenderImage>> {
 
 impl Faces {
     fn of(&self, program: &Arc<[u16]>, about: &Shown<Arc<About>>) -> Option<Arc<RenderImage>> {
-        if let Some(made) = self.0.borrow().get(program) {
-            return made.clone();
+        let mut all = self.0.borrow_mut();
+        let about = about.as_ref().value();
+        let Some((about, icon)) = about.and_then(|about| Some((about, icon_of(about)?))) else {
+            // As long as it is not known of this one, as it was of the last.
+            return all.get(program)?.last()?.made.clone();
+        };
+        let faces = all.entry(program.clone()).or_default();
+        // Each process says it for itself, mostly the same.
+        let is_it = |f: &&Face| Arc::ptr_eq(&f.from, about) || icon_of(&f.from) == Some(icon);
+        if let Some(face) = faces.iter().find(is_it) {
+            return face.made.clone();
         }
-        let Shown::Value(about) = about else {
-            return None;
-        };
-        let About::Said(claims) = &**about else {
-            return None;
-        };
-        let Shown::Value(icon) = &claims.icon else {
-            return None;
-        };
         let made = icon.as_ref().and_then(drawn);
-        self.0.borrow_mut().insert(program.clone(), made.clone());
+        faces.push(Face {
+            from: about.clone(),
+            made: made.clone(),
+        });
         made
     }
 
     /// What is on the card for them goes with them.
     pub fn make_room(&self, cx: &mut App) {
-        if self.0.borrow().len() < MOST {
+        if self.0.borrow().values().map(Vec::len).sum::<usize>() < MOST {
             return;
         }
-        for made in self.0.take().into_values().flatten() {
+        for face in self.0.take().into_values().flatten() {
+            let Some(made) = face.made else { continue };
             cx.drop_image(made, None);
         }
     }
@@ -107,6 +126,35 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_in_the_place_of_another_has_its_own_icon() {
+        let faces = Faces::default();
+        let place: Arc<[u16]> = Arc::from([1, 2]);
+        let of = |shade: Option<u8>| {
+            let icon = shade.map(|shade| Icon {
+                side: 1,
+                kind: Kind::Points(vec![shade; 4]),
+            });
+            let none = || Shown::Unavailable(crate::source::Lack::NotProvided);
+            Shown::Value(Arc::new(About::Said(crate::metrics::program::Claims {
+                description: none(),
+                company: none(),
+                version: none(),
+                icon: Shown::Value(icon),
+            })))
+        };
+        assert!(faces.of(&place, &Shown::Reading).is_none());
+        assert!(faces.of(&place, &of(None)).is_none());
+        let first = faces.of(&place, &of(Some(1))).unwrap();
+        // Another process of the same, and one of which nothing is known yet.
+        let same = faces.of(&place, &of(Some(1))).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let unknown = faces.of(&place, &Shown::Reading).unwrap();
+        assert!(Arc::ptr_eq(&first, &unknown));
+        let second = faces.of(&place, &of(Some(2))).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn what_is_no_picture_is_none() {

@@ -8,7 +8,7 @@ pub mod table;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::metrics::cards::{Had, Load, Used};
 use crate::metrics::details::{About, Details, Integrity};
@@ -19,7 +19,7 @@ use crate::metrics::processes::Process;
 use crate::metrics::rate::{sum, Sum};
 use crate::metrics::sys::card::{Engine, Kind};
 use crate::metrics::sys::plug;
-use crate::source::{Lack, Shown};
+use crate::source::{Lack, Read, Shown};
 
 /// One process, and all that is known of it.
 #[derive(Clone, Debug)]
@@ -183,6 +183,8 @@ pub struct Snapshot {
     /// Of how many processes an administrator would see more.
     pub refused: usize,
     pub at: Instant,
+    /// The same, for whoever puts one after the other.
+    pub read: Read,
     /// The same by the clock, in milliseconds since 1970: only to be shown.
     pub clock: i64,
 }
@@ -250,7 +252,11 @@ impl Snapshot {
                 let is_missing = |s: &Shown<_>| matches!(s, Shown::Unavailable(_));
                 cards.iter().filter(|c| is_missing(&c.shown)).count()
             });
-            Snapshot::new(all, known, missing, at, crate::time::now() - ago)
+            let mut snapshot = Snapshot::new(all, known, missing, at, crate::time::now() - ago);
+            if let Some(last) = hub.processes.last() {
+                snapshot.read = Read { at, ..last };
+            }
+            snapshot
         })
     }
 
@@ -277,6 +283,11 @@ impl Snapshot {
             cards,
             cards_missing,
             at,
+            read: Read {
+                at,
+                slept: 0,
+                gap: Duration::from_secs(15),
+            },
             clock,
         }
     }

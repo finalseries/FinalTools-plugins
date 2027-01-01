@@ -302,11 +302,15 @@ impl Shell {
         let name = Page::Settings.name().text();
         let key = Page::Settings.key();
         let tip = name.clone();
-        self.pressable(key.into(), Role::Tab, name, None, cx, |this, window, cx| {
+        // It stands apart from the list of pages, and so it is none of its tabs.
+        let role = Role::Button;
+        self.pressable(key.into(), role, name, None, cx, |this, window, cx| {
             this.go(Page::Settings, window, cx);
         })
         .occlude()
-        .aria_selected(is_shown)
+        .when(is_shown, |d| {
+            d.aria_description(words::NOW_IS.with(&[&self.page.name().text()]))
+        })
         .tooltip(self.tip(move || div().child(tip.clone()).into_any_element()))
         .child(face)
     }

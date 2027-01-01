@@ -92,14 +92,20 @@ pub fn minute(milliseconds: i64) -> SharedString {
     at(milliseconds, 16)
 }
 
+/// Which day it is of those since 1970, by what the clock here says.
+fn day_of(here: i64) -> i64 {
+    here.div_euclid(86_400_000)
+}
+
 /// The same where the day matters more than its date: today, or yesterday, and the time.
 pub fn day(milliseconds: i64, now: i64) -> SharedString {
     let text = minute(milliseconds);
-    let is_of = |other: i64| text.get(..10) == minute(other).get(..10);
-    let word = match () {
-        () if is_of(now) => words::TODAY_AT,
-        () if is_of(now - 86_400_000) => words::YESTERDAY_AT,
-        () => return text,
+    // By the calendar of here: a day on which the clocks are set is not 24 hours long.
+    let days_ago = day_of(local(now)) - day_of(local(milliseconds));
+    let word = match days_ago {
+        0 => words::TODAY_AT,
+        1 => words::YESTERDAY_AT,
+        _ => return text,
     };
     word.with(&[text.get(11..).unwrap_or_default()])
 }
@@ -382,6 +388,21 @@ pub fn part(what: What, first: u64, count: u64, index: &Index) -> SharedString {
 mod tests {
     use super::*;
     use crate::history::track::Track;
+
+    #[test]
+    fn the_day_before_is_that_of_the_calendar() {
+        let now = time::now();
+        let clock = |of: i64| minute(of).get(11..).unwrap_or_default().to_owned();
+        assert_eq!(day(now, now), words::TODAY_AT.with(&[&clock(now)]));
+        // Just before this day began, however long ago that is.
+        let before = now - local(now).rem_euclid(86_400_000) - 1;
+        assert_eq!(
+            day(before, now),
+            words::YESTERDAY_AT.with(&[&clock(before)])
+        );
+        let long_ago = now - 10 * 86_400_000;
+        assert_eq!(day(long_ago, now), minute(long_ago));
+    }
 
     #[test]
     fn amounts_are_in_hours_and_gaps_in_the_two_largest_units() {

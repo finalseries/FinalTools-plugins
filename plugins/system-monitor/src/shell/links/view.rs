@@ -240,10 +240,16 @@ impl Pane for OfLinks {
         }
     }
 
-    fn mark(shell: &Shell, row: &Arc<Link>, field: Field, colors: Palette) -> Option<AnyElement> {
+    fn mark(
+        shell: &Shell,
+        row: &Arc<Link>,
+        field: Field,
+        fate: Fate,
+        colors: Palette,
+    ) -> Option<AnyElement> {
         match field {
             Field::Process => Some(face(shell, row, 1.5, colors)),
-            Field::State => {
+            Field::State if fate == Fate::Here => {
                 let of = match row.state {
                     Some(CONNECTED) => Dot::On,
                     Some(LISTENS) | None => Dot::Off,

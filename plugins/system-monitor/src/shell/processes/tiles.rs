@@ -66,7 +66,7 @@ fn whole(share: f64) -> (SharedString, SharedString) {
 
 impl Tiles {
     /// Takes down what the processes of one snapshot do.
-    pub fn note(&mut self, snapshot: &Snapshot, every: Duration) {
+    pub fn note(&mut self, snapshot: &Snapshot) {
         let moved = crate::metrics::rate::sum(snapshot.all.iter().map(|e| e.of.moved));
         let series = self.moved.get_or_insert_with(|| Series::new(snapshot.at));
         if series.last().is_some_and(|last| snapshot.at <= last) {
@@ -77,12 +77,7 @@ impl Tiles {
             Shown::Unavailable(lack) => Err(Why::Lack(lack)),
             Shown::Reading => Err(Why::Reading),
         };
-        let read = crate::source::Read {
-            at: snapshot.at,
-            slept: 0,
-            gap: every * 3,
-        };
-        series.push(read, vec![point], 0);
+        series.push(snapshot.read, vec![point], 0);
     }
 }
 

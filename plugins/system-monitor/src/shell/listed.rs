@@ -169,7 +169,7 @@ pub trait Pane: Sized + 'static {
     }
     fn beside(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Vec<Beside>;
     /// A picture before a value, and what is at the end of a row. Neither says anything that is not said in words, too.
-    fn mark(_: &Shell, _: &Self::Row, _: Self::Field, _: Palette) -> Option<AnyElement> {
+    fn mark(_: &Shell, _: &Self::Row, _: Self::Field, _: Fate, _: Palette) -> Option<AnyElement> {
         None
     }
     fn end(_: &Shell, _: &Self::Row, _: Palette, _: &mut Context<Shell>) -> Option<AnyElement> {

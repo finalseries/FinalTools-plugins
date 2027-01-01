@@ -641,7 +641,7 @@ impl Shell {
                     match under {
                         None => P::wide(div(), *field).child(of),
                         Some(under) => {
-                            let mark = P::mark(self, &row.row, *field, own);
+                            let mark = P::mark(self, &row.row, *field, fate(row), own);
                             let mark = mark.map(|mark| div().flex_none().pl(rems(PAD)).child(mark));
                             let both = div().flex_1().min_w_0().child(of).child(under);
                             let of = div().flex().items_center().children(mark);
@@ -653,7 +653,7 @@ impl Shell {
                 div().flex().items_center().children(cells)
             }
             false => {
-                let mark = P::mark(self, &row.row, P::SHOWN[0], own);
+                let mark = P::mark(self, &row.row, P::SHOWN[0], fate(row), own);
                 let lines = div()
                     .flex_1()
                     .min_w_0()
@@ -754,7 +754,7 @@ impl Shell {
         };
         let value = P::short(self, &row.row, field, fate(row));
         let whole = P::cell(self, &row.row, field, fate(row));
-        let title = P::program(self, &row.row).filter(|_| is_first);
+        let title = is_first.then(|| P::program(self, &row.row)).flatten();
         let (value, whole, file, what) = match title.map(Entry::title) {
             Some((said, Some(file))) => {
                 let of = |of: &Outside| vec![Part::Outside(of.clone())];
@@ -766,7 +766,7 @@ impl Shell {
             _ => (value, whole, None, None),
         };
         let mark = (!is_beside_mark)
-            .then(|| P::mark(self, &row.row, field, colors))
+            .then(|| P::mark(self, &row.row, field, fate(row), colors))
             .flatten();
         let file = file.map(|file| {
             div()

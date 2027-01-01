@@ -529,6 +529,35 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The same of one that is always there. The keyboard comes to it, as its width can be changed.
+    fn fixed_line(
+        &self,
+        name: SharedString,
+        (shown, label): (SharedString, SharedString),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tick = icon(icons::tick, 0.8, color(self.colors().faint));
+        let inside = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.35))
+            .px(rems(0.5))
+            .py(rems(0.22))
+            .child(div().flex_none().w(rems(1.1)).child(tick))
+            .child(div().flex_1().min_w_0().child(shown));
+        let region = Some(Region::Popup);
+        let says = |this: &mut Shell, _: &mut Window, _: &mut Context<Shell>| {
+            this.read_aloud(&words::COLUMN_FIXED.text());
+        };
+        self.pressable(name, Role::Button, label, region, cx, says)
+            .aria_description(words::COLUMN_FIXED.text())
+            .p_0()
+            .rounded(rems(0.5))
+            .flex_none()
+            .child(inside)
+            .into_any_element()
+    }
+
     pub(in super::super) fn menu_item(
         &self,
         name: SharedString,
@@ -600,23 +629,24 @@ impl Shell {
                     .into_any_element()
             }));
             let name = field.title().text();
-            let width = format!("{:.0}", self.processes.width(field));
+            let width = format!("{:.0}", self.width_now(field, window));
             let label = words::COLUMN_WIDTH.with(&[&field.name().text(), &width]);
             let id = format!("{OF_COLUMN}{}", field.key());
-            let is_shown = field == Field::Name || shown.contains(&field);
+            let is_shown = shown.contains(&field);
             let beside = match field {
                 Field::Traffic => Some(words::COLUMN_ABOUT.text()),
                 Field::OfCard(n) => kind(n),
                 _ => None,
             };
             // The first is always there: only its width can be changed.
-            let line = self.menu_check(id.into(), (name, label), is_shown, beside, cx, {
-                move |this, _, cx| {
-                    if field != Field::Name {
+            let line = match field {
+                Field::Name => self.fixed_line(id.into(), (name, label), cx),
+                _ => self.menu_check(id.into(), (name, label), is_shown, beside, cx, {
+                    move |this, _, cx| {
                         this.show_by([(COLUMN + n - 1, usize::from(is_shown))], cx);
                     }
-                }
-            });
+                }),
+            };
             lines.push(line);
         }
         let back = self.menu_item(
@@ -655,19 +685,23 @@ impl Shell {
             )
     }
 
+    /// As wide as it is seen. That of the names depends on the window, too.
+    fn width_now(&self, field: Field, window: &Window) -> f32 {
+        match field {
+            Field::Name => self.name_width(window),
+            _ => self.processes.width(field),
+        }
+    }
+
     fn widen_focused(&mut self, by: f32, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.controls.get_mut().focused(window);
         let at = at.as_ref().and_then(|at| at.strip_prefix(OF_COLUMN));
         let Some(field) = COLUMNS.iter().find(|f| Some(f.key()) == at) else {
             return;
         };
-        let from = match field {
-            Field::Name => self.name_width(window),
-            _ => self.processes.width(*field),
-        };
-        let to = from + by;
+        let to = self.width_now(*field, window) + by;
         self.widen(*field, to, window, cx);
-        let width = format!("{:.0}", self.processes.width(*field));
+        let width = format!("{:.0}", self.width_now(*field, window));
         self.read_aloud(&words::COLUMN_WIDTH.with(&[&field.name().text(), &width]));
     }
 }

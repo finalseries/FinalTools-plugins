@@ -83,6 +83,8 @@ pub struct Item {
     pub most: [Option<f64>; 2],
     /// And its place among the cards, by which it is numbered.
     pub card: Option<usize>,
+    /// What its engines are for, as it said when it last answered: what is kept of them can be seen all the same.
+    pub engines: Vec<Engine>,
     /// What the list says of it.
     pub main: Cell,
     pub facts: Vec<Fact>,
