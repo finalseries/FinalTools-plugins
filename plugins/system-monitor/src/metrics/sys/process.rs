@@ -257,7 +257,8 @@ impl Process {
     }
 }
 
-fn is_place(path: &[u16]) -> bool {
+/// A file, and not only a name: the kernel's own have that.
+pub fn is_place(path: &[u16]) -> bool {
     path.first() == Some(&u16::from(b'\\'))
 }
 
@@ -304,6 +305,19 @@ impl Token {
 const OWN_AUTHORITY: [u32; 1] = [21];
 
 impl Account {
+    /// As another process has given it. None when it is none.
+    pub fn of(words: Vec<u32>) -> Option<Account> {
+        let parts = (words.first()? >> 8 & 0xff) as usize;
+        let own = Account(words);
+        // SAFETY: there is at least as much as it says of its length.
+        let is = own.0.len() == parts + 2 && unsafe { IsValidSid(own.sid()) }.as_bool();
+        is.then_some(own)
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.0
+    }
+
     /// SAFETY: `sid` is one, and lives.
     unsafe fn copy(sid: PSID) -> Result<Account, Lack> {
         // SAFETY: by the above.

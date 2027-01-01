@@ -33,11 +33,16 @@ pub fn build(package: &str) -> PathBuf {
     }
 
     let said = cargo(package, "--bins");
+    program_of(package, &said).expect("cargo names the program")
+}
+
+/// Where cargo says that the plug-in's own program is. It may have others, and they are named in the order they were done.
+fn program_of(package: &str, said: &str) -> Option<PathBuf> {
+    let name = format!("{package}-plugin.exe");
     said.lines()
         .filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"'))
-        .map(|(exe, _)| exe.replace(r"\\", r"\").into())
-        .next_back()
-        .expect("cargo names the program")
+        .map(|(exe, _)| PathBuf::from(exe.replace(r"\\", r"\")))
+        .find(|exe| exe.file_name().is_some_and(|n| n == name.as_str()))
 }
 
 /// The release DLL of `package`, built where [`build`] puts the programs: beside them, as in a package.
@@ -294,5 +299,25 @@ impl Run {
                 .woken
                 .recv_timeout(look.saturating_duration_since(Instant::now()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_program_is_the_plug_ins_whichever_was_done_last() {
+        let line = |name| {
+            format!(
+                r#"{{"filenames":["C:\\\\t\\\\{name}"],"executable":"C:\\\\t\\\\{name}","fresh":true}}"#
+            )
+        };
+        let (own, other) = (line("some-plugin.exe"), line("some-reader.exe"));
+        let program = Some(PathBuf::from(r"C:\t\some-plugin.exe"));
+        for said in [format!("{own}\n{other}"), format!("{other}\n{own}")] {
+            assert_eq!(program_of("some", &said), program);
+        }
+        assert_eq!(program_of("some", &other), None);
     }
 }

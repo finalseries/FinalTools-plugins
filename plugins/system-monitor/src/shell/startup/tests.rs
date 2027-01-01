@@ -271,10 +271,20 @@ fn one_is_switched_off_and_on_again(cx: &mut TestAppContext) {
     assert_eq!(records(&with.folder), 1);
 
     // Pressed twice in haste, and whatever else was chosen between.
-    press(&shell, cx, "startup-switch");
+    tab_to(&shell, cx, "startup-switch");
+    // As if its word had changed only now, however long it took to come here.
+    let changes_now = |s: &Shell| {
+        let own = s.startup.page.table.chosen_row().unwrap().clone();
+        s.offers(&row(Origin::UserRun, "a", State::On));
+        s.startup.changed.borrow_mut().clear();
+        s.offers(&own);
+        own
+    };
+    shell.update(cx, |s, _| changes_now(s));
+    key(cx, "enter");
     assert!(shell.update(cx, |s, _| !s.startup.is_busy()));
     shell.update(cx, |s, _| {
-        let own = s.startup.page.table.chosen_row().unwrap().clone();
+        let own = changes_now(s);
         s.offers(&row(Origin::UserRun, "another", State::On));
         s.offers(&own);
         assert!(s.is_offered_too_new(&own));
@@ -361,6 +371,16 @@ fn what_is_not_switched_here_says_why(cx: &mut TestAppContext) {
     press(&shell, cx, "startup-switch");
     let why = words::LOCKED_MACHINE.text();
     assert_eq!(word(&shell, cx), format!("不能启用：{why}"));
+
+    // With the program in its place that may, Windows asks: no test ever says yes.
+    shell.update(cx, |s, _| s.has_acts = true);
+    wait(&shell, cx);
+    press(&shell, cx, "startup-switch");
+    until(&shell, cx, |s| !s.startup.is_busy());
+    let now = word(&shell, cx);
+    assert!(now.starts_with("没有改变"), "{now}");
+    assert!(now.contains(&*words::HEAT_REFUSED.text()));
+    shell.update(cx, |s, _| s.has_acts = false);
 
     // Nothing is switched off that could not be written down.
     give(&shell, cx, three(), Some(Told::Busy));

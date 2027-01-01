@@ -335,6 +335,7 @@ impl Listable for Row {
     type Field = Field;
     type Order = (u64, String);
     type Query = Query;
+    type Group = ();
 
     fn key(&self) -> &Key {
         &self.of.key

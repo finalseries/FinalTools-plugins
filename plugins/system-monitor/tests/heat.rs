@@ -1,4 +1,5 @@
-//! The temperature of the processor (SPEC-ADAPTATIONS.md C19), as a person has it put into place and taken away:
+//! What reads as an administrator, and the temperature of the processor (SPEC-ADAPTATIONS.md C19, C20), as a person has them
+//! put into place and taken away:
 //!
 //!   cargo test -p system-monitor --features trial --test heat
 //!
@@ -32,12 +33,14 @@ fn has_button(person: &Person, word: words::Word) -> bool {
     person.things().iter().any(|thing| thing.name == t(word))
 }
 
+/// Of the settings: whether it is so, or nothing where it was never written.
+fn setting(place: &Place, key: &str) -> Option<bool> {
+    let all: Value = serde_json::from_slice(&place.read("settings.json")?).ok()?;
+    all["items"][key].as_bool()
+}
+
 fn was_asked(place: &Place) -> bool {
-    let of = || -> Option<bool> {
-        let all: Value = serde_json::from_slice(&place.read("settings.json")?).ok()?;
-        all["items"]["heat_asked"].as_bool()
-    };
-    of().unwrap_or(false)
+    setting(place, "administrator_asked") == Some(true)
 }
 
 /// What the other program was asked for, and how it ended.
@@ -55,35 +58,126 @@ fn it_is_offered_once_and_no_is_an_answer() {
     let place = Place::new("heat-offer");
     place.wish("heat-offer");
     let person = place.open(exe());
-    person.answers(words::HEAT_ASK, words::HEAT_LATER);
+    person.answers(words::READER_ASK, words::READER_LATER);
+    until("it is kept", LONG, || was_asked(&place).then_some(()));
+    until("it is off", LONG, || {
+        (setting(&place, "administrator") == Some(false)).then_some(())
+    });
+    person.closes();
+    assert!(place.said("heat-asked.txt").is_empty());
+
+    let person = place.open(exe());
+    pause(3000);
+    assert!(!person.finds(&t(words::READER_ASK)));
+    to_settings(&person);
+    person.waits_for(&t(words::READER_IS_OFF), LONG);
+    person.waits_for(&t(words::HEAT_NEEDS_READER), LONG);
+    assert!(!has_button(&person, words::HEAT_INSTALL));
+    person.closes();
+}
+
+/// As when another account has put it there: this person is told what it is for, and Windows has nothing to ask.
+#[test]
+fn where_it_is_already_the_person_is_told_all_the_same() {
+    let place = Place::new("heat-there");
+    place.wish("heat-offer");
+    place.wish_with("heat-tenths", "515");
+    let person = place.open(exe());
+    person.waits_for(&t(words::READER_THERE), LONG);
+    assert!(!has_button(&person, words::HEAT));
+    person.answers(words::READER_ASK, words::READER_GO);
+    person.waits_for(&t(words::READER_INSTALLED), LONG);
     until("it is kept", LONG, || was_asked(&place).then_some(()));
     person.closes();
     assert!(place.said("heat-asked.txt").is_empty());
 
     let person = place.open(exe());
     pause(3000);
-    assert!(!person.finds(&t(words::HEAT_ASK)));
+    assert!(!person.finds(&t(words::READER_ASK)));
+    person.waits_for(&t(words::READER_BADGE), LONG);
+    to_settings(&person);
+    person.waits_for(&words::HEAT_IS.with(&["52 °C"]), LONG);
+    assert!(!has_button(&person, words::HEAT_INSTALL));
     person.closes();
 }
 
+/// One from before this program cannot do what is asked of it: it is as if there were none, but it can be taken away.
 #[test]
-fn it_is_not_offered_where_it_is_or_cannot_be() {
-    for (name, wish) in [("there", "heat-tenths"), ("cannot", "heat-impossible")] {
-        let place = Place::new(&format!("heat-{name}"));
-        place.wish("heat-offer");
-        place.wish_with(wish, "515");
-        let person = place.open(exe());
-        pause(3000);
-        assert!(!person.finds(&t(words::HEAT_ASK)), "{name}");
-        to_settings(&person);
-        let word = match name {
-            "there" => words::HEAT_IS.with(&["52 °C"]),
-            _ => words::HEAT_IMPOSSIBLE.text(),
-        };
-        person.waits_for(&word, LONG);
-        assert!(!has_button(&person, words::HEAT_INSTALL), "{name}");
-        person.closes();
-    }
+fn an_older_one_is_replaced() {
+    let place = Place::new("heat-older");
+    place.wish("heat-offer");
+    place.wish("heat-impossible");
+    place.wish("reader-older");
+    let person = place.open(exe());
+    person.answers(words::READER_ASK, words::READER_LATER);
+    until("it is off", LONG, || {
+        (setting(&place, "administrator") == Some(false)).then_some(())
+    });
+    to_settings(&person);
+    person.waits_for(&t(words::READER_IS_OFF_THERE), LONG);
+    assert!(has_button(&person, words::READER_REMOVE));
+
+    // It is not said to be on before it is replaced.
+    answers(&place, Outcome::Done);
+    person.presses(&t(words::READER));
+    person.waits_for(&t(words::READER_OLDER), LONG);
+    assert!(has_button(&person, words::READER_REMOVE));
+    place.wish("reader");
+    person.waits_for(&t(words::READER_IS_ON), LONG);
+    person.closes();
+    assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
+}
+
+/// Whoever read that Windows asks nothing is not asked by Windows before being told otherwise.
+#[test]
+fn one_that_goes_while_the_person_reads_is_asked_for_anew() {
+    let place = Place::new("heat-gone");
+    place.wish("heat-offer");
+    place.wish("heat-impossible");
+    place.wish("reader");
+    answers(&place, Outcome::Done);
+    let person = place.open(exe());
+    person.waits_for(&t(words::READER_THERE), LONG);
+    place.unwish("reader");
+    pause(1000);
+    person.presses(&t(words::READER_GO));
+    person.waits_for(&t(words::READER_ONCE), LONG);
+    assert!(!was_asked(&place));
+    assert!(place.said("heat-asked.txt").is_empty());
+    person.answers(words::READER_ASK, words::READER_GO);
+    person.waits_for(&t(words::READER_INSTALLED), LONG);
+    until("it is kept", LONG, || was_asked(&place).then_some(()));
+    person.closes();
+    assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
+}
+
+/// The driver is only for a processor it is of use with, and can be left out.
+#[test]
+fn the_service_comes_without_the_driver() {
+    let place = Place::new("heat-cannot");
+    place.wish("heat-offer");
+    place.wish("heat-impossible");
+    answers(&place, Outcome::Done);
+    let person = place.open(exe());
+    person.answers(words::READER_ASK, words::READER_GO);
+    person.waits_for(&t(words::READER_INSTALLED), LONG);
+    to_settings(&person);
+    person.waits_for(&t(words::HEAT_IMPOSSIBLE), LONG);
+    person.closes();
+    assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
+
+    let place = Place::new("heat-without");
+    place.wish("heat-offer");
+    answers(&place, Outcome::Done);
+    let person = place.open(exe());
+    person.waits_for(&t(words::READER_ASK), LONG);
+    pause(1000);
+    person.presses(&t(words::HEAT));
+    pause(500);
+    person.answers(words::READER_ASK, words::READER_GO);
+    person.waits_for(&t(words::READER_INSTALLED), LONG);
+    person.closes();
+    assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
 }
 
 /// Whoever agrees here and then not to Windows has lost nothing, and is told what is so.
@@ -92,11 +186,21 @@ fn what_became_of_it_is_told() {
     let place = Place::new("heat-answers");
     place.wish("heat-offer");
     let person = place.open(exe());
-    person.answers(words::HEAT_ASK, words::HEAT_INSTALL);
+    person.answers(words::READER_ASK, words::READER_GO);
     person.waits_for(&t(words::HEAT_REFUSED), LONG);
     until("it is kept", LONG, || was_asked(&place).then_some(()));
+    until("it is off", LONG, || {
+        (setting(&place, "administrator") == Some(false)).then_some(())
+    });
 
     to_settings(&person);
+    person.waits_for(&t(words::READER_IS_OFF), LONG);
+    answers(&place, Outcome::Done);
+    place.wish("reader");
+    // What is there only has to be switched on, and Windows asks nothing.
+    person.presses(&t(words::READER));
+    person.waits_for(&t(words::READER_IS_ON), LONG);
+
     person.waits_for(&t(words::HEAT_MISSING), LONG);
     answers(&place, Outcome::Driver);
     person.presses(&t(words::HEAT_INSTALL));
@@ -113,9 +217,15 @@ fn what_became_of_it_is_told() {
     answers(&place, Outcome::KeptDriver);
     person.presses(&t(words::HEAT_REMOVE));
     person.waits_for(&t(words::HEAT_KEPT_DRIVER), LONG);
+    answers(&place, Outcome::Done);
+    person.presses(&t(words::READER_REMOVE));
+    person.waits_for(&t(words::READER_REMOVED), LONG);
     person.closes();
     let asked = place.said("heat-asked.txt");
-    assert_eq!(asked, ["install", "install", "install", "remove"]);
+    assert_eq!(
+        asked,
+        ["install", "install", "install", "remove-driver", "remove"]
+    );
 }
 
 /// It goes with the plug-in, before the data does.
@@ -171,6 +281,9 @@ fn it_is_put_into_place_and_taken_away() {
     );
     let person = place.open(exe());
     to_settings(&person);
+    person.waits_for(&t(words::READER_MISSING), LONG);
+    person.presses(&t(words::READER));
+    assert!(!is_done(&person, words::READER_INSTALLED), "no driver yet");
     person.waits_for(&t(words::HEAT_MISSING), LONG);
     person.presses(&t(words::HEAT_INSTALL));
     if is_done(&person, words::HEAT_INSTALLED) {
@@ -198,6 +311,9 @@ fn it_is_put_into_place_and_taken_away() {
     if is_done(&person, words::HEAT_REMOVED) {
         println!("the driver is gone after a restart");
     }
+    assert!(service().contains(SERVICE), "the service stays");
+    person.presses(&t(words::READER_REMOVE));
+    is_done(&person, words::READER_REMOVED);
     person.closes();
     assert!(!service().contains(SERVICE), "{}", service());
     assert!(!folder.exists());

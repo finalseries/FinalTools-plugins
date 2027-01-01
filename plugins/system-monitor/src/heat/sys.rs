@@ -101,7 +101,10 @@ pub fn server_of(pipe: &File) -> Option<u32> {
 pub enum NotRun {
     /// The person did not agree.
     Refused,
+    /// It did not begin.
     Failed,
+    /// It began, and nobody can say how it ended.
+    Unheard,
 }
 
 /// Runs a program as an administrator, for which Windows asks the person, and waits for what it says at its end.
@@ -129,7 +132,7 @@ pub fn run_as_administrator(
         });
     }
     if of.hProcess.is_invalid() {
-        return Err(NotRun::Failed);
+        return Err(NotRun::Unheard);
     }
     let mut code = 0;
     // SAFETY: the process is this one's to wait for and to close.
@@ -139,7 +142,7 @@ pub fn run_as_administrator(
         let _ = CloseHandle(of.hProcess);
         match waited == WAIT_OBJECT_0 && read.is_ok() {
             true => Ok(code),
-            false => Err(NotRun::Failed),
+            false => Err(NotRun::Unheard),
         }
     }
 }

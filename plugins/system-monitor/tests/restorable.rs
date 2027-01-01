@@ -133,7 +133,7 @@ fn theirs(pid: u32, own: u32, host: u32) -> Told {
 
 /// What the program makes of one. Nothing is held or asked for but to look.
 fn ours(id: Identity, by: &Arc<Ours>) -> Told {
-    match plan(&Op::One(id), &Default::default(), by) {
+    match plan(&Op::One(id), &Default::default(), by, false) {
         Ok(_) => Told::Free,
         Err(NoPlan::Gone) => Told::Gone,
         Err(NoPlan::Refused(all)) => match all[0].why {
@@ -693,7 +693,7 @@ fn a_clock_set_back_makes_nobody_a_parent() {
         None,
         None,
     ));
-    let tree = plan(&Op::Tree(id), &Default::default(), &by);
+    let tree = plan(&Op::Tree(id), &Default::default(), &by, false);
     assert!(matches!(tree, Err(NoPlan::Alone)), "{:?}", tree.err());
     let person = open(&place, "list");
     looks_closer(&person, child.id());

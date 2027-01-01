@@ -1,5 +1,6 @@
 //! What Windows is asked about its services. With the right to list them and with that to read what is written of one, and
-//! no other: nothing here can start, stop or change one, or send it anything (SM-REQ-834).
+//! that to see which others need it, and no other: nothing here can start, stop or change one, or send it anything
+//! (SM-REQ-834). What does is in `src/acts/services.rs`.
 
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{
@@ -18,6 +19,8 @@ pub struct Raw {
     pub kind: u32,
     pub state: u32,
     pub pid: u32,
+    /// It can be told to stop, as it says itself.
+    pub stops: bool,
 }
 
 /// What is written of one.
@@ -113,6 +116,7 @@ impl Manager {
                         kind: status.dwServiceType.0,
                         state: status.dwCurrentState.0,
                         pid: status.dwProcessId,
+                        stops: status.dwControlsAccepted & SERVICE_ACCEPT_STOP != 0,
                     });
                 }
             }
@@ -120,6 +124,48 @@ impl Manager {
                 return Ok(all);
             }
         }
+    }
+
+    /// Those that run and need it, as people know them. Without an answer nobody is known to.
+    pub fn needed_by(&self, name: &[u16]) -> Vec<Vec<u16>> {
+        // SAFETY: a text of this function's.
+        let service = unsafe {
+            let name = HSTRING::from_wide(name);
+            OpenServiceW(self.0 .0, &name, SERVICE_ENUMERATE_DEPENDENTS)
+        };
+        let Ok(service) = service.map(Handle) else {
+            return Vec::new();
+        };
+        let (mut buffer, mut long, mut count) = (Vec::<u64>::new(), 0, 0);
+        // More may come between two times.
+        for _ in 0..4 {
+            let place = (!buffer.is_empty()).then(|| buffer.as_mut_ptr().cast());
+            let room = (buffer.len() * 8) as u32;
+            // SAFETY: the place is as long as it says, and is written to only during the call.
+            let done = unsafe {
+                EnumDependentServicesW(
+                    service.0,
+                    SERVICE_ACTIVE,
+                    place,
+                    room,
+                    &mut long,
+                    &mut count,
+                )
+            };
+            match done {
+                // SAFETY: so many are at the beginning of it, and their texts behind them.
+                Ok(()) if !buffer.is_empty() => unsafe {
+                    let first = buffer.as_ptr().cast::<ENUM_SERVICE_STATUSW>();
+                    let all = std::slice::from_raw_parts(first, count as usize);
+                    return all.iter().map(|of| units(of.lpDisplayName)).collect();
+                },
+                Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => {
+                    buffer = vec![0; (long as usize).div_ceil(8) + 32];
+                }
+                _ => return Vec::new(),
+            }
+        }
+        Vec::new()
     }
 
     /// None in the place of a reason when there is no such service any more.
@@ -222,5 +268,15 @@ mod tests {
         assert!(!config.description.unwrap().is_empty());
         let none: Vec<u16> = "there is no such service".encode_utf16().collect();
         assert_eq!(manager.config(&none), Err(None));
+        // Not of every one this may be asked, but of most.
+        let is_needed = |s: &Raw| s.state == 4 && !manager.needed_by(&s.name).is_empty();
+        assert!(all.iter().filter(|s| is_needed(s)).count() > 1);
+        // Nearly everything needs this one, and it cannot be stopped.
+        let calls = "RpcSs".encode_utf16().collect::<Vec<u16>>();
+        assert!(manager.needed_by(&none).is_empty());
+        let calls = super::super::key(&calls);
+        let calls = all.iter().find(|s| super::super::key(&s.name) == calls);
+        assert!(!calls.unwrap().stops);
+        assert!(all.iter().any(|s| s.stops));
     }
 }

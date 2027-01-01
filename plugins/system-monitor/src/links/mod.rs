@@ -12,11 +12,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::flows::speed::Speed;
 use crate::hosts::{Doubt, Host};
 use crate::metrics::identity::Identity;
 use crate::metrics::outside::{Outside, LONG};
 use crate::metrics::processes::{self, identity};
-use crate::source::Lack;
+use crate::source::{Lack, Shown};
 pub use sys::Raw;
 
 /// The four tables, each read by itself.
@@ -128,6 +129,8 @@ pub struct Key {
     pub remote: Option<End>,
     pub owner: u32,
     pub created: Option<u64>,
+    /// Of UDP, where it is known only by what was heard who is at the other end: see [`crate::flows::groups`].
+    pub heard: Option<End>,
     /// Of several that are the same in all of this and are in different states: see [`Numbers`].
     nth: usize,
 }
@@ -147,8 +150,14 @@ pub struct Link {
     pub key: Key,
     pub state: Option<u32>,
     pub host: Host,
+    /// What its program is called, for putting those of one together: all in small letters, and once for all of a process.
+    pub program: Arc<str>,
     /// So many are the same in everything (SM-EDGE-809).
     pub times: usize,
+    pub by: By,
+    pub speed: Shown<Speed>,
+    /// What of it was for everybody near, which several rows of UDP may have.
+    pub near: Speed,
 }
 
 impl Link {
@@ -158,8 +167,16 @@ impl Link {
 
     /// Where the other end is, if it has one.
     pub fn remote(&self) -> Option<&End> {
-        self.key.remote.as_ref()
+        self.key.remote.as_ref().or(self.key.heard.as_ref())
     }
+}
+
+/// By what they are put together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum By {
+    #[default]
+    Program,
+    Address,
 }
 
 /// Who runs, by number.
@@ -354,6 +371,7 @@ fn together(is_udp: bool, all: Vec<Raw>, numbers: &mut Numbers) -> Vec<Link> {
             remote: raw.remote.filter(|_| !is_listening),
             owner: raw.owner,
             created: u64::try_from(raw.created).ok().filter(|at| *at > 0),
+            heard: None,
             nth: 0,
         };
         *times.entry((key, raw.state)).or_default() += 1;
@@ -374,17 +392,25 @@ fn together(is_udp: bool, all: Vec<Raw>, numbers: &mut Numbers) -> Vec<Link> {
         for ((state, nth), (_, times)) in numbered.each.iter().zip(of) {
             links.push(Link {
                 host: Host::None,
+                program: Arc::default(),
                 key: Key {
                     nth: *nth,
                     ..key.clone()
                 },
                 state: *state,
                 times: *times,
+                by: By::default(),
+                speed: Shown::Unavailable(Lack::Administrator),
+                near: Speed::default(),
             });
         }
         numbers.insert(key.clone(), numbered);
     }
     links
+}
+
+pub fn program_of(name: &Outside) -> Arc<str> {
+    name.shown().to_lowercase().into()
 }
 
 /// Reads one table, with who has what in it.
@@ -438,6 +464,7 @@ impl Reader {
         is_steady: bool,
     ) -> Vec<Arc<Link>> {
         let mut confirmed = Confirmed::with_capacity(links.len());
+        let mut programs: HashMap<u32, Arc<str>> = HashMap::new();
         let links = links.into_iter().map(|mut link| {
             link.host = host(&link.key, running, &self.confirmed);
             // What was found first stays so.
@@ -460,6 +487,10 @@ impl Reader {
             if let Some(owner) = owner {
                 confirmed.insert(key, owner);
             }
+            if let Host::Of(id, name) = &link.host {
+                let program = programs.entry(id.pid).or_insert_with(|| program_of(name));
+                link.program = program.clone();
+            }
             Arc::new(link)
         });
         let links = links.collect();
@@ -481,6 +512,18 @@ pub(crate) mod tests {
         }
     }
 
+    pub fn key(is_udp: bool, owner: u32, local: End, remote: Option<End>) -> Key {
+        Key {
+            is_udp,
+            local,
+            remote,
+            owner,
+            created: None,
+            heard: None,
+            nth: 0,
+        }
+    }
+
     pub fn raw(local: &str, state: Option<u32>, owner: u32, created: i64) -> Raw {
         Raw {
             local: end(local, 80),
@@ -496,6 +539,7 @@ pub(crate) mod tests {
         let link = together(state.is_none(), vec![raw(local, state, id.pid, 100)]);
         let mut link = link.into_iter().next().unwrap();
         let name = format!("{}.exe", id.pid);
+        link.program = name.as_str().into();
         link.host = Host::Of(id, Arc::new(Outside::of(&name, LONG)));
         Arc::new(link)
     }

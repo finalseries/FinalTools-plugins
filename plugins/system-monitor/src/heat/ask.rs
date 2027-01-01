@@ -5,15 +5,22 @@ use super::PROGRAM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
+    /// The service and the driver.
     Install,
+    /// The service alone.
+    Reader,
     Remove,
+    /// The driver alone: the service stays for all else it says.
+    RemoveDriver,
 }
 
 impl Verb {
     pub fn word(self) -> &'static str {
         match self {
             Verb::Install => "install",
+            Verb::Reader => "install-reader",
             Verb::Remove => "remove",
+            Verb::RemoveDriver => "remove-driver",
         }
     }
 }
@@ -98,7 +105,7 @@ pub fn have(verb: Verb, owner: Option<isize>) -> Outcome {
     match sys::run_as_administrator(program.as_os_str(), verb.word(), owner) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
-        Err(NotRun::Failed) => Outcome::Unknown,
+        Err(NotRun::Failed | NotRun::Unheard) => Outcome::Unknown,
     }
 }
 
@@ -117,7 +124,7 @@ pub fn have_own(verb: Verb) -> Outcome {
     match sys::run_as_administrator(own.as_os_str(), verb.word(), None) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
-        Err(NotRun::Failed) => Outcome::Unknown,
+        Err(NotRun::Failed | NotRun::Unheard) => Outcome::Unknown,
     }
 }
 

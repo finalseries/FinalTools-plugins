@@ -11,6 +11,7 @@ use super::{Letter, Page, Shell};
 use crate::metrics::hub::{Hub, News, Pace};
 use crate::processes::Snapshot;
 use crate::settings::{INTERVAL, SECONDS};
+use crate::source::Shown;
 
 /// What comes within this time is shown together.
 const GATHER: Duration = Duration::from_millis(300);
@@ -51,7 +52,7 @@ impl Shell {
         self.page == Page::Performance && !self.minimized
     }
 
-    fn is_looking_at_programs(&self) -> bool {
+    pub(super) fn is_looking_at_programs(&self) -> bool {
         self.is_looking_at_computer() && self.performance.has_programs()
     }
 
@@ -80,6 +81,7 @@ impl Shell {
     /// Takes in what has come and asks for more when that is due.
     pub(super) fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reader.timer = None;
+        self.begin_or_end_served();
         #[cfg(test)]
         if self.reader.is_given || !matches!(self.page, Page::Processes | Page::Performance) {
             return;
@@ -102,6 +104,7 @@ impl Shell {
             .hub
             .get_or_insert_with(|| Hub::new(UNSEEN, move || mail.send(Letter::Read)));
         hub.set_pace(pace, now);
+        hub.set_counted(self.served.speeds().and_then(Shown::value));
         hub.tick(now);
         self.performance.model.note(hub, now);
         let news = hub.take_news();

@@ -1,5 +1,6 @@
-//! The program with the rights the plug-in has not: it puts the driver and the service for the temperature of the processor
-//! into place, takes them away, and is that service. See `src/heat/mod.rs`.
+//! The program with the rights the plug-in has not: it puts the service that reads what only an administrator may into place,
+//! and the driver for the temperature of the processor, takes them away, and is that service. See `src/heat/mod.rs`. And it does
+//! the one thing the person has just agreed to, and ends (`src/acts/mod.rs`).
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
@@ -14,17 +15,23 @@ fn main() {
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_err() {
         std::process::exit(1);
     }
-    let what = std::env::args().nth(1);
-    let outcome = match what.as_deref() {
+    let with: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|of| of.to_string_lossy().into_owned())
+        .collect();
+    let outcome = match with.first().map(String::as_str) {
         Some("service") => match service::run() {
             true => Outcome::Done,
             false => Outcome::Unknown,
         },
-        Some("install") => setup::install(),
+        Some("install") => setup::install(true),
+        Some("install-reader") => setup::install(false),
+        Some("remove-driver") => setup::remove_driver(),
         Some("remove") => setup::remove(),
         // From the list of programs of Windows, which does not ask the person itself.
         Some("uninstall") => have_own(Verb::Remove),
-        _ => Outcome::Unknown,
+        // One thing the person has agreed to just now.
+        _ => std::process::exit(system_monitor::acts::does(&with).code() as i32),
     };
     std::process::exit(outcome.code() as i32);
 }

@@ -36,8 +36,7 @@ impl Shell {
             let word = words_of("locked", words::LOCKED.text());
             general.insert(0, div().child(word).into_any_element());
         }
-        let (mut of_processes, mut of_performance) = (of_processes, of_performance);
-        of_performance.push(self.heat_row(cx));
+        let mut of_processes = of_processes;
         of_processes.push(self.columns_item(cx).into_any_element());
         let mut others = vec![self.log_row(cx)];
         others.extend(self.kept_rows(cx));
@@ -58,10 +57,12 @@ impl Shell {
             ));
         }
         let of_lists: Vec<_> = of_services.into_iter().chain(of_links).collect();
+        let of_reader = vec![self.reader_row(cx), self.heat_row(cx)];
         div()
             .flex()
             .flex_col()
             .gap(rems(1.4))
+            .child(self.group_of("reader-group", words::READER_BADGE.text(), of_reader))
             .child(self.group_of("general", words::LOOKS.text(), general))
             .child(self.background_card(cx))
             .child(self.group_of(

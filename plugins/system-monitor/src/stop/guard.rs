@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::process::ToProcess;
 use ft_plugin_guest::core::wire;
 
-use crate::metrics::sys::process::{Account, Process, Rights};
+use crate::facts::Facts;
+use crate::metrics::sys::process::{is_place, Account, Process, Rights};
 use crate::source::Lack;
 use crate::system;
 
@@ -101,6 +102,33 @@ impl Ours {
             resident: resident.and_then(host),
             account,
         }
+    }
+
+    /// For the program that Windows has asked about. What started it has looked that none of them is its own or FinalTools
+    /// ([`Ours::look_told`]), and nobody else starts it.
+    pub fn of_nobody() -> Ours {
+        Ours {
+            hosts: Some(Vec::new()),
+            ..Ours::new(None, None, None)
+        }
+    }
+
+    /// The same as [`Ours::look`] by what the service said of one that this process may not look at.
+    pub fn look_told(&self, pid: u32, session: u32, of: &Facts) -> Safety {
+        let is_it = |p: &Process| p.id() == Ok(pid);
+        self.judge(&Said {
+            is_own: pid == std::process::id() || self.resident.as_ref().is_some_and(is_it),
+            pid,
+            is_host: self
+                .hosts
+                .as_ref()
+                .map(|all| all.iter().any(is_it))
+                .ok_or(Lack::Unknown),
+            critical: of.critical,
+            has_program: of.path.as_ref().map(|path| is_place(path)).map_err(|l| *l),
+            session: Ok(session),
+            account: of.account.clone(),
+        })
     }
 
     /// Whether `of` may be ended. What is certain goes before what is not.
@@ -230,6 +258,45 @@ mod tests {
         assert_eq!(service, Safety::Free(Whose::System));
         let other = account(5, &[21, 1, 2, 3, 1002]);
         assert_eq!(judge(|s| s.account = Ok(other)), Safety::Free(Whose::Other));
+    }
+
+    #[test]
+    fn what_the_service_says_is_judged_by_the_same_rules() {
+        let facts = |path: &str, sub: &[u32], critical| Facts {
+            path: Ok(path.encode_utf16().collect()),
+            account: Ok(account(5, sub)),
+            integrity: Ok(0x4000),
+            critical,
+        };
+        let look = |session, of: Facts| ours().look_told(8000, session, &of);
+        let place = r"\Device\HarddiskVolume3\a.exe";
+        assert_eq!(
+            look(0, facts(place, &[18], Ok(false))),
+            Safety::Free(Whose::System)
+        );
+        assert_eq!(
+            look(1, facts(place, &[18], Ok(false))),
+            Safety::Kept(Kept::Session)
+        );
+        assert_eq!(
+            look(0, facts(place, &[18], Ok(true))),
+            Safety::Kept(Kept::Critical)
+        );
+        assert_eq!(
+            look(0, facts("Registry", &[18], Ok(false))),
+            Safety::Kept(Kept::Kernel)
+        );
+        assert_eq!(look(0, facts(place, &[18], Err(NO))), Safety::Unsure(NO));
+        // It is not known which FinalTools it is: then it may be this one.
+        let mut nobody = ours();
+        nobody.hosts = None;
+        let of = facts(place, &[18], Ok(false));
+        assert!(matches!(
+            nobody.look_told(8000, 0, &of),
+            Safety::Unsure(Lack::Unknown)
+        ));
+        let own = ours().look_told(std::process::id(), 1, &facts(place, &[18], Ok(false)));
+        assert_eq!(own, Safety::Kept(Kept::Own));
     }
 
     #[test]

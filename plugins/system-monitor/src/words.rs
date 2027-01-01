@@ -85,6 +85,7 @@ words! {
     LACK_UNUSED = "现在没有程序在用它，为了不妨碍它休眠，没有读取";
     LACK_NOT_PROVIDED = "这台电脑不提供";
     LACK_NOT_INSTALLED = "没有安装，可以在设置里安装";
+    LACK_WITHHELD = "里面可能有密码，所以不读取别的账号和管理员程序的";
     LACK_UNREASONABLE = "读到的数据不合理";
     LACK_UNKNOWN = "原因不明";
     LEFT_NETWORK = "文件在网络位置";
@@ -131,7 +132,7 @@ words! {
     OF_CARDS = "显卡";
     OF_CARDS_WHAT = "最忙的一张显卡里，最忙的一个引擎用了多少。";
     OF_TRAFFIC = "网络";
-    OF_TRAFFIC_WHAT = "上传加下载，由 Windows 的统计估算，可能偏低。经过 VPN 和只用 UDP 的程序不一定都算得到。";
+    OF_TRAFFIC_WHAT = "上传加下载。用管理员身份读取时，按每次收发的字节数加总。没有管理员身份时由 Windows 的统计估算，可能偏低，经过 VPN 和只用 UDP 的程序不一定都算得到。";
     OF_VIDEO = "显存";
     OF_VIDEO_WHAT = "独立显卡上的专用显存。没有独立显卡时，是内置显卡使用的全部内存。";
     OF_ENGINE = "GPU 引擎";
@@ -293,7 +294,7 @@ words! {
     SERVICES_NONE_READ = "没有读到任何服务，原因在下面";
     SERVICES_NONE_FOUND = "没有符合条件的服务";
     SEARCH_AND_FILTER_CLEAR = "清除搜索和筛选";
-    SERVICES_WHAT = "这里列出 Windows 的服务，只供查看。不包含驱动程序，也不包含每位用户的服务所用的模板。目前账号没有权限查询的服务，Windows 会直接略过而不告知，所以清单可能不完整。要管理服务，可以使用 Windows 的“服务”工具；系统监控不会代为打开它。";
+    SERVICES_WHAT = "这里列出 Windows 的服务。不包含驱动程序，也不包含每位用户的服务所用的模板。目前账号没有权限查询的服务，Windows 会直接略过而不告知，所以清单可能不完整。要改启动类型，可以使用 Windows 的“服务”工具；系统监控不会代为打开它。";
     SERVICES_LACK = "服务清单{}";
     SERVICE_CONFIGS_LACK = "启动类型、说明、命令行和账号{}";
     SERVICES_REFUSED = "有 {} 个服务的部分内容被 Windows 拒绝，管理员才看得到。";
@@ -333,7 +334,36 @@ words! {
     SERVICES_ONLY_STOPPED = "已停止";
     SERVICES_ONLY = "看哪些服务";
     SERVICES_HEADLINE = "{} 个服务正在执行";
-    SERVICES_REMARK = "只能查看。";
+    SERVICES_REMARK = "只能查看。在设置里打开管理员后，可以启动和停止。";
+    SERVICES_ASKS = "启动或停止服务时，Windows 会再问你一次。";
+    SERVICE_STOP = "停止";
+    SERVICE_START_IT = "启动";
+    SERVICE_STOPS = "正在停止 {}，请在 Windows 的窗口里确认";
+    SERVICE_STARTS = "正在启动 {}，请在 Windows 的窗口里确认";
+    SERVICE_IS_STOPPED = "已停止 {}";
+    SERVICE_IS_STARTED = "已启动 {}";
+    SERVICE_UNSAID = "不能确认 {} 有没有照做：执行的程序没有回报结果。请看清单里的状态。";
+    SERVICE_ENDED = "{} 启动后自己停止了。有些服务没有事情可做时会这样";
+    SERVICE_AT_IT = "{} 还没有完成，请看清单里的状态";
+    SERVICE_NOT_STOPPED = "没有停止 {}：{}";
+    SERVICE_NOT_STARTED = "没有启动 {}：{}";
+    SERVICE_NEEDED_BY = "正在运行的 {} 需要它。要先停止那些服务";
+    SERVICE_NEEDED_BY_MORE = "正在运行的 {} 等 {} 个服务需要它。要先停止那些服务";
+    SERVICE_NEEDED_BY_SOME = "正在运行的其他服务需要它";
+    SERVICE_STAYS = "它现在不接受停止";
+    SERVICE_SILENT = "它没有及时回应 Windows";
+    SERVICE_DISABLED = "它的启动类型是“已禁用”，Windows 不会启动它";
+    SERVICE_NO_LONGER = "已经没有这个服务";
+    SERVICE_NEEDS_OTHER = "它需要的另一个服务没有启动";
+    SERVICE_CHANGES = "它正在改变状态";
+    SERVICE_OWN = "系统监控正在用它读取数据";
+    /// Of whatever is done once for an administrator.
+    ACT_NEEDS_READER = "要先在设置里打开“用管理员身份读取”";
+    ACT_ASKS = "正在处理 {}，请在 Windows 的窗口里确认";
+    ACT_CHANGED = "它已经和画面显示的不同，请看过更新后的内容再操作";
+    ACT_NO_READER = "读取服务不在这台电脑上，请在设置里重新打开“用管理员身份读取”";
+    ACT_DENIED = "Windows 连管理员也不允许";
+    ACT_FAILED = "Windows 没有完成，错误编号 {}";
     NOT_COPIED_SERVICE = "没有复制：“{}”可能含有密码或个人信息，系统监控不提供复制它的方式";
     GO_TO_PROCESS = "前往进程";
     GO_TO_PROCESS_NOT = "不能前往进程：{}";
@@ -378,10 +408,24 @@ words! {
     LINKS_HEADLINE = "{} 个程序在用网络";
     LINKS_REMARK = "只显示谁连到哪里，不代表安全或不安全。";
     LINKS_JOINED = "{} 个连接";
+    LINKS_JOINED_SPEED = "{} 个连接　↓ {}　↑ {}";
     LINK_PROTOCOL = "协议";
     LINK_LOCAL = "本机地址和端口";
     LINK_REMOTE = "远程地址和端口";
     LINK_STATE = "状态";
+    LINK_RECEIVED = "下载";
+    LINK_SENT = "上传";
+    LINK_SPEED = "下载和上传合计";
+    LINKS_BY = "怎样归类";
+    LINKS_BY_PROGRAM = "按程序";
+    LINKS_BY_ADDRESS = "按地址";
+    LINKS_SPEED = "↓ {}　↑ {}";
+    LINKS_PROGRAMS = "{} 个程序，用得最多的在最前面。";
+    LINKS_ADDRESSES = "{} 个地址，用得最多的在最前面。";
+    LINKS_ADDRESSES_HEADLINE = "连到 {} 个地址";
+    LINKS_SHORT = "有一部分没有来得及记下，实际的网速比这里高。";
+    LINK_WAITS = "在端口 {} 等待";
+    LINK_AT_PORT = "端口 {}";
     LINK_LOCAL_ADDRESS = "本机地址";
     LINK_LOCAL_PORT = "本机端口";
     LINK_REACH = "接受范围";
@@ -463,6 +507,7 @@ words! {
     END_TAG_ENDED = "，已结束";
     END_TAG_OTHER = "，其他用户的进程";
     END_TAG_SYSTEM = "，Windows 服务账号的进程";
+    END_TAG_BEYOND = "，要管理员身份";
     END_BELOW_ONE = "它有 {} 个下层进程，不会一起结束。";
     END_BELOW = "另有 {} 个下层进程不在清单里，不会一起结束。";
     END_HIDDEN = "其中 {} 个因为搜索或收合，没有显示在进程页。";
@@ -470,6 +515,7 @@ words! {
     END_STILL = "另有 {} 个先前已经要求结束、仍在等待停止，没有列入。";
     END_OTHER = "其中 {} 个由另一个用户账号运行，结束后会影响那位用户；清单里已经标出。";
     END_SYSTEM = "其中 {} 个由 Windows 的服务账号运行，结束后可能使某个系统功能或服务停止；清单里已经标出。";
+    END_BEYOND = "其中 {} 个要用管理员身份结束。确认之后，Windows 会再问你一次。";
 
     // Why one is not ended.
     KEPT_CRITICAL = "它是系统关键进程，结束后整台电脑可能立即死机";
@@ -487,7 +533,9 @@ words! {
     NOT_ENDED_STILL = "没有打开确认框：已经要求结束，仍在等待停止。";
     NOT_ENDED_ALONE = "没有打开确认框：这个进程已经没有下层进程。";
     /// Without an administrator's rights.
-    MAY_BE_REFUSED = "以管理员身份运行时也许可以，但仍可能被拒绝；说明在“关于”页。";
+    MAY_BE_REFUSED = "在设置里打开“用管理员身份读取”后也许可以，但仍可能被拒绝；说明在“关于”页。";
+    /// With them, when what the service reads has not come yet.
+    MAY_BE_LATE = "管理员读取已经打开，可能还没有读到它，请稍后再试一次。";
     REFUSED_ALWAYS = "已经是管理员身份，但 Windows 仍然拒绝。";
 
     // What came of it.
@@ -496,12 +544,16 @@ words! {
     END_COUNT = "{} {} 个";
     END_ENDED = "已结束";
     END_BEFORE = "原本就已结束";
+    END_GONE = "已经不在了";
     END_REFUSED = "被 Windows 拒绝";
     END_NOT_YET = "尚未完成";
     END_NOT_DONE = "没有执行";
+    END_UNSAID = "结果不明";
+    END_UNSAID_WHY = "以管理员身份结束的程序没有回报结果，请看清单里它是否还在";
     END_NOT_YET_WHY = "可能在等待设备或其他工作，停止后会自动更新";
     END_OTHERS = "因为其他目标没有结束";
     END_CLOSED = "窗口正在关闭";
+    END_NOT_RUN = "以管理员身份结束的程序没有运行";
     END_NOTHING = "没有可以结束的进程，原本的目标都已经结束。";
     END_LASTS = "已经结束的无法恢复。";
     END_NEW = "确认框打开后又看到 {} 个新的相关进程，没有包含在内；要结束它们，请重新操作。";
@@ -563,6 +615,7 @@ words! {
     /// Not all places could be read, or of some it is not known whether they are started.
     STARTUP_HEADLINE_LEAST = "登录时至少会启动 {} 个程序";
     STARTUP_REMARK = "停用的下次登录就不会启动，程序本身还在。";
+    STARTUP_REMARK_ALL = "停用的下次登录就不会启动，程序本身还在。改所有用户的启动项时，Windows 会再问你一次。";
     STARTUP_NONE = "这些来源里没有启动项";
     STARTUP_NONE_READ = "没有读到任何启动项，原因在下面";
     STARTUP_NONE_FOUND = "没有符合搜索的启动项";
@@ -582,7 +635,7 @@ words! {
     SWITCH_NOT_ON = "不能启用：{}";
     SWITCHING = "正在处理：{}";
     SWITCH_BUSY = "前一次操作还没有结果，请等它完成";
-    LOCKED_MACHINE = "它影响这台电脑的所有账号，系统监控不修改这种启动项。需要时，请到 Windows 启动设置里改";
+    LOCKED_MACHINE = "它影响这台电脑的所有账号。在设置里打开“用管理员身份读取”后可以改，也可以到 Windows 启动设置里改";
     LOCKED_PACKAGE = "应用包的启动项只能在 Windows 启动设置里改";
     LOCKED_BAD = "它不是有效的启动命令，系统监控不修改它";
     LOCKED_NAME = "它的名称里有 U+0000，不能保证只改到这一个";
@@ -601,6 +654,7 @@ words! {
     SWITCHED_ON = "已启用 {}。下次登录时才会执行，现在不会启动它。";
     SWITCHED_ON_DOUBTFUL = "已启用 {}，启用状态已经改变。{}";
     SWITCH_UNCHANGED = "没有改变 {}：{}。";
+    SWITCH_WHY_LONG = "它的名称太长，不能交给管理员程序处理；可以在 Windows 的启动设置里切换";
     SWITCH_UNSURE = "无法确认 {} 目前的状态：{}。请看清单或 Windows 启动设置里的状态。";
     SWITCH_WHY_BUSY = "另一个修改正在进行，等了 5 秒仍未结束";
     SWITCH_WHY_GONE = "它已经不存在";
@@ -947,7 +1001,7 @@ words! {
     UPDATE_WHAT = "在 FinalTools 的插件商店更新。系统监控自己不会检查新版，也不会连接网络。";
     RIGHTS = "权限";
     RIGHTS_NORMAL = "以一般权限运行。";
-    RIGHTS_WHAT = "只有安装与移除处理器温度的驱动时，Windows 会问你是否允许，由另一个小程序去做。插件版不提供“以管理员重新打开”：插件的程序文件放在一般权限可以修改的位置，从那里提高权限不安全。需要管理员身份才能读取的内容，会在原位置说明。结束进程时也一样：Windows 不让一般权限结束的进程，系统监控不会用其他方法结束它。";
+    RIGHTS_WHAT = "系统监控的窗口没有管理员权限。需要管理员身份的事，由装在 Program Files 里的小程序去做：读取由服务做，只读取；安装与移除它和处理器温度的驱动、启动与停止服务、改所有用户的启动项、结束别的账号或 Windows 服务账号的进程，每一次 Windows 都会先问你，做完那一件就结束。在设置里关掉“用管理员身份读取”后，后面三件也不会做。不提供“以管理员重新打开”：插件的程序文件放在一般权限可以修改的位置，从那里提高权限不安全。受保护的进程，用管理员身份也不能结束。";
     INFO = "诊断信息";
     INFO_WHAT = "回报问题时可以附上。会先让你看到全部文字，确认后才放进剪贴板。";
     INFO_COPY = "复制诊断信息";
@@ -1175,7 +1229,7 @@ words! {
     PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了；和历史记录是两份独立的数据。";
     PRIVACY_LINKS = "服务和连接不保存：只在看着的时候读取，消失后没有记录。IP 地址只照样显示，不查询它属于谁，也不查成名称。";
     PRIVACY_BACKGROUND = "在后台时：没有开启历史记录时，只有任务栏的图标和快捷键，不读取进程、效能、服务或连接的数据，也不保存任何新的内容。开启历史记录时，每 10 秒读取一次记录需要的数据，每分钟保存一笔。";
-    PRIVACY_HEAT = "处理器温度：装了之后，系统监控向自己的小服务读取温度，只有一个数字。服务不接受指令、不联网，也不写任何文件。";
+    PRIVACY_HEAT = "用管理员身份读取时，系统监控向自己的小服务读取处理器温度、每条连接收发了多少字节，以及程序的账号和位置。只读字节数和两端的地址，不看传送的内容；别的账号和管理员程序的命令行也不读取。这台电脑上登录的账号都能从服务读到这些。服务不接受指令、不联网，也不写任何文件。";
     PRIVACY_KEYS = "键盘：系统监控不监看键盘，也不记录按键。快捷键只向 Windows 登记你选的那一组，由 Windows 在它被按下时通知。选的组合保存在设置里，不写进诊断记录，也不放进诊断信息。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
@@ -1184,7 +1238,7 @@ words! {
 
     // The temperature of the processor.
     HEAT = "处理器温度";
-    HEAT_WHAT = "Windows 不提供处理器温度，要装一个驱动程序才读得到。安装会放进两样东西：开源的 PawnIO 驱动，和一个只报温度的小服务。服务只在系统监控开着时运行，不接受任何指令，也不联网。安装和移除时，Windows 都会问你是否允许。";
+    HEAT_WHAT = "Windows 不提供处理器温度，要装一个驱动程序才读得到。安装会放进开源的 PawnIO 驱动，由读取服务去问它；服务只在系统监控开着时运行，不接受任何指令，也不联网。移除时只移除这个驱动。";
     HEAT_INSTALL = "安装";
     HEAT_REMOVE = "移除";
     HEAT_INSTALLING = "正在安装。请在 Windows 的询问里选择是否允许";
@@ -1195,7 +1249,9 @@ words! {
     HEAT_IS_THERE = "已安装，正在读取";
     HEAT_SILENT = "已安装，但现在读不到：{}";
     HEAT_INSTALLED = "处理器温度装好了，在效能页的处理器里看得到。";
-    HEAT_REMOVED = "处理器温度的服务移除了。PawnIO 驱动如果是随它装上的，也一起移除了；不是随它装上的，会留着。";
+    HEAT_REMOVED = "PawnIO 驱动移除了，不再显示处理器温度。";
+    HEAT_OF_OTHERS = "PawnIO 驱动不是系统监控装上的，由装它的程序移除";
+    HEAT_NEEDS_READER = "要先打开“用管理员身份读取”";
     HEAT_RESTART = "已经完成，重新启动 Windows 之后才完全生效。";
     HEAT_NOT_INSTALLED = "处理器温度没有装好：{}。其他功能照常使用，随时可以在设置里再装。";
     HEAT_NOT_REMOVED = "处理器温度没有完全移除：{}。";
@@ -1205,20 +1261,51 @@ words! {
     HEAT_DRIVER = "PawnIO 驱动的安装程序没有成功";
     HEAT_SERVICE = "Windows 不让服务停止或建立";
     HEAT_BUSY = "另一次安装或移除还没有结束";
-    HEAT_KEPT_DRIVER = "服务已经移除，但 PawnIO 驱动没能移除。如果有别的程序正在用它，先关闭那个程序，再到 Windows 设置的“应用”里移除“系统监控的处理器温度”";
-    HEAT_NOT_RESTORED = "中途失败，而且没能完全恢复成原来的样子。可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
-    HEAT_NOT_RESTORED_RESTART = "中途失败，而且没能完全恢复成原来的样子。先重新启动 Windows，PawnIO 驱动才移除得完；之后可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_KEPT_DRIVER = "PawnIO 驱动没能移除，可能有别的程序正在用它。先关闭那个程序再试一次；也可以到 Windows 设置的“应用”里移除“系统监控的读取服务”";
+    HEAT_NOT_RESTORED = "中途失败，而且没能完全恢复成原来的样子。可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的读取服务”";
+    HEAT_NOT_RESTORED_RESTART = "中途失败，而且没能完全恢复成原来的样子。先重新启动 Windows，PawnIO 驱动才移除得完；之后可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的读取服务”";
     HEAT_BACK_AT_RESTART = "中途失败，已经恢复成原来的样子，但 PawnIO 驱动要到重新启动 Windows 之后才移除完";
     HEAT_UNSURE = "读不到 PawnIO 驱动是否在这台电脑上，所以没有动它";
     /// How Windows calls it, among the programs and the services.
-    HEAT_PROGRAM = "系统监控的处理器温度";
-    HEAT_PROGRAM_WHAT = "系统监控开着时，把处理器的温度报给它。不做别的事，没人使用时自己结束。";
-    HEAT_ASK = "要显示处理器温度吗？";
-    HEAT_ASK_WHAT = "Windows 自己不提供处理器温度，要装一个驱动程序才读得到。会装上开源的 PawnIO 驱动，和一个只报温度的小服务；服务只在系统监控开着时运行。选“安装”之后，Windows 会问你是否允许，发布者显示为“未知”。不装也能照常使用其他功能，以后可以在设置里安装或移除。";
-    HEAT_LATER = "不安装";
-    HEAT_ASKED = "问过是否安装处理器温度";
-    HEAT_ASKED_NOT = "还没有";
-    HEAT_ASKED_YES = "问过了";
+    HEAT_PROGRAM = "系统监控的读取服务";
+    HEAT_PROGRAM_WHAT = "系统监控开着时，把一般权限读不到的系统数据报给它：处理器温度、每条连接的收发、程序的账号和位置。只读取，没人使用时自己结束。";
+    READER = "用管理员身份读取";
+    READER_WHAT = "看得到所有程序的账号和位置、准确的网络用量，以及每条连接正在用多少网速。由一个小服务读取，只在系统监控开着时运行；它只读取，不改动任何东西，也不接受任何指令。打开后还可以启动或停止服务、改所有用户的启动项、结束 Windows 的进程，每一次 Windows 都会再问你。";
+    READER_ON = "打开";
+    READER_REMOVE = "移除服务";
+    READER_IS_ON = "已打开";
+    READER_IS_OFF = "已关闭。只看得到你自己账号的程序，网络是估算";
+    READER_IS_OFF_THERE = "已关闭，服务还在这台电脑上，但不会运行";
+    READER_MISSING = "读取服务还没有安装，现在用一般权限读取";
+    READER_OLDER = "读取服务是旧版，或无法确认版本。更新前用一般权限读取";
+    READER_INSTALLING = "正在安装读取服务。请在 Windows 的询问里选择是否允许";
+    READER_REMOVING = "正在移除读取服务。请在 Windows 的询问里选择是否允许";
+    READER_INSTALLED = "已打开管理员。";
+    READER_REMOVED = "读取服务移除了，现在用一般权限读取。";
+    READER_NOT = "没有打开管理员：{}。一般权限能读的照常显示，随时可以在设置里打开。";
+    READER_NOT_REMOVED = "读取服务没有完全移除：{}。";
+    READER_LATER_SAID = "没有打开管理员，随时可以在设置里打开。";
+    READER_OFF_SAID = "已关掉管理员。";
+    READER_BADGE = "管理员";
+    READER_BADGE_WHAT = "正在用管理员身份读取，可以在设置里关掉";
+    READER_NOTE = "打开管理员后，可以看到每条连接正在用多少网速";
+    READER_ASK = "系统监控会用管理员身份";
+    READER_ASK_WHAT = "这样才看得到整台电脑，像任务管理器那样。";
+    READER_ALL = "所有程序的数据";
+    READER_ALL_WHAT = "包括 Windows 自己的，不只是你打开的";
+    READER_LINKS = "每条连接的网速";
+    READER_LINKS_WHAT = "谁在下载、谁在上传、连到哪里";
+    READER_ONLY = "只读取，不改动";
+    READER_ONLY_WHAT = "由一个小服务读取，只在系统监控开着时运行，不接受任何指令";
+    READER_HEAT_WHAT = "会另外装上开源的 PawnIO 驱动，可以不装";
+    READER_ONCE = "接下来 Windows 会问一次，发布者显示为“未知”。之后打开不再问，设置里随时可以关掉。";
+    READER_THERE = "读取服务已经在这台电脑上，Windows 不会再问。设置里随时可以关掉。";
+    READER_GO = "继续";
+    READER_LATER = "先不用";
+    READER_OFF = "关闭";
+    READER_ASKED = "问过是否用管理员身份读取";
+    READER_ASKED_NOT = "还没有";
+    READER_ASKED_YES = "问过了";
 
     // As the plug-in is removed.
     REMOVE_TITLE = "移除系统监控";
@@ -1237,10 +1324,10 @@ words! {
     REMOVE_OTHERS = "两种选择都不改变任何启动项。这台电脑如果有其他账号，它们也可能有由系统监控停用的启动项和自己的数据；这里没有列出，也不会删除。";
     REMOVE = "移除";
     REMOVE_DELETING = "正在删除数据";
-    REMOVE_HEAT = "处理器温度的服务和 PawnIO 驱动会一起移除，Windows 会问你是否允许。驱动如果不是随它装上的，会留着。";
-    REMOVE_HEAT_GOING = "正在移除处理器温度的服务和驱动。请在 Windows 的询问里选择是否允许";
-    REMOVE_HEAT_LEFT = "处理器温度还没有移除";
-    REMOVE_HEAT_LEFT_WHAT = "{}。可以再试一次；也可以先移除系统监控，之后在 Windows 设置的“应用”里移除“系统监控的处理器温度”。它留着时不会自己运行。";
+    REMOVE_HEAT = "读取服务和随它装上的 PawnIO 驱动会一起移除，Windows 会问你是否允许。驱动如果不是随它装上的，会留着。";
+    REMOVE_HEAT_GOING = "正在移除读取服务。请在 Windows 的询问里选择是否允许";
+    REMOVE_HEAT_LEFT = "读取服务还没有移除";
+    REMOVE_HEAT_LEFT_WHAT = "{}。可以再试一次；也可以先移除系统监控，之后在 Windows 设置的“应用”里移除“系统监控的读取服务”。它留着时不会自己运行。";
     REMOVE_HEAT_AGAIN = "再试一次";
     REMOVE_ANYWAY = "照样移除系统监控";
     REMOVE_LEFT = "有数据没能删除";

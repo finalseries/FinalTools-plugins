@@ -279,7 +279,11 @@ pub fn only_where_it_can_be_set_back() {
         )
     };
     let maker = String::from_utf16_lossy(&maker);
-    let is_virtual = read.is_ok() && maker.starts_with("QEMU");
+    // Or one of GitHub's own, which is thrown away after the job.
+    let is = |name: &str, what: &str| std::env::var(name).as_deref() == Ok(what);
+    let is_hosted = is("GITHUB_ACTIONS", "true") && is("RUNNER_ENVIRONMENT", "github-hosted");
+    let is_virtual = read.is_ok()
+        && (maker.starts_with("QEMU") || (is_hosted && maker.starts_with("Microsoft")));
     let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
     assert!(is_virtual && is_meant, "not a computer to be set back");
 }

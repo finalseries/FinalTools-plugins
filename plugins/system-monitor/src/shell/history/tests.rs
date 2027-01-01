@@ -14,7 +14,7 @@ use crate::history::{Minute, FOLDER};
 use crate::originals::KEPT;
 use crate::settings::store::{State, Store};
 use crate::settings::{HISTORY, ITEMS, KEEP};
-use crate::shell::tests::{at, drawn, key, press, tab_to, Stage};
+use crate::shell::tests::{at, drawn, in_time, key, press, tab_to, Stage};
 use crate::shell::{Question, Start};
 
 /// The window and the other process, of which only the keeper of the history is there.
@@ -91,14 +91,11 @@ impl<'a> Both<'a> {
 
     #[track_caller]
     fn until(&mut self, is: impl Fn(&Shell) -> bool) {
-        for _ in 0..1000 {
+        let comes = in_time(|| {
             self.go_on();
-            if self.shell.update(self.cx, |s, _| is(s)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("it did not come");
+            self.shell.update(self.cx, |s, _| is(s))
+        });
+        assert!(comes, "it did not come");
     }
 
     fn press(&mut self, name: &str) {

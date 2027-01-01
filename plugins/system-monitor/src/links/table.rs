@@ -1,11 +1,15 @@
 //! The rows of the page of connections: what is in their cells, and where that puts them in the order.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use super::{reach, End, Key, Kind, Link, Reach};
+use crate::flows::groups::{total, Name};
+use crate::flows::speed;
 use crate::hosts::Host;
 use crate::listing::{self, Listable};
 use crate::metrics::identity::{Identity, Sequence};
+use crate::performance::units::bytes_a_second;
 use crate::processes::field::{created_at, Cell, Part, State as Lacking};
 use crate::processes::search::Query as Text;
 use crate::services::table::odd;
@@ -20,6 +24,10 @@ pub enum Field {
     Local,
     Remote,
     State,
+    Received,
+    Sent,
+    /// Both together: by this alone they are in order, and it is nowhere to be seen.
+    Speed,
     // Only of the one that is looked at closer.
     LocalAddress,
     LocalPort,
@@ -33,10 +41,15 @@ pub enum Field {
 
 use Field::*;
 
-pub const COLUMNS: [Field; 6] = [Process, Pid, Protocol, Local, Remote, State];
+pub const COLUMNS: [Field; 8] = [Process, Pid, Protocol, Local, Remote, State, Received, Sent];
+
+/// By what they can be in order, as the setting counts them.
+pub const ORDERS: [Field; 9] = [
+    Process, Pid, Protocol, Local, Remote, State, Received, Sent, Speed,
+];
 
 /// All, in the order in which they are read of one (SM-REQ-823).
-pub const ALL: [Field; 12] = [
+pub const ALL: [Field; 14] = [
     Protocol,
     LocalAddress,
     LocalPort,
@@ -44,6 +57,8 @@ pub const ALL: [Field; 12] = [
     RemoteAddress,
     RemotePort,
     State,
+    Received,
+    Sent,
     Created,
     Pid,
     Process,
@@ -54,6 +69,9 @@ pub const ALL: [Field; 12] = [
 impl Field {
     pub const fn name(self) -> Word {
         match self {
+            Received => words::LINK_RECEIVED,
+            Sent => words::LINK_SENT,
+            Speed => words::LINK_SPEED,
             Process => words::OF_HOST,
             Pid => words::OF_PID,
             Protocol => words::LINK_PROTOCOL,
@@ -74,6 +92,9 @@ impl Field {
     /// Its name among the controls, and in the settings.
     pub fn key(self) -> &'static str {
         match self {
+            Received => "received",
+            Sent => "sent",
+            Speed => "speed",
             Process => "process",
             Pid => "pid",
             Protocol => "protocol",
@@ -139,7 +160,15 @@ pub fn cell(of: &Link, field: Field, is_closer: bool) -> Cell {
     let own = |text: String| vec![Part::Own(text.into())];
     let not = || vec![Part::State(Lacking::NotApplicable)];
     let end = |end: Option<&End>, text: fn(&End) -> String| end.map_or_else(not, |e| own(text(e)));
+    let fast = |of: fn(&speed::Speed) -> f64, all: &Shown<speed::Speed>| match all {
+        Shown::Value(speed) => own(bytes_a_second(of(speed)).to_string()),
+        Shown::Reading => vec![Part::State(Lacking::Reading)],
+        Shown::Unavailable(why) => vec![Part::State(Lacking::Unavailable(*why))],
+    };
     match field {
+        Received => fast(|speed| speed.received, &of.speed),
+        Sent => fast(|speed| speed.sent, &of.speed),
+        Speed => fast(speed::Speed::both, &of.speed),
         Process => of.host.name_cell(),
         Pid => of.host.pid_cell(),
         Protocol => own(Kind::of(&of.key).name().to_owned()),
@@ -210,8 +239,15 @@ impl Query {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Number(u64),
-    Text(String),
+    Text(Arc<str>),
     End(End),
+    /// As fast as that, and by the name among those that are as fast: that from A to Z although the fastest is first.
+    Fast(u64, Reverse<Name>),
+}
+
+fn fast(speed: Option<speed::Speed>, of: &Link) -> Place {
+    let speed = speed.map_or(0., |speed| speed.both());
+    Place::Fast(speed as u64, Reverse(Name::of(of)))
 }
 
 pub type Table = listing::Table<Arc<Link>>;
@@ -221,6 +257,7 @@ impl Listable for Arc<Link> {
     type Field = Field;
     type Order = Place;
     type Query = Query;
+    type Group = Name;
 
     fn key(&self) -> &Key {
         &self.key
@@ -239,8 +276,28 @@ impl Listable for Arc<Link> {
                 let known = self.state.filter(|state| self::state(*state).is_some());
                 Place::Number(known?.into())
             }
-            _ => Place::Text(self.host.name()?.shown().to_lowercase()),
+            Received => Place::Number(self.speed.value()?.received as u64),
+            Sent => Place::Number(self.speed.value()?.sent as u64),
+            Speed => fast(self.speed.value(), self),
+            _ => {
+                self.host.name()?;
+                Place::Text(self.program.clone())
+            }
         })
+    }
+
+    fn group(&self) -> Option<Name> {
+        Some(Name::of(self))
+    }
+
+    fn order_of(all: &[&Self], by: Field) -> Option<Place> {
+        let total = || total(all.iter().map(|link| &***link));
+        match by {
+            Received => Some(Place::Number(total()?.received as u64)),
+            Sent => Some(Place::Number(total()?.sent as u64)),
+            Speed => Some(fast(total(), all.first()?)),
+            _ => all.first()?.order(by),
+        }
     }
 
     fn is_found(&self, query: &Query) -> bool {

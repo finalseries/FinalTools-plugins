@@ -2,6 +2,7 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod acts;
 mod aloud;
 mod background;
 mod controls;
@@ -16,6 +17,7 @@ mod pages;
 mod performance;
 mod processes;
 mod reading;
+mod served;
 mod services;
 mod startup;
 mod steady;
@@ -116,6 +118,10 @@ pub enum Letter {
     Heat,
     /// It was put into place or taken away, or not.
     HeatDone(crate::heat::ask::Verb, crate::heat::ask::Outcome),
+    /// One that is started for every account was switched, or not: which, whether off, and what came of it.
+    StartupDone(crate::startup::Key, bool, crate::acts::Outcome),
+    /// A service was started or stopped, or not.
+    ServiceDone(services::Came),
     #[cfg(feature = "trial")]
     Trial,
 }
@@ -235,8 +241,12 @@ enum Question {
     End,
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
-    /// To put what gives the temperature of the processor into place. The only one that comes by itself, and once.
-    Heat,
+    /// To read as an administrator, and whether with the temperature of the processor, where there is any use in that. The only
+    /// one that comes by itself, and once: also where another account has put the service there, as `is_there` says.
+    Reader {
+        heat: Option<bool>,
+        is_there: bool,
+    },
 }
 
 struct Asking {
@@ -345,6 +355,9 @@ pub struct Shell {
     before: Before,
     look: Look,
     elevated: bool,
+    /// As if the program were in its place that does what an administrator may.
+    #[cfg(test)]
+    has_acts: bool,
     build: u32,
     shown_as: String,
     private: bool,
@@ -362,6 +375,7 @@ pub struct Shell {
     going: Going,
     background: Background,
     heat: Heat,
+    served: served::Served,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -492,6 +506,8 @@ impl Shell {
             before: start.before,
             look: start.look,
             elevated: start.elevated,
+            #[cfg(test)]
+            has_acts: false,
             build: start.build,
             shown_as: start.shown_as,
             private: start.private,
@@ -507,6 +523,7 @@ impl Shell {
             going: Going::default(),
             background,
             heat: Heat::default(),
+            served: served::Served::default(),
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -619,7 +636,8 @@ impl Shell {
                 self.dress(window);
                 self.list_as_set(cx);
                 self.sync_keys();
-                self.offer_heat(window, cx);
+                self.sync_reader();
+                self.offer_reader(window, cx);
                 if self.leaves_after_all(window) {
                     return;
                 }
@@ -648,7 +666,7 @@ impl Shell {
                 self.minimized = is;
                 self.heat_seen();
                 self.begin_or_end_looking(window, cx);
-                self.offer_heat(window, cx);
+                self.offer_reader(window, cx);
             }
             Letter::News(_) => {
                 self.look = Look::now();
@@ -683,8 +701,12 @@ impl Shell {
                 }
             }
             Letter::Kept(result) => self.kept(result, window, cx),
-            Letter::Heat => self.offer_heat(window, cx),
-            Letter::HeatDone(verb, outcome) => self.heat_done(verb, outcome),
+            Letter::Heat => self.offer_reader(window, cx),
+            Letter::HeatDone(verb, outcome) => self.heat_done(verb, outcome, window, cx),
+            Letter::StartupDone(key, to_off, came) => {
+                self.startup_acted(&key, to_off, came, window, cx)
+            }
+            Letter::ServiceDone(came) => self.service_done(came, window, cx),
             #[cfg(feature = "trial")]
             // Twenty a second: without them the window is to be drawn as seldom as in what is shipped.
             Letter::Trial => return trial::look(self, cx),
@@ -891,6 +913,7 @@ impl Shell {
         self.keep(ask);
         self.dress(window);
         self.list_as_set(cx);
+        self.sync_reader();
         cx.notify();
     }
 
@@ -900,7 +923,7 @@ impl Shell {
         let back = controls.focused(window);
         // Nothing is lost by this one, and Windows asks again.
         let first = match question {
-            Question::Heat => controls::CONFIRM,
+            Question::Reader { .. } => controls::CONFIRM,
             _ => controls::CANCEL,
         };
         let first = controls.handle(first, cx);
@@ -944,8 +967,8 @@ impl Shell {
         if let Some(Question::History(asked)) = &question {
             self.history_not_confirmed(asked);
         }
-        if question == Some(Question::Heat) {
-            self.heat_answered(window, cx);
+        if matches!(question, Some(Question::Reader { .. })) {
+            self.reader_refused(window, cx);
         }
         question
     }
@@ -1002,9 +1025,8 @@ impl Shell {
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
-            Some(Question::Heat) => {
-                self.heat_answered(window, cx);
-                self.have_heat(crate::heat::ask::Verb::Install, window, cx);
+            Some(Question::Reader { heat, is_there }) => {
+                self.reader_agreed(heat == Some(true), is_there, window, cx);
             }
             Some(Question::Leave(_)) => {
                 self.answered_before_the_end(true);
