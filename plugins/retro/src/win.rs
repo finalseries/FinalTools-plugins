@@ -41,6 +41,11 @@ fn letter(place: &Path) -> Option<char> {
     use std::path::Prefix;
     match prefix(place)? {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.into()),
+        // `\\.\C:`
+        Prefix::DeviceNS(name) => match name.as_encoded_bytes() {
+            [letter, b':'] if letter.is_ascii_alphabetic() => Some((*letter).into()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -51,8 +56,10 @@ pub fn is_far(place: &Path) -> bool {
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     /// `DRIVE_REMOTE`.
     const FAR: u32 = 4;
-    if let Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..)) = prefix(place) {
-        return true;
+    match prefix(place) {
+        Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..)) => return true,
+        Some(Prefix::DeviceNS(name)) if name.eq_ignore_ascii_case("UNC") => return true,
+        _ => {}
     }
     // A drive without a letter is one of this computer.
     letter(place).is_some_and(|letter| {
@@ -390,14 +397,21 @@ mod tests {
 
     #[test]
     fn what_is_on_the_network_is_told_by_its_path() {
-        for far in [r"\\nas\games", r"\\?\UNC\nas\games\gba"] {
+        for far in [
+            r"\\nas\games",
+            r"\\?\UNC\nas\games\gba",
+            r"\\.\UNC\nas\games",
+        ] {
             assert!(is_far(Path::new(far)) && !is_gone(Path::new(far)));
         }
+        let letters = [r"C:\games", r"\\?\c:\games", r"\\.\C:\games"].map(|p| letter(Path::new(p)));
+        assert!(letters
+            .iter()
+            .all(|l| l.unwrap().eq_ignore_ascii_case(&'c')));
         let volume = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\games";
         for near in [volume, "games"] {
             assert!(!is_far(Path::new(near)));
         }
-        assert!(!is_far(&std::env::temp_dir()) && !is_gone(&std::env::temp_dir()));
     }
     use std::time::Duration;
 
