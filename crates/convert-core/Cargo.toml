@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Makes a file into another kind: pictures and PDFs into each other, many into one, a PDF into its pages, Word, Markdown and text into each other, and, with FFmpeg, sound and moving pictures. The original is never changed."
+description = "Makes a file into another kind: pictures and PDFs into each other, many into one, a PDF into its pages, what is written in a picture into text, Word, Markdown and text into each other, and, with FFmpeg, sound and moving pictures. The original is never changed."
 
 [lib]
 doctest = false
@@ -25,6 +25,10 @@ version = "0.101"
 features = [
     "Data_Pdf",
     "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Imaging",

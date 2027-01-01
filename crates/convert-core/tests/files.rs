@@ -996,6 +996,58 @@ fn a_picture_in_another_size_is_beside_it_and_of_its_kind() {
 }
 
 #[test]
+fn what_is_written_in_a_picture_becomes_a_text() {
+    let room = Room::new();
+    let page = made(&save(&room, "Paper.pdf", paper("Paper", 1)), To::Png);
+    // The page lies on its side.
+    let page = made(&page, To::Turned(270));
+    let text = match all(&[page], To::Read).remove(0).1 {
+        Ok(text) => text,
+        // Not every Windows has one.
+        Err(Failed::NoReader) => return println!("no recognizer here"),
+        Err(why) => panic!("{why}"),
+    };
+    assert_eq!(text.file_name().unwrap(), "Paper-270°.txt");
+    // What is in the field of the form comes after it.
+    let text = fs::read_to_string(text).unwrap();
+    assert!(text.starts_with("Paper 1\r\n"), "{text}");
+    let nothing = room.put("none.jpg", make::jpeg(&Dots::corners(SIZE), None));
+    assert!(matches!(failed(&nothing, To::Read), Failed::NoWords));
+    assert!(!room.names().contains(&"none.txt".into()));
+}
+
+#[test]
+fn a_background_of_one_colour_goes() {
+    let room = Room::new();
+    let from = image::RgbaImage::from_fn(90, 60, |x, y| {
+        let is_in = |edge| (edge..90 - edge).contains(&x) && (edge..60 - edge).contains(&y);
+        // A frame, so that there is some of it inside.
+        image::Rgba(if is_in(10) && !is_in(20) {
+            RED
+        } else {
+            [250, 250, 250, 255]
+        })
+    });
+    let path = room.0.join("a.bmp");
+    from.save(&path).unwrap();
+    for (inside, name) in [(false, "a-去背景.png"), (true, "a-去背景 (1).png")] {
+        let made = made(&path, To::Cut(inside));
+        assert_eq!(made.file_name().unwrap(), name);
+        let seen = seen(&made);
+        assert_eq!(seen.dimensions(), (90, 60));
+        assert_eq!(seen.get_pixel(0, 0).0[3], 0);
+        assert_eq!(seen.get_pixel(10, 10).0, RED);
+        assert_eq!(seen.get_pixel(45, 30).0[3], if inside { 0 } else { 255 });
+        assert!(matches!(
+            failed(&made, To::Cut(inside)),
+            Failed::NoBackground
+        ));
+    }
+    let many = room.put("b.png", make::png(&Dots::corners(SIZE), Png::default()));
+    assert!(matches!(failed(&many, To::Cut(false)), Failed::NotPlain));
+}
+
+#[test]
 fn a_turned_picture_has_its_corners_elsewhere() {
     let room = Room::new();
     let photo = room.put("a.jpg", make::jpeg(&Dots::corners(SIZE), None));
