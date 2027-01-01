@@ -750,7 +750,7 @@ impl Picture {
     }
 
     /// In so many hundredths of its width and height.
-    pub fn scaled(mut self, percent: u8) -> Result<Picture> {
+    pub fn scaled(mut self, percent: u16) -> Result<Picture> {
         let part = |side: u32| {
             let side = (u64::from(side) * u64::from(percent) + 50) / 100;
             side.clamp(1, u32::MAX.into()) as u32
@@ -874,7 +874,7 @@ impl Picture {
     }
 
     /// Of dots as `rgba` gives them.
-    fn on_screen(&self, dots: &[u8], size: (u32, u32), clear: bool) -> Result<Picture> {
+    pub fn on_screen(&self, dots: &[u8], size: (u32, u32), clear: bool) -> Result<Picture> {
         // SAFETY: Windows is told how many bytes there are, and copies them.
         let made = unsafe {
             let kind = &GUID_WICPixelFormat32bppRGBA;
