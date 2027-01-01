@@ -155,6 +155,8 @@ struct Disc {
     reach: Option<f32>,
     /// There is a picture of it as it is now.
     is_drawn: bool,
+    /// Moves with the ring when it becomes the other window.
+    background: draw::Background,
 }
 
 struct State {
@@ -704,8 +706,7 @@ impl State {
         if rests && disc.is_drawn {
             return None;
         }
-        disc.is_drawn = rests;
-        let mut map = self.painter.paint(&Scene {
+        let scene = Scene {
             parts: &disc.parts,
             files: disc.files,
             now: disc.motion.now(),
@@ -714,7 +715,10 @@ impl State {
             said,
             dark: self.dark,
             scale: disc.scale,
-        })?;
+        };
+        let map = self.painter.paint_on(&scene, Some(&mut disc.background));
+        disc.is_drawn = rests && map.is_some();
+        let mut map = map?;
         if let Some(reach) = disc.reach {
             draw::reaches(&mut map, reach);
         }
@@ -814,6 +818,7 @@ fn tell(say: Say) {
             scale: s.scale,
             reach: None,
             is_drawn: false,
+            background: draw::Background::default(),
         });
         // It may just have been going away.
         disc.motion.comes();
@@ -885,6 +890,7 @@ fn pressed(at: POINT) {
             scale,
             reach: None,
             is_drawn: false,
+            background: draw::Background::default(),
         });
         (s.phase, s.chosen, s.middle, s.scale) = (Phase::Held, None, middle, scale);
         s.quiet = Some(quiet);
@@ -964,6 +970,7 @@ fn takes(mut parts: Vec<Part>, files: usize, id: u8, at: (i32, i32)) {
             scale,
             reach: None,
             is_drawn: false,
+            background: draw::Background::default(),
         });
         if s.phase == Phase::Hidden {
             (s.middle, s.scale) = (at, scale);
@@ -1120,6 +1127,7 @@ impl IDropTarget_Impl for Target_Impl {
                     scale: s.scale,
                     reach: Some(s.reach),
                     is_drawn: false,
+                    background: draw::Background::default(),
                 });
                 (s.files, s.phase, s.chosen) = (files, Phase::Seen, None);
             }
