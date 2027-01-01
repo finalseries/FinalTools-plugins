@@ -2,7 +2,7 @@
 //! cards are all about the same tasks. Nothing here touches Windows: [`Desktop`] does.
 
 use ft_plugin_guest::core::process::AskFrom;
-use ft_plugin_guest::core::protocol::{Answer, ToPlugin};
+use ft_plugin_guest::core::protocol::{Answer, Level, ToPlugin};
 use ft_plugin_guest::core::settings::{Page as Settings, Value};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
@@ -34,6 +34,23 @@ pub(crate) enum Undo {
     Changed(Task),
 }
 
+impl Undo {
+    fn id(&self) -> &str {
+        match self {
+            Undo::Added(id) => id,
+            Undo::Done(task) | Undo::Removed(task) | Undo::Changed(task) => &task.id,
+        }
+    }
+}
+
+/// What FinalTools' list said of a text, which is what is put down when the person takes it: 半小时后 was read then.
+struct Asked {
+    ask: u32,
+    text: String,
+    brought: bool,
+    draft: Draft,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Page {
     List,
@@ -50,6 +67,8 @@ pub(crate) struct Edit {
     pub when: String,
     /// What was put into the second one, and what it means.
     pub was: (String, Due),
+    /// The person chose another day or time here.
+    moved: bool,
 }
 
 impl Edit {
@@ -60,6 +79,7 @@ impl Edit {
             title: task.title.clone(),
             was: (when.clone(), task.due),
             when,
+            moved: false,
         }
     }
 
@@ -90,6 +110,7 @@ impl Edit {
         };
         self.when = due.said(now.day);
         self.was = (self.when.clone(), due);
+        self.moved = true;
     }
 }
 
@@ -106,15 +127,19 @@ pub struct Desk {
     pictures: Pictures,
     pc: Box<dyn Desktop>,
     open: bool,
-    /// Opened from an answer: the first text is put down at once, and where that came from.
-    takes: Option<AskFrom>,
-    asked: Option<(u32, AskFrom)>,
+    /// Opened from an answer: the first text is put down at once.
+    takes: Option<Asked>,
+    asked: Option<Asked>,
     pub(crate) page: Page,
     /// What is in the input box.
     pub(crate) text: String,
+    /// What that says, as it was understood when it was written: what the person has seen is what is put down.
+    pub(crate) draft: Option<Draft>,
     /// The text that was put down, as long as it is still in the box.
     pub(crate) added: Option<String>,
     pub(crate) undo: Option<Undo>,
+    /// How much of a long list is shown: [`view::BATCH`] that many times.
+    pub(crate) batches: usize,
     /// The day the panel was drawn for.
     drawn: Option<Day>,
     /// What the clock looks at again changed.
@@ -141,8 +166,10 @@ impl Desk {
             asked: None,
             page: Page::List,
             text: String::new(),
+            draft: None,
             added: None,
             undo: None,
+            batches: 1,
             drawn: None,
             changes: 0,
         }
@@ -181,9 +208,7 @@ impl Desk {
         match message {
             ToPlugin::Open { answer, .. } => {
                 let asked = self.asked.take();
-                self.takes = asked
-                    .filter(|(n, _)| Some(*n) == answer)
-                    .map(|(_, from)| from);
+                self.takes = asked.filter(|a| Some(a.ask) == answer);
                 self.open = true;
                 // FinalTools has none of an earlier opening.
                 self.pictures = Pictures::default();
@@ -192,6 +217,7 @@ impl Desk {
                 }
                 self.changes += 1;
                 (self.page, self.text) = (Page::List, String::new());
+                (self.draft, self.batches) = (None, 1);
                 (self.added, self.undo) = (None, None);
                 // The text is on its way, and the list would be seen for a moment before it.
                 if self.takes.is_none() {
@@ -199,6 +225,14 @@ impl Desk {
                 }
             }
             ToPlugin::Input { text } => {
+                let takes = self.takes.take();
+                if text != self.text || takes.is_some() {
+                    let brought = takes.as_ref().is_some_and(|a| a.brought);
+                    self.draft = match &takes {
+                        Some(asked) if asked.text == text => Some(asked.draft.clone()),
+                        _ => Draft::read(&text, self.now().wall, brought),
+                    };
+                }
                 self.text = text;
                 if self.added.as_deref() != Some(&self.text) {
                     self.added = None;
@@ -206,8 +240,8 @@ impl Desk {
                 if !self.text.trim().is_empty() {
                     self.page = Page::List;
                 }
-                if let Some(from) = self.takes.take() {
-                    self.put_down(from == AskFrom::Attached);
+                if takes.is_some() {
+                    self.put_down();
                 }
                 self.draw();
             }
@@ -219,19 +253,19 @@ impl Desk {
                 self.open = false;
                 (self.page, self.takes) = (Page::List, None);
                 (self.added, self.undo) = (None, None);
-                self.text = String::new();
+                (self.text, self.draft) = (String::new(), None);
             }
             _ => {}
         }
     }
 
     /// Puts down what is in the box, once.
-    fn put_down(&mut self, brought: bool) {
+    fn put_down(&mut self) {
         if self.added.is_some() {
             return;
         }
         let now = self.now();
-        let Some(draft) = Draft::read(&self.text, now.wall, brought) else {
+        let Some(draft) = self.draft.clone() else {
             return;
         };
         let id = self.pc.number();
@@ -273,9 +307,9 @@ impl Desk {
     fn heard(&mut self, event: Event) {
         let now = self.now();
         match event {
-            Event::Entered { .. } => self.put_down(false),
+            Event::Entered { .. } => self.put_down(),
             Event::Acted { action, .. } => match &*action {
-                view::ADD => self.put_down(false),
+                view::ADD => self.put_down(),
                 view::SAVE => self.save_edit(),
                 view::DELETE => {
                     if let Page::Edit(edit) = &self.page {
@@ -292,6 +326,7 @@ impl Desk {
                 view::UNDO => self.take_back(),
                 view::ALL_DONE => self.page = Page::Done,
                 view::BACK => self.page = Page::List,
+                more if more.starts_with(view::MORE) => self.batches += 1,
                 _ => {
                     if let Page::Edit(edit) = &mut self.page {
                         if let Some(day) = view::quick_day(&id, now.wall.day) {
@@ -300,8 +335,8 @@ impl Desk {
                     }
                 }
             },
-            Event::RowClicked { list, row } => match &*list {
-                view::DRAFT => self.put_down(false),
+            Event::RowClicked { list, row } => match view::part_of(&list) {
+                view::DRAFT => self.put_down(),
                 view::DONE => {
                     let before = self.book.change(&row, now, |t| {
                         // What was due meanwhile is not told of all at once.
@@ -346,7 +381,10 @@ impl Desk {
         if let Page::Edit(edit) = &mut self.page {
             match id {
                 view::TITLE => edit.title = value,
-                view::WHEN => edit.when = value,
+                view::WHEN if edit.when != value => {
+                    edit.when = value;
+                    edit.moved = true;
+                }
                 _ => {}
             }
         }
@@ -385,8 +423,13 @@ impl Desk {
         }
         let now = self.now().wall;
         let draft = Draft::read(text, now, brought)?;
-        self.asked = Some((ask, from));
-        let about = draft.about(now.day);
+        self.asked = Some(Asked {
+            ask,
+            text: text.into(),
+            brought,
+            draft: draft.clone(),
+        });
+        let about = draft.about(now, self.book.settings.remind);
         let (title, text) = match brought {
             true => ("加到待办".into(), format!("{} · {about}", draft.title)),
             false => (draft.title, about),
@@ -448,31 +491,64 @@ impl Desk {
         (scene, next.map(|next| now.until(next)))
     }
 
-    /// The person pressed something on a card.
+    /// The person pressed something on a card. One that is not due any more was changed in the panel just before, and the card was
+    /// about what it no longer is.
     pub fn act(&mut self, act: Act) {
         let now = self.now();
-        let told = |t: &mut Task| t.told = true;
-        let before = match &act {
-            Act::Done(id) => self.book.change(id, now, |t| t.done = Some(now.unix)),
-            Act::Later(id) => self.book.change(id, now, |t| {
-                t.again = Some(now.wall.plus(AGAIN));
-            }),
-            Act::Tomorrow(id) => {
-                let due = self.book.find(id).map(|t| tomorrow(&t.due, now.wall.day));
-                due.and_then(|due| self.book.set_due(id, due, now))
-            }
-            Act::Close(id) => self.book.change(id, now, told),
-            Act::CloseAll => {
-                let due = self.book.due(now.wall).0;
-                let due: Vec<_> = due.iter().map(|t| t.id.clone()).collect();
-                due.iter()
-                    .filter_map(|id| self.book.change(id, now, told))
-                    .last()
-            }
+        let due: Vec<_> = self.book.due(now.wall).0;
+        let mut ids: Vec<_> = due.iter().map(|t| t.id.clone()).collect();
+        if let Act::Done(id) | Act::Later(id) | Act::Tomorrow(id) | Act::Close(id) = &act {
+            ids.retain(|due| due == id);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        for id in &ids {
+            match act {
+                Act::Done(_) => self.book.change(id, now, |t| t.done = Some(now.unix)),
+                Act::Later(_) => self.book.change(id, now, |t| {
+                    t.again = Some(now.wall.plus(AGAIN));
+                }),
+                Act::Tomorrow(_) => {
+                    let due = self.book.find(id).map(|t| tomorrow(&t.due, now.wall.day));
+                    due.and_then(|due| self.book.set_due(id, due, now))
+                }
+                Act::Close(_) | Act::CloseAll => self.book.change(id, now, |t| t.told = true),
+            };
+        }
+        // What the panel would take back is how it was before this.
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|u| ids.iter().any(|id| id == u.id()))
+        {
+            self.undo = None;
+        }
+        self.follow(&ids);
+        self.keep();
+        if self.unsaved {
+            // The card is gone, and the panel, which says so too, may not be there.
+            self.remote.notify(view::UNSAVED, Level::Warning);
+        }
+        self.show();
+    }
+
+    /// One of these was changed by its card while the person changes it in the panel: that goes on with how it is now.
+    fn follow(&mut self, ids: &[String]) {
+        let today = self.now().wall.day;
+        let Page::Edit(edit) = &mut self.page else {
+            return;
         };
-        if before.is_some() {
-            self.keep();
-            self.show();
+        if !ids.contains(&edit.id) {
+            return;
+        }
+        match self.book.find(&edit.id).filter(|t| t.is_open()) {
+            None => self.page = Page::List,
+            Some(task) if !edit.moved => {
+                edit.when = task.due.said(today);
+                edit.was = (edit.when.clone(), task.due);
+            }
+            Some(_) => {}
         }
     }
 

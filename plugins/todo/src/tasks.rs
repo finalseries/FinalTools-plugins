@@ -176,18 +176,22 @@ impl Draft {
         })
     }
 
-    /// What is put down, in one line under its title.
-    pub fn about(&self, today: Day) -> String {
-        about(&self.due, today, self.repeats)
+    /// What is put down, in one line under its title; see [`about`].
+    pub fn about(&self, now: Moment, remind: bool) -> String {
+        about(&self.due, now, remind, self.repeats)
     }
 }
 
-/// 明天 15:00 提醒, 周五 or 没有日期.
-pub fn about(due: &Due, today: Day, repeats: bool) -> String {
-    let mut said = match due.said(today) {
-        none if none.is_empty() => "没有日期".into(),
-        said if due.minute.is_some() => format!("{said} 提醒"),
-        said => said,
+/// 明天 15:00 提醒, 周五 or 没有日期. That the person is told of it is said only where that is so: not with that turned off, `remind`, nor
+/// of a time that is over.
+pub fn about(due: &Due, now: Moment, remind: bool, repeats: bool) -> String {
+    let said = due.said(now.day);
+    let mut said = match due.moment() {
+        _ if said.is_empty() => "没有日期".into(),
+        None => said,
+        Some(at) if at <= now => format!("{said}，时间已过，不会提醒"),
+        Some(_) if remind => format!("{said} 提醒"),
+        Some(_) => format!("{said}，提醒已关闭"),
     };
     if repeats {
         said += "，先记这一次，还不会重复";
@@ -442,7 +446,7 @@ pub(crate) mod tests {
 
     fn read(text: &str) -> (String, String) {
         let draft = Draft::read(text, at(10, 0).wall, false).unwrap();
-        (draft.about(day("2026-12-08")), draft.title)
+        (draft.about(at(10, 0).wall, true), draft.title)
     }
 
     fn book(all: &[&str]) -> Book {

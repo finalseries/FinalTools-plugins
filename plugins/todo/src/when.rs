@@ -360,7 +360,8 @@ fn numbered(text: &str, to: usize, n: u32, date: Option<Date>) -> Found {
 /// The next `n`th of `month` there is, or that of `year`.
 fn month_day(today: Date, month: u32, n: u32, year: Option<i32>) -> Option<Date> {
     let this = today.date().0;
-    let years = year.map_or([this, this + 1], |y| [y, y]);
+    // 2月29日 is there again after as many as eight years.
+    let years = year.map_or(this..=this + 8, |y| y..=y);
     soonest(today, years.map(|y| Date::new(y, month, n)))
 }
 
@@ -554,7 +555,13 @@ fn one_day_at(text: &str, i: usize, today: Date) -> Option<Found> {
         if let Some(more) = at(&MORE_WEEK, text, week.to) {
             return Some(Found::none(more.to));
         }
-        let date = weekday(today, zh_week(week.text(2)), week.get(1) == Some("下"));
+        let (which, wd) = (week.get(1), zh_week(week.text(2)));
+        let date = weekday(today, wd, which == Some("下"));
+        // 本周一 on a Tuesday is over, and not the next one.
+        let left = (7 - today.weekday()).rem_euclid(7);
+        if matches!(which, Some("这" | "本")) && date > today.plus(left) {
+            return Some(no_day(text, week.to, today));
+        }
         return Some(weekday_or(text, week.to, today, date));
     }
     // Ours: NextTodo leaves it, as it may be either day.
@@ -597,7 +604,7 @@ fn one_day_at(text: &str, i: usize, today: Date) -> Option<Found> {
     if !in_date && !matches!(last, Some('大' | '小')) {
         if let Some(of) = at(&DAY_OF, text, i) {
             let n = num(of.text(1));
-            let date = soonest(today, [0, 1].map(|more| nth_of(today, more, n)));
+            let date = soonest(today, (0..12).map(|more| nth_of(today, more, n)));
             let day = numbered(text, of.to, n, date);
             let long = last.is_some_and(|c| "续近每前后".contains(c));
             let timed = || time_at(text, past(&JOIN, text, day.to), true, None, false).is_some();
@@ -744,7 +751,7 @@ const LAST: u16 = DAY - 1;
 /// `h:m`, in the part of the day `period`, and whether that is after midnight; none if it is no time of it.
 fn clock(h: u32, m: u16, period: Option<Period>) -> Option<(u16, bool)> {
     let night = period.and_then(Period::night);
-    let mut h = u16::try_from(h).ok()?;
+    let mut h = u16::try_from(h).ok().filter(|h| *h <= 24)?;
     if m == 0 && (h == 24 || (night.is_some() && h % 12 == 0)) {
         return Some((LAST, false));
     }
@@ -968,7 +975,12 @@ fn read_at(text: &str, i: usize, now: Moment, today: Date) -> Read {
     let d = later_at(text, start, now)
         .or_else(|| day_at(text, start, today))
         .or_else(|| overnight(text, start, today));
-    let j = d.map_or(start, |d| past(&JOIN, text, d.to));
+    let j = match (d, &every) {
+        (Some(d), _) => past(&JOIN, text, d.to),
+        // As in every day at 9am.
+        (None, Some(_)) => past(&JOIN, text, start),
+        (None, None) => start,
+    };
     // None follows one to the minute.
     let read = match d {
         Some(d) if d.minute.is_some() => Times::None,

@@ -3,12 +3,12 @@
 use ft_plugin_guest::core::protocol::PictureId;
 use ft_plugin_guest::core::settings::{Group, Page as Settings};
 use ft_plugin_guest::core::ui::{
-    Action, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree, ESC, MAX_ROWS,
+    Action, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree, ESC,
 };
 
 use crate::day::{Day, Moment};
 use crate::desk::{Desk, Edit, Page, Undo};
-use crate::tasks::{about, Draft, Task, Trouble};
+use crate::tasks::{about, Draft, Due, Task, Trouble};
 
 pub const ADD: &str = "add";
 pub const SAVE: &str = "save";
@@ -38,8 +38,10 @@ pub const PICTURES: [(PictureId, &[u8]); 2] = [
     (PictureId(1), include_bytes!("../icons/done.png")),
 ];
 
-/// Of those that are done, and of each other list.
-const MOST_DONE: usize = 200;
+/// Rows of a list that are shown at first, and that many more with each press of its button.
+pub const BATCH: usize = 200;
+/// The button under `today` is `more.today`, and what it brings is the list `today.1`.
+pub const MORE: &str = "more.";
 /// Characters of a title in a line about it.
 const BRIEF: usize = 24;
 
@@ -130,10 +132,7 @@ fn row(task: &Task, part: Part, now: Moment) -> ListRow {
     if part == Part::Today && task.due.moment().is_some_and(|m| m < now) {
         says += " · 时间已过";
     }
-    if let Some(again) = task.again.filter(|_| task.rings().is_some()) {
-        let again = crate::day::clock(again.minute);
-        says += &format!(" · {again} 再提醒");
-    }
+    says += &again(task);
     let button = |id: &str, label: &str| RowButton {
         id: id.into(),
         label: label.into(),
@@ -156,14 +155,46 @@ fn row(task: &Task, part: Part, now: Moment) -> ListRow {
     }
 }
 
-fn list(id: &str, tasks: &[&Task], part: Part, now: Moment) -> Node {
-    let rows = tasks.iter().take(MAX_ROWS).map(|t| row(t, part, now));
-    node(
-        id,
-        Kind::List {
-            rows: rows.collect(),
-        },
-    )
+/// What `today.1` is the rest of.
+pub fn part_of(list: &str) -> &str {
+    list.split('.').next().unwrap_or(list)
+}
+
+/// As many as are to be shown, and a button for the others.
+fn list(desk: &Desk, id: &str, tasks: &[&Task], part: Part, to: &mut Vec<Node>) {
+    let now = desk.now().wall;
+    for (n, tasks) in tasks.chunks(BATCH).take(desk.batches).enumerate() {
+        let rows = tasks.iter().map(|t| row(t, part, now)).collect();
+        let id = match n {
+            0 => id.into(),
+            n => format!("{id}.{n}"),
+        };
+        to.push(node(&id, Kind::List { rows }));
+    }
+    let rest = tasks.len().saturating_sub(BATCH * desk.batches);
+    if rest > 0 {
+        to.push(press(
+            &format!("{MORE}{id}"),
+            &format!("还有 {rest} 件，显示更多"),
+        ));
+    }
+}
+
+/// What is said of a task with this day and time. One whose card is up, or comes again, is not over with its time.
+fn says(desk: &Desk, task: &Task, due: &Due) -> String {
+    let (now, remind) = (desk.now().wall, desk.book.settings.remind);
+    let over = due.moment().is_some_and(|m| m <= now);
+    match task.rings() {
+        Some(_) if over && remind && *due == task.due => due.said(now.day) + &again(task),
+        _ => about(due, now, remind, false),
+    }
+}
+
+fn again(task: &Task) -> String {
+    let again = task.again.filter(|_| task.rings().is_some());
+    again.map_or(String::new(), |m| {
+        format!(" · {} 再提醒", crate::day::clock(m.minute))
+    })
 }
 
 pub fn tree(desk: &Desk) -> Tree {
@@ -171,12 +202,12 @@ pub fn tree(desk: &Desk) -> Tree {
     let mut children = troubles(desk);
     match &desk.page {
         Page::Edit(edit) => edit_page(desk, edit, now, &mut children),
-        Page::Done => done_page(desk, now, &mut children),
+        Page::Done => done_page(desk, &mut children),
         Page::List => {
-            let draft = Draft::read(&desk.text, now, false).filter(|_| desk.added.is_none());
-            children.extend(undo(desk, now));
+            let draft = desk.draft.as_ref().filter(|_| desk.added.is_none());
+            children.extend(undo(desk));
             match draft {
-                Some(draft) => draft_page(desk, &draft, now, &mut children),
+                Some(draft) => draft_page(desk, draft, now, &mut children),
                 None => lists(desk, now, &mut children),
             }
         }
@@ -208,22 +239,22 @@ fn troubles(desk: &Desk) -> Vec<Node> {
 }
 
 /// What was done last, and the button that takes it back.
-fn undo(desk: &Desk, now: Moment) -> Option<Node> {
-    let says = match desk.undo.as_ref()? {
+fn undo(desk: &Desk) -> Option<Node> {
+    let text_of = match desk.undo.as_ref()? {
         Undo::Added(id) => {
             let task = desk.book.find(id)?;
-            let about = about(&task.due, now.day, false);
+            let about = says(desk, task, &task.due);
             format!("已记下{} · {about}", brief(&task.title))
         }
         Undo::Done(task) => format!("已完成{}", brief(&task.title)),
         Undo::Removed(task) => format!("已删除{}", brief(&task.title)),
         Undo::Changed(task) => {
             let task = desk.book.find(&task.id)?;
-            let about = about(&task.due, now.day, false);
+            let about = says(desk, task, &task.due);
             format!("已改成{} · {about}", brief(&task.title))
         }
     };
-    let children = vec![text("did", says, TextStyle::Body), press(UNDO, "撤销")];
+    let children = vec![text("did", text_of, TextStyle::Body), press(UNDO, "撤销")];
     Some(node("last", Kind::Row { children }))
 }
 
@@ -242,7 +273,7 @@ fn lists(desk: &Desk, now: Moment, to: &mut Vec<Node>) {
         }
         any = true;
         to.push(hint(&format!("{id}.title"), title));
-        to.push(list(id, tasks, part, now));
+        list(desk, id, tasks, part, to);
     }
     if !any {
         to.push(text("none", "没有要做的事", TextStyle::Title));
@@ -260,7 +291,7 @@ fn draft_page(desk: &Desk, draft: &Draft, now: Moment, to: &mut Vec<Node>) {
         id: "new".into(),
         icon: None,
         title: draft.title.clone(),
-        subtitle: draft.about(now.day),
+        subtitle: draft.about(now, desk.book.settings.remind),
         right: "Enter 记下".into(),
         buttons: vec![],
     }];
@@ -275,21 +306,17 @@ fn draft_page(desk: &Desk, draft: &Draft, now: Moment, to: &mut Vec<Node>) {
         .collect();
     if !there.is_empty() {
         to.push(hint("there.title", "已经有的"));
-        to.push(list("there", &there, Part::Other, now));
+        list(desk, "there", &there, Part::Other, to);
     }
     let actions = vec![action(ADD, "记下", "", true)];
     to.push(node("actions", Kind::Actions { actions }));
 }
 
-fn done_page(desk: &Desk, now: Moment, to: &mut Vec<Node>) {
-    to.extend(undo(desk, now));
+fn done_page(desk: &Desk, to: &mut Vec<Node>) {
+    to.extend(undo(desk));
     let done = desk.book.done();
     to.push(hint("done.title", "已完成。点一下，放回要做的"));
-    let shown = &done[..done.len().min(MOST_DONE)];
-    to.push(list(DONE, shown, Part::Done, now));
-    if done.len() > MOST_DONE {
-        to.push(hint("done.more", format!("只列出最近的 {MOST_DONE} 件")));
-    }
+    list(desk, DONE, &done, Part::Done, to);
     to.push(press(BACK, "返回"));
 }
 
@@ -317,11 +344,11 @@ fn edit_page(desk: &Desk, edit: &Edit, now: Moment, to: &mut Vec<Node>) {
     let days = QUICK.map(|(id, label)| press(id, label)).into();
     to.push(node("days", Kind::Row { children: days }));
     let due = edit.due(now);
-    let says = match &due {
-        Some(due) => about(due, now.day, false),
+    let means = match due.as_ref().zip(desk.book.find(&edit.id)) {
+        Some((due, task)) => says(desk, task, due),
         None => "没认出这个时间。可以写：周五 15:00、1月19日、半小时后".into(),
     };
-    to.push(hint("means", says));
+    to.push(hint("means", means));
     let right = due.is_some() && !edit.title.trim().is_empty();
     let esc = desk.takes_esc();
     let mut actions = vec![action(SAVE, "保存", "", right)];

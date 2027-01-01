@@ -254,3 +254,66 @@ fn what_repeats_is_read_for_the_first_time() {
         assert_eq!(find_at(text, "10:00"), None, "{text}");
     }
 }
+
+#[test]
+fn a_day_is_looked_for_as_far_as_the_next_there_is() {
+    let now = |date: &str, minute| Moment {
+        day: day(date),
+        minute,
+    };
+    let first = |text: &str, now| find(text, now).map(|w| (String::from(w.day), w.minute));
+    let morning = now("2026-12-08", 600);
+    let on = |date: &str, hour: u16| Some((date.to_owned(), Some(hour * 60)));
+    assert_eq!(first("2月29日早上9点体检", morning), on("2028-02-29", 9));
+    let late = now("2097-01-01", 600);
+    assert_eq!(first("2月29日早上9点体检", late), on("2104-02-29", 9));
+    assert_eq!(first("2027年2月29日早上9点体检", morning), None);
+    assert_eq!(first("2月30日早上9点体检", morning), None);
+    let end = now("2027-01-31", 600);
+    assert_eq!(first("30号上午9点还款", end), on("2027-03-30", 9));
+    assert_eq!(first("32号上午9点还款", end), None);
+}
+
+#[test]
+fn a_day_of_this_week_that_is_over_is_not_the_next() {
+    assert_eq!(find_at("本周一下午3点开会", "10:00"), None);
+    assert_eq!(find_at("这周一开会", "10:00"), None);
+    for (text, date) in [
+        ("本周二下午3点开会", "2026-12-08"),
+        ("这周五开会", "2026-12-11"),
+        ("本周日大扫除", "2026-12-13"),
+        ("周一开会", "2026-12-14"),
+        ("下周一开会", "2026-12-14"),
+    ] {
+        assert_eq!(find_at(text, "10:00").unwrap().day, day(date), "{text}");
+    }
+    let sunday = Moment {
+        day: day("2026-12-13"),
+        minute: 600,
+    };
+    assert_eq!(find("本周日大扫除", sunday).unwrap().day, sunday.day);
+    assert_eq!(find("本周六大扫除", sunday), None);
+}
+
+#[test]
+fn an_hour_no_day_has_is_no_time() {
+    for text in ["今晚36点交报告", "今天晚上48点开会"] {
+        assert!(
+            find_at(text, "10:00").is_none_or(|w| w.minute.is_none()),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        find_at("今晚24点交报告", "10:00").unwrap().minute,
+        Some(1439)
+    );
+}
+
+#[test]
+fn every_day_at_a_time_repeats() {
+    let w = find_at("Take medicine every day at 9am", "10:00").unwrap();
+    assert_eq!(
+        (w.day, w.minute, w.repeats),
+        (day("2026-12-09"), Some(540), true)
+    );
+}

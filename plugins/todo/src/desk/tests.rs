@@ -475,6 +475,144 @@ fn the_settings_say_what_is_so_and_do_what_is_set() {
 }
 
 #[test]
+fn what_was_seen_is_what_is_put_down() {
+    let mut p = Person::new();
+    let text = "半小时后 开会";
+    let a = p.desk.answer(1, text, AskFrom::Keyword).unwrap();
+    assert_eq!(a.text, "今天 10:30 提醒");
+    p.clock(10, 5);
+    p.open(Some(1));
+    p.write(text);
+    assert_eq!(p.list("today"), [pair("开会", "10:30")]);
+    p.write("");
+    p.write("半小时后 喝水");
+    assert_eq!(p.list("draft")[0].1, "今天 10:35 提醒");
+    p.clock(10, 20);
+    p.act(view::ADD);
+    assert_eq!(p.list("today")[1], pair("喝水", "10:35"));
+}
+
+#[test]
+fn a_reminder_is_promised_only_where_there_is_one() {
+    let mut p = Person::new();
+    p.open(None);
+    p.write("明天 15:00 开会");
+    assert_eq!(p.list("draft")[0].1, "明天 15:00 提醒");
+    p.desk.set(view::REMIND, &Value::On(false)).unwrap();
+    p.write("明天 15:00 开会");
+    assert_eq!(p.list("draft")[0].1, "明天 15:00，提醒已关闭");
+    p.act(view::ADD);
+    assert!(p.reads("did").ends_with("明天 15:00，提醒已关闭"));
+    p.desk.set(view::REMIND, &Value::On(true)).unwrap();
+    p.write("今天上午9点 开会");
+    assert_eq!(p.list("draft")[0].1, "今天 09:00，时间已过，不会提醒");
+}
+
+#[test]
+fn a_card_and_the_panel_do_not_undo_each_other() {
+    let edited = |p: &mut Person| {
+        p.open(None);
+        p.add("今天10:30 开会");
+        p.clock(10, 30);
+        p.write("");
+        p.row("today", Some(view::EDIT));
+        p.event(Event::Changed {
+            id: "title".into(),
+            value: "开大会".into(),
+        });
+        p.desk.cards().0.cards[0].id.clone()
+    };
+    // Put off by its card while the title is changed: both are kept.
+    let mut p = Person::new();
+    let id = edited(&mut p);
+    p.desk.act(Act::Tomorrow(id.clone()));
+    p.act(view::SAVE);
+    assert_eq!(p.list("later"), [pair("开大会", "明天 10:30")]);
+    assert!(!p.kept().tasks[0].told);
+    // That card was still to be seen for a moment: it says nothing of the new day.
+    p.desk.act(Act::Close(id.clone()));
+    p.desk.act(Act::Done(id));
+    let task = p.kept().tasks[0].clone();
+    assert!(!task.told && task.is_open());
+    // A day that was chosen here is the last word.
+    let mut p = Person::new();
+    let id = edited(&mut p);
+    p.press("day.monday");
+    p.desk.act(Act::Tomorrow(id));
+    p.act(view::SAVE);
+    assert_eq!(p.list("later"), [pair("开大会", "周一 10:30")]);
+    // Done by its card: there is nothing to change any more.
+    let mut p = Person::new();
+    let id = edited(&mut p);
+    p.desk.act(Act::Done(id));
+    assert_eq!(p.desk.page, Page::List);
+    // Nor is what the card did taken back with what was done before.
+    let mut p = Person::new();
+    let id = edited(&mut p);
+    p.act(view::SAVE);
+    assert_eq!(p.reads("did"), "已改成「开大会」 · 今天 10:30");
+    p.desk.act(Act::Done(id));
+    p.write("");
+    assert!(p.node(view::UNDO).is_none());
+    assert!(p.kept().tasks[0].done.is_some());
+}
+
+#[test]
+fn a_card_whose_work_is_not_kept_says_so() {
+    let mut p = Person::new();
+    p.open(None);
+    p.add("今天10:30 开会");
+    p.tell(ToPlugin::Close);
+    p.clock(10, 30);
+    // Nothing can be written where a folder stands in the way.
+    std::fs::create_dir(p.folder.0.join("todo.json.new")).unwrap();
+    let id = p.desk.cards().0.cards[0].id.clone();
+    sent();
+    p.desk.act(Act::Done(id));
+    let says = |m: &FromPlugin| match m {
+        FromPlugin::Notify { text, .. } => Some(text.clone()),
+        _ => None,
+    };
+    let said: Vec<_> = sent().iter().filter_map(|(m, _)| says(m)).collect();
+    assert_eq!(said, [view::UNSAVED]);
+}
+
+#[test]
+fn a_long_list_is_shown_part_by_part() {
+    let mut p = Person::new();
+    let now = at(10, 0);
+    for n in 0..450 {
+        let draft = Draft::read(&format!("买菜 第{n}回"), now.wall, false).unwrap();
+        p.desk.book.add(format!("n{n}"), &draft, now);
+    }
+    p.open(None);
+    let shown = |p: &Person| ["some", "some.1", "some.2"].map(|id| p.rows(id).len());
+    assert_eq!(shown(&p), [200, 0, 0]);
+    p.press("more.some");
+    assert_eq!(shown(&p), [200, 200, 0]);
+    p.press("more.some");
+    assert_eq!(shown(&p), [200, 200, 50]);
+    assert!(p.node("more.some").is_none());
+    p.row("some.2", None);
+    assert_eq!(p.desk.book.done().len(), 1);
+    // And so are those that are found.
+    p.open(None);
+    p.write("买菜");
+    assert_eq!(p.rows("there").len(), 200);
+    p.press("more.there");
+    assert_eq!(p.rows("there.1").len(), 200);
+    // Those that are done come back from any part of theirs.
+    for task in &mut p.desk.book.tasks {
+        task.done = Some(1);
+    }
+    p.open(None);
+    p.press(view::ALL_DONE);
+    p.press("more.done");
+    p.row("done.1", None);
+    assert_eq!(p.desk.book.done().len(), 449);
+}
+
+#[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
 fn store_shots() {
     let Some(mut shots) = ft_plugin_run::shots::Shots::of("todo") else {
