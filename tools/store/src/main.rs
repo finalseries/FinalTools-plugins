@@ -141,7 +141,7 @@ struct Told {
     cost: String,
     #[serde(default)]
     note: String,
-    #[serde(default, deserialize_with = "page::parts")]
+    #[serde(default)]
     shots: Vec<ToldShot>,
 }
 
@@ -916,6 +916,9 @@ fn check(
             None,
         )?;
         let page = page.ok_or_else(|| format!("{id} has no {STORE_FILE}"))?;
+        if page.category.is_none() {
+            return Err(format!("{id} has no category"));
+        }
         Ok(match page.news {
             Some(news) => format!("OK {id}: {:?} of {}, {}", news.kind, news.since, news.title),
             None => format!("OK {id}: no news"),
@@ -1423,6 +1426,23 @@ mod tests {
         assert!(all.iter().all(Result::is_ok), "{all:?}");
         let some = check(&plugins, &front, &["roon".into(), "nothing".into()]).unwrap();
         assert!(some[0].is_ok() && some[1].is_err() && some.len() == 2);
+    }
+
+    #[test]
+    fn check_wants_a_category_but_no_pictures() {
+        let s = Scratch::new("category");
+        std::fs::create_dir_all(s.path("echo/store")).unwrap();
+        std::fs::write(s.path("echo/plugin.json"), MANIFEST).unwrap();
+        let checked = |category: &str| {
+            let told = format!(
+                r#"{{ "version": "0.2.0", "released": "2027-01-01", "summary": "一句话", {category}
+                "features": ["能做什么"], "changes": ["第一版"], "shots": [] }}"#
+            );
+            std::fs::write(s.path("echo/store/store.json"), told).unwrap();
+            check(&s.0, &s.0, &["echo".into()]).unwrap().remove(0)
+        };
+        checked(r#""category": "ask","#).unwrap();
+        assert_eq!(checked("").unwrap_err(), "echo has no category");
     }
 
     #[test]
