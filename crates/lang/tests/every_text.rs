@@ -372,18 +372,23 @@ fn sources(folder: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The faults of a crate. Unless it `must` have English, nothing for one that has no text in both languages yet.
-fn look(folder: &Path, must: bool) -> Vec<String> {
+/// The sources of a crate.
+fn of_crate(folder: &Path) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     sources(&folder.join("src"), &mut files);
     files.sort();
-    let files: Vec<(PathBuf, String)> = files
+    files
         .into_iter()
         .map(|f| {
             let source = std::fs::read_to_string(&f).unwrap();
             (f, source)
         })
-        .collect();
+        .collect()
+}
+
+/// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has no text in both
+/// languages yet.
+fn look(files: &[(PathBuf, String)], must: bool) -> Vec<String> {
     let begun = |source: &str| {
         let pairs = ["tr!(", "trf!(", "Text::new("];
         source.contains("lang::") && pairs.iter().any(|b| source.contains(b))
@@ -392,7 +397,7 @@ fn look(folder: &Path, must: bool) -> Vec<String> {
         return Vec::new();
     }
     let (mut of_tests, mut all) = (Vec::new(), Vec::new());
-    for (file, source) in &files {
+    for (file, source) in files {
         let read = read(source);
         let own = matches!(
             file.file_stem().and_then(|s| s.to_str()),
@@ -441,7 +446,7 @@ fn no_text_is_in_chinese_alone() {
                 continue;
             }
             let must = only.is_some() || group == "plugins" && !NOT_YET.contains(&&*name);
-            for fault in look(&folder, must) {
+            for fault in look(&of_crate(&folder), must) {
                 writeln!(said, "{}", fault.trim_start_matches(r"\\?\")).unwrap();
             }
         }
@@ -455,10 +460,8 @@ fn no_text_is_in_chinese_alone() {
 
 #[test]
 fn a_plug_in_without_any_english_is_found() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("every-text");
-    std::fs::create_dir_all(folder.join("src")).unwrap();
-    std::fs::write(folder.join("src/lib.rs"), "fn a() { f(\"甲\") }").unwrap();
-    let (must, may) = (look(&folder, true), look(&folder, false));
+    let files = [(PathBuf::from("lib.rs"), "fn a() { f(\"甲\") }".into())];
+    let (must, may) = (look(&files, true), look(&files, false));
     assert_eq!((must.len(), may.len()), (1, 0), "{must:?}");
 }
 
