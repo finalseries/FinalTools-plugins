@@ -5,7 +5,7 @@
 //! person's can write to; and what stays is in a folder only administrators can write to. A driver that somebody else has
 //! put there before is used and stays when ours goes.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -142,11 +142,8 @@ fn pawnio(folder: &Path, what: &str) -> io::Result<i32> {
     to.write_all(PAWNIO)?;
     to.sync_all()?;
     drop(to);
-    let ended = Command::new(&setup)
-        .args([what, "-silent"])
-        .current_dir(folder)
-        .status()?;
-    let _ = fs::remove_file(&setup);
+    let mut own = Command::new(&setup);
+    let ended = own.args([what, "-silent"]).current_dir(folder).status()?;
     Ok(ended.code().unwrap_or(-1))
 }
 
@@ -286,34 +283,61 @@ fn delete() -> windows::core::Result<()> {
     }
 }
 
-/// Anew each time, so that nothing of an older one stays. It is not begun by Windows, but by a window that asks for it.
+/// Or has one that is there be as this one would be: it is never without one in between, and if that fails the one before is
+/// still there. It is not begun by Windows, but by a window that asks for it.
 fn create(program: &Path) -> windows::core::Result<()> {
-    delete()?;
     let command = format!("\"{}\" service", program.display());
-    let manager = manager()?;
+    let (name, shown) = (HSTRING::from(SERVICE), words::HEAT_PROGRAM.text());
+    let (command, shown) = (HSTRING::from(command), HSTRING::from(shown.as_str()));
     let since = Instant::now();
-    let own = loop {
-        // SAFETY: all texts outlive the call. Without an account it is that of the system, which the driver asks for.
+    loop {
+        let before = service()?;
+        let is_new = before.is_none();
+        // SAFETY: all texts outlive the calls. Without an account it is that of the system, which the driver asks for.
         let made = unsafe {
-            CreateServiceW(
-                manager.0,
-                &HSTRING::from(SERVICE),
-                &HSTRING::from(words::HEAT_PROGRAM.text().as_str()),
-                SERVICE_ALL_ACCESS,
-                SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_DEMAND_START,
-                SERVICE_ERROR_NORMAL,
-                &HSTRING::from(command.as_str()),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            match before {
+                Some(own) => ChangeServiceConfigW(
+                    own.0,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_DEMAND_START,
+                    SERVICE_ERROR_NORMAL,
+                    &command,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &shown,
+                )
+                .map(|()| own),
+                None => CreateServiceW(
+                    manager()?.0,
+                    &name,
+                    &shown,
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_DEMAND_START,
+                    SERVICE_ERROR_NORMAL,
+                    &command,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map(Handle),
+            }
         };
         match made {
-            Ok(own) => break Handle(own),
-            // The one before is gone as soon as nobody has it open any more.
+            Ok(own) => {
+                let done = restrict(&own);
+                if done.is_err() && is_new {
+                    // SAFETY: the service is open.
+                    let _ = unsafe { DeleteService(own.0) };
+                }
+                return done;
+            }
+            // One that was removed is gone only when nobody has it open any more.
             Err(e)
                 if e.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult()
                     && since.elapsed() < Duration::from_secs(10) =>
@@ -322,13 +346,7 @@ fn create(program: &Path) -> windows::core::Result<()> {
             }
             Err(e) => return Err(e),
         }
-    };
-    let done = restrict(&own);
-    if done.is_err() {
-        // SAFETY: the service is open.
-        let _ = unsafe { DeleteService(own.0) };
     }
-    done
 }
 
 /// Of all the rights the system has it keeps the one nobody can do without.

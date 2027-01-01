@@ -1206,6 +1206,7 @@ words! {
     HEAT_SERVICE = "Windows 不让服务停止或建立";
     HEAT_BUSY = "另一次安装或移除还没有结束";
     HEAT_KEPT_DRIVER = "服务已经移除，但 PawnIO 驱动没能移除。如果有别的程序正在用它，先关闭那个程序，再到 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_NOT_RESTORED = "中途失败，而且没能完全恢复成原来的样子。可以再装一次，或在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
     HEAT_UNSURE = "读不到 PawnIO 驱动是否在这台电脑上，所以没有动它";
     /// How Windows calls it, among the programs and the services.
     HEAT_PROGRAM = "系统监控的处理器温度";

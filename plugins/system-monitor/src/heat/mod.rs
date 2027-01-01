@@ -30,7 +30,7 @@ pub const PROGRAM: &str = "system-monitor-reader.exe";
 /// What was said once: a mark with the version of this form, what kind of answer it is, the temperature in tenths of a
 /// degree, and when that was measured, as [`sys::ticks`] has it: what waited in the pipe is not new when it is read.
 pub const LONG: usize = 16;
-const MARK: [u8; 4] = *b"FTR1";
+const MARK: [u8; 4] = *b"FTR2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -94,8 +94,15 @@ mod tests {
             assert_eq!(Said::read(said.written(at)), Some((said, at)));
         }
         let mut another = Said::Degrees(400).written(1);
-        another[3] = b'2';
+        another[3] = b'3';
         assert_eq!(Said::read(another), None);
+        // Two of the first form, which had no time and was half as long, are not one of this.
+        let mut two = [0; LONG];
+        for half in [0, 8] {
+            two[half..half + 4].copy_from_slice(b"FTR1");
+            two[half + 6] = 90;
+        }
+        assert_eq!(Said::read(two), None);
         let mut unknown = Said::Degrees(400).written(1);
         unknown[4] = 9;
         assert_eq!(Said::read(unknown), None);

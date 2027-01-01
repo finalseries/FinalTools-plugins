@@ -39,12 +39,26 @@ struct State {
     looks: bool,
     /// Nobody is to listen: it is being taken away.
     pauses: bool,
+    /// Nor now: nobody can see it.
+    rests: bool,
+}
+
+impl State {
+    fn is_held(&self) -> bool {
+        self.pauses || self.rests
+    }
+
+    /// Whether it is time to look again. What was to be done at once is still to be done when it was held until now.
+    fn goes_on(&mut self, is_late: bool) -> bool {
+        !self.is_held() && (std::mem::take(&mut self.looks) || is_late)
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     now: Now::Begins,
     looks: false,
     pauses: false,
+    rests: false,
 });
 static NEWS: Condvar = Condvar::new();
 
@@ -143,6 +157,7 @@ pub fn start(tell: impl Fn() + Send + 'static) {
         std::thread::spawn(move || {
             let mut told = None;
             loop {
+                wait(Duration::ZERO);
                 let (now, after) = match listen() {
                     // Whoever puts it into place by another way is found within a minute.
                     None => (Now::Missing, Duration::from_secs(60)),
@@ -164,6 +179,23 @@ pub fn pause() {
     state().pauses = true;
 }
 
+/// Whether anybody can see it. The service ends by itself soon after nobody listens.
+pub fn listens(is: bool) {
+    let mut state = state();
+    if state.rests != is {
+        return;
+    }
+    state.rests = !is;
+    if is {
+        state.looks = true;
+        // What was heard before that is not said to be so now.
+        if state.now != Now::Missing {
+            state.now = Now::Begins;
+        }
+        NEWS.notify_all();
+    }
+}
+
 /// It was put into place or taken away, or neither.
 pub fn look_again() {
     let mut state = state();
@@ -178,10 +210,10 @@ pub fn look_again() {
 fn wait(limit: Duration) {
     let since = Instant::now();
     let mut state = state();
-    while !std::mem::take(&mut state.looks) {
-        // While it is put into place or taken away, for as long as that takes.
+    loop {
+        // While it is held, for as long as that takes.
         let left = limit.saturating_sub(since.elapsed());
-        if left.is_zero() && !state.pauses {
+        if state.goes_on(left.is_zero()) {
             return;
         }
         let step = left.max(Duration::from_secs(1));
@@ -214,7 +246,7 @@ fn listen() -> Option<()> {
         // One of another version is as good as none: it is put into place anew.
         let (said, at) = Said::read(said)?;
         let mut state = state();
-        if state.pauses {
+        if state.is_held() {
             break;
         }
         state.now = Now::Heard(said, at);
@@ -238,6 +270,24 @@ mod tests {
         assert_eq!(shown(Now::Begins, at), Shown::Reading);
         let missing = Shown::Unavailable(Lack::NotInstalled);
         assert_eq!(shown(Now::Missing, at), missing);
+    }
+
+    /// Not by being asked for either, as when the window is seen again while it is being taken away.
+    #[test]
+    fn nobody_listens_while_it_is_held() {
+        for (pauses, rests) in [(true, false), (false, true), (true, true)] {
+            let mut state = State {
+                now: Now::Silent,
+                looks: true,
+                pauses,
+                rests,
+            };
+            assert!(!state.goes_on(true));
+            (state.pauses, state.rests) = (false, false);
+            assert!(state.goes_on(false), "it was to be looked at once");
+            assert!(!state.goes_on(false), "and only once");
+            assert!(state.goes_on(true));
+        }
     }
 
     #[test]

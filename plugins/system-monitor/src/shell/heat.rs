@@ -34,6 +34,7 @@ pub(super) fn why_not(of: Outcome) -> Option<Word> {
         Outcome::Busy => words::HEAT_BUSY,
         Outcome::KeptDriver => words::HEAT_KEPT_DRIVER,
         Outcome::Unsure => words::HEAT_UNSURE,
+        Outcome::NotRestored => words::HEAT_NOT_RESTORED,
         Outcome::Unknown => words::LACK_UNKNOWN,
     })
 }
@@ -52,15 +53,21 @@ fn said(verb: Verb, outcome: Outcome) -> gpui::SharedString {
 }
 
 impl Shell {
-    /// It listens until this process ends, which is when the window is closed. What may stay in the background then is another
-    /// process, which has nothing to do with this (`src/resident.rs`).
+    /// It listens as long as the window can be seen ([`Shell::heat_seen`]), and no longer than this process is there, which ends
+    /// as the window is closed. What may stay in the background then is another one, which never listens (`src/resident.rs`).
     pub(super) fn heat_opened(&self) {
         // What the tests of the window find is not to depend on the computer they run on.
         if cfg!(test) {
             return;
         }
+        self.heat_seen();
         let mail = self.mail.clone();
         client::start(move || mail.send(Letter::Heat));
+    }
+
+    /// Nobody sees it of a window that is minimized: then the service has nobody who listens, and ends.
+    pub(super) fn heat_seen(&self) {
+        client::listens(!self.minimized);
     }
 
     /// Once, when it is of use here and is not there, and only to somebody who can see it. Whoever has answered is not
@@ -147,7 +154,7 @@ impl Shell {
 mod tests {
     use super::*;
 
-    const ALL: [Outcome; 11] = [
+    const ALL: [Outcome; 12] = [
         Outcome::Done,
         Outcome::NeedsRestart,
         Outcome::Refused,
@@ -158,6 +165,7 @@ mod tests {
         Outcome::Busy,
         Outcome::KeptDriver,
         Outcome::Unsure,
+        Outcome::NotRestored,
         Outcome::Unknown,
     ];
 

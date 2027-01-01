@@ -643,6 +643,7 @@ impl Shell {
             Letter::Ends(number, news) => self.ends_news(number, news, window, cx),
             Letter::News(News::Minimized(is)) => {
                 self.minimized = is;
+                self.heat_seen();
                 self.begin_or_end_looking(window, cx);
                 self.offer_heat(window, cx);
             }
