@@ -888,6 +888,21 @@ fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_move_that_was_cut_off_is_told_of(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let files = ["A.cue", "A.bin"].map(|n| (own.0.join(n), own.0.join("psx").join(n)));
+    fs::create_dir(own.0.join("psx")).unwrap();
+    fs::write(&files[0].0, "x").unwrap();
+    fs::write(&files[1].1, "x").unwrap();
+    let folder = Folder::new(&own.0.join("own"));
+    folder.begin_move(&files).unwrap();
+    let mut person = Person::new(&own, cx);
+    person.until(|b| b.said.is_some());
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(said.contains("上次") && said.contains("psx"), "{said}");
+}
+
+#[gpui::test]
 fn everything_that_was_not_moved_is_told_of(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let deck = crate::esde::tests::bare_deck(&own);

@@ -25,9 +25,8 @@ use crate::sort::{sort, Batch, Sorted};
 const ACROSS: usize = 5;
 /// How often it is shown how far it is.
 const TICK: Duration = Duration::from_millis(100);
-/// How long the end waits until what is not whole is gone, and until no game is in two places.
-const LAST: Duration = Duration::from_millis(700);
-const WHOLE: Duration = Duration::from_millis(1500);
+/// How long the end waits until what is not whole is gone, and what went is back. It is longer than that is tried.
+const LAST: Duration = Duration::from_millis(1500);
 /// How long it is said that something could not be moved.
 const LONG: Duration = Duration::from_secs(7);
 /// The same when the person has to do something about it.
@@ -199,6 +198,7 @@ impl Board {
         };
         let (way, over) = (moving.way.clone(), moving.over.clone());
         self.sorting.moving = Some(moving);
+        let kept = self.folder.clone();
         let moves = cx.background_executor().spawn(async move {
             let mut moved = Vec::new();
             let mut troubles = Vec::new();
@@ -209,7 +209,13 @@ impl Board {
                     break;
                 }
                 let name = find::name(&load.main);
-                match carry(&load.way(&folder), &way) {
+                let files = load.way(&folder);
+                let begun = kept.begin_move(&files).map_err(Trouble::from);
+                let done = begun.and_then(|()| carry(&files, &way));
+                if !matches!(done, Err(Trouble::Apart(_))) {
+                    let _ = kept.end_move(&files);
+                }
+                match done {
                     Ok(all) => {
                         moved.push(load.to(&folder, &load.main));
                         if !all {
@@ -282,6 +288,20 @@ impl Board {
         }
     }
 
+    /// A game may be in two places since the last time: this was ended in between. It is said until the person has it together.
+    pub(super) fn tell_apart(&self, cx: &mut Context<Self>) {
+        let kept = self.folder.clone();
+        let apart = cx.background_executor().spawn(async move { kept.apart() });
+        cx.spawn(async move |board, cx| {
+            let apart = apart.await;
+            if !apart.is_empty() {
+                let words = format!("上次移动游戏时{}", why(&Trouble::Apart(apart)));
+                let _ = board.update(cx, |board, cx| board.say_for(LONGER, words, cx));
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn stop_moving(&self) {
         if let Some(moving) = &self.sorting.moving {
             moving.way.stop.store(true, Ordering::Relaxed);
@@ -292,11 +312,7 @@ impl Board {
     pub(super) fn end_moving(&self) {
         self.stop_moving();
         let began = Instant::now();
-        let goes = |m: &Moving| {
-            let between = m.way.between.load(Ordering::Acquire);
-            let most = if between { WHOLE } else { LAST };
-            !m.over.load(Ordering::Acquire) && began.elapsed() < most
-        };
+        let goes = |m: &Moving| !m.over.load(Ordering::Acquire) && began.elapsed() < LAST;
         while self.sorting.moving.as_ref().is_some_and(goes) {
             std::thread::sleep(Duration::from_millis(5));
         }

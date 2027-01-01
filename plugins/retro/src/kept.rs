@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::carry::Pair;
 use crate::hands::Chosen;
 use crate::picture::{pack, unpack, Picture};
 
@@ -135,7 +136,8 @@ const PLACES: &str = "places.json";
 /// What the panel shows, for the same reason in a file of its own.
 const FRONT: &str = "front.json";
 /// The emulators that the person showed.
-const EMULATORS: &str = "emulators.json";
+const EMULATORS: &str = "shown.json";
+const MOVES: &str = "moves.json";
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +292,59 @@ impl Folder {
         all.truncate(50);
         let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
         put(&self.0.join(EMULATORS), &all)
+    }
+
+    /// Writes down that the files of a game go to other places, before the first of them does. One file is always whole.
+    pub fn begin_move(&self, files: &[Pair]) -> io::Result<()> {
+        self.change_moves(|moves| {
+            if files.len() > 1 {
+                moves.push(files.into());
+            }
+        })
+    }
+
+    /// All of them are where they were, or where they were to be.
+    pub fn end_move(&self, files: &[Pair]) -> io::Result<()> {
+        self.change_moves(|moves| moves.retain(|m| m != files))
+    }
+
+    /// Files that went to another place without the others of their game, which are still where they were.
+    pub fn apart(&self) -> Vec<PathBuf> {
+        let mut apart = Vec::new();
+        let _ = self.change_moves(|moves| {
+            moves.retain(|files| {
+                let is_old = |(from, to): &Pair| from.is_file() && !to.exists();
+                let is_new = |(from, to): &&Pair| to.is_file() && !from.exists();
+                let new = files.iter().filter(is_new).map(|(_, to)| to.clone());
+                let new: Vec<_> = new.collect();
+                let is_apart = files.iter().any(is_old) && !new.is_empty();
+                if is_apart {
+                    apart.extend(new);
+                }
+                is_apart
+            });
+        });
+        apart
+    }
+
+    fn change_moves(&self, change: impl FnOnce(&mut Vec<Vec<Pair>>)) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = self.0.join(MOVES);
+        let was: Vec<Vec<Pair>> = match fs::read(&path) {
+            Ok(all) => serde_json::from_slice(&all).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut moves = was.clone();
+        change(&mut moves);
+        match moves.is_empty() {
+            _ if moves == was => Ok(()),
+            true => gone(&path),
+            false => put(
+                &path,
+                &serde_json::to_vec(&moves).map_err(io::Error::other)?,
+            ),
+        }
     }
 
     fn game(&self, id: &str) -> PathBuf {
@@ -543,6 +598,34 @@ pub mod tests {
         fs::create_dir(own.0.join(PLACES)).unwrap();
         assert!(folder.add_places(&more).is_err());
         assert!(own.0.join(PLACES).is_dir());
+    }
+
+    #[test]
+    fn a_game_in_two_places_is_told_of_until_it_is_together() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let files = ["A.cue", "A.bin"].map(|n| (own.0.join(n), own.0.join("psx").join(n)));
+        fs::create_dir(own.0.join("psx")).unwrap();
+        for (from, _) in &files {
+            fs::write(from, "x").unwrap();
+        }
+        folder.begin_move(&files).unwrap();
+        // It ends here, after the first of them.
+        fs::rename(&files[0].0, &files[0].1).unwrap();
+        for _ in 0..2 {
+            assert_eq!(folder.apart(), [files[0].1.clone()]);
+        }
+        fs::rename(&files[0].1, &files[0].0).unwrap();
+        assert!(folder.apart().is_empty() && !own.0.join("own").join(MOVES).exists());
+        folder.begin_move(&files).unwrap();
+        folder.end_move(&files).unwrap();
+        assert!(!own.0.join("own").join(MOVES).exists());
+        // One that is there as a whole is as good.
+        folder.begin_move(&files).unwrap();
+        for (from, to) in &files {
+            fs::rename(from, to).unwrap();
+        }
+        assert!(folder.apart().is_empty());
     }
 
     #[test]

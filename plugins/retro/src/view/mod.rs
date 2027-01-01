@@ -375,6 +375,7 @@ impl Board {
             _tasks: [hears, asks],
         };
         board.look_for_games();
+        board.tell_apart(cx);
         board
     }
 

@@ -21,8 +21,6 @@ pub struct Way {
     pub done: AtomicU64,
     /// The person wants it no more. What is not whole goes, and what was there stays.
     pub stop: AtomicBool,
-    /// Some of a game may be in the one place and some in the other just now. It is for a moment, and not to be cut off.
-    pub between: AtomicBool,
 }
 
 /// From where and to where.
@@ -82,16 +80,8 @@ fn rename_all(files: &[Pair], way: &Way) -> Result<(), Trouble> {
     // Nobody moves them, or puts others in their places, from here on until all of it is done.
     let held: io::Result<Vec<File>> = files.iter().map(|(from, _)| take(from)).collect();
     let held = held?;
-    way.goes()?;
-    way.between.store(true, Ordering::Release);
-    let done = rename_held(&held, files);
-    way.between.store(false, Ordering::Release);
-    done
-}
-
-fn rename_held(held: &[File], files: &[Pair]) -> Result<(), Trouble> {
     for (n, (file, (_, to))) in held.iter().zip(files).enumerate() {
-        if let Err(e) = rename(file, to) {
+        if let Err(e) = way.goes().and_then(|()| rename(file, to)) {
             let until = Instant::now() + BACK.0;
             // All of them, also when one of them stays.
             let gone = held.iter().zip(files).take(n);
@@ -169,11 +159,9 @@ fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
         });
     }
     // Every one of them, also when one stays. Until then the new ones are held: nobody puts something else there.
-    way.between.store(true, Ordering::Release);
     let stay = old.into_iter().map(Held::delete).filter(|gone| !gone);
     let stay = stay.count();
     drop(new);
-    way.between.store(false, Ordering::Release);
     Ok(stay == 0)
 }
 
@@ -376,7 +364,6 @@ mod tests {
         fs::write(&files[1].1, "another").unwrap();
         let way = Way::default();
         assert!(matches!(rename_all(&files, &way), Err(Trouble::No(_))));
-        assert!(!way.between.load(Ordering::Acquire));
         assert_eq!(there(&own.0, "a"), ["Disc.bin", "Disc.cue"]);
         assert_eq!(there(&own.0, "psx"), ["Disc.bin"]);
         assert_eq!(fs::read(&files[1].1).unwrap(), b"another");

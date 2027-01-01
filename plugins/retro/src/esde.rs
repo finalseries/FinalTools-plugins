@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -57,8 +57,9 @@ const LINKS: [&str; 4] = ["lnk", "url", "bat", "cmd"];
 const DEEP: usize = 6;
 /// The folder that EmuDeck has ES-DE in.
 const THEIRS: &str = "EmulationStation-DE";
-/// How many parts of a game are looked into, to tell it from another one.
-const PARTS: usize = 100;
+/// Of how many files, and how large, a game may be that is read to see whether another one is a copy of it.
+const PARTS: usize = 200;
+const READ: u64 = 64 << 20;
 const MANY: usize = 5000;
 /// How many files of one console are looked at. A disc may be in a hundred of them.
 const FILES: usize = 50_000;
@@ -393,8 +394,8 @@ fn named_so<'a>(rules: &'a [(String, String)], program: &Path) -> BTreeSet<&'a s
     all.map(|(name, _)| name.as_str()).collect()
 }
 
-/// Whether a program is that of an emulator. Where several are called the same it is the one that its folders are called after,
-/// or else the one that is called as the program is.
+/// Whether a program is that of an emulator. Where several are called the same it is the one that its folders are called after.
+/// When they say nothing it is none of them: then the person shows which one it is.
 fn is_its(rules: &[(String, String)], name: &str, program: &Path) -> bool {
     let names = named_so(rules, program);
     if names.len() < 2 {
@@ -408,10 +409,9 @@ fn is_its(rules: &[(String, String)], name: &str, program: &Path) -> bool {
             .collect::<String>()
     };
     let folders = bare(&program.parent().unwrap_or(program).to_string_lossy());
-    let own = bare(&program.file_stem().unwrap_or_default().to_string_lossy());
     let by_folder = names.iter().filter(|n| folders.contains(&bare(n)));
     let by_folder = by_folder.max_by_key(|n| n.len());
-    by_folder.or_else(|| names.iter().find(|n| bare(n) == own)) == Some(&name)
+    by_folder == Some(&name)
 }
 
 /// Whether one is in a folder, or is it, however the two are written.
@@ -762,16 +762,17 @@ pub fn shown(setup: &Setup, system: &str, rom: &Path, program: &Path) -> Option<
     })
 }
 
-/// Whether two that have the same place in two folders are one game: a disc with all of its files.
+/// Whether two that have the same place in two folders are one game: a disc with all of its files. Only when all of both was read:
+/// one that is there twice does less harm than one that is not to be seen.
 fn is_copy(one: &Path, other: &Path) -> bool {
     let whole = |path: &Path| {
         let mut all = vec![path.to_path_buf()];
         let mut at = 0;
-        while let Some(path) = all.get(at).filter(|_| at < PARTS).cloned() {
+        while let Some(path) = all.get(at).cloned() {
             let more = match path.is_dir() {
                 true => {
-                    let inside = fs::read_dir(&path).ok().into_iter().flatten();
-                    let mut inside: Vec<_> = inside.flatten().map(|e| e.path()).collect();
+                    let inside: io::Result<Vec<_>> = fs::read_dir(&path).ok()?.collect();
+                    let mut inside: Vec<_> = inside.ok()?.iter().map(|e| e.path()).collect();
                     inside.sort();
                     inside
                 }
@@ -782,48 +783,51 @@ fn is_copy(one: &Path, other: &Path) -> bool {
                     all.push(path);
                 }
             }
+            if all.len() > PARTS {
+                return None;
+            }
             at += 1;
         }
-        all
+        Some(all)
     };
-    let (one, other) = (whole(one), whole(other));
+    let long = |all: &[PathBuf]| -> Option<u64> {
+        let long = |p: &PathBuf| {
+            fs::metadata(p)
+                .ok()
+                .map(|a| if a.is_dir() { 0 } else { a.len() })
+        };
+        all.iter().map(long).sum()
+    };
+    let (Some(one), Some(other)) = (whole(one), whole(other)) else {
+        return false;
+    };
     let same = |(one, other): (&PathBuf, &PathBuf)| {
         called(one) == called(other) && is_same(one, other).unwrap_or(false)
     };
-    one.len() == other.len() && one.iter().zip(&other).take(PARTS).all(same)
+    one.len() == other.len()
+        && long(&one).is_some_and(|l| l <= READ && Some(l) == long(&other))
+        && one.iter().zip(&other).all(same)
 }
 
-/// Whether two files have the same in them. Of large ones, which two games hardly have at the same length, only parts all through
-/// them are read.
+/// Whether two files have the same in them, or are two folders.
 fn is_same(one: &Path, other: &Path) -> io::Result<bool> {
-    const PART: usize = 1 << 16;
-    const COUNT: u64 = 16;
-    if one.is_dir() && other.is_dir() {
-        return Ok(true);
+    if one.is_dir() || other.is_dir() {
+        return Ok(one.is_dir() && other.is_dir());
     }
-    let (mut one, mut other) = (fs::File::open(one)?, fs::File::open(other)?);
-    let long = one.metadata()?.len();
-    if long != other.metadata()?.len() {
-        return Ok(false);
-    }
-    let last = long.saturating_sub(PART as u64);
-    // All of one that is no longer than these together.
-    for n in 0..COUNT {
-        let at = last * n / (COUNT - 1);
-        let part = |file: &mut fs::File| {
-            let mut all = Vec::new();
-            file.seek(SeekFrom::Start(at))?;
-            file.take(PART as u64).read_to_end(&mut all)?;
-            io::Result::Ok(all)
-        };
-        if part(&mut one)? != part(&mut other)? {
+    let open = |path| fs::File::open(path).map(|f| BufReader::with_capacity(1 << 16, f));
+    let (mut one, mut other) = (open(one)?, open(other)?);
+    loop {
+        let (a, b) = (one.fill_buf()?, other.fill_buf()?);
+        let long = a.len().min(b.len());
+        if a[..long] != b[..long] {
             return Ok(false);
         }
-        if last == 0 {
-            break;
+        if long == 0 {
+            return Ok(a.is_empty() && b.is_empty());
         }
+        one.consume(long);
+        other.consume(long);
     }
-    Ok(true)
 }
 
 /// All games in those folders that are not played in the panel. `near`: without those on the network.
@@ -862,6 +866,8 @@ fn add(desk: &Desk, system: &System, folder: &Path, all: &mut Vec<Game>, seen: &
         return;
     }
     let mut list = desk.list(system, folder);
+    let main = desk.also.as_ref().or(desk.games.as_ref());
+    let is_main = main.is_some_and(|m| known_by(&system.within(m)) == known_by(folder));
     for path in found {
         let by = known_by(&path);
         // Two consoles may be in one folder.
@@ -891,7 +897,8 @@ fn add(desk: &Desk, system: &System, folder: &Path, all: &mut Vec<Game>, seen: &
         if same.iter().any(|other| is_copy(other, &path)) {
             continue;
         }
-        let id = match same.is_empty() {
+        // One in the person's own folders is known by its whole place: whatever else is there or goes, it stays the same one.
+        let id = match is_main {
             true => id(&named),
             false => id(&format!("{named}\n{by}")),
         };
@@ -1546,7 +1553,7 @@ pub mod tests {
         let mut large = vec![7; 3 << 20];
         put("one/psp/Disc.iso", &large);
         put("two/psp/Disc.iso", &large);
-        *large.last_mut().unwrap() = 8;
+        large[131_072] = 8;
         put("three/psp/Disc.iso", &large);
         put("four/psp/Disc.iso", &large[1..]);
         put("five/psp/Disc.iso", &large);
@@ -1578,6 +1585,36 @@ pub mod tests {
         assert_eq!(of("psx"), ["one", "two"]);
         let ids: BTreeSet<_> = games.iter().map(|g| &g.id).collect();
         assert_eq!(ids.len(), 5);
+        // Each stays the same one when another goes.
+        let setup = Setup {
+            own: vec![own.0.join("two"), own.0.join("three")],
+            ..Setup::default()
+        };
+        let left = super::games(&setup, false);
+        let of = |games: &[Game], folder: &str| {
+            let mut all = games.iter().filter(|g| is_in(&g.path, &own.0.join(folder)));
+            all.find(|g| g.away.system == "psx" || folder == "three")
+                .map(|g| g.id.clone())
+        };
+        for folder in ["two", "three"] {
+            assert!(of(&left, folder).is_some());
+            assert_eq!(of(&left, folder), of(&games, folder), "{folder}");
+        }
+
+        // One of many files is a copy only when all of them are the same.
+        for (folder, last) in [("a", "1"), ("b", "1"), ("c", "2")] {
+            for n in 0..120 {
+                put(
+                    &format!("{folder}/Game/{n:03}"),
+                    if n == 119 { last } else { "x" }.as_bytes(),
+                );
+            }
+        }
+        let is = |one: &str, other: &str| {
+            let of = |folder: &str| own.0.join(folder).join("Game");
+            is_copy(&of(one), &of(other))
+        };
+        assert!(is("a", "b") && !is("a", "c"));
     }
 
     #[test]
@@ -1586,7 +1623,6 @@ pub mod tests {
         let rules = desk.rules("emulator");
         for (path, name) in [
             ("C:/Dolphin-x64/Dolphin.exe", "DOLPHIN"),
-            ("D:/x/Dolphin.exe", "DOLPHIN"),
             ("D:/PrimeHack/Dolphin.exe", "PRIMEHACK"),
             ("D:/PrimeHack/Dolphin-x64/Dolphin.exe", "PRIMEHACK"),
             ("D:/flycast/flycast.exe", "FLYCAST"),
@@ -1597,6 +1633,11 @@ pub mod tests {
             let its: Vec<_> = all.iter().filter(|n| is_its(&rules, n, path)).collect();
             assert_eq!((all.len(), its), (2, vec![&name]), "{path:?}");
         }
+
+        let other = Path::new("D:/x/Dolphin.exe");
+        assert!(!["DOLPHIN", "PRIMEHACK"]
+            .iter()
+            .any(|n| is_its(&rules, n, other)));
 
         // The one that was shown for the one is not taken for the other, and the other may be shown as well.
         let own = Temporary::new();
