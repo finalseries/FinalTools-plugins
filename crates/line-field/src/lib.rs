@@ -679,6 +679,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn another_name_changes_nothing_that_is_typed_or_selected(cx: &mut gpui::TestAppContext) {
+        let colors = || {
+            let [text, hint, selection, caret] = [gpui::black(); 4];
+            Colors {
+                text,
+                hint,
+                selection,
+                caret,
+            }
+        };
+        let (field, cx) =
+            cx.add_window_view(|_, cx| Field::new("abcd", "找", 13., colors, cx).named("找什么"));
+        field.update_in(cx, |f, w, cx| {
+            (f.anchor, f.caret) = (1, 3);
+            f.rename("Find", "Find what", cx);
+            assert_eq!((&*f.hint, f.name.as_deref()), ("Find", Some("Find what")));
+            f.replace_text_in_range(None, "x", w, cx);
+            assert_eq!(f.text(), "axd");
+        });
+    }
+
+    #[gpui::test]
     fn all_of_a_text_is_taken_or_nothing(cx: &mut gpui::TestAppContext) {
         let colors = || {
             let [text, hint, selection, caret] = [gpui::black(); 4];

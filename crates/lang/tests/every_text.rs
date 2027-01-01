@@ -429,7 +429,7 @@ fn look(files: &[(PathBuf, String)], must: bool) -> Vec<String> {
         of_tests.extend(tests);
         // The last of them is another's, and so is a `Text` without this crate.
         let pairs = |at| BEGINS[..4].iter().any(|b| follows(&tokens, at, b));
-        let uses = |at| plain(&tokens, at) == "lang" && plain(&tokens, at + 1) == ":";
+        let uses = |at| (0..3).all(|n| plain(&tokens, at + n) == ["lang", ":", ":"][n]);
         let begun = [(0..tokens.len()).any(pairs), (0..tokens.len()).any(uses)];
         all.push((file, begun, faults(&read, &tokens)));
     }
@@ -505,6 +505,7 @@ fn a_plug_in_without_any_english_is_found() {
     );
     for only in [
         "// lang::tr!(\"乙\", \"B\")\nmod a;",
+        "mod a; fn b(lang: &str) { tr!(\"乙\", \"B\") }",
         "mod a; #[cfg(test)] mod tests { fn b() { lang::tr!(\"乙\", \"B\") } }",
     ] {
         assert_eq!(look([only, chinese], false), 0);
