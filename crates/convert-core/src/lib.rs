@@ -12,6 +12,7 @@
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
 //! - `media`: sound and moving pictures, by FFmpeg;
 //! - `words`: Word, Markdown and text files;
+//! - [`seen`]: a picture's dots, for a window that shows it;
 //! - [`kit`]: where FFmpeg is, or is fetched from;
 //! - `place`: where a result goes. No file that is there is ever replaced, and one that is not whole never has its name.
 //!
@@ -43,6 +44,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 /// More of a file than this is not taken into memory.
 const MAX_BYTES: u64 = 1 << 30;
@@ -97,7 +100,7 @@ pub fn kind(path: &Path) -> Option<Kind> {
     all.into_iter().find(of)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum To {
     /// Each file, or each page of it.
     Png,
@@ -133,10 +136,13 @@ pub enum To {
     Bmp,
     /// The picture in a frame for programs that draw.
     Svg,
-    /// A picture of the same kind in fewer bytes, and in no more than so many megabytes.
-    Smaller(Option<u8>),
+    /// A picture of the same kind in fewer bytes, and in no more than so many kilobytes.
+    Smaller(Option<u32>),
     /// A picture in so many hundredths of its width and height.
-    Scaled(u8),
+    Scaled(u16),
+    /// A picture as large as it can be in this width and height, as wide for its height as it was. If this is false, one that
+    /// is no larger already stays as it is.
+    Sized(u32, u32, bool),
     /// A picture turned to the right, by so many degrees.
     Turned(u16),
     /// A picture without what is noted about it. Its dots are not touched.
@@ -187,7 +193,7 @@ impl To {
             To::Bmp => "bmp",
             To::Svg => "svg",
             // That of its original.
-            To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => "",
+            To::Smaller(_) | To::Scaled(_) | To::Sized(..) | To::Turned(_) | To::Bare => "",
             To::Cut(_) => "png",
         }
     }
@@ -342,7 +348,7 @@ impl From<io::Error> for Failed {
 type Result<T> = std::result::Result<T, Failed>;
 
 /// What became of a file. The result is the file that was made, or the folder when there are several. One that is as small as it
-/// gets is its own result for [`To::Smaller`].
+/// gets is its own result for [`To::Smaller`], and one that is small enough for [`To::Sized`].
 #[derive(Debug)]
 pub struct Done {
     /// Its number among those given. For [`To::OnePdf`] there is one of these, of the first file or of the one it failed at.
@@ -442,8 +448,9 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
         (Kind::Picture, To::Smaller(most)) => smaller(path, most, go),
         (Kind::Picture, To::Scaled(percent)) => {
             let more = format!("-{percent}%");
-            changed(path, &more, go, |one| one.scaled(percent.into()))
+            changed(path, &more, go, |one| one.scaled(percent))
         }
+        (Kind::Picture, To::Sized(wide, high, grows)) => sized(path, (wide, high), grows, go),
         (Kind::Picture, To::Turned(degrees)) => {
             let more = format!("-{degrees}°");
             changed(path, &more, go, |one| one.turned(degrees))
@@ -468,6 +475,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
             _,
             To::Smaller(_)
             | To::Scaled(_)
+            | To::Sized(..)
             | To::Turned(_)
             | To::Bare
             | To::Read
@@ -503,11 +511,11 @@ fn own(path: &Path) -> &str {
     extension.unwrap_or_default()
 }
 
-fn smaller(path: &Path, most: Option<u8>, go: &Go) -> Result<PathBuf> {
+fn smaller(path: &Path, most: Option<u32>, go: &Go) -> Result<PathBuf> {
     use tinyimg_core::{compress_up_to, Error, Options, Outcome, Unsupported};
     /// What a phone takes at its best. Four bytes each are 240 MB, a few times.
     const DOTS: u64 = 60_000_000;
-    let max_bytes = most.map(|n| u64::from(n) << 20);
+    let max_bytes = most.map(|n| u64::from(n) << 10);
     let options = Options {
         max_bytes,
         ..Options::default()
@@ -533,6 +541,63 @@ fn smaller(path: &Path, most: Option<u8>, go: &Go) -> Result<PathBuf> {
     })
 }
 
+fn sized(path: &Path, room: (u32, u32), grows: bool, go: &Go) -> Result<PathBuf> {
+    let from = picture::read(path)?;
+    if from.count() > 1 {
+        return Err(Failed::Unfit);
+    }
+    let one = from.open(0)?;
+    if !grows && one.size.0 <= room.0 && one.size.1 <= room.1 {
+        return Ok(path.into());
+    }
+    let size = within(one.size, room);
+    let more = format!("-{}×{}", size.0, size.1);
+    save_changed(path, &more, go, one, |one| one.sized(size))
+}
+
+/// The largest size in `room` of the same shape as `size`.
+pub fn within(size: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+    let wide = (room.0, beside(room.0, size.1, size.0));
+    let high = (beside(room.1, size.0, size.1), room.1);
+    // Both may fit where a side was rounded.
+    if wide.1 > room.1 || (high.0 == wide.0 && high.1 > wide.1) {
+        return high;
+    }
+    wide
+}
+
+/// The side that goes with `side`, where `of` and `to` are the same two of the original: `to` for `of`.
+pub fn beside(side: u32, to: u32, of: u32) -> u32 {
+    let (side, to, of) = (u64::from(side), u64::from(to), u64::from(of.max(1)));
+    ((side * to + of / 2) / of).clamp(1, u32::MAX.into()) as u32
+}
+
+/// The dots of a picture in the colours of a screen: red, green, blue and how much is seen of it.
+pub struct Dots {
+    pub size: (u32, u32),
+    pub rgba: Vec<u8>,
+}
+
+/// The size of a picture, the right way up, and its dots: all of them, or so few that neither side has more than `most`. Of a
+/// file with more than one it is the first.
+pub fn seen(path: &Path, most: Option<u32>) -> Result<((u32, u32), Dots)> {
+    /// Four bytes each are 600 MB.
+    const ALL: u64 = 150_000_000;
+    let mut one = picture::read(path)?.open(0)?;
+    let size = one.size;
+    match most {
+        Some(most) if size.0.max(size.1) > most => one = one.sized(within(size, (most, most)))?,
+        None if u64::from(size.0) * u64::from(size.1) > ALL => return Err(Failed::TooLarge),
+        _ => {}
+    }
+    let (size_now, rgba) = (one.size, one.rgba()?);
+    let dots = Dots {
+        size: size_now,
+        rgba,
+    };
+    Ok((size, dots))
+}
+
 /// A JPEG is made of a JPEG. Of others a PNG, unless they lost something already and nothing can be seen through.
 fn changed(
     path: &Path,
@@ -544,7 +609,16 @@ fn changed(
     if from.count() > 1 {
         return Err(Failed::Unfit);
     }
-    let one = from.open(0)?;
+    save_changed(path, more, go, from.open(0)?, change)
+}
+
+fn save_changed(
+    path: &Path,
+    more: &str,
+    go: &Go,
+    one: picture::Picture,
+    change: impl Fn(picture::Picture) -> Result<picture::Picture>,
+) -> Result<PathBuf> {
     let to = match one.is_lossy && !one.clear {
         true => To::Jpg,
         false => To::Png,
@@ -642,6 +716,19 @@ mod tests {
 
     fn of(names: &[&str]) -> Vec<To> {
         offers(&names.iter().map(PathBuf::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_side_that_was_rounded_goes_back_to_the_same_size() {
+        for size in [(4032, 3024), (10_000, 11), (11, 10_000), (1001, 667)] {
+            for side in [1, 7, 500, 4000] {
+                let high = beside(side, size.1, size.0);
+                assert_eq!(within(size, (side, high)), (side, high), "{size:?}");
+                let wide = beside(side, size.0, size.1);
+                assert_eq!(within(size, (wide, side)), (wide, side), "{size:?}");
+            }
+        }
+        assert_eq!(within((4032, 3024), (1920, 1080)), (1440, 1080));
     }
 
     #[test]

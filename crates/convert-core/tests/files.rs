@@ -993,6 +993,48 @@ fn a_picture_in_another_size_is_beside_it_and_of_its_kind() {
     assert!(made(&old, To::Scaled(25)).ends_with("c-25%.jpg"));
     // It is never nothing.
     assert_eq!(seen(&made(&photo, To::Scaled(1))).dimensions(), (1, 1));
+    assert_eq!(seen(&made(&photo, To::Scaled(150))).dimensions(), (144, 96));
+    let huge = To::Sized(65_500, 65_500, true);
+    assert!(matches!(failed(&photo, huge), Failed::TooLarge));
+}
+
+#[test]
+fn a_picture_fits_into_a_size_and_keeps_its_shape() {
+    let room = Room::new();
+    let photo = room.put("a.jpg", make::jpeg(&Dots::corners(SIZE), None));
+    for (to, name, size) in [
+        (To::Sized(48, 32, true), "a-48×32.jpg", (48, 32)),
+        // The side that is too long says how large it is.
+        (To::Sized(48, 20, true), "a-30×20.jpg", (30, 20)),
+        (To::Sized(192, 500, true), "a-192×128.jpg", (192, 128)),
+        (To::Sized(24, 500, false), "a-24×16.jpg", (24, 16)),
+    ] {
+        let made = made(&photo, to);
+        assert_eq!(made.file_name().unwrap(), name);
+        assert_eq!(seen(&made).dimensions(), size);
+    }
+    // One that fits already is not made larger when it is not wanted.
+    assert_eq!(made(&photo, To::Sized(192, 500, false)), photo);
+    let film = room.put("d.mp4", "none");
+    assert!(matches!(
+        failed(&film, To::Sized(9, 9, true)),
+        Failed::Unfit
+    ));
+}
+
+#[test]
+fn a_window_sees_the_dots_of_a_picture_the_right_way_up() {
+    let room = Room::new();
+    let path = room.put("a.jpg", fs::read("../../testdata/photo.jpg").unwrap());
+    let (size, all) = convert_core::seen(&path, None).unwrap();
+    assert_eq!(all.size, size);
+    assert_eq!(all.rgba.len(), (size.0 * size.1 * 4) as usize);
+    let (same, small) = convert_core::seen(&path, Some(40)).unwrap();
+    assert_eq!(same, size);
+    assert_eq!(small.size.0.max(small.size.1), 40);
+    assert_eq!(small.rgba.len(), (small.size.0 * small.size.1 * 4) as usize);
+    let none = room.put("b.jpg", "none");
+    assert!(convert_core::seen(&none, None).is_err());
 }
 
 #[test]
@@ -1113,7 +1155,8 @@ fn a_smaller_one_is_smaller_or_the_same_file() {
     let large = room.0.join("c.png");
     loud.save(&large).unwrap();
     assert!(bytes(&large) > 4 << 20);
-    assert!(bytes(&made(&large, To::Smaller(Some(1)))) <= 1 << 20);
+    assert!(bytes(&made(&large, To::Smaller(Some(1 << 10)))) <= 1 << 20);
+    assert!(bytes(&made(&large, To::Smaller(Some(300)))) <= 300 << 10);
     // One that came only in part is not taken for a whole one, whatever could be shown of it.
     for (name, from) in [
         ("e.jpg", "photo.jpg"),

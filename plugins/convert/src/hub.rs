@@ -13,6 +13,7 @@ use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
 use ring_link::{Offer, Provides, Served, CONVERT};
 
+use crate::ask::{self, Ask, Asking};
 use crate::panel::{self, Look};
 use crate::settings::{Settings, Store};
 use crate::work::{self, Done, News, Running};
@@ -31,6 +32,8 @@ pub enum Word {
     Taken(Vec<PathBuf>, u8, (i32, i32)),
     /// Chosen in File Explorer's menu.
     Menu(Vec<PathBuf>, u8),
+    /// What the person answered to the question of this number, if anything.
+    Asked(u64, Option<To>),
     /// The person wants to see what the ring said is done.
     Clicked,
     /// Of the piece of work of this number; None when it ended.
@@ -213,6 +216,9 @@ struct Hub {
     /// Whether that opens for what is dragged, or only says something.
     rings: bool,
     menu: Option<Menu>,
+    /// What was asked last, if it is not answered: its number, and the files it is about.
+    question: Option<(u64, Vec<PathBuf>, Asking)>,
+    questions: u64,
     /// 快捷圆环 can ask and hand over files.
     served: Option<Served>,
     dark: bool,
@@ -303,6 +309,8 @@ impl Hub {
             ring: None,
             rings: false,
             menu: None,
+            question: None,
+            questions: 0,
             served: None,
             dark: false,
             panel: None,
@@ -333,7 +341,7 @@ impl Hub {
     /// The work hears that it is over, and is waited for: it takes away what is not finished.
     fn end(&mut self, heard: &Receiver<Word>) {
         self.served = None;
-        (self.ring, self.menu) = (None, None);
+        (self.ring, self.menu, self.question) = (None, None, None);
         self.waiting.clear();
         let Some(number) = self.running.take().and(self.job.as_ref()).map(|j| j.number) else {
             return;
@@ -367,6 +375,9 @@ impl Hub {
                 if let Some(ring) = &self.ring {
                     ring.dark(dark);
                 }
+                if let Some((_, _, asking)) = &mut self.question {
+                    asking.dark(dark);
+                }
             }
             Word::Page(answer) => {
                 let _ = answer.send(panel::page(self.store.now, self.is_elsewhere()));
@@ -389,10 +400,10 @@ impl Hub {
                 }
             }
             Word::Menu(files, number) => {
-                (self.on_ring, self.ring_made) = (None, None);
-                if let Some(ring) = &self.ring {
-                    ring.here();
+                if let Some(ask) = Ask::numbered(number) {
+                    return self.ask(ask, files);
                 }
+                self.comes();
                 match work::numbered(number) {
                     // Explorer cannot be told to leave it out for one.
                     Some(To::OnePdf) if files.len() == 1 => {
@@ -407,6 +418,14 @@ impl Hub {
                     None => {}
                 }
             }
+            Word::Asked(number, to) => {
+                if let Some((_, files, _)) = self.question.take_if(|q| q.0 == number) {
+                    if let Some(to) = to {
+                        self.comes();
+                        self.add(files, to, true);
+                    }
+                }
+            }
             Word::Clicked => {
                 if self.asks.iter().any(|j| Some(j.number) == self.on_ring) {
                     self.fetch();
@@ -416,6 +435,39 @@ impl Hub {
             }
             Word::Worked(number, done) => self.worked(number, done),
             Word::End(_) => {}
+        }
+    }
+
+    /// What is done from here on is told of at the pointer.
+    fn comes(&mut self) {
+        (self.on_ring, self.ring_made) = (None, None);
+        if let Some(ring) = &self.ring {
+            ring.here();
+        }
+    }
+
+    /// One question at a time: another one takes the place of what was not answered.
+    fn ask(&mut self, ask: Ask, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        self.question = None;
+        self.questions += 1;
+        let (words, number) = (self.words.clone(), self.questions);
+        let said = move |to| {
+            let _ = words.send(Word::Asked(number, to));
+        };
+        match ask::start(ask, files.clone(), self.dark, said) {
+            Ok(asking) => self.question = Some((number, files, asking)),
+            Err(e) => {
+                self.comes();
+                if let Some(ring) = &self.ring {
+                    ring.say(Say::Failed {
+                        what: "没有打开".into(),
+                        then: work::say(&e),
+                    });
+                }
+            }
         }
     }
 

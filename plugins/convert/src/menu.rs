@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use convert_core::{extensions, Kind, To, BARE, SMALLER};
 use file_menu::{Group, Item, Menu, Owner, Told};
 
+use crate::ask::Ask;
 use crate::work::{into as said, label, number};
 
 pub const TITLE: &str = "FinalTools";
@@ -40,6 +41,11 @@ fn item(to: To) -> Item {
     Item::new(label(to), number(to).into())
 }
 
+/// Asks first.
+fn asks(ask: Ask, label: &str) -> Item {
+    Item::new(label, ask.number().into())
+}
+
 /// Where nothing above it says what is done.
 fn whole(to: To) -> Item {
     Item::new(said(to), number(to).into())
@@ -63,10 +69,15 @@ fn group(kind: Kind, items: Vec<Item>) -> Group {
 
 /// In the order of Flect's.
 fn pictures() -> Vec<Item> {
-    let sizes = [50, 25].map(|n| item(To::Scaled(n)));
-    let limits = [10, 5, 3, 1].map(|n| item(To::Smaller(Some(n))).over(u64::from(n) << 20));
+    let mut sizes = Vec::from([50, 25].map(|n| item(To::Scaled(n))));
+    sizes.push(asks(Ask::Size, "自定义…").line());
+    let limits = [10, 5, 3, 1].map(|n| {
+        let limit = item(To::Smaller(Some(n << 10)));
+        limit.over(u64::from(n) << 20)
+    });
     let mut smaller = vec![item(To::Smaller(None))];
     smaller.extend(limits);
+    smaller.push(asks(Ask::Bytes, "自定义…").line());
     smaller[1].line = true;
     let turns = [90, 270, 180, 45].map(|n| item(To::Turned(n)));
     let formats = vec![
@@ -83,7 +94,7 @@ fn pictures() -> Vec<Item> {
         item(To::OnePdf).several(),
     ];
     vec![
-        Item::more("调整尺寸", sizes.into()),
+        Item::more("调整尺寸", sizes),
         Item::more("压缩", smaller).only(&SMALLER),
         Item::more("旋转", turns.into()),
         into(formats),
@@ -93,6 +104,7 @@ fn pictures() -> Vec<Item> {
             "去除纯色背景",
             [false, true].map(|i| item(To::Cut(i))).into(),
         ),
+        asks(Ask::Colour, "取色器").single(),
     ]
 }
 
@@ -157,6 +169,7 @@ mod tests {
         assert!(!items.is_empty());
         for item in items {
             match &item.what {
+                What::Do(n) if Ask::numbered(*n as u8).is_some() => {}
                 What::Do(n) => {
                     let to = numbered(*n as u8).unwrap();
                     assert!([label(to), &said(to)].contains(&item.label.as_str()));

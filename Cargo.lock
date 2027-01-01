@@ -716,10 +716,17 @@ dependencies = [
  "file-menu",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "line-field",
+ "own-window",
  "program-about",
+ "raw-window-handle",
  "ring-link",
  "serde",
  "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -734,6 +741,7 @@ dependencies = [
  "jpeg-encoder",
  "lopdf",
  "png 0.18.1",
+ "serde",
  "tinyimg-core",
  "windows 0.101.0",
 ]
