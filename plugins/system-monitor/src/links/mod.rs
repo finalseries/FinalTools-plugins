@@ -134,7 +134,7 @@ pub struct Key {
 
 impl Key {
     /// The same for all that are only different in their states. Those are of one process: its number and the time are in it.
-    fn of_all(&self) -> Key {
+    pub(crate) fn of_all(&self) -> Key {
         Key {
             nth: 0,
             ..self.clone()

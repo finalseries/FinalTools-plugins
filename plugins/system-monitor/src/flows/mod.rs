@@ -2,8 +2,11 @@
 //! that, [`Event`] is one of it, and [`Tally`] adds up. Only how long something is and between which two ends is looked at;
 //! what is in it Windows does not say (SPEC-ADAPTATIONS.md C20).
 
+pub mod groups;
+pub mod speed;
 #[allow(unsafe_code)]
 pub mod trace;
+pub mod wire;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -25,6 +28,15 @@ pub struct Flow {
     /// Of what is received by UDP it is where it was sent to, which many may share.
     pub local: End,
     pub remote: End,
+}
+
+impl Flow {
+    /// Whether it stays in this computer, where whatever one receives another has sent.
+    fn stays(&self) -> bool {
+        let here = self.local.address.to_canonical();
+        let there = self.remote.address.to_canonical();
+        here == there || here.is_loopback() || there.is_loopback()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +129,8 @@ pub struct Tally {
     pub flows: HashMap<Flow, Sums>,
     /// Of each process, with what had no room in `flows`.
     pub owners: HashMap<u32, Sums>,
+    /// Of all together, but only what came into the computer or left it.
+    pub outside: Sums,
 }
 
 impl Tally {
@@ -125,35 +139,57 @@ impl Tally {
             .entry(event.flow.owner)
             .or_default()
             .add(event.sums);
-        if let Some(sums) = self.flows.get_mut(&event.flow) {
-            sums.add(event.sums);
-        } else if self.flows.len() < MOST {
-            self.flows.insert(event.flow, event.sums);
+        if !event.flow.stays() {
+            self.outside.add(event.sums);
         }
+        self.add_flow(event.flow, event.sums);
+    }
+
+    fn add_flow(&mut self, flow: Flow, sums: Sums) {
+        if let Some(own) = self.flows.get_mut(&flow) {
+            own.add(sums);
+        } else if self.flows.len() < MOST {
+            self.flows.insert(flow, sums);
+        }
+    }
+
+    /// With what came at another time.
+    pub fn join(&mut self, other: &Tally) {
+        for (flow, sums) in &other.flows {
+            self.add_flow(flow.clone(), *sums);
+        }
+        for (owner, sums) in &other.owners {
+            self.owners.entry(*owner).or_default().add(*sums);
+        }
+        self.outside.add(other.outside);
     }
 
     pub fn by_row(&self) -> Rows<'_> {
         let mut ports: HashMap<Port, Sums> = HashMap::new();
+        let mut others: HashMap<Port, Vec<(&End, Sums)>> = HashMap::new();
         for (flow, sums) in self.flows.iter().filter(|(flow, _)| flow.is_udp) {
             let port = Port::of(flow.owner, &flow.local);
             ports.entry(port).or_default().add(*sums);
+            others.entry(port).or_default().push((&flow.remote, *sums));
         }
         Rows {
             flows: &self.flows,
             ports,
+            others,
         }
     }
 }
 
+/// Of a process, for UDP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Port {
+pub struct Port {
     owner: u32,
     is_four: bool,
     port: u16,
 }
 
 impl Port {
-    fn of(owner: u32, end: &End) -> Port {
+    pub fn of(owner: u32, end: &End) -> Port {
         Port {
             owner,
             is_four: end.address.is_ipv4(),
@@ -166,9 +202,15 @@ impl Port {
 pub struct Rows<'a> {
     flows: &'a HashMap<Flow, Sums>,
     ports: HashMap<Port, Sums>,
+    others: HashMap<Port, Vec<(&'a End, Sums)>>,
 }
 
 impl Rows<'_> {
+    /// With whom there was something at a port of UDP, of which Windows' table says nothing.
+    pub fn others(&self, port: &Port) -> &[(&End, Sums)] {
+        self.others.get(port).map_or(&[], |all| all)
+    }
+
     /// Windows has no other end for UDP there, and often no one address either, so that is known by its process and its
     /// port, whoever is at the other end.
     pub fn of(&self, key: &Key) -> Sums {

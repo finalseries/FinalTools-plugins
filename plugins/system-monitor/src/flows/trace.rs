@@ -314,9 +314,7 @@ mod tests {
         };
         while !is_all(&all) && began.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(200));
-            for (flow, sums) in trace.take().flows {
-                all.flows.entry(flow).or_default().add(sums);
-            }
+            all.join(&trace.take());
         }
         for ((from, to), long) in sent {
             let (received, nothing) = (0, 0);
