@@ -1,6 +1,7 @@
 //! The pens at the left edge. The one in the hand sticks out.
 
 use gpui::{canvas, fill, outline, size, AnyElement, BorderStyle, Hsla, PathBuilder};
+use lang::Text;
 
 use super::bars::{icon, over, tip};
 use super::*;
@@ -26,12 +27,12 @@ enum Kind {
     Lasso,
 }
 
-const ALL: [(Kind, &str); 5] = [
-    (Kind::Ink, "线稿笔（2）"),
-    (Kind::Draft, "草稿笔（1）"),
-    (Kind::Eraser, "橡皮（E）"),
-    (Kind::Marker, "标记"),
-    (Kind::Lasso, "套索（L）"),
+const ALL: [(Kind, Text); 5] = [
+    (Kind::Ink, Text::new("线稿笔（2）", "Ink Pen (2)")),
+    (Kind::Draft, Text::new("草稿笔（1）", "Sketch Pen (1)")),
+    (Kind::Eraser, Text::new("橡皮（E）", "Eraser (E)")),
+    (Kind::Marker, Text::new("标记", "Marks")),
+    (Kind::Lasso, Text::new("套索（L）", "Lasso (L)")),
 ];
 
 impl Desk {
@@ -82,8 +83,14 @@ impl Desk {
             let on = self.has(kind);
             let left = if on { OUT - HIDDEN } else { -HIDDEN };
             let says = match (on, kind) {
-                (true, Kind::Lasso) => format!("{says}，再点一下选中整格"),
-                (true, _) => format!("{says}，再点一下选粗细和颜色"),
+                (true, Kind::Lasso) => trf!(
+                    "{says}，再点一下选中整格",
+                    "{says}: click again to select everything"
+                ),
+                (true, _) => trf!(
+                    "{says}，再点一下选粗细和颜色",
+                    "{says}: click again for more"
+                ),
                 (false, _) => says.into(),
             };
             let look = self.look(kind);
@@ -115,8 +122,18 @@ impl Desk {
         };
         let (undo, redo) = self.history.can();
         let steps = [
-            (icons::UNDO, "撤销（Ctrl+Z）", undo, true),
-            (icons::REDO, "重做（Ctrl+Y）", redo, false),
+            (
+                icons::UNDO,
+                tr!("撤销（Ctrl+Z）", "Undo (Ctrl+Z)"),
+                undo,
+                true,
+            ),
+            (
+                icons::REDO,
+                tr!("重做（Ctrl+Y）", "Redo (Ctrl+Y)"),
+                redo,
+                false,
+            ),
         ];
         for (n, (data, says, can, back)) in steps.into_iter().enumerate() {
             let color = if can { theme::text() } else { theme::pale() };

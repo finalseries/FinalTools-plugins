@@ -6,6 +6,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lang::{tr, Text};
 use windows::core::{s, w, Interface, Result, GUID, HRESULT, HSTRING};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE};
@@ -72,7 +73,11 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Wave, String> {
     match read {
         Ok(Some(wave)) => Ok(wave),
         Ok(None) => Err(too_long()),
-        Err(_) => Err("这个声音文件打不开，可以换成 MP3、WAV 或 M4A".into()),
+        Err(_) => Err(tr!(
+            "这个声音文件打不开，可以换成 MP3、WAV 或 M4A",
+            "Couldn’t open this sound file. Try an MP3, WAV, or M4A instead."
+        )
+        .into()),
     }
 }
 
@@ -604,7 +609,7 @@ pub enum Ears {
     #[default]
     Opens,
     Hears,
-    Deaf(&'static str),
+    Deaf(Text),
 }
 
 #[derive(Default)]
@@ -643,11 +648,14 @@ impl Ear {
                 if let Err(e) = listen(&heard, &stops, wanted.as_deref()) {
                     let mut heard = lock(&heard);
                     let deaf = if heard.is == Ears::Hears {
-                        "麦克风断开了"
+                        Text::new("麦克风断开了", "The microphone was disconnected")
                     } else if e.code() == E_ACCESSDENIED {
-                        "麦克风没有打开，到 Windows 设置里允许桌面应用使用麦克风"
+                        Text::new("麦克风没有打开，到 Windows 设置里允许桌面应用使用麦克风", "The microphone is off. Let desktop apps access it in Windows Settings.")
                     } else {
-                        "没有找到麦克风，可以选声音文件"
+                        Text::new(
+                            "没有找到麦克风，可以选声音文件",
+                            "No microphone was found. You can choose a sound file instead.",
+                        )
                     };
                     heard.is = Ears::Deaf(deaf);
                 }
@@ -693,7 +701,7 @@ impl Ear {
 
     #[cfg(test)]
     pub fn goes_deaf(&self, why: &'static str) {
-        lock(&self.heard).is = Ears::Deaf(why);
+        lock(&self.heard).is = Ears::Deaf(Text::same(why));
     }
 }
 

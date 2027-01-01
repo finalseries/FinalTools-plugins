@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lang::{trf, Text};
 use ring::digest::{Context, SHA256};
 use rustls::{ServerConnection, StreamOwned};
 
+use crate::both::Both;
 use crate::client::{keep_alive, Address, PIECE};
 use crate::desk::{About, Question};
 use crate::http::{address, Body, Conn, Head, Stop, Wire};
-use crate::hub::{what, Hub, Listen, Stage, Transfer};
+use crate::hub::{what, Hub, Listen, Stage, Transfer, CANCELLED};
 use crate::names::{new_folder, parts, Coming};
 use crate::proto::{clean, Accepted, FileInfo, Info, Offer, BASE, MAX_FILES, MAX_MESSAGE};
 use crate::scene::{Answer, Look};
@@ -560,7 +562,7 @@ impl Visit {
                 let id = open.transfer;
                 state.slot.take();
                 if let Some(transfer) = state.transfer(id) {
-                    transfer.stage = Stage::Failed("对方取消了".into());
+                    transfer.stage = Stage::Failed(CANCELLED.into());
                 }
                 true
             }
@@ -831,9 +833,9 @@ fn finish(state: &mut crate::hub::State, anyway: bool) {
     };
     transfer.stage = match (all, anyway) {
         _ if here == all => Stage::Done,
-        (1, false) => Stage::Failed("没有收到：连接断了，或者写不进保存的文件夹".into()),
-        (_, false) => Stage::Failed(format!("{all} 个里有 {} 个没有收到", all - here)),
-        (_, true) => Stage::Failed(format!("对方没有再传，{all} 个里收到 {here} 个")),
+        (1, false) => Stage::Failed(Text::new("没有收到：连接断了，或者写不进保存的文件夹", "Couldn’t receive the file. The connection was lost, or the file couldn’t be saved in the folder").into()),
+        (_, false) => Stage::Failed(Both::of(|| trf!(zh: ("{all} 个里有 {} 个没有收到", all - here), en: ("{} of {all} files {} received", all - here, if all - here == 1 { "wasn’t" } else { "weren’t" })))),
+        (_, true) => Stage::Failed(Both::of(|| trf!(zh: ("对方没有再传，{all} 个里收到 {here} 个"), en: ("The other device stopped sending. {here} of {} received", lang::count(all, "file was", "files were"))))),
     };
 }
 

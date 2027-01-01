@@ -10,7 +10,7 @@ use crate::board::{Depth, Layout, Light};
 use crate::file::tests::{png, Folder};
 use crate::ink::Layers;
 use crate::pen::Touch;
-use crate::sheet::Sheet;
+use crate::sheet::{Entry, Sheet};
 
 mod sound;
 
@@ -2162,7 +2162,6 @@ fn the_light_is_put_with_a_tap_and_goes_on_to_later_shots(cx: &mut TestAppContex
 
 #[gpui::test]
 fn names_and_numbers_are_written_on_the_paper(cx: &mut TestAppContext) {
-    use crate::sheet::Entry;
     let folder = Folder::new("paper");
     let (desk, cx) = told(&folder, cx);
     cx.simulate_keystrokes("ctrl-e");
@@ -2305,4 +2304,235 @@ fn what_is_seen_no_more_is_let_go(cx: &mut TestAppContext) {
         cx.run_until_parked();
         desk.update(cx, |d, _| assert_eq!(d.old.len(), 0));
     }
+}
+
+/// Each card and each page is made once in English, and what the program says meanwhile has no Chinese.
+#[gpui::test]
+fn in_english_every_screen_is_there_and_what_is_said_is_english(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let folder = Folder::new("english");
+        let (desk, cx) = open(&folder, cx);
+        let said = |step: usize, cx: Cx| {
+            cx.run_until_parked();
+            desk.update(cx, |d, _| {
+                let said = std::mem::take(&mut d.said).to_string();
+                assert!(
+                    !said.is_empty() && !lang::has_chinese(&said),
+                    "{step}: {said}"
+                );
+                said
+            })
+        };
+        // What there is nothing for yet.
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(said(1, cx), "Nothing to undo");
+        desk.update(cx, |d, cx| d.play_or_pause(cx));
+        assert!(said(2, cx).starts_with("Nothing is drawn yet."));
+        desk.update(cx, |d, cx| d.ask_save_pdf(cx));
+        said(3, cx);
+        desk.update(cx, |d, cx| d.double_shot(cx));
+        said(4, cx);
+
+        desk.update(cx, |d, cx| d.show_example(cx));
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            let file = d.path.file_name().unwrap();
+            assert!(!lang::has_chinese(&file.to_string_lossy()));
+            assert!(!lang::has_chinese(&d.board.film));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let cards = [
+            Card::Boards,
+            Card::Ratios,
+            Card::Size,
+            Card::Way,
+            Card::Time,
+            Card::Words,
+            Card::Pen,
+            Card::Eye,
+            Card::Out,
+            Card::Shot,
+            Card::Last,
+            Card::Ring(point(px(400.), px(300.))),
+            Card::Voice,
+        ];
+        for beside in [Beside::Nothing, Beside::List] {
+            desk.update(cx, |d, cx| d.set_beside(beside, cx));
+            for card in cards {
+                for tool in [Tool::Pen, Tool::Eraser, Tool::Camera] {
+                    desk.update(cx, |d, cx| {
+                        d.take(tool, cx);
+                        d.card = Some(card);
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                }
+            }
+        }
+        desk.update(cx, |d, _| d.card = None);
+
+        desk.update(cx, |d, cx| d.double_shot(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-delete");
+        let gone = said(5, cx);
+        assert!(
+            gone.starts_with("Shot ") && gone.ends_with("bring it back."),
+            "{gone}"
+        );
+        desk.update(cx, |d, cx| d.take(Tool::Pen, cx));
+        cx.simulate_keystrokes("]");
+        let size = said(6, cx);
+        assert!(size.contains(" size: ") && size.contains(" of "), "{size}");
+        desk.update(cx, |d, cx| {
+            d.copy(give::Taken::Picture(Slot::default()), cx)
+        });
+        assert_eq!(said(7, cx), "Copied Shot 1");
+        desk.update(cx, |d, cx| d.copy_prompt(0, cx));
+        said(8, cx);
+        for ai in [false, true] {
+            desk.update(cx, |d, cx| d.hand_over(ai, cx));
+            cx.run_until_parked();
+            desk.update(cx, |d, _| assert!(d.give.is_some()));
+            cx.simulate_keystrokes("escape");
+        }
+        desk.update(cx, |d, _| {
+            for name in d.pads() {
+                assert!(!lang::has_chinese(&name), "{name}");
+            }
+            assert_eq!(d.long(0).0, "4 sec");
+            let line = d.called(crate::board::Place::Line(2));
+            assert_eq!(line, "Dialogue for Shot 3");
+        });
+        assert_eq!(lanes::minutes(125.), "2 min 5 sec");
+        assert_eq!(lanes::minutes(2.5), "2.5 sec");
+    });
+}
+
+#[gpui::test]
+fn the_empty_boxes_follow_the_language(cx: &mut TestAppContext) {
+    let folder = Folder::new("spoken");
+    let (desk, cx) = told(&folder, cx);
+    types(&desk, What::Act, cx);
+    lang::with(lang::Lang::En, || {
+        desk.update(cx, |d, cx| d.spoken(cx));
+        cx.run_until_parked();
+    });
+    // What somebody wrote is theirs.
+    assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
+}
+
+#[gpui::test]
+fn a_box_that_is_open_follows_the_language_and_keeps_what_is_in_it(cx: &mut TestAppContext) {
+    let folder = Folder::new("hints");
+    let (desk, cx) = told(&folder, cx);
+    let hints = |cx: Cx| -> Vec<&'static str> {
+        cx.run_until_parked();
+        let all = desk.update(cx, |d, _| d.hints());
+        all.iter().map(|h| h.1.s()).collect()
+    };
+    let turn = |desk: &Entity<Desk>, cx: Cx| desk.update(cx, |d, cx| d.spoken(cx));
+    cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            let slot = d.slot;
+            d.write_note(slot, Dot::default(), None, window, cx);
+        });
+    });
+    cx.simulate_input("tea");
+    lang::with(lang::Lang::En, || {
+        turn(&desk, cx);
+        assert_eq!(hints(cx)[2..], ["Write on the picture"]);
+    });
+    desk.update(cx, |d, cx| {
+        let note = d.note.as_ref().unwrap();
+        assert_eq!(note.field.read(cx).text(), "tea");
+    });
+    cx.simulate_keystrokes("enter ctrl-e");
+    for (what, says) in [
+        (Entry::Film, &["Name of the film"][..]),
+        (Entry::Scene, &["Such as 3, or leave it empty"]),
+        (Entry::Number(0), &[]),
+    ] {
+        cx.update(|window, cx| desk.update(cx, |d, cx| d.write_on_paper(what, window, cx)));
+        lang::with(lang::Lang::En, || {
+            turn(&desk, cx);
+            assert_eq!(hints(cx)[2..], *says);
+        });
+    }
+}
+
+#[gpui::test]
+fn what_was_said_goes_with_its_language_but_not_why_something_fails(cx: &mut TestAppContext) {
+    let folder = Folder::new("notice");
+    let (desk, cx) = open(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.say("已复制", cx);
+        d.spoken(cx);
+        assert!(d.said.is_empty());
+        d.warn("打不开", cx);
+        d.spoken(cx);
+        assert_eq!(&*d.said, "打不开");
+        d.say("已复制", cx);
+        d.spoken(cx);
+        assert!(d.said.is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_picture_with_words_in_it_is_made_again_in_another_language(cx: &mut TestAppContext) {
+    let folder = Folder::new("words");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    let image = |kind, cx: Cx| {
+        cx.run_until_parked();
+        desk.update(cx, |d, cx| d.print(Slot::default(), kind, 90, cx));
+        cx.run_until_parked();
+        desk.update(cx, |d, _| d.printed(Slot::default(), kind).unwrap())
+    };
+    for (kind, again) in [(Print::Small, true), (Print::Plain, false)] {
+        let chinese = image(kind, cx);
+        assert!(Arc::ptr_eq(&chinese, &image(kind, cx)));
+        lang::with(lang::Lang::En, || {
+            let english = image(kind, cx);
+            assert_eq!(!Arc::ptr_eq(&chinese, &english), again);
+            assert!(Arc::ptr_eq(&english, &image(kind, cx)));
+        });
+    }
+}
+
+#[gpui::test]
+fn what_is_done_later_is_said_in_the_language_of_then(cx: &mut TestAppContext) {
+    let folder = Folder::new("later");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    desk.update(cx, |d, cx| {
+        d.copy(give::Taken::Picture(Slot::default()), cx)
+    });
+    lang::with(lang::Lang::En, || cx.run_until_parked());
+    desk.update(cx, |d, _| assert_eq!(&*d.said, "Copied Shot 1"));
+}
+
+#[gpui::test]
+fn what_is_printed_is_in_the_language_in_which_it_was_begun(cx: &mut TestAppContext) {
+    static PAGE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    let folder = Folder::new("printed");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    let (english, chinese) = desk.update(cx, |d, _| {
+        d.printer = |_, job| {
+            *PAGE.lock().unwrap() = (job.page)(0).png()?;
+            Ok(Some(1))
+        };
+        let page = || {
+            export::page(&d.board, 0, d.show, d.store.lines)
+                .png()
+                .unwrap()
+        };
+        (lang::with(lang::Lang::En, page), page())
+    });
+    // The printer has a thread of its own, which is in the language of the program.
+    lang::with(lang::Lang::En, || cx.simulate_keystrokes("ctrl-e ctrl-p"));
+    cx.run_until_parked();
+    let printed = PAGE.lock().unwrap();
+    assert!(*printed == english && *printed != chinese);
 }

@@ -18,8 +18,12 @@ use ft_plugin_guest::{deliver, sent, Host, Plugin};
 use serde_json::{json, Value};
 
 use crate::desktop::Desktop;
+use crate::files::{self, Item};
+use crate::hub::{Said, State};
+use crate::job::{Job, Kept, Why};
 use crate::kept;
-use crate::site::{Limits, Listed, Sent, Site, AT_ONCE};
+use crate::panel::{self, Fixed};
+use crate::site::{Limits, Listed, New, No, Sent, Site, AT_ONCE};
 use crate::SendLink;
 
 const PART: usize = 64 << 10;
@@ -1155,6 +1159,217 @@ fn too_much_is_not_sent() {
     assert!(!fake.books().asked.iter().any(|a| a.starts_with("POST")));
 }
 
+/// Drawn on this thread, so that nothing else is in English for it.
+#[test]
+fn all_of_it_is_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        let (fake, dir) = (Fake::new(), Folder::new());
+        // No pass is given: nothing goes on by itself.
+        let mut p = Panel::open(&fake, &dir, AccountState::Out);
+        let shows = |p: &mut Panel, set: &dyn Fn(&mut State), says: &[&str]| {
+            p.plugin.hub.change(|s| set(s));
+            p.look();
+            let all = format!("{:?}", p.tree());
+            assert!(!lang::has_chinese(&all), "{all}");
+            // There is room for about so many letters.
+            if let Some(Kind::Text { text, .. }) = p.tree().find("title").map(|n| &n.kind) {
+                assert!(text.chars().count() < 20, "{text}");
+            }
+            for words in says {
+                assert!(all.contains(words), "{words} in {all}");
+            }
+        };
+        let item = |n: u64| Item {
+            path: format!("{n}.txt").into(),
+            name: format!("{n}.txt"),
+            bytes: 1_000_000,
+            changed: 0,
+        };
+        let files = |n: u64| (1..=n).map(item).collect::<Vec<_>>();
+        shows(&mut p, &|_| (), &["Sign in to send", "Sign In"]);
+        shows(&mut p, &|s| s.files = files(1), &["Your file is ready"]);
+        let two = ["Your 2 files are ready"];
+        shows(&mut p, &|s| s.files = files(2), &two);
+        shows(&mut p, &|s| s.again = true, &["Sign in again in your"]);
+        let waiting = |s: &mut State| s.account = Some(AccountState::Waiting);
+        shows(&mut p, &waiting, &["Click Allow", "Reopen Page"]);
+        shows(&mut p, &|s| s.account = None, &["Update FinalTools"]);
+        let ready = |s: &mut State| (s.account, s.again) = (Some(AccountState::Ask), false);
+        shows(
+            &mut p,
+            &ready,
+            &["2 files", "Create Link", "1 day", "3 days"],
+        );
+        let none = |s: &mut State| s.files.clear();
+        shows(&mut p, &none, &["Add your files", "Drop files here"]);
+
+        // What can be wrong with it.
+        let over = |s: &mut State| s.files = files(501);
+        let many = "Too many files. You can send up to 500 at a time.";
+        shows(&mut p, &over, &[many, "494 more"]);
+        let outcomes = [
+            PassOutcome::Declined,
+            PassOutcome::Out,
+            PassOutcome::Again,
+            PassOutcome::Refused,
+            PassOutcome::Unavailable,
+            PassOutcome::Unreachable,
+        ];
+        let nos = [
+            No::Unreachable,
+            No::Pass,
+            No::Gone,
+            No::TooBig,
+            No::Full,
+            No::TooMany,
+            No::Slow,
+            No::Broken,
+        ];
+        let names = [Said::Missing, Said::Other, Said::OtherSince];
+        let said = outcomes.map(Said::NoPass).into_iter();
+        let said = said.chain(nos.map(Said::No));
+        let said = said.chain(names.map(|of| of("a.txt".into())));
+        for said in said.chain([Said::Cleared]) {
+            assert!(!said.words(Limits::default()).is_empty());
+            let set = |s: &mut State| (s.files, s.said) = (files(1), Some(said.clone()));
+            shows(&mut p, &set, &[&said.words(Limits::default())]);
+        }
+
+        // On its way, and through.
+        let kept = Kept {
+            id: "a".into(),
+            link: "https://yohaneowo.com/s/a".into(),
+            title: "1.txt and 1 more".into(),
+            days: 1,
+            items: files(2),
+            done: vec![true, false],
+        };
+        assert_eq!(files::title(&kept.items), kept.title);
+        let new = New {
+            title: String::new(),
+            days: 1,
+            password: Some("x".into()),
+            max_downloads: Some(5),
+            files: vec![],
+        };
+        let job = |s: &mut State| {
+            let job = Job::new(kept.clone(), u64::MAX);
+            (s.job, s.fixed) = (Some(job), Some(Fixed::of(&new)));
+            (s.next, s.said) = (files(3), None);
+        };
+        let going = [
+            "Sending 50%",
+            "1 MB of 2 MB",
+            "Kept for 1 day",
+            "Up to 5 downloads",
+            "Has a password",
+            "3 files, 3 MB",
+        ];
+        shows(&mut p, &job, &going);
+        for (why, says) in [
+            (Why::Net, "The connection was lost. The 1 MB already"),
+            (Why::Site, "No response yet"),
+            (Why::Today, "Daily limit reached"),
+            (Why::Pass, "Permission needed"),
+            (Why::File("a".into()), "Couldn’t find “a”"),
+            (Why::InUse("a".into()), "“a” is open in another app"),
+        ] {
+            let hold = |s: &mut State| {
+                let mut job = Job::new(kept.clone(), u64::MAX);
+                // What is not worth a word the first time.
+                for _ in 0..3 {
+                    job.pause(why.clone(), Instant::now());
+                }
+                s.job = Some(job);
+            };
+            shows(&mut p, &hold, &[says]);
+        }
+        shows(
+            &mut p,
+            &|s| s.sure = true,
+            &["Keep Sending", "Stop Sending"],
+        );
+        let at = |hours: i64| {
+            let at = crate::job::unix_now() + hours * 3_600 + 600;
+            let days = at.div_euclid(86_400);
+            // Counted up from a day that is known.
+            let (mut y, mut left) = (1970, days);
+            let long = |y: i64| y % 4 == 0;
+            while left >= 365 + i64::from(long(y)) {
+                left -= 365 + i64::from(long(y));
+                y += 1;
+            }
+            let mut m = 0;
+            let of = [
+                31,
+                28 + i64::from(long(y)),
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+            ];
+            while m < of.len() && left >= of[m] {
+                left -= of[m];
+                m += 1;
+            }
+            let s = at.rem_euclid(86_400);
+            let (h, min) = (s / 3_600, s % 3_600 / 60);
+            format!("{y}-{:02}-{:02}T{h:02}:{min:02}:00.000Z", m + 1, left + 1)
+        };
+        let sent = |id: &str, state: &str, hours: i64, downloads, max_downloads| Sent {
+            id: id.into(),
+            title: id.into(),
+            state: state.into(),
+            bytes: 5,
+            expires_at: at(hours),
+            downloads,
+            max_downloads,
+        };
+        let sends = vec![
+            sent("b", "ready", 1, 1, None),
+            sent("c", "ready", 0, 1, Some(5)),
+            sent("d", "ready", 72, 0, None),
+            sent("e", "uploading", -2, 0, None),
+            sent("f", "ready", 24, 1_200, None),
+            sent("g", "ready", 24, 0, None),
+        ];
+        let list = |s: &mut State| {
+            (s.job, s.sure) = (None, false);
+            s.files = files(1);
+            s.listed = Some(Listed {
+                sends: sends.clone(),
+                used: 2_000_000_000,
+                limits: Limits::default(),
+            });
+        };
+        let says = [
+            "1 hour left",
+            "1 download\"",
+            "1/5 downloads",
+            "Less than 1 hour left",
+            "No downloads\"",
+            "3 days left",
+            "Not fully sent",
+            "Expired",
+            "1,200 downloads",
+            "1 day left",
+            "Show All 6",
+            "Your oldest links will be deleted",
+        ];
+        shows(&mut p, &list, &says);
+        let sure = |s: &mut State| (s.all, s.deleting) = (true, Some("b".into()));
+        let says = ["Delete Permanently", "Sent, using 2 GB of 2 GB"];
+        shows(&mut p, &sure, &says);
+        assert_eq!(panel::lasts(&at(48)), "Done. The link expires in 2 days.");
+        assert!(!lang::has_chinese(&p.notices.join("")));
+    });
+}
+
 /// The store's pictures (docs/store.md), and a look at each state: `tools/shots.ps1`.
 #[test]
 #[ignore = "writes the panels for the store's pictures"]
@@ -1192,12 +1407,48 @@ fn store_shots() {
         max_downloads: None,
     };
     let before = [
-        ("a", "婚礼精选.zip", 640_000_000, 5, 3),
-        ("b", "提案_v3.pdf", 48_000_000, 0, 1),
-        ("c", "场地照片.zip", 310_000_000, 6, 0),
-        ("d", "采访原声.wav", 88_000_000, 2, 1),
-        ("e", "合同扫描.pdf", 5_200_000, 1, 2),
-        ("f", "配乐小样.wav", 31_000_000, 3, 0),
+        (
+            "a",
+            lang::tr!("婚礼精选.zip", "Wedding Highlights.zip"),
+            640_000_000,
+            5,
+            3,
+        ),
+        (
+            "b",
+            lang::tr!("提案_v3.pdf", "Proposal_v3.pdf"),
+            48_000_000,
+            0,
+            1,
+        ),
+        (
+            "c",
+            lang::tr!("场地照片.zip", "Venue Photos.zip"),
+            310_000_000,
+            6,
+            0,
+        ),
+        (
+            "d",
+            lang::tr!("采访原声.wav", "Interview.wav"),
+            88_000_000,
+            2,
+            1,
+        ),
+        (
+            "e",
+            lang::tr!("合同扫描.pdf", "Signed Contract.pdf"),
+            5_200_000,
+            1,
+            2,
+        ),
+        (
+            "f",
+            lang::tr!("配乐小样.wav", "Music Demo.wav"),
+            31_000_000,
+            3,
+            0,
+        ),
     ];
     let listed = Listed {
         sends: before.map(one).to_vec(),
@@ -1214,27 +1465,33 @@ fn store_shots() {
     };
     shoot(&mut p, "idle");
     let names = [
-        ("夜色.jpg", 4_600_000),
-        ("日落.jpg", 6_200_000),
-        ("成片_终版.mov", 180_000_000),
-        ("分镜表.pdf", 914_000),
+        (lang::tr!("夜色.jpg", "Night.jpg"), 4_600_000),
+        (lang::tr!("日落.jpg", "Sunset.jpg"), 6_200_000),
+        (lang::tr!("成片_终版.mov", "Final Cut.mov"), 180_000_000),
+        (lang::tr!("分镜表.pdf", "Shot List.pdf"), 914_000),
     ];
     let files: Vec<PathBuf> = names.iter().map(|(n, b)| dir.file(n, *b)).collect();
     let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
     p.drop(&files);
-    p.until("the files", |p| p.says("4 个文件"));
+    p.until("the files", |p| p.says(lang::tr!("4 个文件", "4 files")));
     shoot(&mut p, "ready");
     fake.books().slow = Duration::from_millis(4);
     p.press("main");
-    p.until("a part of it", |p| p.says("正在传 6"));
+    p.until("a part of it", |p| {
+        p.says(lang::tr!("正在传 6", "Sending 6"))
+    });
     shoot(&mut p, "sending");
     fake.books().down = true;
-    p.until("a break", |p| p.says("网络断了"));
+    p.until("a break", |p| {
+        p.says(lang::tr!("网络断了", "The connection was lost"))
+    });
     shoot(&mut p, "broken");
     fake.books().down = false;
     fake.books().slow = Duration::ZERO;
     p.press("main");
-    p.until("the link", |p| p.says("链接已复制"));
+    p.until("the link", |p| {
+        p.says(lang::tr!("链接已复制", "Link copied"))
+    });
     p.plugin.hub.change(|s| {
         if let Some(done) = &mut s.done {
             done.link = "https://yohaneowo.com/s/k7Qm2XwRt9Bn".into();

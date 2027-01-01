@@ -174,7 +174,7 @@ impl Desk {
             self.board.picture_mut(slot).marks.remove(n);
             self.changed(cx);
             if others {
-                self.say("后面跟着它的格也没有这个光了，按 Ctrl+Z 拿回来", cx);
+                self.say(tr!("后面跟着它的格也没有这个光了，按 Ctrl+Z 拿回来", "Later shots that used this light have lost it, too. Press Ctrl+Z to bring it back."), cx);
             }
         }
     }
@@ -320,7 +320,10 @@ impl Desk {
         self.history.drop_empty(&self.board);
         self.reordered(to, cx);
         let (was, is) = (self.board.number(shot), self.board.number(to));
-        self.say(format!("镜头 {was} 现在是镜头 {is}"), cx);
+        self.say(
+            trf!("镜头 {was} 现在是镜头 {is}", "Shot {was} is now Shot {is}"),
+            cx,
+        );
     }
 
     /// The shots have another order, and this one is worked on.
@@ -335,11 +338,11 @@ impl Desk {
     pub(super) fn shift_shot(&mut self, back: bool, cx: &mut Context<Self>) {
         let shot = self.slot.shot;
         if shot >= self.board.used() {
-            self.say("这一格还空着", cx);
+            self.say(tr!("这一格还空着", "This shot is still empty"), cx);
         } else if back && shot == 0 {
-            self.say("已经是第一格了", cx);
+            self.say(tr!("已经是第一格了", "This is already the first shot"), cx);
         } else if !back && shot + 1 >= self.board.used() {
-            self.say("已经是最后一格了", cx);
+            self.say(tr!("已经是最后一格了", "This is already the last shot"), cx);
         } else {
             self.put_before(shot, if back { shot - 1 } else { shot + 2 }, cx);
         }
@@ -348,7 +351,13 @@ impl Desk {
     fn full(&mut self, cx: &mut Context<Self>) -> bool {
         let full = self.board.used() >= SHOTS;
         if full {
-            self.say(format!("最多 {SHOTS} 格"), cx);
+            self.say(
+                trf!(
+                    zh: ("最多 {SHOTS} 格"),
+                    en: ("The limit is {}", lang::count(SHOTS, "shot", "shots"))
+                ),
+                cx,
+            );
         }
         full
     }
@@ -373,7 +382,7 @@ impl Desk {
         self.settle(cx);
         let shot = self.slot.shot;
         if self.board.shot(shot).blank() {
-            return self.say("这一格还空着", cx);
+            return self.say(tr!("这一格还空着", "This shot is still empty"), cx);
         }
         if !self.full(cx) {
             self.keep(cx);
@@ -389,7 +398,13 @@ impl Desk {
         let shot = self.slot.shot;
         let (first, last) = (self.board.shot(shot).first.bare(), true);
         if first.blank() {
-            return self.say("首帧还空着，先画首帧", cx);
+            return self.say(
+                tr!(
+                    "首帧还空着，先画首帧",
+                    "The first frame is still empty. Draw it first."
+                ),
+                cx,
+            );
         }
         let slot = Slot { shot, last };
         let new = self.board.picture(slot).blank();
@@ -397,9 +412,9 @@ impl Desk {
         self.go(slot, cx);
         self.say(
             if new {
-                "首帧已经复制到尾帧，在上面改就行"
+                tr!("首帧已经复制到尾帧，在上面改就行", "The first frame was copied to the last frame. Change it there.")
             } else {
-                "尾帧换成了首帧的画，按 Ctrl+Z 拿回原来的"
+                tr!("尾帧换成了首帧的画，按 Ctrl+Z 拿回原来的", "The last frame now has the drawing of the first. Press Ctrl+Z to bring the old one back.")
             },
             cx,
         );
@@ -410,7 +425,13 @@ impl Desk {
         let shot = self.slot.shot;
         if !self.board.shot(shot).last.blank() {
             self.edit_shot(cx, |shot| shot.last = Arc::default());
-            self.say("尾帧拿掉了，按 Ctrl+Z 拿回来", cx);
+            self.say(
+                tr!(
+                    "尾帧拿掉了，按 Ctrl+Z 拿回来",
+                    "The last frame was removed. Press Ctrl+Z to bring it back."
+                ),
+                cx,
+            );
         }
         self.go(Slot { shot, last: false }, cx);
     }
@@ -419,14 +440,18 @@ impl Desk {
         self.settle(cx);
         let shot = self.slot.shot;
         if shot >= self.board.used() {
-            return self.say("这一格还空着", cx);
+            return self.say(tr!("这一格还空着", "This shot is still empty"), cx);
         }
         self.keep(cx);
         self.board.remove(shot);
         // After the last one is gone the one before is there, and not an empty one.
         let next = shot.min(self.board.used().saturating_sub(1));
         self.reordered(next, cx);
-        let said = format!("删掉了镜头 {}，按 Ctrl+Z 拿回来", self.board.number(shot));
+        let said = trf!(
+            "删掉了镜头 {}，按 Ctrl+Z 拿回来",
+            "Shot {} was deleted. Press Ctrl+Z to bring it back.",
+            self.board.number(shot)
+        );
         self.say(said, cx);
     }
 }

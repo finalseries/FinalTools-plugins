@@ -9,7 +9,7 @@ use gpui::{
 use image::imageops;
 
 use super::*;
-use crate::board::seconds;
+use crate::board::{named, seconds};
 use crate::film;
 use crate::ink::{self, Growing, Layers, Pixels as Part};
 use crate::marks::Piece;
@@ -465,7 +465,10 @@ impl Desk {
         self.paint_caught(window);
         let empty = self.board.shot(self.slot.shot).blank() && !self.slot.last;
         if empty && self.live.is_none() && self.note.is_none() && !self.on_wall() {
-            let says = "从这里画起，也可以拖一张参考图进来";
+            let says = tr!(
+                "从这里画起，也可以拖一张参考图进来",
+                "Start drawing here, or drag in a reference image"
+            );
             let words = plain_words(says, 15., 0xa9a9b0);
             let wide = says.chars().map(|c| letter(c, cx)).sum::<f32>() * 15.;
             let from = at.center() - point(px(wide / 2.), px(-5.));
@@ -501,10 +504,14 @@ impl Desk {
         let after = write_in(&number, 14., true, theme::text(), base, window, cx) + 10.;
         let time = match is.blank() {
             true => String::new(),
-            false => format!("{} 秒", seconds(film::long(is))),
+            false => trf!("{} 秒", "{} sec", seconds(film::long(is))),
         };
-        let last = if is.last.blank() { "" } else { "有尾帧" };
-        let all = [is.size, is.way, &time, last];
+        let last = if is.last.blank() {
+            ""
+        } else {
+            tr!("有尾帧", "+ Last Frame")
+        };
+        let all = [named(is.size), named(is.way), &time, last];
         let all: Vec<_> = all.into_iter().filter(|t| !t.is_empty()).collect();
         let room = f32::from(at.size.width) - after - 4.;
         let says = cut(&all.join(" · "), room / 13., cx);

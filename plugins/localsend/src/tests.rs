@@ -142,8 +142,18 @@ impl Drop for Side {
     }
 }
 
-fn failed(why: &str) -> Stage {
-    Stage::Failed(why.into())
+/// One that failed, by what is read of it in the language of the tests.
+#[derive(Debug)]
+struct Failed(&'static str);
+
+impl PartialEq<Failed> for Stage {
+    fn eq(&self, other: &Failed) -> bool {
+        matches!(self, Stage::Failed(why) if **why == *other.0)
+    }
+}
+
+fn failed(why: &'static str) -> Failed {
+    Failed(why)
 }
 
 /// Something of so many bytes in which no part is like another.
@@ -277,7 +287,9 @@ fn a_no_is_a_no_and_a_yes_can_be_for_always() {
     b.hub.act(Act::Forget(friend.fingerprint));
     assert!(b.hub.store.settings().unwrap().trusted.is_empty());
     a.send_to(&b);
-    until("a no", || a.stage() == Some(failed("对方没有接收")));
+    until("a no", || {
+        a.stage().is_some_and(|s| s == failed("对方没有接收"))
+    });
 }
 
 #[test]
@@ -558,7 +570,7 @@ fn only_the_last_bad_checksum_ends_the_transfer() {
     assert_eq!(raw.ask(&a, b"y").0, 422);
     assert_eq!(b.stage(), Some(Stage::Moving));
     assert_eq!(raw.ask(&a, b"y").0, 422);
-    assert_eq!(b.stage(), Some(failed("2 个里有 1 个没有收到")));
+    assert_eq!(b.stage().unwrap(), failed("2 个里有 1 个没有收到"));
 }
 
 #[test]
@@ -655,7 +667,7 @@ fn a_transfer_can_be_cancelled_from_either_side() {
     raw.ask("cancel?sessionId=x", b"");
     assert_eq!(b.stage(), Some(Stage::Moving));
     raw.ask(&format!("cancel?sessionId={}", accepted.session_id), b"");
-    assert_eq!(b.stage(), Some(failed("对方取消了")));
+    assert_eq!(b.stage().unwrap(), failed("对方取消了"));
     assert_eq!(raw.ask(&upload(&accepted, "a.txt"), b"x").0, 403);
     let mut raw = Raw::new(&b);
     let accepted = raw.accepted(&[("a.txt", 1, None)]);
@@ -930,7 +942,12 @@ fn how_it_goes_is_said_at_each_device() {
     let a = Side::new("甲", None);
     let failed_with = |why: &str, short: &str| {
         let (why, short) = (why.to_string(), short.to_string());
-        PeerState::Failed { id: 0, short, why }
+        PeerState::Failed {
+            id: 0,
+            some: false,
+            short,
+            why,
+        }
     };
     let moving = PeerState::Moving {
         id: 0,
@@ -945,11 +962,11 @@ fn how_it_goes_is_said_at_each_device() {
         (Stage::Done, PeerState::Done),
         (Stage::Cancelled, PeerState::Idle),
         (
-            failed("对方没有接收"),
+            Stage::Failed(crate::hub::DECLINED.into()),
             failed_with("对方没有接收", "没有接收 · 重试"),
         ),
         (
-            failed("连接断了"),
+            Stage::Failed("连接断了".into()),
             failed_with("连接断了", "没有发送 · 重试"),
         ),
     ];
@@ -1171,7 +1188,7 @@ fn a_device_without_tls_can_want_a_pin() {
     a.hub.send(device, Cargo::Text("你好".into()), 0, None);
     assert_eq!(a.hub.state().transfers.len(), 2);
     until("it failed", || a.stage().unwrap().over());
-    assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
+    assert_eq!(a.stage().unwrap(), failed("对方要 PIN，请重新发送一次"));
     stop();
 }
 
@@ -1190,7 +1207,7 @@ fn a_pin_wait_ends_with_its_window() {
         } else {
             a.hub.close();
         }
-        assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
+        assert_eq!(a.stage().unwrap(), failed("对方要 PIN，请重新发送一次"));
     }
 }
 
@@ -1462,6 +1479,83 @@ fn what_is_chosen_twice_is_no_other_choice() {
     a.hub.act(Act::Take(vec![file]));
     until("it is read", || !a.board().reading);
     assert_eq!((a.picks().len(), a.peer()), (1, PeerState::Done));
+}
+
+#[test]
+fn all_of_it_is_in_english_too() {
+    let a = Side::new("Studio", None);
+    a.hub.open_window();
+    // Why it failed is kept, and is read in whichever language there is then.
+    a.hub.act(Act::Meet("x".into()));
+    a.hub.act(Act::Words("x".into()));
+    a.hub.change(|state| {
+        let batch = state.desk.as_ref().unwrap().batch;
+        for (at, (why, lost)) in [(crate::hub::DECLINED, 0), (crate::hub::CANCELLED, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let to = device(state, "iPhone", at as u8, true);
+            let what = crate::hub::what(2, ["a", "b"].into_iter());
+            let mut transfer = Transfer::new(true, "iPhone", what, 2);
+            transfer.stage = Stage::Failed(why.into());
+            (transfer.batch, transfer.lost) = (batch, lost);
+            transfer.job = Some((to, Cargo::Text("x".into())));
+            let id = state.add(transfer);
+            state.put("iPhone", Look::Phone, true, About::Transfer(id));
+        }
+        for _ in 0..20 {
+            state.add(Transfer::new(true, "iPhone", "a.txt".into(), 1));
+        }
+    });
+    let phone = a.board().peers[0].id;
+    a.hub.act(Act::Send(phone));
+    let scene = a.scene();
+    assert_eq!(scene.language, "zh-CN");
+    assert!(scene.board.unwrap().note.unwrap().starts_with("同时最多"));
+    lang::with(lang::Lang::En, || {
+        let scene = a.scene();
+        let said = format!("{scene:?}");
+        assert!(!lang::has_chinese(&said.replace("收到", "")), "{said}");
+        // By this alone it is shown anew.
+        assert_eq!(scene.language, "en");
+        let board = scene.board.unwrap();
+        let says =
+            "You can have up to 20 transfers at a time. Wait for one to finish, then send again.";
+        assert_eq!(board.note.as_deref(), Some(says));
+        let short = |at: usize| match &board.peers[at].state {
+            PeerState::Failed { short, some, .. } => (short.clone(), *some),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(short(0), ("Declined · Retry".into(), false));
+        assert_eq!(short(1), ("2 failed · Retry".into(), true));
+    });
+    // The page, before there is a device that need not ask and with two.
+    let page = || {
+        lang::with(lang::Lang::En, || {
+            let page = crate::page::page(&a.hub.state());
+            assert_eq!(page.check(0), Ok(()));
+            let said = format!("{page:?}");
+            assert!(!lang::has_chinese(&said.replace("收到", "")), "{said}");
+            said
+        })
+    };
+    assert!(page().contains("None"));
+    a.hub.change(|state| {
+        let friend = |n: &str, alias: &str| Trusted {
+            fingerprint: n.repeat(64),
+            alias: alias.into(),
+        };
+        state.settings.trusted = vec![friend("a", "iPhone"), friend("b", "")];
+        (state.settings.receive, state.used) = (true, true);
+        state.deaf = false;
+    });
+    let said = page();
+    let says = "asked before files are received, except from trusted devices";
+    assert!(said.contains(says), "{said}");
+    assert!(
+        said.contains("2 devices") && said.contains("Unnamed"),
+        "{said}"
+    );
 }
 
 #[test]

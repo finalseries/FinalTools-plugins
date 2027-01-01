@@ -1,7 +1,10 @@
 //! Sounds: what is said, noises and music, as samples, and what is known of where they came from.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+use lang::{tr, trf};
 
 use crate::noise;
 
@@ -103,6 +106,8 @@ pub enum Source {
 pub struct Sound {
     pub name: String,
     pub from: Source,
+    /// It was recorded here. In a file from before this was kept it is not known, and the name is read as it is.
+    pub heard: bool,
     seconds: f32,
     /// Not there until somebody has read it: the sounds of a board that is opened are read later.
     wave: OnceLock<Arc<Wave>>,
@@ -114,6 +119,10 @@ impl PartialEq for Sound {
         std::ptr::eq(self, other) || (self.name == other.name && self.from == other.from)
     }
 }
+
+/// What the name of a recording begins with, and a number may come after it.
+// One language: it is what the files have, and [`Sound::called`] is what people read.
+pub const HEARD: &str = "录音";
 
 impl std::fmt::Debug for Sound {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -133,9 +142,25 @@ impl Sound {
         Sound {
             name,
             from,
+            heard: false,
             seconds,
             wave: OnceLock::new(),
             ring: OnceLock::new(),
+        }
+    }
+
+    /// What people read: what was made or heard here has a name in each language, and the rest the one it was given.
+    pub fn called(&self) -> Cow<'_, str> {
+        let name = &*self.name;
+        if self.from == Source::Made {
+            return noise::called(name).unwrap_or(name).into();
+        }
+        match name.strip_prefix(HEARD).filter(|_| self.heard) {
+            Some("") => tr!("录音", "Recording").into(),
+            Some(n) if n.starts_with(' ') && n[1..].parse::<u32>().is_ok() => {
+                trf!("录音{n}", "Recording{n}").into()
+            }
+            _ => name.into(),
         }
     }
 
@@ -165,14 +190,16 @@ impl Sound {
         Some(Sound::new(name.into(), Source::Made, Wave::mono(&samples)))
     }
 
-    /// What was heard here.
+    /// What was heard here. What is recorded has a name that begins with [`HEARD`].
     pub fn heard(name: String, samples: &[f32]) -> Sound {
         let wave = Wave::mono(samples);
         let from = Source::File {
             end: "wav".into(),
             bytes: to_wav(&wave),
         };
-        Sound::new(name, from, wave)
+        let mut sound = Sound::new(name, from, wave);
+        sound.heard = true;
+        sound
     }
 
     pub fn seconds(&self) -> f32 {
@@ -301,7 +328,11 @@ pub fn trimmed(samples: &[f32]) -> Option<(&[f32], f32)> {
 }
 
 pub fn too_long() -> String {
-    format!("这个声音太长了，最长 {} 分钟", LONGEST / 60)
+    trf!(
+        "这个声音太长了，最长 {} 分钟",
+        "This sound is too long. The longest is {} minutes.",
+        LONGEST / 60
+    )
 }
 
 /// The samples of a file. What this program wrote it reads itself, and Windows the rest.
@@ -315,14 +346,14 @@ pub fn decode(bytes: &[u8]) -> Result<Wave, String> {
     #[cfg(windows)]
     return crate::audio::decode(bytes);
     #[cfg(not(windows))]
-    Err("这个声音文件打不开".into())
+    Err(tr!("这个声音文件打不开", "Couldn’t open this sound file").into())
 }
 
 /// A sound from a file that somebody has chosen.
 pub fn chosen(name: &str, end: &str, bytes: Vec<u8>) -> Result<Sound, String> {
     let wave = decode(&bytes)?;
     if wave.frames() == 0 {
-        return Err("这个文件里没有声音".into());
+        return Err(tr!("这个文件里没有声音", "There is no sound in this file").into());
     }
     let end = end.to_lowercase();
     Ok(Sound::new(name.into(), Source::File { end, bytes }, wave))
@@ -422,6 +453,24 @@ pub(crate) mod tests {
         let step = hertz * std::f32::consts::TAU / rate as f32;
         let count = (seconds * rate as f32) as usize;
         (0..count).map(|n| (n as f32 * step).sin() * 0.5).collect()
+    }
+
+    #[test]
+    fn a_recording_is_read_in_the_language_in_use_and_a_file_as_it_is() {
+        for (name, heard, reads) in [
+            ("录音", true, "Recording"),
+            ("录音 12", true, "Recording 12"),
+            ("录音 12", false, "录音 12"),
+            ("录音 一", true, "录音 一"),
+            ("录音棚", true, "录音棚"),
+            ("开门", true, "开门"),
+        ] {
+            let sound = Sound::heard(name.into(), &tone(440., RATE, 0.1));
+            assert!(sound.heard);
+            let sound = Sound { heard, ..sound };
+            lang::with(lang::Lang::Zh, || assert_eq!(sound.called(), name));
+            lang::with(lang::Lang::En, || assert_eq!(sound.called(), reads));
+        }
     }
 
     #[test]

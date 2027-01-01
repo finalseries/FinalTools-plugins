@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 
+use crate::both::Both;
 use crate::client::{Address, Client, Failure, Load};
 use crate::desk::{self, Desk, Note};
 use crate::desktop::Desktop;
@@ -38,7 +40,17 @@ const STEP: Duration = Duration::from_millis(120);
 /// How long the devices have to answer before every address is asked.
 const ANSWERS: Duration = Duration::from_millis(2500);
 /// Why nothing went when the other person did not want it.
-pub const DECLINED: &str = "对方没有接收";
+pub const DECLINED: Text = Text::new("对方没有接收", "The other device declined");
+pub const CANCELLED: Text = Text::new("对方取消了", "The other device canceled the transfer");
+/// It was asked for where nobody could give it.
+pub const PIN: Text = Text::new(
+    "对方要 PIN，请重新发送一次",
+    "The other device needs a PIN. Send again to enter it",
+);
+pub const UNSAVED: Text = Text::new(
+    "设置未能保存，重新启动后可能恢复原状。",
+    "Couldn’t save your settings. They may go back to what they were after a restart.",
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -88,20 +100,24 @@ impl Cargo {
         }
     }
 
-    fn what(&self) -> String {
+    fn what(&self) -> Both {
         match self {
             Cargo::Files(items) => what(items.len(), items.iter().map(|i| i.name.as_str())),
-            Cargo::Text(_) => "文字".into(),
+            Cargo::Text(_) => Text::new("文字", "text").into(),
         }
     }
 }
 
 /// `照片.jpg`, or how many there are.
-pub fn what<'a>(count: usize, mut names: impl Iterator<Item = &'a str>) -> String {
+pub fn what<'a>(count: usize, mut names: impl Iterator<Item = &'a str>) -> Both {
     match (count, names.next()) {
-        (1, Some(name)) => clean(name, 60),
-        (count, _) => format!("{count} 个文件"),
+        (1, Some(name)) => clean(name, 60).as_str().into(),
+        (count, _) => Both::of(|| files(count)),
     }
+}
+
+pub fn files(count: usize) -> String {
+    trf!(zh: ("{count} 个文件"), en: ("{}", lang::count(count, "file", "files")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +130,7 @@ pub enum Stage {
     Done,
     /// By the person here.
     Cancelled,
-    Failed(String),
+    Failed(Both),
 }
 
 impl Stage {
@@ -129,7 +145,7 @@ pub struct Transfer {
     pub id: u64,
     pub out: bool,
     pub who: String,
-    pub what: String,
+    pub what: Both,
     pub total: u64,
     pub moved: Arc<AtomicU64>,
     pub stage: Stage,
@@ -149,7 +165,7 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub fn new(out: bool, who: &str, what: String, total: u64) -> Transfer {
+    pub fn new(out: bool, who: &str, what: Both, total: u64) -> Transfer {
         Transfer {
             id: 0,
             out,
@@ -256,7 +272,10 @@ impl State {
 
     /// FinalTools' panel is not there after all.
     pub(crate) fn no_panel(&mut self) {
-        self.tell("互传没能打开，请再试一次");
+        self.tell(tr!(
+            "互传没能打开，请再试一次",
+            "LocalSend Transfer couldn’t open. Try again"
+        ));
         if let Some(host) = &self.host {
             host.close();
         }
@@ -365,7 +384,7 @@ impl Hub {
         state.unsaved = !self.store.keep(&state.settings);
         state.used = true;
         if state.unsaved {
-            state.tell("设置未能保存，重新启动后可能恢复原状。");
+            state.tell(&UNSAVED);
         }
     }
 
@@ -708,7 +727,7 @@ impl Hub {
                 let pin = matches!(transfer.stage, Stage::Pin(_));
                 // There is no field for it anywhere else.
                 if pin && !desk {
-                    transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
+                    transfer.stage = Stage::Failed(PIN.into());
                 }
                 let (over, batch) = (transfer.stage.over(), transfer.batch);
                 if over && !state.seen_at(&device, batch) {
@@ -727,9 +746,12 @@ impl Hub {
         stop: &Arc<Stop>,
         info: Option<Info>,
     ) -> Stage {
-        let failed = |why: &str| Stage::Failed(why.into());
+        let failed = |why: Text| Stage::Failed(why.into());
         let (Some(identity), Some(info)) = (self.identity(), info) else {
-            return failed("这台电脑现在没有连上网络");
+            return failed(Text::new(
+                "这台电脑现在没有连上网络",
+                "This PC isn’t connected to a network",
+            ));
         };
         let only = device.at.secure.then_some(device.fingerprint.as_str());
         let mut client = Client::new(identity, device.at, only, stop.clone());
@@ -743,18 +765,38 @@ impl Hub {
             Ok(answer) => answer,
             Err(e) => return failed(why(e)),
         };
-        let accepted = match answer.status {
-            200 => serde_json::from_slice::<Accepted>(&answer.body),
-            204 => return Stage::Done,
-            401 => return Stage::Pin(pin.is_some()),
-            403 => return failed(DECLINED),
-            409 => return failed("对方正忙着和别的设备传，稍后再试"),
-            429 => return failed("PIN 错的次数太多，对方暂时不接受"),
-            other => return failed(&format!("对方出错了（{other}）")),
-        };
+        let accepted =
+            match answer.status {
+                200 => serde_json::from_slice::<Accepted>(&answer.body),
+                204 => return Stage::Done,
+                401 => return Stage::Pin(pin.is_some()),
+                403 => return failed(DECLINED),
+                409 => {
+                    return failed(Text::new(
+                        "对方正忙着和别的设备传，稍后再试",
+                        "The other device is busy with another transfer. Try again later",
+                    ))
+                }
+                429 => return failed(Text::new(
+                    "PIN 错的次数太多，对方暂时不接受",
+                    "Too many incorrect PINs. The other device isn’t accepting any more for now",
+                )),
+                other => {
+                    let why = || {
+                        trf!(
+                            "对方出错了（{other}）",
+                            "Something went wrong on the other device ({other})"
+                        )
+                    };
+                    return Stage::Failed(Both::of(why));
+                }
+            };
         drop(answer);
         let Ok(accepted) = accepted else {
-            return failed("看不懂对方的回应");
+            return failed(Text::new(
+                "看不懂对方的回应",
+                "Couldn’t understand the other device’s response",
+            ));
         };
         let session = encode(&accepted.session_id);
         let end = |client: &mut Client| {
@@ -767,7 +809,10 @@ impl Hub {
         });
         let Some(total) = total.filter(|_| !accepted.files.is_empty()) else {
             end(&mut client);
-            return failed("对方的回应不对，没有传任何文件");
+            return failed(Text::new(
+                "对方的回应不对，没有传任何文件",
+                "The other device’s response wasn’t valid. No files were sent",
+            ));
         };
         let moved = self.change(|state| {
             let transfer = state.transfer(id).filter(|t| !t.stage.over())?;
@@ -799,7 +844,7 @@ impl Hub {
                 Ok(403 | 409) => {
                     lost.extend(accepted.files.keys().skip(at));
                     self.left_over(id, cargo, &lost, accepted.files.len());
-                    return failed("对方取消了");
+                    return failed(CANCELLED);
                 }
                 Ok(_) => lost.push(name),
                 Err(Failure::Changed) => {
@@ -817,7 +862,10 @@ impl Hub {
                     let left = accepted.files.len() - at;
                     lost.extend(accepted.files.keys().skip(at));
                     self.left_over(id, cargo, &lost, accepted.files.len());
-                    return failed(&format!("{}，还有 {left} 个没有传完", why(e)));
+                    let why = why(e);
+                    return Stage::Failed(Both::of(
+                        || trf!(zh: ("{why}，还有 {left} 个没有传完"), en: ("{why}. {} sent", lang::count(left, "file wasn’t", "files weren’t"))),
+                    ));
                 }
             }
         }
@@ -828,8 +876,10 @@ impl Hub {
         self.left_over(id, cargo, &lost, accepted.files.len());
         match lost.len() {
             0 => Stage::Done,
-            1 if accepted.files.len() == 1 => failed("文件没有传过去：读不了，或者对方写不了"),
-            lost => failed(&format!("有 {lost} 个文件没有传过去，其余的传完了")),
+            1 if accepted.files.len() == 1 => failed(Text::new("文件没有传过去：读不了，或者对方写不了", "The file wasn’t sent. It couldn’t be read here, or the other device couldn’t save it")),
+            lost => Stage::Failed(Both::of(|| {
+                trf!(zh: ("有 {lost} 个文件没有传过去，其余的传完了"), en: ("{} sent. The rest were", lang::count(lost, "file wasn’t", "files weren’t")))
+            })),
         }
     }
 
@@ -925,7 +975,7 @@ impl Hub {
                 matches!(&t.session, Some((at, of)) if *at == ip && of == session)
             };
             if let Some(transfer) = state.transfers.iter_mut().find(same) {
-                transfer.stage = Stage::Failed("对方取消了".into());
+                transfer.stage = Stage::Failed(CANCELLED.into());
                 transfer.stop.stop();
             }
         });
@@ -971,12 +1021,12 @@ fn offered(cargo: &Cargo) -> BTreeMap<String, FileInfo> {
     all.into_iter().map(|f| (f.id.clone(), f)).collect()
 }
 
-fn why(e: Failure) -> &'static str {
+fn why(e: Failure) -> Text {
     match e {
-        Failure::Unreachable => "连不上：对方可能关了 LocalSend、锁屏了，或者换了网络",
-        Failure::Another => "这个地址现在是另一台设备，请重新搜索",
-        Failure::Broken => "连接断了",
-        Failure::Changed => "文件变了，或者读不了",
+        Failure::Unreachable => Text::new("连不上：对方可能关了 LocalSend、锁屏了，或者换了网络", "Couldn’t connect. LocalSend may be closed on the other device, or the device may be locked or on another network"),
+        Failure::Another => Text::new("这个地址现在是另一台设备，请重新搜索", "Another device has this address now. Search again"),
+        Failure::Broken => Text::new("连接断了", "The connection was lost"),
+        Failure::Changed => Text::new("文件变了，或者读不了", "The file changed or can’t be read"),
     }
 }
 

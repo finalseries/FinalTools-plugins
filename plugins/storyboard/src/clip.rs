@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use lang::trf;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::DataExchange::{
@@ -14,7 +15,13 @@ const DIB: u32 = 8;
 
 /// Puts a picture there, for the window that has it.
 pub fn put(window: HWND, png: &[u8], dib: &[u8]) -> Result<(), String> {
-    let no = |e: windows::core::Error| format!("剪贴板用不了：{}", e.message());
+    let no = |e: windows::core::Error| {
+        trf!(
+            "剪贴板用不了：{}",
+            "Couldn’t use the clipboard: {}",
+            e.message()
+        )
+    };
     // SAFETY: the clipboard is closed again on each way out, and only this thread has it in between.
     unsafe {
         // Another program may be reading it.

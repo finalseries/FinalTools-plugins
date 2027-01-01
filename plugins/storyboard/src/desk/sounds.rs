@@ -306,7 +306,7 @@ impl Desk {
                     self.end_take(true, cx);
                 }
                 self.sounds.take = None;
-                self.say(why, cx);
+                self.warn(why.s(), cx);
             }
             Ears::Hears => {
                 let (seconds, _) = take.ear.so_far();
@@ -325,7 +325,13 @@ impl Desk {
             }
         }
         if other {
-            self.say("选的麦克风没有接上，这次用系统默认的", cx);
+            self.warn(
+                tr!(
+                    "选的麦克风没有接上，这次用系统默认的",
+                    "The chosen microphone isn’t connected. The system default is used this time."
+                ),
+                cx,
+            );
         }
     }
 
@@ -338,27 +344,28 @@ impl Desk {
             self.pause(cx);
         }
         if !keep {
-            self.say("这次没有留下", cx);
+            self.say(tr!("这次没有留下", "This recording wasn’t kept"), cx);
             return None;
         }
         let Some((samples, skip)) = sound::trimmed(&samples) else {
-            self.say("没有录到声音。点右下角的喇叭，看看麦克风有没有选对", cx);
+            self.warn(tr!("没有录到声音。点右下角的喇叭，看看麦克风有没有选对", "Nothing was heard. Click the speaker at the bottom right to check which microphone is chosen."), cx);
             return None;
         };
         match of {
             Taken::Line(shot) => {
-                let sound = Arc::new(Sound::heard("录音".into(), samples));
+                let sound = Arc::new(Sound::heard(sound::HEARD.into(), samples));
                 self.set_line(shot, sound, cx);
                 None
             }
             Taken::Noise(from) => {
-                let recorded = |s: &&Arc<Sound>| s.name.starts_with("录音");
+                let recorded = |s: &&Arc<Sound>| s.name.starts_with(sound::HEARD);
                 let n = self.sounds.own.iter().filter(recorded).count() + 1;
                 let at = from.unwrap_or(self.clock().0) + skip;
                 // What was heard before the film began is not in it.
                 let early = ((-at).max(0.) * RATE as f32) as usize;
                 let samples = samples.get(early..).filter(|s| !s.is_empty())?;
-                let sound = Arc::new(Sound::heard(format!("录音 {n}"), samples));
+                let name = format!("{} {n}", sound::HEARD);
+                let sound = Arc::new(Sound::heard(name, samples));
                 self.own(&sound);
                 self.add_noise(&sound, Some(at), cx)
             }
@@ -384,7 +391,7 @@ impl Desk {
         let has = file::has_room(&then, size);
         if !has {
             self.say(
-                "分镜里放的东西太多了，再放就存不下来。先拿掉几张图或几个声音",
+                tr!("分镜里放的东西太多了，再放就存不下来。先拿掉几张图或几个声音", "The board can’t be saved with any more in it. Remove some images or sounds first."),
                 cx,
             );
         }
@@ -441,7 +448,14 @@ impl Desk {
             return None;
         }
         if noises.len() >= file::NOISES {
-            self.say(format!("一格里最多 {} 个音效", file::NOISES), cx);
+            self.say(
+                trf!(
+                    "一格里最多 {} 个音效",
+                    "The limit is {} sound effects in a shot",
+                    file::NOISES
+                ),
+                cx,
+            );
             return None;
         }
         if !self.has_room(sound, None, cx) {
@@ -506,7 +520,11 @@ impl Desk {
         self.changed(cx);
         let said = crate::board::seconds(time);
         self.say(
-            format!("第 {} 格改成 {said} 秒", self.board.number(shot)),
+            trf!(
+                "第 {} 格改成 {said} 秒",
+                "Shot {} is now {said} sec long",
+                self.board.number(shot)
+            ),
             cx,
         );
     }
@@ -531,8 +549,10 @@ impl Desk {
         for sound in &own {
             self.own(sound);
         }
-        let made = noise::ALL.iter().map(|n| n.to_string());
-        made.chain(self.sounds.own.iter().map(|s| s.name.clone()))
+        let made = noise::ALL
+            .iter()
+            .map(|n| noise::called(n).unwrap_or(n).to_string());
+        made.chain(self.sounds.own.iter().map(|s| s.called().into_owned()))
             .collect()
     }
 
@@ -649,7 +669,7 @@ impl Desk {
             _ => None,
         };
         let turn = only.map(|only| (only, self.asks(only)));
-        self.say(format!("正在读「{}」…", name(path)), cx);
+        self.say(trf!("正在读「{}」…", "Reading “{}”…", name(path)), cx);
         let from = path.to_path_buf();
         let read = cx.background_spawn(async move {
             let end = from.extension().unwrap_or_default().to_string_lossy();
@@ -676,9 +696,15 @@ impl Desk {
                 match read {
                     Ok(sound) => match desk.still(what, whose) {
                         Some(what) => desk.got_sound(sound, what, cx),
-                        None => desk.say("那一格已经不在了，声音没有放进去", cx),
+                        None => desk.say(
+                            tr!(
+                                "那一格已经不在了，声音没有放进去",
+                                "That shot is gone, so the sound wasn’t added"
+                            ),
+                            cx,
+                        ),
                     },
-                    Err(e) => desk.say(e, cx),
+                    Err(e) => desk.warn(e, cx),
                 }
                 cx.notify();
             });
@@ -716,7 +742,13 @@ impl Desk {
             For::Swap(tag) => {
                 // It may have been moved since, or others were removed before it.
                 let Some(place) = self.board.place(tag) else {
-                    return self.say("那个声音已经不在了，没有换", cx);
+                    return self.say(
+                        tr!(
+                            "那个声音已经不在了，没有换",
+                            "That sound is gone, so nothing was replaced"
+                        ),
+                        cx,
+                    );
                 };
                 if !self.has_room(&sound, Some(place), cx) {
                     return;
@@ -769,7 +801,10 @@ impl Desk {
         }
         self.settle(cx);
         if film::whole(&self.takes()) == 0. {
-            return self.say("先画一格，再放声音", cx);
+            return self.say(
+                tr!("先画一格，再放声音", "Draw a shot first, then add sound"),
+                cx,
+            );
         }
         (self.picked, self.card) = (None, None);
         self.release(cx);

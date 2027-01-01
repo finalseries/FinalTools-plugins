@@ -2,6 +2,8 @@
 
 use gpui::{size, RenderImage};
 
+use lang::Lang;
+
 use super::shots::pulled;
 use super::*;
 use crate::film::{self, Take};
@@ -105,6 +107,8 @@ pub(super) struct Printed {
     of: Arc<Picture>,
     show: Show,
     width: u32,
+    /// Of the words in it.
+    lang: Lang,
     pub image: Option<Arc<RenderImage>>,
     job: Option<Task<()>>,
 }
@@ -146,7 +150,13 @@ impl Desk {
         let takes = self.takes();
         let whole = film::whole(&takes);
         if whole == 0. {
-            return self.say("还没有画东西，先画一格再播放", cx);
+            return self.say(
+                tr!(
+                    "还没有画东西，先画一格再播放",
+                    "Nothing is drawn yet. Draw a shot first, then play."
+                ),
+                cx,
+            );
         }
         self.land();
         self.see_time(cx);
@@ -404,15 +414,19 @@ impl Desk {
             Print::Plain | Print::Ghost => Show::PLAIN,
         };
         let width = width.clamp(1, WIDEST);
+        let lang = lang::current();
         let picture = self.board.picture(slot);
         let print = self.prints.entry((slot, kind)).or_insert_with(|| Printed {
             of: picture.clone(),
             show,
             width: 0,
+            lang,
             image: None,
             job: None,
         });
         let same = Arc::ptr_eq(&print.of, picture) && print.show == show;
+        // A light has its name beside it.
+        let same = same && (print.lang == lang || !show.marks);
         // The small ones are asked for in more than one size, and the largest of them does for all.
         let fits = print.width == width || kind == Print::Small && print.width > width;
         if print.job.is_some() || same && fits {
@@ -420,13 +434,15 @@ impl Desk {
         }
         // Until the new one is there the old one is seen, for a line more or less.
         (print.of, print.show, print.width) = (picture.clone(), show, width);
+        print.lang = lang;
         let (picture, ratio) = (picture.clone(), self.board.ratio());
         print.job = Some(cx.spawn(async move |this, cx| {
             let made = cx.background_spawn(async move {
-                match kind {
+                // The language may be another one by the time this runs.
+                lang::with(lang, || match kind {
                     Print::Ghost => export::ghost(&picture, width, ratio),
                     _ => export::still(&picture, width, ratio, show),
-                }
+                })
             });
             let made = made.await;
             let _ = this.update(cx, |desk, cx| {

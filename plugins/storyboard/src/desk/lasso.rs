@@ -2,6 +2,7 @@
 //! copied and taken away. Nothing in the drawing changes until something is done with them.
 
 use gpui::{fill, outline, size, AnyElement, BorderStyle, CursorStyle, PathBuilder};
+use lang::Text;
 
 use super::bars::over;
 use super::canvas::{plain, retile, Shown};
@@ -9,10 +10,10 @@ use super::cards::card_body;
 use super::*;
 use crate::catch::{self, Catch, Thing, Turn};
 use crate::ink::{self, Moving};
-use crate::theme;
+use crate::{sheet, theme};
 
 /// What says that the clipboard has what was caught here last.
-const COPIED: &str = "分镜速写板：选中的画";
+const COPIED: Text = Text::new("分镜速写板：选中的画", "Storyboard: selected drawing");
 /// Where a copy lies, beside what it is a copy of.
 const ASIDE: (f32, f32) = (36., 28.);
 /// How near to a handle a press means it, in pixels: a pen without a screen is not exact.
@@ -182,7 +183,10 @@ impl Desk {
         }
         let things = self.things(cx);
         if things.is_empty() {
-            return self.say("这一格还没有画", cx);
+            return self.say(
+                tr!("这一格还没有画", "Nothing is drawn in this shot yet"),
+                cx,
+            );
         }
         let former = Some(self.tool).filter(|t| *t != Tool::Lasso);
         if former.is_some() {
@@ -474,7 +478,7 @@ impl Desk {
             Catch::Bits(things) => self.catch_in(Some(dots), things, Vec::new(), cx),
             // It was only to let go of what was caught.
             Catch::Nothing if was => {}
-            Catch::Nothing => self.say("圈里没有画", cx),
+            Catch::Nothing => self.say(tr!("圈里没有画", "Nothing is drawn inside the loop"), cx),
         }
     }
 
@@ -624,19 +628,28 @@ impl Desk {
         if cut {
             self.remove_caught(cx);
         }
-        self.say("选中的画已复制，到别的格按 Ctrl+V", cx);
+        self.say(
+            tr!(
+                "选中的画已复制，到别的格按 Ctrl+V",
+                "The selection was copied. Press Ctrl+V in another shot."
+            ),
+            cx,
+        );
     }
 
     /// Whether the clipboard says that something was copied here.
     pub(super) fn is_copied(&self, text: &str) -> bool {
-        self.clip.is_some() && text == COPIED
+        self.clip.is_some() && COPIED.both().contains(&text)
     }
 
     /// Puts it into this shot, at the same place.
     pub(super) fn paste_caught(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         if self.wall || self.player.timed() {
-            return self.say("先打开一格，再粘贴", cx);
+            return self.say(
+                tr!("先打开一格，再粘贴", "Open a shot first, then paste"),
+                cx,
+            );
         }
         let slot = self.slot;
         let Some(clip) = &mut self.clip else {
@@ -738,27 +751,31 @@ impl Desk {
         };
         if !more.is_empty() {
             let names = [
-                (Some(Layer::Draft), "草稿"),
-                (Some(Layer::Ink), "线稿"),
-                (None, "标记"),
+                (Some(Layer::Draft), tr!("草稿", "Sketch")),
+                (Some(Layer::Ink), tr!("线稿", "Ink")),
+                (None, tr!("标记", "Marks")),
             ];
             let there = names
                 .into_iter()
                 .filter(|n| more.iter().any(|t| t.layer == n.0));
             let there: Vec<_> = there.map(|n| n.1).collect();
-            let says = format!("连{}一起", there.join("、"));
+            let says = trf!("连{}一起", "Include {}", there.join(lang::comma()));
             acts.push((says.into(), caught.own.is_some(), |desk, cx| {
                 desk.catch_rest(cx)
             }));
         }
-        acts.push(("复制一份".into(), false, |desk, cx| {
-            desk.double_caught(cx)
-        }));
-        acts.push(("左右翻转".into(), false, |desk, cx| {
+        acts.push((
+            tr!("复制一份", "Duplicate").into(),
+            false,
+            |desk, cx| desk.double_caught(cx),
+        ));
+        acts.push((tr!("左右翻转", "Flip").into(), false, |desk, cx| {
             desk.flip_caught(cx)
         }));
-        acts.push(("删掉".into(), false, |desk, cx| desk.remove_caught(cx)));
-        let wide = |says: &str| says.chars().count() as f32 * 14. + 26.;
+        acts.push((tr!("删掉", "Delete").into(), false, |desk, cx| {
+            desk.remove_caught(cx)
+        }));
+        let wide = |says: &str| sheet::about(says) * 14. + 26.;
         let (w, h) = (acts.iter().map(|a| wide(&a.0)).sum::<f32>() + 8., 44.);
         let q = self.corners(caught);
         let mut handles = q.to_vec();

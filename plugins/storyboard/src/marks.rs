@@ -1,8 +1,10 @@
 //! What the arrows and frames look like, in units of the picture. The screen and the copy both fill and draw this.
 
+use lang::{tr, trf};
+
 use crate::board::{Depth, Dot, Light, Mark, Note, WIDE};
 use crate::ink;
-use crate::sheet::{Area, BLUE, RED};
+use crate::sheet::{about, Area, BLUE, RED};
 
 pub enum Piece {
     /// Filled, and how much of it is seen.
@@ -32,6 +34,7 @@ pub fn stays(mark: &Mark) -> bool {
 
 /// How the camera moves when such a mark is drawn, the likelier way first.
 pub fn ways(mark: &Mark) -> Option<[&'static str; 2]> {
+    // One language: each is one of `WAYS`.
     Some(match mark {
         Mark::Frame(..) => ["推", "拉"],
         Mark::Camera(a, b) => {
@@ -274,42 +277,56 @@ pub fn aimed(light: Light, high: f32) -> Light {
     }
 }
 
-/// Where it comes from: one of eight sides.
-pub fn whence(light: &Light) -> &'static str {
-    let sides = [
-        "右边",
-        "右下方",
-        "下方",
-        "左下方",
-        "左边",
-        "左上方",
-        "上方",
-        "右上方",
-    ];
+/// Where it comes from: one of eight sides, as -1, 0 or 1 to the right and down.
+pub fn side(light: &Light) -> (i8, i8) {
     let angle = (light.sun.y - light.to.y).atan2(light.sun.x - light.to.x);
     let side = (angle / std::f32::consts::FRAC_PI_4).round() as i32;
+    let sides = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
     sides[side.rem_euclid(8) as usize]
+}
+
+/// The same in words. In English after “the”.
+pub fn whence(light: &Light) -> &'static str {
+    match side(light) {
+        (1, 0) => tr!("右边", "right"),
+        (1, 1) => tr!("右下方", "bottom right"),
+        (-1, 1) => tr!("左下方", "bottom left"),
+        (-1, 0) => tr!("左边", "left"),
+        (-1, -1) => tr!("左上方", "top left"),
+        (1, -1) => tr!("右上方", "top right"),
+        (_, 1) => tr!("下方", "bottom"),
+        _ => tr!("上方", "top"),
+    }
 }
 
 /// The same for the person who draws.
 pub fn read(light: &Light) -> String {
-    let deep = match light.depth {
-        Depth::Front => "正面光，从",
-        Depth::Side => "光从",
-        Depth::Back => "逆光，从",
-    };
-    format!("{deep}{}来", whence(light))
+    let from = whence(light);
+    match light.depth {
+        Depth::Front => trf!("正面光，从{from}来", "Front light from the {from}"),
+        Depth::Side => trf!("光从{from}来", "Light from the {from}"),
+        Depth::Back => trf!("逆光，从{from}来", "Backlight from the {from}"),
+    }
 }
 
 /// What is written beside a sun that is `z` times as large, in a picture that is so `high`.
 pub fn label(light: &Light, z: f32, high: f32) -> Option<Note> {
     let text = match light.depth {
-        Depth::Front => "正面光",
+        Depth::Front => tr!("正面光", "Front Light"),
         Depth::Side => return None,
-        Depth::Back => "逆光",
+        Depth::Back => tr!("逆光", "Backlight"),
     };
     let size = 26. * z;
-    let wide = text.chars().count() as f32 * size;
+    let wide = about(text) * size;
     let sun = light.sun;
     // Away from the arrow, or on the other side when there is no room.
     let off = if light.to.y > sun.y + 20. { -46. } else { 46. } * z;
@@ -336,15 +353,15 @@ pub fn label(light: &Light, z: f32, high: f32) -> Option<Note> {
 /// pixels a unit has. Says how large the sun is, too.
 pub fn sign(light: &Light, k: f32, high: f32) -> (Light, f32) {
     let z = (18. / (56. * k)).clamp(0.8, 2.8);
-    let (edge, side) = (38. * z, whence(light));
+    let (edge, (across, down)) = (38. * z, side(light));
     let place = |least: bool, most: bool, from: f32, to: f32| match (least, most) {
         (true, _) => from + edge,
         (_, true) => to - edge,
         _ => (from + to) / 2.,
     };
-    let x = place(side.contains('左'), side.contains('右'), 0., WIDE);
+    let x = place(across < 0, across > 0, 0., WIDE);
     let half = high / 2.;
-    let y = place(side.contains('上'), side.contains('下'), -half, half);
+    let y = place(down < 0, down > 0, -half, half);
     let far = light.to.far(light.sun).max(0.01);
     let to = |a: f32, b: f32| (b - a) / far * 100. * z;
     let sign = Light {

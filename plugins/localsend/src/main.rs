@@ -8,6 +8,7 @@ fn main() {
         .nth(1)
         .is_some_and(|a| a == localsend::front::WINDOW)
     {
+        lang::inherit();
         localsend::window::run();
     } else {
         localsend::app::run()

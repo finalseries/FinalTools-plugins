@@ -2,15 +2,19 @@
   "api": 2,
   "id": "localsend",
   "name": "LocalSend 互传",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "FinalTools",
   "description": "和同一个局域网里的手机、平板、电脑互传文件、文件夹和文字，对方装 LocalSend 就行，不经过互联网，也不用登录。就在 FinalTools 的面板里，不用另开窗口。每次收文件都会先问你，也可以让信任的设备直接发来。为了随时能收，会在后台运行；可以关掉接收，只用来发送。兼容 LocalSend 协议，不是 LocalSend 官方产品。",
-  "keywords": ["localsend", "互传", "传文件", "huchuan"],
+  "keywords": ["localsend", "互传", "传文件", "huchuan", "transfer"],
   "entry": "localsend.exe",
   "settings": true,
   "background": true,
   "panel": false,
   "hosted": true,
   "large": true,
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "en": {
+    "name": "LocalSend Transfer",
+    "description": "Send files, folders, and text between this PC and the phones, tablets, and computers on your local network. The other device only needs LocalSend. Nothing goes over the internet, and there’s no account. It’s all in the FinalTools panel, with no extra window. You’re asked before files are received, or you can let trusted devices send right away. It runs in the background so it can always receive. You can turn that off and only send. Works with the LocalSend protocol, but isn’t an official LocalSend product."
+  }
 }

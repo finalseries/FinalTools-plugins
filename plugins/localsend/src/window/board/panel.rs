@@ -30,8 +30,18 @@ const PAGE: f32 = 560.;
 const PAD: f32 = 12.;
 /// Characters of a text.
 const LONGEST: usize = 50_000;
-pub(super) const TOO_LONG: &str = "这段文字太长了，请存成文件再发。";
-const UNCLEAR: &str = "输入框里还有之前填的内容，请先清空再输入。";
+pub(super) const TOO_LONG: Text = Text::new(
+    "这段文字太长了，请存成文件再发。",
+    "This text is too long. Save it as a file, then send the file.",
+);
+const UNCLEAR: Text = Text::new(
+    "输入框里还有之前填的内容，请先清空再输入。",
+    "The box still has what you entered before. Clear it, then type again.",
+);
+const NOTHING: Text = Text::new(
+    "剪贴板里没有文件或文字。",
+    "There are no files or text on the clipboard.",
+);
 /// How far the arrows move a page, and how many files the keys for that.
 const STEP: f32 = 48.;
 const LINES: f32 = 6.;
@@ -324,7 +334,7 @@ impl BoardView {
         }
         let text = held.and_then(|held| held.text()).unwrap_or_default();
         if text.trim_start().is_empty() {
-            self.own_note = Some("剪贴板里没有文件或文字。");
+            self.own_note = Some(NOTHING);
         } else if text.len() > 4 * LONGEST {
             // Each character after replacing CRLF accounts for at most four input bytes.
             cx.notify();
@@ -540,9 +550,16 @@ impl BoardView {
             true => (
                 self.board.alias.clone(),
                 theme::ink2(),
-                "在上面输入新名称可以更改",
+                tr!(
+                    "在上面输入新名称可以更改",
+                    "Type a new name above to change it"
+                ),
             ),
-            false => (typed, theme::ink(), "按 Enter 保存"),
+            false => (
+                typed,
+                theme::ink(),
+                tr!("按 Enter 保存", "Press Enter to save"),
+            ),
         };
         div()
             .flex_1()
@@ -613,16 +630,16 @@ impl BoardView {
         let files = !self.picks.is_empty();
         let typed = !self.words.read(cx).text().is_empty();
         let label = if files {
-            "添加文件"
+            tr!("添加文件", "Add Files")
         } else {
-            "选择文件"
+            tr!("选择文件", "Choose Files")
         };
         let adds = [
             self.add("files", PLUS, label, "Ctrl+O")
                 .on_click(cx.listener(|view, _, _, cx| view.choose(false, cx))),
-            self.add("folder", FOLDER, "文件夹", "Ctrl+Shift+O")
+            self.add("folder", FOLDER, tr!("文件夹", "Folder"), "Ctrl+Shift+O")
                 .on_click(cx.listener(|view, _, _, cx| view.choose(true, cx))),
-            self.add("paste", PASTE, "粘贴", "Alt+V")
+            self.add("paste", PASTE, tr!("粘贴", "Paste"), "Alt+V")
                 .on_click(cx.listener(|view, _, window, cx| view.paste(window, cx))),
         ];
         let card = self
@@ -643,8 +660,15 @@ impl BoardView {
                 .items_center()
                 .justify_center()
                 .child(glyph(DROP, 52., theme::ink3()))
-                .child(bold(17., 24.).mt(px(14.)).child("把文件拖到这里"))
-                .child(small(13., 20.).mt(px(2.)).child("要发文字，直接在上面输入"))
+                .child(
+                    bold(17., 24.)
+                        .mt(px(14.))
+                        .child(tr!("把文件拖到这里", "Drop files here")),
+                )
+                .child(small(13., 20.).mt(px(2.)).child(tr!(
+                    "要发文字，直接在上面输入",
+                    "To send text, type it above"
+                )))
                 .child(div().mt(px(20.)).flex().gap(px(8.)).children(adds));
             return card.child(begin);
         }
@@ -670,10 +694,19 @@ impl BoardView {
             }
         };
         let hint = match self.aimed() {
-            _ if files && typed => Some("现在发的是文件；清空文件后发文字"),
-            Some(peer) => peer.state.calm().then_some("Enter 发送"),
+            _ if files && typed => Some(tr!(
+                "现在发的是文件；清空文件后发文字",
+                "Only the files are sent. Clear them to send the text"
+            )),
+            Some(peer) => peer
+                .state
+                .calm()
+                .then_some(tr!("Enter 发送", "Press Enter to send")),
             None if self.board.peers.is_empty() => None,
-            None => Some("点上面的设备发送，或用 ↑ ↓ 选择"),
+            None => Some(tr!(
+                "点上面的设备发送，或用 ↑ ↓ 选择",
+                "Click a device above to send, or choose one with ↑ and ↓"
+            )),
         };
         let foot = div()
             .flex_none()
@@ -688,7 +721,7 @@ impl BoardView {
             .when_some(hint, |d, hint| d.child(small(12., 16.).child(hint)))
             .when(!files, |d| {
                 d.child(
-                    link("empty", "清空")
+                    link("empty", tr!("清空", "Clear"))
                         .debug_selector(|| "empty".into())
                         .text_color(theme::ink2())
                         .on_click(cx.listener(|view, _, _, cx| view.empty(cx))),
@@ -706,12 +739,13 @@ impl BoardView {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(self.icon("back", super::BACK, "返回").on_click(cx.listener(
-                |view, _, window, cx| {
-                    view.back(window, cx);
-                    view.stand(cx);
-                },
-            )))
+            .child(
+                self.icon("back", super::BACK, tr!("返回", "Back"))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.back(window, cx);
+                        view.stand(cx);
+                    })),
+            )
             .child(bold(17., 24.).child(title))
     }
 
@@ -769,11 +803,11 @@ impl BoardView {
                     .children(self.pin_box(cx))
             }
             Page::Settings => base
-                .child(self.page_head("设置", cx))
+                .child(self.page_head(tr!("设置", "Settings"), cx))
                 .children(self.note())
                 .child(self.settings(cx)),
             Page::Address => base
-                .child(self.page_head("通过 IP 添加设备", cx))
+                .child(self.page_head(BY_ADDRESS.s(), cx))
                 .children(self.note())
                 .child(self.by_address(cx)),
         };

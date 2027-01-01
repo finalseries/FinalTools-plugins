@@ -345,6 +345,39 @@ fn a_noise_that_is_made_to_the_film_lands_where_it_was_made(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_recording_has_its_name_in_the_file_and_is_read_in_the_language(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let folder = Folder::new("recording");
+        let (desk, cx) = mixes(&folder, cx);
+        for at in [1.5, 2.5] {
+            desk.update(cx, |d, cx| {
+                d.seek(at, cx);
+                d.record_noise(cx);
+                d.listen(cx);
+                d.ear().hears(&samples(0.4));
+                assert!(d.end_take(true, cx).is_some());
+            });
+        }
+        cx.simulate_keystrokes("m");
+        desk.update(cx, |d, cx| {
+            d.ear().hears(&samples(0.4));
+            d.end_take(true, cx);
+            let all = d.board.sounds();
+            let names: Vec<_> = all.iter().map(|s| &*s.name).collect();
+            for name in ["录音", "录音 1", "录音 2"] {
+                assert!(names.contains(&name), "{names:?}");
+            }
+            assert_eq!(d.pads()[8..], ["Recording 1", "Recording 2"]);
+        });
+        desk.update(cx, |d, _| {
+            lang::with(lang::Lang::Zh, || {
+                assert_eq!(d.pads()[8..], ["录音 1", "录音 2"]);
+            });
+        });
+    });
+}
+
+#[gpui::test]
 fn the_picture_goes_with_the_sound(cx: &mut TestAppContext) {
     let folder = Folder::new("step");
     let (desk, cx) = mixes(&folder, cx);

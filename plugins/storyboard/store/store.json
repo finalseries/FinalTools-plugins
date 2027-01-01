@@ -1,6 +1,6 @@
 {
-  "version": "0.4.1",
-  "released": "2026-12-29",
+  "version": "0.5.0",
+  "released": "2027-01-01",
   "summary": "用数位笔画分镜，配上对白和音乐就能播放",
   "category": "media",
   "online": false,
@@ -14,7 +14,7 @@
     "选日式直式、横式多格、缩图或首尾帧，存成 PDF 或打印",
     "给 AI 的画面只留线稿，图和提示词可以一次全部导出"
   ],
-  "changes": ["电脑一时卡住、又接着画下一笔时，前一笔不再只剩一个点：会连到提笔的地方"],
+  "changes": ["有英文界面了：FinalTools 的界面是英文时，这里也是英文"],
   "news": {
     "kind": "new",
     "since": "0.1.0",
@@ -42,5 +42,33 @@
     { "file": "all.png", "title": "看到所有镜头" },
     { "file": "paper.png", "title": "存成 PDF 或打印" },
     { "file": "ai.png", "title": "给 AI 的画面只有线稿" }
-  ]
+  ],
+  "en": {
+    "summary": "Draw a storyboard with your pen, add dialogue and music, and play it",
+    "features": [
+      "One shot at a time with the picture as large as it can be. Click All to see every shot, and draw on them there, too",
+      "Sketch and ink on separate layers, with pen pressure and a stabilizer. Lasso a drawing to move it, enlarge it, or copy it to another shot",
+      "Draw how the camera moves, what it frames, where people go, and where the light comes from, right on the picture",
+      "Every shot has its size, camera move, duration, action, and dialogue. Drag shots to change their order",
+      "Plays in real time, with the camera moving. Drag the edge of a shot in the timeline to change its duration",
+      "Record a line to know how many seconds it needs. Drag sound effects and music to their moment. Music gets quieter while someone speaks",
+      "Choose a Japanese, grid, thumbnail, or frame-pair layout, then save it as a PDF or print it",
+      "Images for AI keep only the line art. Export all images and prompts at once"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "Draw with a pen tablet or a mouse. For pressure, turn on “Use Windows Ink” in the tablet’s driver. If it is off, the extension notices and shows you where to turn it on",
+    "network": "Never goes online",
+    "running": "Ends when you close the window. What you draw is always saved automatically in Documents",
+    "cost": "Free",
+    "note": "Not yet tried with a real pen tablet. Connects to no AI: it only puts images and prompts on the clipboard or in a folder. Can’t save as video",
+    "shots": [
+      { "file": "draw-en.png", "title": "One shot at a time, filling the window" },
+      { "file": "sound-en.png", "title": "Dialogue, sound effects, and music" },
+      { "file": "all-en.png", "title": "Every shot at a glance" },
+      { "file": "paper-en.png", "title": "Save as PDF or print" },
+      { "file": "ai-en.png", "title": "Images for AI are line art only" }
+    ]
+  }
 }

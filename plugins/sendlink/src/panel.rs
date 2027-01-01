@@ -2,11 +2,12 @@
 
 use ft_plugin_guest::core::protocol::AccountState;
 use ft_plugin_guest::core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Ticket, Tree};
+use lang::{tr, trf, Text};
 
 use crate::files::Item;
 use crate::hub::{Done, State};
 use crate::job::{unix_now, Job, Why};
-use crate::site::{New, Sent};
+use crate::site::{Limits, New, Sent};
 
 /// Names on the ticket, and while it is on its way.
 const NAMES: usize = 8;
@@ -15,6 +16,13 @@ const NAMES_GOING: usize = 4;
 const STUBS: usize = 5;
 const ALL: usize = 200;
 const TIMES: [u32; 4] = [1, 5, 20, 100];
+
+const SIGN_IN: Text = Text::new("登录", "Sign In");
+const PAGE_AGAIN: Text = Text::new("重新打开网页", "Reopen Page");
+const GO_ON: Text = Text::new("继续传", "Keep Sending");
+const BEFORE: Text = Text::new("发过的", "Sent");
+const BACK: Text = Text::new("返回", "Back");
+const DELETE: Text = Text::new("删除", "Delete");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -88,21 +96,57 @@ fn hours_left(until: &str) -> Option<i64> {
 pub fn left(until: &str) -> String {
     match hours_left(until) {
         None => String::new(),
-        Some(-1) => "已过期".into(),
-        Some(0) => "还剩不到 1 小时".into(),
-        Some(h) if h < 24 => format!("还剩 {h} 小时"),
-        Some(h) => format!("还剩 {} 天", (h + 12) / 24),
+        Some(-1) => tr!("已过期", "Expired").into(),
+        Some(0) => tr!("还剩不到 1 小时", "Less than 1 hour left").into(),
+        Some(h) => trf!("还剩 {}", "{} left", long(h)),
     }
+}
+
+/// So many hours, as people say it.
+fn long(hours: i64) -> String {
+    match (hours, (hours + 12) / 24) {
+        (h, _) if h < 24 => trf!(zh: ("{h} 小时"), en: ("{}", lang::count(h, "hour", "hours"))),
+        (_, days) => trf!(zh: ("{days} 天"), en: ("{}", lang::count(days, "day", "days"))),
+    }
+}
+
+/// That its time was changed, and until when it is there now.
+pub fn lasts(until: &str) -> String {
+    match hours_left(until) {
+        None => tr!("好了，链接已更新", "Done. The link was changed.").into(),
+        Some(-1) => tr!("好了，这条链接已过期", "Done. The link has expired.").into(),
+        Some(0) => tr!(
+            "好了，这条链接还剩不到 1 小时",
+            "Done. The link expires in less than 1 hour."
+        )
+        .into(),
+        Some(h) => trf!(
+            "好了，这条链接还剩 {}",
+            "Done. The link expires in {}.",
+            long(h)
+        ),
+    }
+}
+
+pub fn too_big(limits: Limits) -> String {
+    trf!(
+        "太大了，一次最多发 {}",
+        "Too large. You can send up to {} at a time.",
+        size(limits.bytes)
+    )
 }
 
 /// Why this cannot be sent as it is.
 pub fn too_much(state: &State) -> Option<String> {
     let limits = state.limits();
     if state.files.len() > limits.files {
-        return Some(format!("太多了，一次最多发 {} 个文件", limits.files));
+        return Some(trf!(
+            zh: ("太多了，一次最多发 {} 个文件", limits.files),
+            en: ("Too many files. You can send up to {} at a time.", lang::grouped(&limits.files.to_string()))
+        ));
     }
     let over = bytes(&state.files) > limits.bytes;
-    over.then(|| format!("太大了，一次最多发 {}", size(limits.bytes)))
+    over.then(|| too_big(limits))
 }
 
 /// Whether the site makes room for this by deleting the oldest.
@@ -111,55 +155,110 @@ pub fn no_room(state: &State) -> bool {
     used + bytes(&state.files) > state.limits().bytes
 }
 
-/// The options of a send, in words: they stay as they are.
-pub fn fixed(new: &New) -> Vec<String> {
-    let mut all = vec![format!("保留 {} 天", new.days)];
-    all.extend(new.max_downloads.map(|n| format!("最多下载 {n} 次")));
-    all.extend(new.password.as_ref().map(|_| "有密码".to_string()));
-    all
+/// The options of a send that is on its way: they stay as they are.
+#[derive(Clone, Copy)]
+pub struct Fixed {
+    days: u32,
+    max: Option<u32>,
+    password: bool,
+}
+
+impl Fixed {
+    pub fn of(new: &New) -> Fixed {
+        Fixed {
+            days: new.days,
+            max: new.max_downloads,
+            password: new.password.is_some(),
+        }
+    }
+
+    fn words(self) -> Vec<String> {
+        let mut all = vec![trf!(
+            zh: ("保留 {} 天", self.days),
+            en: ("Kept for {}", lang::count(self.days, "day", "days"))
+        )];
+        all.extend(self.max.map(|n| {
+            trf!(
+                zh: ("最多下载 {n} 次"),
+                en: ("Up to {}", lang::count(n, "download", "downloads"))
+            )
+        }));
+        let password = || tr!("有密码", "Has a password").to_string();
+        all.extend(self.password.then(password));
+        all
+    }
 }
 
 fn minutes(seconds: u64) -> String {
     match seconds {
-        0..60 => format!("{} 秒", seconds.max(1)),
-        60..3_600 => format!("{} 分钟", seconds.div_ceil(60)),
-        _ => format!("{} 小时 {} 分钟", seconds / 3_600, seconds % 3_600 / 60),
+        0..60 => trf!("{} 秒", "{} sec", seconds.max(1)),
+        60..3_600 => trf!("{} 分钟", "{} min", seconds.div_ceil(60)),
+        _ => trf!(
+            "{} 小时 {} 分钟",
+            "{} hr {} min",
+            seconds / 3_600,
+            seconds % 3_600 / 60
+        ),
     }
 }
 
-/// How it stands, in a few words.
+/// How it stands, in a few words: the ticket has it in its largest letters.
 pub fn headline(state: &State, job: &Job) -> String {
     match job.why() {
-        None => format!("正在传 {}%", (job.part() * 100.0) as u32),
-        Some(Why::Net) => "等网络恢复".into(),
-        Some(Why::Site | Why::Slow) => "等服务器回应".into(),
-        Some(Why::Today) => "今天的额度用完了".into(),
-        Some(Why::Pass) if state.signed_in() => "需要你允许".into(),
-        Some(Why::Pass) => "需要登录".into(),
-        Some(Why::File(_)) => "有文件读不到".into(),
-        Some(Why::InUse(_)) => "等文件关掉".into(),
+        None => {
+            let percent = (job.part() * 100.0) as u32;
+            return trf!("正在传 {percent}%", "Sending {percent}%");
+        }
+        Some(Why::Net) => tr!("等网络恢复", "No connection"),
+        Some(Why::Site | Why::Slow) => tr!("等服务器回应", "No response yet"),
+        Some(Why::Today) => tr!("今天的额度用完了", "Daily limit reached"),
+        Some(Why::Pass) if state.signed_in() => tr!("需要你允许", "Permission needed"),
+        Some(Why::Pass) => tr!("需要登录", "Sign in to continue"),
+        Some(Why::File(_)) => tr!("有文件读不到", "Can’t read a file"),
+        Some(Why::InUse(_)) => tr!("等文件关掉", "A file is in use"),
     }
+    .into()
 }
 
 fn going(job: &Job) -> String {
     let there = size(job.sent());
     match job.why() {
         None => {
-            let left = job.eta().map(|s| format!("，约剩 {}", minutes(s)));
-            format!(
-                "{there} / {}{}",
-                size(job.total()),
-                left.unwrap_or_default()
-            )
+            let total = size(job.total());
+            match job.eta().map(minutes) {
+                Some(left) => trf!(
+                    "{there} / {total}，约剩 {left}",
+                    "{there} of {total}, about {left} left"
+                ),
+                None => trf!("{there} / {total}", "{there} of {total}"),
+            }
         }
-        Some(Why::Net) => format!("网络断了，已传的 {there} 都还在"),
-        Some(Why::Site | Why::Slow) => format!("会自动再试，已传的 {there} 都还在"),
-        Some(Why::Today) => format!("额度恢复后自动接着传，已传的 {there} 都还在"),
-        Some(Why::Pass) => format!("之后会接着传，已传的 {there} 都还在"),
-        Some(Why::File(name)) => format!("找不到「{}」，放回原处再重试", called(name)),
-        Some(Why::InUse(name)) => {
-            format!("「{}」正被别的程序打开，关掉后会接着传", called(name))
-        }
+        Some(Why::Net) => trf!(
+            "网络断了，已传的 {there} 都还在",
+            "The connection was lost. The {there} already sent is kept."
+        ),
+        Some(Why::Site | Why::Slow) => trf!(
+            "会自动再试，已传的 {there} 都还在",
+            "Trying again automatically. The {there} already sent is kept."
+        ),
+        Some(Why::Today) => trf!(
+            "额度恢复后自动接着传，已传的 {there} 都还在",
+            "Sending continues when the limit resets. The {there} already sent is kept."
+        ),
+        Some(Why::Pass) => trf!(
+            "之后会接着传，已传的 {there} 都还在",
+            "Then sending continues. The {there} already sent is kept."
+        ),
+        Some(Why::File(name)) => trf!(
+            "找不到「{}」，放回原处再重试",
+            "Couldn’t find “{}”. Put it back and try again.",
+            called(name)
+        ),
+        Some(Why::InUse(name)) => trf!(
+            "「{}」正被别的程序打开，关掉后会接着传",
+            "“{}” is open in another app. Sending continues when it’s closed.",
+            called(name)
+        ),
     }
 }
 
@@ -241,8 +340,11 @@ fn days(id: &str, most: u32, chosen: u32) -> Node {
         all.push(chosen);
         all.sort_unstable();
     }
-    let options = all.into_iter().map(|d| (d, format!("{d} 天")));
-    select(id, "保留", options.collect(), chosen)
+    let options = all.into_iter().map(|d| {
+        let days = trf!(zh: ("{d} 天"), en: ("{}", lang::count(d, "day", "days")));
+        (d, days)
+    });
+    select(id, tr!("保留", "Keep for"), options.collect(), chosen)
 }
 
 /// The large words with some beside them.
@@ -264,7 +366,7 @@ fn names(items: &[Item], most: usize, takes_away: bool) -> Node {
         subtitle: String::new(),
         right: String::new(),
         buttons: takes_away
-            .then(|| choice("drop", "不发"))
+            .then(|| choice("drop", tr!("不发", "Remove")))
             .into_iter()
             .collect(),
     };
@@ -273,7 +375,7 @@ fn names(items: &[Item], most: usize, takes_away: bool) -> Node {
         rows.push(ListRow {
             id: "more".into(),
             icon: None,
-            title: format!("还有 {} 个", items.len() - shown),
+            title: trf!("还有 {} 个", "{} more", items.len() - shown),
             subtitle: String::new(),
             right: String::new(),
             buttons: vec![],
@@ -294,8 +396,13 @@ fn bars(value: f32) -> Node {
     node("bars", Kind::Progress { value })
 }
 
-fn count(items: &[Item]) -> String {
-    format!("{} 个文件", items.len())
+fn count(files: usize) -> String {
+    trf!(zh: ("{files} 个文件"), en: ("{}", lang::count(files, "file", "files")))
+}
+
+/// How many and how much.
+fn much(files: usize, bytes: u64) -> String {
+    format!("{}{}{}", count(files), tr!("，", ", "), size(bytes))
 }
 
 /// What is on the paper, what is on the stub, and what the hints are about.
@@ -321,29 +428,51 @@ pub fn tree(state: &State) -> Tree {
     let parts = match now {
         View::All => Parts::default(),
         View::Update => plain(
-            "先更新 FinalTools",
-            "这个版本还不能发链接，更新后再打开",
+            tr!("先更新 FinalTools", "Update FinalTools"),
+            tr!(
+                "这个版本还不能发链接，更新后再打开",
+                "This version of FinalTools can’t send links yet. Open this again after the update."
+            ),
             vec![],
         ),
         View::Login => {
             let under = match (state.again, state.files.len()) {
-                (true, _) => "要在浏览器里重新登录一次，才能用账号发文件".into(),
-                (_, 0) => "用你的 FinalTools 账号，在浏览器里登录一次就好".into(),
-                (_, n) => format!("登录一次就好，放好的 {n} 个文件都还在"),
+                (true, _) => tr!(
+                    "要在浏览器里重新登录一次，才能用账号发文件",
+                    "Sign in again in your browser to send files with your account"
+                )
+                .into(),
+                (_, 0) => tr!(
+                    "用你的 FinalTools 账号，在浏览器里登录一次就好",
+                    "Sign in once in your browser with your FinalTools account"
+                )
+                .into(),
+                (_, n) => trf!(
+                    zh: ("登录一次就好，放好的 {n} 个文件都还在"),
+                    en: ("You only need to do this once. {} ready to send.", match n {
+                        1 => "Your file is".into(),
+                        _ => format!("Your {} files are", lang::grouped(&n.to_string())),
+                    })
+                ),
             };
-            plain("登录就能发", &under, vec![main("登录", true)])
+            let large = tr!("登录就能发", "Sign in to send");
+            plain(large, &under, vec![main(&SIGN_IN, true)])
         }
         View::Waiting => {
-            let under = "按了以后会自动回到这里";
-            plain(
-                "去浏览器里按「允许」",
-                under,
-                vec![main("重新打开网页", true)],
-            )
+            let large = tr!("去浏览器里按「允许」", "Click Allow");
+            let under = tr!(
+                "按了以后会自动回到这里",
+                "Do this in your browser. You’ll come back here automatically."
+            );
+            plain(large, under, vec![main(&PAGE_AGAIN, true)])
         }
         View::Idle => {
-            let under = "变成一条链接，对方用浏览器就能下载";
-            plain("把文件放上来", under, vec![main("选择文件", true)])
+            let under = tr!(
+                "变成一条链接，对方用浏览器就能下载",
+                "They become a link that anyone can download from in a browser"
+            );
+            let choose = main(tr!("选择文件", "Choose Files…"), true);
+            plain(tr!("把文件放上来", "Add your files"), under, vec![choose])
         }
         View::Ready | View::Making => ready(state, now == View::Making),
         View::Job => state
@@ -368,13 +497,13 @@ pub fn tree(state: &State) -> Tree {
     let mut children = parts.paper;
     children.extend(parts.stub);
     if !state.next.is_empty() && now != View::All {
-        let about = format!("{}，{}", count(&state.next), size(bytes(&state.next)));
+        let about = much(state.next.len(), bytes(&state.next));
         let mut waits = vec![
-            text("next", "下一张", TextStyle::Body),
+            text("next", tr!("下一张", "Next up"), TextStyle::Body),
             text("next-about", about, TextStyle::Hint),
         ];
         if now != View::Done {
-            waits.push(button("next-off", "不传了"));
+            waits.push(button("next-off", tr!("不传了", "Don’t Send")));
         }
         ticket.next = ids(&waits);
         children.extend(waits);
@@ -387,8 +516,13 @@ pub fn tree(state: &State) -> Tree {
                 state.listed.as_ref().map_or(0, |l| l.used),
                 state.limits().bytes,
             );
-            let label = format!("发过的，占了 {} / {}", size(used), size(most));
-            let children_ = vec![head(&label), button("back", "返回")];
+            let label = trf!(
+                "发过的，占了 {} / {}",
+                "Sent, using {} of {}",
+                size(used),
+                size(most)
+            );
+            let children_ = vec![head(&label), button("back", &BACK)];
             children.push(node(
                 "head",
                 Kind::Row {
@@ -396,8 +530,8 @@ pub fn tree(state: &State) -> Tree {
                 },
             ));
         } else if many > STUBS {
-            let all = button("all", &format!("全部 {many} 个"));
-            let children_ = vec![head("发过的"), all];
+            let all = button("all", &trf!("全部 {many} 个", "Show All {many}"));
+            let children_ = vec![head(&BEFORE), all];
             children.push(node(
                 "head",
                 Kind::Row {
@@ -405,19 +539,20 @@ pub fn tree(state: &State) -> Tree {
                 },
             ));
         } else {
-            children.push(head("发过的"));
+            children.push(head(&BEFORE));
         }
         ticket.kept = "kept".into();
         ticket.soon = soon;
         children.push(node("kept", Kind::List { rows }));
     } else if now == View::All {
-        children.push(text("before", "还没有发过的", TextStyle::Hint));
-        children.push(button("back", "返回"));
+        let none = tr!("还没有发过的", "Nothing sent yet");
+        children.push(text("before", none, TextStyle::Hint));
+        children.push(button("back", &BACK));
     }
     children.push(node(
         "files",
         Kind::DropZone {
-            label: "把文件拖到这里".into(),
+            label: tr!("把文件拖到这里", "Drop files here").into(),
             accept: vec![],
             multiple: true,
             slim: true,
@@ -433,39 +568,53 @@ fn ready(state: &State, making: bool) -> Parts {
     let limits = state.limits();
     let total = bytes(&state.files);
     let mut paper = vec![
-        title(count(&state.files), &size(total)),
+        title(count(state.files.len()), &size(total)),
         names(&state.files, NAMES, !making),
     ];
-    let much = too_much(state);
-    let stopped = much.is_some() || state.said.is_some();
+    let over = too_much(state);
+    let stopped = over.is_some() || state.said.is_some();
     let room = || {
         let said = if state.room {
-            "空间不够，再按一次就先删掉你最早发的"
+            tr!(
+                "空间不够，再按一次就先删掉你最早发的",
+                "Not enough space. Click again to delete your oldest links first."
+            )
         } else {
-            "空间不够，会先删掉你最早发的"
+            tr!(
+                "空间不够，会先删掉你最早发的",
+                "Not enough space. Your oldest links will be deleted first."
+            )
         };
         no_room(state).then(|| said.to_string())
     };
-    if let Some(note) = much.clone().or(state.said.clone()).or_else(room) {
+    let said = || state.said.as_ref().map(|s| s.words(limits));
+    if let Some(note) = over.clone().or_else(said).or_else(room) {
         paper.push(text("note", note, TextStyle::Hint));
     }
     paper.push(bars(0.0));
-    let times = TIMES.map(|n| (n, format!("{n} 次")));
-    let times = [(0, "不限".to_string())].into_iter().chain(times);
+    let times = TIMES.map(|n| (n, trf!("{n} 次", "{n}")));
+    let times = [(0, tr!("不限", "Unlimited").to_string())]
+        .into_iter()
+        .chain(times);
     let password = Kind::TextField {
         value: state.password.clone(),
-        placeholder: "密码（可以不填）".into(),
+        placeholder: tr!("密码（可以不填）", "Password (optional)").into(),
         masked: false,
     };
     let stub = if making {
-        vec![main("正在准备…", false)]
+        vec![main(tr!("正在准备…", "Getting Ready…"), false)]
     } else {
         vec![
             days("days", limits.max_days, state.days),
-            select("max", "下载次数", times.collect(), state.max.unwrap_or(0)),
+            select(
+                "max",
+                tr!("下载次数", "Downloads"),
+                times.collect(),
+                state.max.unwrap_or(0),
+            ),
             node("password", password),
-            main("生成链接", much.is_none()),
-            button("choose", "再加文件"),
+            main(tr!("生成链接", "Create Link"), over.is_none()),
+            button("choose", tr!("再加文件", "Add Files…")),
         ]
     };
     Parts {
@@ -485,17 +634,17 @@ fn job(state: &State, job: &Job) -> Parts {
         bars(job.part()),
     ];
     let mut stub: Vec<Node> = Vec::new();
-    for (i, option) in state.fixed.iter().enumerate() {
+    for (i, option) in state.fixed.iter().flat_map(|f| f.words()).enumerate() {
         stub.push(text(&format!("fixed-{i}"), option, TextStyle::Hint));
     }
     if state.sure {
-        stub.push(button("go-on", "继续传"));
-        stub.push(button("call-off", "确定取消"));
+        stub.push(button("go-on", &GO_ON));
+        stub.push(button("call-off", tr!("确定取消", "Stop Sending")));
     } else {
         if held {
             stub.push(main(retry(state, job), true));
         }
-        stub.push(button("stop", "取消"));
+        stub.push(button("stop", tr!("取消", "Cancel")));
     }
     Parts {
         paper,
@@ -507,30 +656,30 @@ fn job(state: &State, job: &Job) -> Parts {
 
 fn retry(state: &State, job: &Job) -> &'static str {
     match job.why() {
-        Some(Why::Pass) if state.account == Some(AccountState::Waiting) => "重新打开网页",
-        Some(Why::Pass) if !state.signed_in() => "登录",
-        Some(Why::Pass) => "继续传",
-        _ => "立即重试",
+        Some(Why::Pass) if state.account == Some(AccountState::Waiting) => PAGE_AGAIN.s(),
+        Some(Why::Pass) if !state.signed_in() => SIGN_IN.s(),
+        Some(Why::Pass) => GO_ON.s(),
+        _ => tr!("立即重试", "Try Again"),
     }
 }
 
 fn done(state: &State, done: &Done) -> Parts {
     let link = done.link.trim_start_matches("https://");
-    let about = format!("{} 个文件，{}", done.count, size(done.bytes));
+    let about = much(done.count, done.bytes);
     let large = if done.copied {
-        "链接已复制"
+        tr!("链接已复制", "Link copied")
     } else {
-        "链接好了"
+        tr!("链接好了", "Link ready")
     };
     let copy = if done.copied {
-        "再复制"
+        tr!("再复制", "Copy Again")
     } else {
-        "复制链接"
+        tr!("复制链接", "Copy Link")
     };
     let another = if state.next.is_empty() {
-        "再发一个"
+        tr!("再发一个", "Send Another")
     } else {
-        "传下一张"
+        tr!("传下一张", "Send Next")
     };
     Parts {
         paper: vec![
@@ -565,21 +714,34 @@ fn stubs(state: &State, all: bool) -> Option<(Vec<ListRow>, Vec<String>)> {
     for s in sent(state).take(most) {
         let ready = s.state == "ready";
         let subtitle = match (ready, s.downloads, s.max_downloads) {
-            (false, ..) => "没有传完".into(),
-            (_, n, Some(most)) => format!("下载 {n} / {most} 次"),
-            (_, 0, None) => "还没人下载".into(),
-            (_, n, None) => format!("下载 {n} 次"),
+            (false, ..) => tr!("没有传完", "Not fully sent").into(),
+            (_, n, Some(most)) => trf!(
+                zh: ("下载 {n} / {most} 次"),
+                en: ("{n}/{}", lang::count(most, "download", "downloads"))
+            ),
+            (_, 0, None) => tr!("还没人下载", "No downloads").into(),
+            (_, n, None) => trf!(
+                zh: ("下载 {n} 次"),
+                en: ("{}", lang::count(n, "download", "downloads"))
+            ),
         };
         if hours_left(&s.expires_at).is_some_and(|h| h < 24) {
             soon.push(s.id.clone());
         }
         let buttons = if state.deleting.as_ref() == Some(&s.id) {
-            vec![choice("delete", "确定删除"), choice("leave", "留着")]
+            vec![
+                choice("delete", tr!("确定删除", "Delete Permanently")),
+                choice("leave", tr!("留着", "Keep")),
+            ]
         } else if ready {
-            let copy = choice("copy", "复制");
-            vec![copy, choice("longer", "延长"), choice("ask", "删除")]
+            let copy = choice("copy", tr!("复制", "Copy"));
+            vec![
+                copy,
+                choice("longer", tr!("延长", "Extend")),
+                choice("ask", &DELETE),
+            ]
         } else {
-            vec![choice("ask", "删除")]
+            vec![choice("ask", &DELETE)]
         };
         rows.push(ListRow {
             id: s.id.clone(),
@@ -621,10 +783,48 @@ mod tests {
             (unix(""), unix("soon"), left("soon")),
             (None, None, String::new())
         );
-        assert_eq!(left("2020-01-01T00:00:00.000Z"), "已过期");
-        assert_eq!(
-            [5, 60, 61, 4_000].map(minutes),
-            ["5 秒", "1 分钟", "2 分钟", "1 小时 6 分钟"]
-        );
+        lang::with(lang::Lang::Zh, || {
+            assert_eq!(left("2020-01-01T00:00:00.000Z"), "已过期");
+            assert_eq!(
+                [5, 60, 61, 4_000].map(minutes),
+                ["5 秒", "1 分钟", "2 分钟", "1 小时 6 分钟"]
+            );
+        });
+    }
+
+    #[test]
+    fn how_long_a_link_lasts_is_said_the_same_everywhere() {
+        let hours = [1, 2, 23, 24, 35, 36, 168];
+        let (gone, far) = ("2020-01-01T00:00:00.000Z", "2999-01-01T00:00:00.000Z");
+        lang::with(lang::Lang::Zh, || {
+            assert_eq!(
+                hours.map(long),
+                [
+                    "1 小时",
+                    "2 小时",
+                    "23 小时",
+                    "1 天",
+                    "1 天",
+                    "2 天",
+                    "7 天"
+                ]
+            );
+            let days = long(hours_left(far).unwrap());
+            assert_eq!(left(far), format!("还剩 {days}"));
+            assert_eq!(lasts(far), format!("好了，这条链接还剩 {days}"));
+            assert_eq!(lasts(gone), "好了，这条链接已过期");
+            assert_eq!(lasts("soon"), "好了，链接已更新");
+        });
+        lang::with(lang::Lang::En, || {
+            assert_eq!(
+                hours.map(long),
+                ["1 hour", "2 hours", "23 hours", "1 day", "1 day", "2 days", "7 days"]
+            );
+            let days = long(hours_left(far).unwrap());
+            assert_eq!(left(far), format!("{days} left"));
+            assert_eq!(lasts(far), format!("Done. The link expires in {days}."));
+            assert_eq!(lasts(gone), "Done. The link has expired.");
+            assert_eq!(lasts("soon"), "Done. The link was changed.");
+        });
     }
 }

@@ -42,6 +42,7 @@ impl Front {
         let mut command = Command::new(std::env::current_exe()?);
         // Its working folder is held open for as long as it runs: not one that the store or a removal wants to move.
         command.arg(WINDOW).current_dir(std::env::temp_dir());
+        command.env(lang::VARIABLE, lang::tag());
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // FinalTools ends it with this one, however that ends.
         let mut child = command.stderr(Stdio::null()).spawn()?;
@@ -87,9 +88,13 @@ impl Desktop for Front {
     fn show(&self, scene: &Scene, picks: &Picks, hub: &Arc<Hub>) {
         if scene.board.as_ref().is_some_and(|b| b.hosted) {
             app::ask(Ask::Show(Box::new(scene.clone()), picks.clone()));
-            let cards = scene.cards.clone();
-            let (dark, board) = (scene.dark, None);
-            return self.windows(&Scene { dark, board, cards }, &Picks::default(), hub);
+            let cards = Scene {
+                dark: scene.dark,
+                language: scene.language.clone(),
+                board: None,
+                cards: scene.cards.clone(),
+            };
+            return self.windows(&cards, &Picks::default(), hub);
         }
         self.windows(scene, picks, hub);
     }

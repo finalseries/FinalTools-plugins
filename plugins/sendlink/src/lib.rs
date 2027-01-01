@@ -130,6 +130,7 @@ impl SendLink {
 
 impl Plugin for SendLink {
     fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
         self.hub.started(host.remote(), host.data_dir().into());
     }
 
@@ -145,6 +146,12 @@ impl Plugin for SendLink {
             }
             _ => {}
         }
+    }
+
+    /// What is open is drawn again, and the ring in the launcher with it.
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        self.hub.change(|_| ());
     }
 
     fn quit(&mut self, _: &mut Host) {

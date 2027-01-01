@@ -1,5 +1,7 @@
 //! Where things stand on a page: the screen and the picture that is copied are both drawn from this.
 
+use lang::{tr, trf};
+
 use crate::board::{seconds, Board, Layout, Shot};
 
 pub const INK: u32 = 0x1c1c1e;
@@ -18,9 +20,10 @@ const MARGIN: f32 = 30.;
 const NAMES: f32 = 38.;
 /// How high the names of the columns are.
 const HEAD: f32 = 34.;
-/// The columns of 日式直式 beside the picture.
+/// How wide the columns of a Japanese board are beside the picture: the number before it, and what is done, what is heard
+/// and how long it is after it.
 const NUMBER: f32 = 52.;
-const COLUMNS: [(&str, f32); 3] = [("内容", 236.), ("台词 / 音效", 170.), ("秒", 62.)];
+const COLUMNS: [f32; 3] = [236., 170., 62.];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Area {
@@ -142,7 +145,7 @@ pub struct Sheet {
 }
 
 /// How wide a text is about, when a letter is 1 high.
-fn about(text: &str) -> f32 {
+pub fn about(text: &str) -> f32 {
     let wide = |c: char| if c.is_ascii() { 0.57 } else { 1. };
     text.chars().map(wide).sum()
 }
@@ -174,6 +177,7 @@ fn wrap(text: &str, wide: f32, most: usize, measure: impl Fn(char) -> f32) -> Ve
         let mut cut = None;
         for c in part.chars().map(|c| if c.is_control() { ' ' } else { c }) {
             let w = measure(c);
+            // One language: marks of both, whatever the interface is in.
             // What ends a clause hangs over the edge, and does not begin a line.
             let hangs = c == ' ' || "，。！？、；：）」』”’》…,.!?;:)".contains(c);
             if has + w > wide && !line.is_empty() && !(hangs && has <= wide) {
@@ -241,16 +245,31 @@ impl Sheet {
     /// Of which work and scene it is, and which page.
     fn head(&mut self, board: &Board, page: usize, lines: bool) {
         const SIZE: f32 = 14.;
+        const GAP: f32 = 28.;
         let base = MARGIN + 15.;
-        let right = format!("第 {} 页，共 {} 页", page + 1, pages(board));
+        let right = trf!(
+            "第 {} 页，共 {} 页",
+            "Page {} of {}",
+            page + 1,
+            pages(board)
+        );
         let wide = about(&right) * SIZE;
         let room = self.w - MARGIN * 2. - wide - 24.;
         self.say(right, self.w - MARGIN - wide, base, SIZE, false, GRAY);
+        // A name, and a gap after it.
+        let named = |name| about(name) * SIZE + 8.;
+        let (film, scene) = (tr!("作品", "Film"), tr!("场次", "Scene"));
+        // The name of the film has what the scene leaves of the line.
+        let (least, most) = (90., 120.);
+        let beside = about(&short(&board.scene, SIZE, most)) * SIZE;
+        let beside = named(scene) + beside.max(if lines { least } else { 0. });
+        let long = (room - 200.).min(room - named(film) - GAP - beside);
         let mut x = MARGIN;
         for (what, name, text, least, most) in [
-            (Entry::Film, "作品", &board.film, 190., room - 200.),
-            (Entry::Scene, "场次", &board.scene, 90., 120.),
+            (Entry::Film, film, &board.film, 190., long),
+            (Entry::Scene, scene, &board.scene, least, most),
         ] {
+            let named = named(name);
             let text = short(text, SIZE, most.max(60.));
             let seen = lines || !text.is_empty();
             let least = match (lines, text.is_empty()) {
@@ -261,16 +280,16 @@ impl Sheet {
             let long = (about(&text) * SIZE).max(least);
             if seen {
                 self.say(name.into(), x, base, SIZE, false, FAINT);
-                self.say(text, x + 36., base, SIZE, false, INK);
+                self.say(text, x + named, base, SIZE, false, INK);
             }
             if lines {
                 let y = MARGIN + 21.;
-                self.rule((x + 34., y), (x + 36. + long, y), 1., HAND);
+                self.rule((x + named - 2., y), (x + named + long, y), 1., HAND);
             }
             let at = Area {
                 x: x - 4.,
                 y: MARGIN - 5.,
-                w: if seen { long + 46. } else { 64. },
+                w: if seen { named + long + 10. } else { 64. },
                 h: 28.,
             };
             self.spots.push(Spot {
@@ -278,7 +297,7 @@ impl Sheet {
                 at,
                 empty: !seen,
             });
-            x += 36. + long + 28.;
+            x += named + long + GAP;
         }
     }
 
@@ -339,7 +358,7 @@ fn rows(board: &Board, page: usize, lines: bool) -> Sheet {
     let per = per(Layout::Japanese);
     let w = (260. * board.ratio()).min(400.);
     let h = w / board.ratio();
-    let beside: f32 = COLUMNS.iter().map(|c| c.1).sum();
+    let beside: f32 = COLUMNS.iter().sum();
     let mut sheet = Sheet {
         w: MARGIN * 2. + NUMBER + w + beside,
         h: MARGIN * 2. + NAMES + HEAD + h * per as f32,
@@ -348,7 +367,14 @@ fn rows(board: &Board, page: usize, lines: bool) -> Sheet {
     let top = MARGIN + NAMES;
     let (right, bottom) = (sheet.w - MARGIN, sheet.h - MARGIN);
     let mut x = MARGIN;
-    for (name, wide) in [("镜号", NUMBER), ("画面", w)].into_iter().chain(COLUMNS) {
+    let [act, say, time] = COLUMNS;
+    for (name, wide) in [
+        (tr!("镜号", "Shot"), NUMBER),
+        (tr!("画面", "Picture"), w),
+        (tr!("内容", "Action"), act),
+        (tr!("台词 / 音效", "Dialogue / Sound"), say),
+        (tr!("秒", "Sec"), time),
+    ] {
         sheet.say(name.into(), x + 8., top + 22., 13., true, GRAY);
         sheet.rule((x, top), (x, bottom), 1., RULE);
         x += wide;
@@ -376,13 +402,8 @@ fn rows(board: &Board, page: usize, lines: bool) -> Sheet {
         sheet.frame(cell, 1.5, if there { EDGE } else { BLANK });
         let x = cell.x + w + 10.;
         let columns = [
-            (&board.shot(n).act, 48., x, COLUMNS[0].1 - 24.),
-            (
-                &board.shot(n).say,
-                28.,
-                x + COLUMNS[0].1,
-                COLUMNS[1].1 - 24.,
-            ),
+            (&board.shot(n).act, 48., x, COLUMNS[0] - 24.),
+            (&board.shot(n).say, 28., x + COLUMNS[0], COLUMNS[1] - 24.),
         ];
         for (text, down, x, wide) in columns {
             let room = ((h - 14. - down + 20.) / 20.).max(0.) as usize;
@@ -422,7 +443,7 @@ fn rows(board: &Board, page: usize, lines: bool) -> Sheet {
         let shot = board.shot(n);
         sheet.tag(shot, x, y + 23., None);
         if shot.time > 0 {
-            let x = right - COLUMNS[2].1 + 10.;
+            let x = right - COLUMNS[2] + 10.;
             sheet.say(seconds(shot.time), x, y + 27., 17., true, INK);
         }
     }
@@ -481,13 +502,18 @@ fn grid(
             }
         }
         if !there {
-            sheet.say("秒".into(), x + w - 13., below + 19., 13., false, GRAY);
+            let unit = tr!("秒", "sec");
+            let x = x + w - about(unit) * 13.;
+            sheet.say(unit.into(), x, below + 19., 13., false, GRAY);
             continue;
         }
         let shot = board.shot(slot.shot);
         let mut name = board.number(slot.shot).to_string();
         if layout == Layout::Pairs {
-            name += if slot.last { " 尾帧" } else { " 首帧" };
+            name += match slot.last {
+                true => tr!(" 尾帧", " Last Frame"),
+                false => tr!(" 首帧", " First Frame"),
+            };
         }
         sheet.spots.push(Spot {
             what: Entry::Number(slot.shot),
@@ -508,7 +534,7 @@ fn grid(
                 sheet.tag(shot, x, base, Some(10.));
             }
             if shot.time > 0 {
-                let time = format!("{} 秒", seconds(shot.time));
+                let time = trf!("{} 秒", "{} sec", seconds(shot.time));
                 let x = x + w - about(&time) * 13.;
                 sheet.say(time, x, base, 13., false, GRAY);
             }
@@ -742,5 +768,89 @@ mod tests {
                 ("七八…", 50., GRAY)
             ]
         );
+    }
+
+    #[test]
+    fn a_page_in_english_has_no_chinese_and_no_names_that_lie_over_each_other() {
+        let mut board = crate::export::tests::sample();
+        let light = crate::board::Light {
+            sun: Default::default(),
+            to: crate::board::Dot {
+                x: 300.,
+                y: 9.,
+                p: 0.,
+            },
+            depth: crate::board::Depth::Back,
+            on: false,
+        };
+        let shot = board.shot_mut(0);
+        (shot.time, shot.act, shot.say) = (25, "She waits.".into(), "“Hello?”".into());
+        (board.film, board.scene) = ("The Late Letter".into(), "3A".into());
+        lang::with(lang::Lang::En, || {
+            for (layout, ..) in Layout::ALL {
+                board.layout = layout;
+                for lines in [false, true] {
+                    let sheet = Sheet::new(&board, 0, lines);
+                    for words in &sheet.words {
+                        assert!(!lang::has_chinese(&words.text), "{}", words.text);
+                        let end = words.x + about(&words.text) * words.size;
+                        assert!(end < sheet.w - MARGIN + 1., "{} in {layout:?}", words.text);
+                    }
+                    let head = &sheet.words[sheet.words.len() - 5..];
+                    let texts: Vec<_> = head.iter().map(|w| &*w.text).collect();
+                    let want = ["Page 1 of 1", "Film", "The Late Letter", "Scene", "3A"];
+                    assert_eq!(texts, want);
+                    for two in head[1..].windows(2) {
+                        let end = two[0].x + about(&two[0].text) * two[0].size;
+                        assert!(two[1].x > end + 4., "{} {}", two[0].text, two[1].text);
+                    }
+                }
+            }
+            let words = crate::marks::label(&light, 1., 562.).unwrap();
+            assert_eq!(words.text, "Backlight");
+            assert_eq!(crate::marks::read(&light), "Backlight from the left");
+        });
+    }
+
+    #[test]
+    fn a_long_film_and_a_long_scene_leave_the_page_number_alone() {
+        let mut board = crate::export::tests::sample();
+        let page = |board: &Board, lines, film: &str, scene: &str| {
+            let board = Board {
+                film: film.into(),
+                scene: scene.into(),
+                ..board.clone()
+            };
+            let sheet = Sheet::new(&board, 0, lines);
+            let head = &sheet.words[sheet.words.len() - 5..];
+            let ends = head.iter().map(|w| (w.x, w.x + about(&w.text) * w.size));
+            ends.collect::<Vec<_>>()
+        };
+        for lang in [lang::Lang::Zh, lang::Lang::En] {
+            lang::with(lang, || {
+                for (layout, ..) in Layout::ALL {
+                    board.layout = layout;
+                    for (lines, (film, scene)) in [false, true].into_iter().flat_map(|lines| {
+                        let all = [
+                            ("a".repeat(76), "b".repeat(15)),
+                            ("a".repeat(300), "b".repeat(60)),
+                            ("很".repeat(90), "长".repeat(30)),
+                            ("a".repeat(300), "3".into()),
+                        ];
+                        all.map(|a| (lines, a))
+                    }) {
+                        let ends = page(&board, lines, &film, &scene);
+                        let says = format!("{layout:?} {lines} {film} {scene}");
+                        assert!(ends[4].1 < ends[0].0 - 8., "{says}");
+                        assert!(ends[3].0 > ends[2].1 + 8., "{says}");
+                    }
+                }
+            });
+        }
+        // With a short scene beside it a name in Chinese has all that it had.
+        board.layout = Layout::Japanese;
+        let ends = page(&board, false, &"很".repeat(90), "3");
+        let room = ends[0].0 - 24. - MARGIN;
+        assert!(ends[2].1 - ends[2].0 > room - 200. - 14., "{ends:?}");
     }
 }

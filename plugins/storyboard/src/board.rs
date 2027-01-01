@@ -4,16 +4,48 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use lang::tr;
+
 use crate::sound::{Cue, Sound, Tag, Till};
 
 pub const WIDE: f32 = 1000.;
 
-/// How large a shot is seen, and how the camera moves.
+/// How large a shot is seen, and how the camera moves, as the files have it. [`named`] is what people read.
+// One language: this is what is kept in the files.
 pub const SIZES: [&str; 7] = ["大远景", "远景", "全景", "中景", "近景", "特写", "大特写"];
 pub const WAYS: [&str; 14] = [
     "固定", "推", "拉", "左摇", "右摇", "上摇", "下摇", "左移", "右移", "跟", "升", "降", "环绕",
     "手持",
 ];
+
+/// What one of [`SIZES`] or [`WAYS`] is called.
+// One language: those to the left are as the files have them.
+pub fn named(what: &str) -> &'static str {
+    match what {
+        "大远景" => tr!("大远景", "Extreme Wide"),
+        "远景" => tr!("远景", "Wide"),
+        "全景" => tr!("全景", "Full"),
+        "中景" => tr!("中景", "Medium"),
+        "近景" => tr!("近景", "Medium Close-Up"),
+        "特写" => tr!("特写", "Close-Up"),
+        "大特写" => tr!("大特写", "Extreme Close-Up"),
+        "固定" => tr!("固定", "Static"),
+        "推" => tr!("推", "Dolly In"),
+        "拉" => tr!("拉", "Dolly Out"),
+        "左摇" => tr!("左摇", "Pan Left"),
+        "右摇" => tr!("右摇", "Pan Right"),
+        "上摇" => tr!("上摇", "Tilt Up"),
+        "下摇" => tr!("下摇", "Tilt Down"),
+        "左移" => tr!("左移", "Truck Left"),
+        "右移" => tr!("右移", "Truck Right"),
+        "跟" => tr!("跟", "Follow"),
+        "升" => tr!("升", "Crane Up"),
+        "降" => tr!("降", "Crane Down"),
+        "环绕" => tr!("环绕", "Orbit"),
+        "手持" => tr!("手持", "Handheld"),
+        _ => "",
+    }
+}
 
 pub const RATIOS: [(&str, f32); 5] = [
     ("16:9", 16. / 9.),
@@ -35,6 +67,7 @@ pub fn seconds(tenths: u32) -> String {
 }
 
 /// The reverse. Nothing at all is no time; what is no number is not understood.
+// One language: what may be typed, in any.
 pub fn tenths(text: &str) -> Option<u32> {
     let plain = |c| match c {
         '。' | '．' | '，' | ',' => '.',
@@ -42,11 +75,16 @@ pub fn tenths(text: &str) -> Option<u32> {
         c => c,
     };
     let text: String = text.trim().chars().map(plain).collect();
-    let text = text.trim_end_matches(['秒', 's', 'S']).trim_end();
     if text.is_empty() {
         return Some(0);
     }
-    if !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    let text = text.trim_end_matches('秒').trim_end();
+    let small = text.to_ascii_lowercase();
+    let unit = ["seconds", "second", "secs", "sec", "s"];
+    let unit = unit.iter().find(|u| small.ends_with(**u));
+    let text = text[..text.len() - unit.map_or(0, |u| u.len())].trim_end();
+    // A unit alone is the rest of a number that is still written.
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return None;
     }
     let tenths = (text.parse::<f64>().ok()? * 10.).round();
@@ -280,7 +318,7 @@ impl Shot {
 
     /// What stands beside the picture in red.
     pub fn tag(&self) -> String {
-        let all = [self.size, self.way];
+        let all = [self.size, self.way].map(named);
         let all: Vec<_> = all.into_iter().filter(|w| !w.is_empty()).collect();
         all.join(" · ")
     }
@@ -296,11 +334,12 @@ pub enum Layout {
 }
 
 impl Layout {
-    pub const ALL: [(Layout, &'static str, &'static str); 4] = [
-        (Layout::Japanese, "japanese", "日式直式"),
-        (Layout::Grid, "grid", "横式多格"),
-        (Layout::Thumbs, "thumbs", "缩图"),
-        (Layout::Pairs, "pairs", "首尾帧"),
+    /// Each as the files have it.
+    pub const ALL: [(Layout, &'static str); 4] = [
+        (Layout::Japanese, "japanese"),
+        (Layout::Grid, "grid"),
+        (Layout::Thumbs, "thumbs"),
+        (Layout::Pairs, "pairs"),
     ];
 
     /// The picture in the n-th cell of the whole board.
@@ -727,6 +766,12 @@ mod tests {
             (" 2.5 秒", Some(25)),
             ("２。５", Some(25)),
             ("", Some(0)),
+            ("  ", Some(0)),
+            ("秒", None),
+            (" s", None),
+            ("sec", None),
+            ("Second", None),
+            ("seconds", None),
             ("600", Some(6000)),
             ("601", None),
             ("1e9", None),
@@ -798,5 +843,26 @@ mod tests {
                 assert_eq!(layout.cell(layout.slot(n)), n);
             }
         }
+    }
+
+    #[test]
+    fn every_size_and_every_way_has_a_name_in_both_languages() {
+        let mut shot = Shot::default();
+        for what in SIZES.into_iter().chain(WAYS) {
+            lang::with(lang::Lang::Zh, || assert_eq!(named(what), what));
+            let name = lang::with(lang::Lang::En, || named(what));
+            assert!(
+                !name.is_empty() && !lang::has_chinese(name),
+                "{what}: {name}"
+            );
+        }
+        (shot.size, shot.way) = ("近景", "左摇");
+        lang::with(lang::Lang::Zh, || assert_eq!(shot.tag(), "近景 · 左摇"));
+        lang::with(lang::Lang::En, || {
+            assert_eq!(shot.tag(), "Medium Close-Up · Pan Left");
+            for (text, is) in [("2.5 sec", 25), ("2秒", 20), ("3s", 30), ("1 Second", 10)] {
+                assert_eq!(tenths(text), Some(is), "{text}");
+            }
+        });
     }
 }

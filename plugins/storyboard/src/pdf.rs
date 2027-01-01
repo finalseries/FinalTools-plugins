@@ -2,6 +2,8 @@
 
 use std::io::Write;
 
+use lang::tr;
+
 /// A4 the short and the long way, in points.
 const PAPER: (f32, f32) = (595.28, 841.89);
 /// What a printer does not reach.
@@ -32,7 +34,10 @@ pub fn file(pages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     );
     object(&mut out, &[list.as_bytes()]);
     for (n, png) in pages.iter().enumerate() {
-        let (w, h, data) = inside(png).ok_or("这一页做不成 PDF")?;
+        let (w, h, data) = inside(png).ok_or(tr!(
+            "这一页做不成 PDF",
+            "Couldn’t make this page into a PDF"
+        ))?;
         let first = n * 3 + 3;
         let paper = if w > h { (PAPER.1, PAPER.0) } else { PAPER };
         let k = ((paper.0 - EDGE * 2.) / w as f32).min((paper.1 - EDGE * 2.) / h as f32);

@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod both;
 pub mod client;
 pub mod desk;
 pub mod desktop;
@@ -73,6 +74,16 @@ impl Default for LocalSend {
 }
 
 impl Plugin for LocalSend {
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    /// All that is open is shown anew, since [`desk::scene`] says which language it is in.
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        self.0.change(|_| ());
+    }
+
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         match message {
             ToPlugin::Open { .. } if host.is_hosted() => {

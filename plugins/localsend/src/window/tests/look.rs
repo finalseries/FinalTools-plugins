@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{AnyWindowHandle, Application, AsyncApp, QuitMode, WindowHandle};
+use lang::tr;
 use own_window::hosted::{self, LARGE};
 
 use super::*;
@@ -24,12 +25,21 @@ fn files(own: &std::path::Path) -> Vec<Pick> {
         "/../../tools/shots/samples"
     ));
     std::fs::create_dir(own).unwrap();
-    let paper = own.join("行程.pdf");
+    let trip = tr!("行程.pdf", "Itinerary.pdf");
+    let paper = own.join(trip);
     std::fs::write(&paper, "").unwrap();
     let all = [
-        ("夜色.jpg", samples.join("cover-1.jpg"), 4_823_000),
-        ("日落.jpg", samples.join("cover-2.jpg"), 176_300_000),
-        ("行程.pdf", paper, 936_000),
+        (
+            tr!("夜色.jpg", "Night Sky.jpg"),
+            samples.join("cover-1.jpg"),
+            4_823_000,
+        ),
+        (
+            tr!("日落.jpg", "Sunset.jpg"),
+            samples.join("cover-2.jpg"),
+            176_300_000,
+        ),
+        (trip, paper, 936_000),
     ];
     let pick = |(id, (name, path, size)): (usize, (&str, PathBuf, u64))| Pick {
         id: id as u64,
@@ -53,10 +63,15 @@ fn device(id: u64, name: &str, model: &str, look: Look, state: PeerState) -> Pee
     }
 }
 
-fn devices(phone: PeerState, book: PeerState) -> Board {
-    let pad = device(2, "客厅平板", "Pad", Look::Tablet, PeerState::Idle);
+fn phone() -> &'static str {
+    tr!("我的手机", "My Phone")
+}
+
+fn devices(state: PeerState, book: PeerState) -> Board {
+    let pad = tr!("客厅平板", "Living Room");
+    let pad = device(2, pad, "Pad", Look::Tablet, PeerState::Idle);
     board(vec![
-        device(1, "我的手机", "iPhone", Look::Phone, phone),
+        device(1, phone(), "iPhone", Look::Phone, state),
         pad,
         device(3, "MacBook", "macOS", Look::Laptop, book),
     ])
@@ -139,13 +154,16 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
     };
     let ask = || {
         let face = Face::Ask {
-            names: vec!["周末照片.zip".into(), "清单.txt".into()],
+            names: vec![
+                tr!("周末照片.zip", "Weekend Photos.zip").into(),
+                tr!("清单.txt", "Packing List.txt").into(),
+            ],
             count: 2,
             size: 48_200_000,
         };
         let card = Card {
             id: 5,
-            who: "我的手机".into(),
+            who: phone().into(),
             look: Look::Phone,
             secure: true,
             face,
@@ -155,17 +173,32 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
             ..idle()
         }
     };
+    let lost = || PeerState::Failed {
+        id: 9,
+        short: tr!("没有接收 · 重试", "Declined · Retry").into(),
+        why: tr!("对方没有接收", "The other device declined").into(),
+        some: false,
+    };
+    // The first time the pictures of the files are read, which the shell may take long for.
+    wait(3000, cx).await;
     shown.shoot("window", false, idle(), cx).await;
     shown.shoot("window-dark", true, idle(), cx).await;
     shown.shoot("moving", true, moving(), cx).await;
     shown.shoot("ask", false, ask(), cx).await;
+    shown
+        .shoot("lost", false, devices(lost(), PeerState::Done), cx)
+        .await;
+    let one = board(vec![device(1, phone(), "iPhone", Look::Phone, lost())]);
+    shown.shoot("lost-one", false, one, cx).await;
     std::fs::remove_dir_all(own).unwrap();
 }
 
-/// `FT_LOOK=<folder> cargo test -p localsend --lib -- --ignored pictures`
+/// `FT_LOOK=<folder> cargo test -p localsend --lib -- --ignored pictures`, and in English with `FT_PLUGIN_LANGUAGE=en`.
+/// `tools/shots/hosted.py` makes the pictures of the store of them.
 #[test]
 #[ignore = "writes pictures to the folder in FT_LOOK"]
 fn pictures() {
+    lang::inherit();
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
     Application::with_platform(Rc::new(platform))
