@@ -507,8 +507,15 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
     }
     // Each that was looked at, with whether that was for tests alone.
     let mut seen: BTreeMap<PathBuf, (bool, Read)> = BTreeMap::new();
-    // Deeper, a file with such a name is a module as any other.
-    let is_root = |f: &Path| f.ends_with("src/lib.rs") || f.ends_with("src/main.rs");
+    // Elsewhere a file with such a name is a module as any other.
+    let is_root = |f: &Path| {
+        let in_bin = |f: Option<&Path>| f.is_some_and(|f| f.ends_with("src/bin"));
+        let beside = f.parent();
+        f.ends_with("src/lib.rs")
+            || f.ends_with("src/main.rs")
+            || in_bin(beside)
+            || f.ends_with("main.rs") && in_bin(beside.and_then(Path::parent))
+    };
     let roots = files.keys().filter(|f| is_root(f));
     let mut next: Vec<_> = roots.map(|f| (f.clone(), false, false)).collect();
     loop {
@@ -558,7 +565,10 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
         .filter_map(|(file, (tests, read))| (!tests).then_some((file, read)))
         .collect();
     let uses = |tokens: &[(usize, Token)], at| {
-        follows(tokens, at, &["lang", ":", ":"]) || follows(tokens, at, &["lang", "as"])
+        // A number may have that name, and be made another one with `as`.
+        follows(tokens, at, &["lang", ":", ":"])
+            || follows(tokens, at, &["use", "lang", "as"])
+            || follows(tokens, at, &["extern", "crate", "lang"])
     };
     let begun = all
         .iter()
@@ -634,7 +644,9 @@ fn a_plug_in_without_any_english_is_found() {
     };
     let chinese = "fn a() { f(\"甲\") }";
     assert_eq!(look(["mod a;", chinese], true), 1);
-    assert_eq!(look(["use lang ::tr; mod a;", chinese], false), 1);
+    for begun in ["use lang ::tr;", "use lang as l;", "extern crate lang;"] {
+        assert_eq!(look([&format!("{begun} mod a;"), chinese], false), 1);
+    }
     // One that may be without is looked at from its first pair on, in whichever file that is; not for an example.
     assert_eq!(look(["mod a;", chinese], false), 0);
     assert_eq!(
@@ -650,6 +662,7 @@ fn a_plug_in_without_any_english_is_found() {
     for only in [
         "// lang::tr!(\"乙\", \"B\")\nmod a;",
         "mod a; fn b(lang: &str) { tr!(\"乙\", \"B\") }",
+        "mod a; fn b(lang: u8) -> usize { lang as usize }",
         "mod a; #[cfg(test)] mod tests { fn b() { lang::tr!(\"乙\", \"B\") } }",
     ] {
         assert_eq!(look([only, chinese], false), 0);
@@ -705,6 +718,16 @@ fn the_files_of_tests_are_the_ones_of_the_module_they_are_in() {
         let named = &[named][..usize::from(root != named.0)];
         assert_eq!(found(&[&files[..], named].concat()), "丙", "{root}");
     }
+    // Of programs beside the first.
+    let files = [
+        ("src/lib.rs", ""),
+        ("src/bin/one.rs", "#[cfg(test)] mod tests;"),
+        ("src/bin/tests/mod.rs", &a),
+        ("src/bin/two/main.rs", "#[cfg(test)] mod tests; mod b;"),
+        ("src/bin/two/tests.rs", &b),
+        ("src/bin/two/b.rs", &c),
+    ];
+    assert_eq!(found(&files), "丙");
     // By way of the folder above.
     let lib = "#[cfg(test)] #[path = \"../src/made.rs\"] mod made; mod a;";
     let files = [("src/lib.rs", lib), ("src/made.rs", &a), ("src/a.rs", &b)];

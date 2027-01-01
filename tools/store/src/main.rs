@@ -542,10 +542,11 @@ fn is_called(program: &[u8], plugin: &Plugin) -> bool {
     };
     // The language without the country.
     let in_language = |wanted: u16| told.iter().filter(move |(l, _)| l & 0x3ff == wanted);
-    let (chinese, english) = (in_language(4).count(), in_language(9).count());
-    chinese > 0
-        && english > 0
-        && chinese + english == told.len()
+    // The ones of the two that people have most: with that of another country alone Windows may show either.
+    let has = |language: u16| told.iter().any(|(l, _)| *l == language);
+    has(0x804)
+        && has(0x409)
+        && in_language(4).count() + in_language(9).count() == told.len()
         && in_language(4).all(|(_, n)| n == name)
         && in_language(9).all(|(_, n)| n == en)
 }
@@ -1247,6 +1248,8 @@ mod tests {
             &[(us, "Song"), (cn, "音乐")],
             &[(tw, "roon"), (us, "Music"), (cn, "音乐")],
             &[(us, "Music"), (0x411, "Music"), (cn, "音乐")],
+            &[(cn, "音乐"), (uk, "Music")],
+            &[(tw, "音乐"), (us, "Music")],
             // By a name instead of a number, and by one that is too large.
             &[(us, "Music"), (0x8000_0000 | cn, "音乐")],
             &[(cn, "音乐"), (0x1_0000 | us, "Music")],
