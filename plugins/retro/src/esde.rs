@@ -592,6 +592,65 @@ pub fn program(deck: Option<&EmuDeck>) -> Option<PathBuf> {
     all.map(|f| f.join("ES-DE.exe")).find(|p| p.is_file())
 }
 
+/// A picture of this ES-DE as it looks with the theme that the person chose: those who made the themes have one of each in the
+/// list that ES-DE gets them from. None when it never got that.
+pub fn theme(program: &Path) -> Option<PathBuf> {
+    let own = program.parent()?;
+    let data = match own.join("portable.txt").is_file() {
+        true => own.join("ES-DE"),
+        false => Path::new(&std::env::var_os("USERPROFILE")?).join("ES-DE"),
+    };
+    let settings = read(&data.join("settings/es_settings.xml"))?;
+    let set = |name| setting(&settings, name).unwrap_or_default();
+    let all = data.join("themes/themes-list");
+    let list = read(&all.join("themes.json"))?;
+    let image = pictured(&list, &set("Theme"), &set("ThemeColorScheme"))?;
+    let image = Path::new(&image);
+    // It is one of that list, and no other computer is asked for it.
+    let inside = image
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)));
+    inside.then(|| all.join(image)).filter(|i| i.is_file())
+}
+
+/// Of the theme's pictures the one with all consoles, in the person's colours if there is one.
+fn pictured(list: &str, theme: &str, colours: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        themes: Vec<Theme>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(default)]
+    #[derive(Default)]
+    struct Theme {
+        reponame: String,
+        screenshots: Vec<Shot>,
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Shot {
+        image: String,
+        caption: String,
+    }
+    let list: List = serde_json::from_str(list).ok()?;
+    let theme = list.themes.into_iter().find(|t| t.reponame == theme)?;
+    let colours = colours.to_lowercase();
+    let colours = colours.split('-').next().filter(|c| !c.is_empty());
+    let worse = |shot: &Shot| {
+        let says = shot.caption.to_lowercase();
+        let has = |word: &str| {
+            says.split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == word)
+        };
+        (!has("system"), !colours.is_some_and(has))
+    };
+    theme
+        .screenshots
+        .into_iter()
+        .min_by_key(worse)
+        .map(|s| s.image)
+}
+
 /// What is to be done for a game to be played.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Start {
@@ -1201,6 +1260,43 @@ pub mod tests {
             "discs\\alone.bin",
         ];
         assert_eq!(names, games.map(String::from).into());
+    }
+
+    #[test]
+    fn es_de_is_shown_with_the_theme_it_has() {
+        let own = Temporary::new();
+        let program = own.0.join("ES-DE.exe");
+        let data = own.0.join("ES-DE");
+        let all = data.join("themes/themes-list");
+        fs::create_dir_all(data.join("settings")).unwrap();
+        fs::create_dir_all(all.join("shots")).unwrap();
+        fs::write(own.0.join("portable.txt"), "").unwrap();
+        for name in ["one.jpg", "two.jpg", "three.jpg"] {
+            fs::write(all.join("shots").join(name), "").unwrap();
+        }
+        let chosen = |theme: &str, colours: &str| {
+            let text = format!(
+                r#"<string name="Theme" value="{theme}" /><string name="ThemeColorScheme" value="{colours}" />"#
+            );
+            fs::write(data.join("settings/es_settings.xml"), text).unwrap();
+            let picture = super::theme(&program)?;
+            Some(picture.file_name()?.to_string_lossy().into_owned())
+        };
+        assert_eq!(chosen("x-es-de", "light"), None);
+        let list = r#"{"themes": [{"reponame": "x-es-de", "screenshots": [
+            {"image": "shots/one.jpg", "caption": "Gamelist view, PS5 color scheme"},
+            {"image": "shots/two.jpg", "caption": "System view, PS5 color scheme"},
+            {"image": "shots/three.jpg", "caption": "System view, PS4 color scheme"}]},
+            {"reponame": "none-es-de"},
+            {"reponame": "far-es-de", "screenshots": [{"image": "../../x.jpg"}]}]}"#;
+        fs::write(all.join("themes.json"), list).unwrap();
+        fs::write(data.join("x.jpg"), "").unwrap();
+        assert_eq!(chosen("x-es-de", "ps4-custom").unwrap(), "three.jpg");
+        assert_eq!(chosen("x-es-de", "ps5").unwrap(), "two.jpg");
+        assert_eq!(chosen("x-es-de", "").unwrap(), "two.jpg");
+        for theme in ["none-es-de", "far-es-de", "other", ""] {
+            assert_eq!(chosen(theme, "ps4"), None, "{theme}");
+        }
     }
 
     #[test]

@@ -200,11 +200,11 @@ pub fn documents() -> Option<PathBuf> {
     }
 }
 
-/// Has the person choose folders, and waits for it. None when they think better of it. For a thread of its own.
-pub fn ask_for_folders() -> Vec<PathBuf> {
+/// Has the person choose a folder, or `several`, and waits for it. None when they think better of it. For a thread of its own.
+pub fn ask_for_folders(several: bool) -> Vec<PathBuf> {
     // SAFETY: paired below, after all that was made in between is gone.
     let entered = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let chosen = choose().unwrap_or_default();
+    let chosen = choose(several).unwrap_or_default();
     if entered.is_ok() {
         // SAFETY: as above.
         unsafe { CoUninitialize() };
@@ -212,7 +212,7 @@ pub fn ask_for_folders() -> Vec<PathBuf> {
     chosen
 }
 
-fn choose() -> windows::core::Result<Vec<PathBuf>> {
+fn choose(several: bool) -> windows::core::Result<Vec<PathBuf>> {
     // SAFETY: COM is there on this thread, every string lives through its call, and what is given is taken once.
     unsafe {
         let mut at = RECT::default();
@@ -236,7 +236,10 @@ fn choose() -> windows::core::Result<Vec<PathBuf>> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             dialog.SetTitle(w!("选择放游戏的文件夹"))?;
-            let how = FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM;
+            let mut how = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
+            if several {
+                how |= FOS_ALLOWMULTISELECT;
+            }
             dialog.SetOptions(dialog.GetOptions()? | how)?;
             dialog.Show(Some(owner))?;
             let chosen = dialog.GetResults()?;

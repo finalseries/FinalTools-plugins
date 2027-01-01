@@ -206,6 +206,20 @@ impl Folder {
         self.change_places(|places| places.retain(|p| p != place))
     }
 
+    /// Has `new` read in the place of another.
+    pub fn change_place(&self, place: &Path, new: &Path) -> io::Result<()> {
+        self.change_places(|places| {
+            let is_there = places.iter().any(|p| p == new);
+            match places.iter_mut().find(|p| *p == place) {
+                Some(_) if is_there && place == new => {}
+                Some(_) if is_there => places.retain(|p| p != place),
+                Some(at) => *at = new.into(),
+                None if is_there => {}
+                None => places.push(new.into()),
+            }
+        })
+    }
+
     fn change_places(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
         let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut places = self.read_places()?;
@@ -229,8 +243,29 @@ impl Folder {
         self.0.join("games").join(id)
     }
 
+    pub fn face_file(&self, id: &str, face: Face) -> PathBuf {
+        self.game(id).join(face.file())
+    }
+
     pub fn face(&self, id: &str, face: Face) -> Option<Picture> {
-        Picture::from_png(&fs::read(self.game(id).join(face.file())).ok()?)
+        Picture::from_png(&fs::read(self.face_file(id, face)).ok()?)
+    }
+
+    /// Games that have a cover, `most` of them: the one that was played last first.
+    pub fn covers(&self, most: usize) -> Vec<String> {
+        let kept = self.read();
+        let all = fs::read_dir(self.0.join("games")).into_iter().flatten();
+        let names = all
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok());
+        let mut all: Vec<_> = names
+            .map(|id| (kept.games.get(&id).cloned().unwrap_or_default(), id))
+            .filter(|(game, _)| !game.hidden)
+            .map(|(game, id)| (std::cmp::Reverse(game.played), id))
+            .collect();
+        all.sort();
+        let ids = all.into_iter().map(|(_, id)| id);
+        ids.filter(|id| self.has_cover(id)).take(most).collect()
     }
 
     pub fn has_cover(&self, id: &str) -> bool {

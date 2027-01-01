@@ -4,12 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::Level;
-use ft_plugin_guest::core::settings::{Choice, Confirm, Group, Kind, Page, Row, Value};
+use ft_plugin_guest::core::settings::{Confirm, Group, Kind, Page, Preview, Row, Style, Value};
 use sha2::{Digest, Sha256};
 
 use crate::esde;
 use crate::find::EmuDeck;
 use crate::kept::{Folder, Front, CANNOT};
+use crate::looks::Looks;
 use crate::win;
 
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
@@ -18,6 +19,7 @@ const CONSOLES: [&str; 3] = ["gba", "gb", "gbc"];
 /// How many folders are shown at a time.
 const SHOWN: usize = 30;
 /// What it means that a folder is not read any more.
+const FORGET: &str = "不再读取";
 const FORGETS: &str =
     "文件、存档和进度都不会删除，再添加就回来了。别的文件夹里也有的游戏，会继续留在游戏库。";
 
@@ -27,6 +29,8 @@ pub enum Wish {
     Add,
     Make,
     Open(PathBuf),
+    /// Another folder in place of this one.
+    Change(PathBuf),
     Forget(PathBuf),
     /// The next of the folders, where there are more than are shown at a time.
     Next,
@@ -87,14 +91,15 @@ fn row(id: String, title: &str, detail: &str, kind: Kind) -> Row {
     }
 }
 
+const FRONT: &str = "打开时显示";
 const WALL: &str = "wall";
 const ES_DE: &str = "es-de";
 
 /// What is not in the folder.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Now {
-    /// The person has ES-DE.
-    pub es_de: bool,
+    /// What the panel can show, for whoever has ES-DE.
+    pub looks: Option<Looks>,
     /// A window to choose a folder in is open.
     pub asks: bool,
     /// How often the person asked for the next folders.
@@ -103,13 +108,19 @@ pub struct Now {
 
 pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
     let mut page = Page::new();
-    if now.es_de {
-        let choice = |id: &str, title: &str| Choice {
+    if let Some(looks) = &now.looks {
+        let [light, dark] = [0, 1].map(|n| page.picture(&looks.wall[n]));
+        let es_de = page.picture(&looks.es_de);
+        let style = |id: &str, title: &str, preview| Style {
             id: id.into(),
             title: title.into(),
+            preview,
         };
-        let kind = Kind::Segments {
-            options: vec![choice(WALL, "照片墙"), choice(ES_DE, "ES-DE")],
+        let kind = Kind::Styles {
+            options: vec![
+                style(WALL, "照片墙", Preview::picture(light, Some(dark))),
+                style(ES_DE, "ES-DE", Preview::picture(es_de, None)),
+            ],
             chosen: match folder.front() {
                 Front::Wall => WALL,
                 Front::EsDe => ES_DE,
@@ -117,9 +128,9 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
             .into(),
         };
         page.groups.push(Group {
-            title: "界面".into(),
-            rows: vec![row("front".into(), "打开时显示", "", kind)],
-            note: "照片墙是这个扩展自己的。ES-DE 是你电脑上的那一个，在面板里打开，主题、游戏和设置都照你原来的；游戏由它自己的模拟器打开，不在面板里玩。"
+            title: FRONT.into(),
+            rows: vec![row("front".into(), FRONT, "", kind)],
+            note: "照片墙里的 GBA、GB、GBC 游戏直接在面板里玩。ES-DE 照你原来的主题和设置，游戏都由它自己的模拟器打开。"
                 .into(),
             ..Group::default()
         });
@@ -137,26 +148,51 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
         .partition(|p| crate::find::is_game(p));
     let parts = folders.len().div_ceil(SHOWN).max(1);
     let first = now.turned % parts * SHOWN;
-    let mut others = Vec::new();
     for place in folders.iter().skip(first).take(SHOWN) {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
         let name = name.unwrap_or_else(|| path.clone());
         let gone = win::is_gone(place);
-        let words = if gone { "找不到" } else { "打开文件夹" };
-        let mut open = row(format!("open-{mark}"), &name, &path, button(words));
+        let (value, level) = match gone {
+            true => ("找不到", Level::Warning),
+            false => ("", Level::Info),
+        };
+        let link = Kind::Link {
+            page: format!("place-{mark}"),
+            value: value.into(),
+            level,
+        };
+        rows.push(row(format!("place-{mark}"), &name, &path, link));
+        let mut open = row(format!("open-{mark}"), "打开文件夹", &path, button("打开"));
         open.off = gone;
-        rows.push(open);
+        let change = Kind::Button {
+            label: "选择…".into(),
+            danger: false,
+            busy: now.asks,
+            confirm: None,
+        };
         let forget = Kind::Button {
-            label: "不再读取".into(),
+            label: String::new(),
             danger: true,
             busy: false,
             confirm: Some(Confirm {
                 text: FORGETS.into(),
-                action: "不再读取".into(),
+                action: FORGET.into(),
             }),
         };
-        others.push(row(format!("forget-{mark}"), &name, &path, forget));
+        let words = "游戏搬到别处了，或想改用另一个文件夹";
+        let groups = [
+            vec![
+                open,
+                row(format!("change-{mark}"), "更换文件夹", words, change),
+            ],
+            vec![row(format!("forget-{mark}"), FORGET, "", forget)],
+        ];
+        let groups = groups.map(|rows| Group {
+            rows,
+            ..Group::default()
+        });
+        page = page.page(&format!("place-{mark}"), &line(&name, 80), groups.into());
     }
     if parts > 1 {
         let last = folders.len().min(first + SHOWN);
@@ -179,19 +215,6 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
             words,
             button("建一个"),
         ));
-    }
-    if !others.is_empty() {
-        let link = Kind::Link {
-            page: "forget".into(),
-            value: String::new(),
-            level: Level::Info,
-        };
-        rows.push(row("forget".into(), "不再读取某个文件夹", "", link));
-        let group = Group {
-            rows: others,
-            ..Group::default()
-        };
-        page = page.page("forget", "不再读取", vec![group]);
     }
     let mut note = String::from("新放进去的游戏，下次打开就会出现。");
     if !files.is_empty() {
@@ -227,6 +250,7 @@ pub fn wish(id: &str, folder: &Folder, deck: Option<&EmuDeck>) -> Option<Wish> {
     let place = |of: &str| folder.places().into_iter().find(|p| mark(p) == of);
     match id.split_once('-') {
         Some(("open", of)) => place(of).map(Wish::Open),
+        Some(("change", of)) => place(of).map(Wish::Change),
         Some(("forget", of)) => place(of).map(Wish::Forget),
         _ => match id {
             "emudeck" => deck.map(|d| Wish::Open(esde::roms(d))),
@@ -240,6 +264,8 @@ pub fn wish(id: &str, folder: &Folder, deck: Option<&EmuDeck>) -> Option<Wish> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::kept::tests::Temporary;
 
@@ -268,7 +294,7 @@ mod tests {
         assert_eq!(folder.places(), [place]);
         assert_eq!(
             titles(&page(&folder, None, &Now::default())),
-            ["复古游戏", "添加文件夹", "不再读取某个文件夹"]
+            ["复古游戏", "添加文件夹"]
         );
     }
 
@@ -294,27 +320,37 @@ mod tests {
         assert_eq!(shown.check(0), Ok(()));
         assert_eq!(
             titles(&shown),
-            [
-                "EmuDeck（自动找到）",
-                "one",
-                "gone",
-                "添加文件夹",
-                "不再读取某个文件夹"
-            ]
+            ["EmuDeck（自动找到）", "one", "gone", "添加文件夹"]
         );
+        // Each has a page of its own.
+        let all: Vec<_> = shown.pages.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(all, ["one", "gone"]);
         assert!(shown.groups[0].note.contains("1 个游戏文件"));
         assert!(!shown.takes("add", &ft_plugin_guest::core::settings::Value::Pressed));
         let pressed = Value::Pressed;
         let opens = |place: &Path| shown.takes(&format!("open-{}", mark(place)), &pressed);
         assert_eq!((opens(&one), opens(&two)), (true, false));
+        // One window to choose a folder in is enough.
+        let changes = |shown: &Page| shown.takes(&format!("change-{}", mark(&two)), &pressed);
+        assert!(!changes(&shown) && changes(&page(&folder, None, &Now::default())));
 
         let asks =
             |what: &str, place: &Path| wish(&format!("{what}-{}", mark(place)), &folder, None);
         assert_eq!(asks("open", &one), Some(Wish::Open(one.clone())));
         assert_eq!(asks("forget", &two), Some(Wish::Forget(two.clone())));
-        folder.forget_place(&two).unwrap();
-        assert_eq!(asks("forget", &two), None);
-        assert_eq!(folder.places(), [one, file]);
+        assert_eq!(asks("change", &two), Some(Wish::Change(two.clone())));
+        // Another one stands where it stood, also when that is there already.
+        let other = own.0.join("other");
+        folder.change_place(&two, &other).unwrap();
+        assert_eq!(asks("change", &two), None);
+        assert_eq!(folder.places(), [one.clone(), other.clone(), file.clone()]);
+        folder.change_place(&other, &one).unwrap();
+        assert_eq!(folder.places(), [one.clone(), file.clone()]);
+        folder.change_place(&one, &one).unwrap();
+        assert_eq!(folder.places(), [one.clone(), file.clone()]);
+        folder.forget_place(&one).unwrap();
+        assert_eq!(asks("forget", &one), None);
+        assert_eq!(folder.places(), [file]);
         assert_eq!(
             wish("emudeck", &folder, Some(&deck)),
             Some(Wish::Open(deck.games.clone()))
@@ -374,14 +410,24 @@ mod tests {
         let folder = Folder::new(&own.0);
         assert_eq!(titles(&page(&folder, None, &Now::default())).len(), 2);
         let has = Now {
-            es_de: true,
+            looks: Some(Looks {
+                wall: [vec![1], vec![2; 2]].map(Arc::new),
+                es_de: Arc::new(vec![3; 3]),
+            }),
             ..Now::default()
         };
         let chosen = || {
             let shown = page(&folder, None, &has);
-            assert_eq!(shown.check(0), Ok(()));
+            // As it is sent.
+            let sizes = shown.pictures.iter().map(|p| p.len() as u32).collect();
+            let sent = Page {
+                images: sizes,
+                ..shown.clone()
+            };
+            let all = shown.pictures.iter().map(Vec::len).sum();
+            assert_eq!(sent.check(all), Ok(()));
             match &shown.groups[0].rows[0].kind {
-                Kind::Segments { chosen, .. } => chosen.clone(),
+                Kind::Styles { chosen, .. } => chosen.clone(),
                 other => panic!("{other:?}"),
             }
         };

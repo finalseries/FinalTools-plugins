@@ -17,6 +17,7 @@ mod hands;
 mod inside;
 mod kept;
 mod library;
+mod looks;
 #[path = "../../../shared/mail.rs"]
 mod mail;
 mod picture;
@@ -39,7 +40,7 @@ use plugin::tell;
 pub use plugin::Retro;
 
 mod plugin {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
 
@@ -50,6 +51,7 @@ mod plugin {
     use crate::app::{self, Ask};
     use crate::find::EmuDeck;
     use crate::kept::{Folder, CANNOT};
+    use crate::looks::Looks;
     use crate::settings::{self, Now, Wish};
     use crate::{esde, win};
 
@@ -61,12 +63,12 @@ mod plugin {
     /// One page after the other: an older one is not to come after a newer.
     static TELLS: Mutex<()> = Mutex::new(());
 
-    /// Shows the settings as they are now, if they are open, with what went wrong with the row to add a folder.
-    pub fn tell(folder: &Folder, remote: &Remote, trouble: Option<&str>) {
+    /// Shows the settings as they are now, if they are open, with what went wrong: at this row, or where a folder is added.
+    pub fn tell(folder: &Folder, remote: &Remote, trouble: Option<(&str, &str)>) {
         let _one = TELLS.lock().unwrap_or_else(PoisonError::into_inner);
         let mut page = page(folder);
-        page.trouble = trouble.map(|text| Trouble {
-            row: "add".into(),
+        page.trouble = trouble.map(|(row, text)| Trouble {
+            row: page.row(row).map_or("add", |_| row).into(),
             text: text.into(),
         });
         remote.settings(page);
@@ -75,7 +77,7 @@ mod plugin {
     fn page(folder: &Folder) -> Page {
         let deck = EmuDeck::here();
         let now = Now {
-            es_de: esde::program(deck.as_ref()).is_some(),
+            looks: esde::program(deck.as_ref()).map(|p| Looks::of(folder, esde::theme(&p))),
             asks: ASKS.load(Ordering::Acquire),
             turned: TURNED.load(Ordering::Relaxed),
         };
@@ -89,19 +91,21 @@ mod plugin {
         }
     }
 
-    /// Waits for the person on a thread of its own.
-    fn ask(folder: Folder, remote: Remote) {
+    /// Waits for the person on a thread of its own. `of`: the row, and the folder whose place the chosen one takes.
+    fn ask(folder: Folder, remote: Remote, of: Option<(String, PathBuf)>) {
         if ASKS.swap(true, Ordering::AcqRel) {
             return;
         }
         std::thread::spawn(move || {
-            let chosen = win::ask_for_folders();
-            let done = match chosen.is_empty() {
-                true => Ok(()),
-                false => folder.add_places(&chosen).map_err(|_| CANNOT),
+            let chosen = win::ask_for_folders(of.is_none());
+            let done = match (&of, chosen.first()) {
+                (_, None) => Ok(()),
+                (Some((_, place)), Some(new)) => folder.change_place(place, new),
+                (None, _) => folder.add_places(&chosen),
             };
             ASKS.store(false, Ordering::Release);
-            tell(&folder, &remote, done.err());
+            let row = of.as_ref().map_or("add", |(row, _)| row);
+            tell(&folder, &remote, done.as_ref().err().map(|_| (row, CANNOT)));
             if done.is_ok() && !chosen.is_empty() {
                 app::ask(Ask::Look(chosen));
             }
@@ -140,7 +144,8 @@ mod plugin {
             }
             let wish = settings::wish(id, &folder, EmuDeck::here().as_ref());
             match wish.ok_or("这个文件夹已经不在列表里了")? {
-                Wish::Add => ask(folder, host.remote()),
+                Wish::Add => ask(folder, host.remote(), None),
+                Wish::Change(place) => ask(folder, host.remote(), Some((id.into(), place))),
                 Wish::Next => {
                     TURNED.fetch_add(1, Ordering::Relaxed);
                 }
