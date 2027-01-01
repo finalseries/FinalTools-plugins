@@ -1,6 +1,6 @@
 # 图片与视频编辑
 
-改图片的 FinalTools 插件，有自己的窗口。在 FinalTools 里打「图片编辑」「打码」或「裁剪」打开。**现在只能改图片，剪视频随后加上；还没发布。** 当初的研究在 [docs/media-editor-research.md](../../docs/media-editor-research.md)。
+改图片的 FinalTools 插件，有自己的窗口。在 FinalTools 里打「图片编辑」「打码」或「裁剪」打开。**现在只能改图片，剪视频随后加上。** 当初的研究在 [docs/media-editor-research.md](../../docs/media-editor-research.md)。
 
 ## 能做什么
 
