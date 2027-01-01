@@ -123,13 +123,17 @@ impl Desk {
         seen
     }
 
-    pub(super) fn show_box(&mut self, id: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn show_box(
+        &mut self,
+        id: Id,
+        aimed: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let area = self.place(id)?;
         let seen = self.look_at(id, cx);
         let k = self.eye.k;
         let z = |v: f32| px(v * k);
         let picked = self.picked.contains(&id);
-        let aimed = self.aimed() == Some(id);
         let ring = f32::from(u8::from(picked || aimed));
         let ring = self.moves.to(Key::Ring(id), ring);
         let held = self.held(id);

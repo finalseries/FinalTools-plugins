@@ -412,9 +412,10 @@ impl Render for Desk {
         let left = self.moves.to(Key::Left, self.shelf.wide());
 
         let ids = self.in_sight();
+        let aimed = if ids.is_empty() { None } else { self.aimed() };
         let boxes: Vec<_> = ids
             .into_iter()
-            .filter_map(|id| self.show_box(id, cx))
+            .filter_map(|id| self.show_box(id, aimed == Some(id), cx))
             .collect();
         let around = self.around(cx);
         let start = self.welcome(left, cx);
