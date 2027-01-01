@@ -920,3 +920,15 @@ fn a_game_that_hangs_is_not_waited_for_for_ever() {
         assert_eq!(until(|| link.ends()), End::Gone);
     }
 }
+
+#[test]
+fn a_save_that_is_too_large_is_not_offered() {
+    let game = tiny::gba();
+    let opens = |long| {
+        // Packed it is small.
+        let offer = offer(&game, vec![0; long], &[(&game, "here")]);
+        Link::new(offer, [5; 16], true, Vec::new(), Servers::Test(Vec::new())).is_ok()
+    };
+    assert!(opens(LARGEST));
+    assert!(!opens(LARGEST + 1));
+}

@@ -328,7 +328,8 @@ impl Link {
             true => Vec::new(),
             false => pack(&offer.save),
         };
-        if packed.len() > LARGEST {
+        // As the other one looks at it.
+        if offer.save.len().max(packed.len()) > LARGEST {
             return Err(bad());
         }
         let socket = UdpSocket::bind((servers.bind(), 0))?;
