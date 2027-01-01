@@ -1,7 +1,7 @@
 //! Has everything read once an interval, each source by itself (SM-REQ-327): what does not answer holds up nothing but
 //! what depends on it. There is one for all pages, which never waits: no device is asked twice because two of them show it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ use super::sys::computer::Memory;
 use super::sys::plug::{self, Card, Plugged, Volume};
 use super::traffic::{Traffic, TrafficReader};
 use crate::diagnostics::{note, Event};
+use crate::flows::speed::Now;
+use crate::heat::sys::ticks;
 use crate::source::{Lack, Read, Shown, Source};
 
 /// What is read of the same again sooner than this says little of how much there is in a second.
@@ -189,6 +191,9 @@ pub struct Hub {
     pub network: Source<Networks>,
     pub processes: Source<List>,
     traffic: Source<Traffic>,
+    /// The same as the service counts it, which is exact. None when it does not.
+    counted: Option<Arc<Now>>,
+    met: Met,
     devices: Source<Devices>,
     disks: BTreeMap<Plugged, Source<Disk>>,
     volumes: BTreeMap<OnDisks, Source<Space>>,
@@ -256,6 +261,8 @@ impl Hub {
             battery: Source::new(|_| battery(), to()),
             network: Source::new(move |gap| network.read(gap), to()),
             processes: Source::new(move |gap| processes.read(gap), to()),
+            counted: None,
+            met: Met::default(),
             traffic: Source::new(move |gap| traffic.read(&whom.known(), gap), to()),
             devices: Source::new(move |_| devices(only.as_deref()), to()),
             disks: BTreeMap::new(),
@@ -458,6 +465,7 @@ impl Hub {
         };
         self.latest.set(&list.all);
         let all: Vec<Identity> = list.all.iter().map(|p| p.id).collect();
+        self.met.meet(&all, clock(), ticks());
         let known = all.into_iter().filter(Identity::is_known);
         self.details.want(known, |details| details.is_due(), now);
     }
@@ -637,8 +645,19 @@ impl Hub {
         self.cards(now).map(|cards| used_of(&had_of(&cards, id)))
     }
 
+    pub fn set_counted(&mut self, all: Option<Arc<Now>>) {
+        self.counted = all;
+    }
+
     /// What it sends and receives in a second.
     pub fn traffic_of(&self, id: &Identity, now: Instant) -> Shown<f64> {
+        if let Some(all) = &self.counted {
+            // Windows says it by the number alone, which another may have had a moment ago.
+            return match self.met.0.get(id) {
+                Some(began) if all.is_all_of(*began) => Shown::Value(all.owner(id.pid).both()),
+                _ => Shown::Reading,
+            };
+        }
         let all = self.traffic.shown(now);
         // One that began after they were asked is there the next time.
         all.and_then(|all| all.get(id).copied().unwrap_or(Shown::Reading))
@@ -668,6 +687,35 @@ impl Hub {
     pub fn read_again(&mut self, id: &Identity, now: Instant) {
         self.details.again(id, now);
     }
+}
+
+/// Since when each process is known to be there, by the clock that nobody sets ([`ticks`]).
+#[derive(Default)]
+struct Met(HashMap<Identity, u64>);
+
+impl Met {
+    /// `all` are those that are there now, which is at `clock` by the time of day. One that cannot be told from the next with
+    /// its number is not among them: it is not known since when it is there.
+    fn meet(&mut self, all: &[Identity], clock: u64, ticks: u64) {
+        // Of those that were there before anybody looked only the time of day says since when. It is gone by this once, and
+        // not again: it can be set while a process runs.
+        let is_first = self.0.is_empty();
+        let before = std::mem::take(&mut self.0);
+        let began = |id: &Identity| {
+            let age = id.created.map_or(0, |at| clock.saturating_sub(at) / 10_000);
+            ticks.saturating_sub(if is_first { age } else { 0 })
+        };
+        let met = |id: &Identity| (*id, before.get(id).copied().unwrap_or_else(|| began(id)));
+        self.0 = all.iter().filter(|id| id.is_known()).map(met).collect();
+    }
+}
+
+/// The time of day as Windows writes it when a process began.
+fn clock() -> u64 {
+    const BEFORE_1970: u64 = 11_644_473_600;
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let since = since.unwrap_or_default() + Duration::from_secs(BEFORE_1970);
+    u64::try_from(since.as_nanos() / 100).unwrap_or(u64::MAX)
 }
 
 /// What the process has of each of `cards`.
@@ -745,6 +793,8 @@ impl Hub {
 mod tests {
     use std::sync::mpsc::{channel, Receiver};
 
+    use crate::metrics::identity::Sequence;
+
     use super::*;
 
     const EVERY: Duration = Duration::from_millis(300);
@@ -798,6 +848,38 @@ mod tests {
             .disks
             .values()
             .all(|d| d.shown(Instant::now()).value().is_some()));
+    }
+
+    #[test]
+    fn since_when_one_is_there_does_not_change_with_the_time_of_day() {
+        let id = |pid: u32, created| Identity {
+            pid,
+            created: Some(created),
+            sequence: Sequence::Known(pid.into()),
+        };
+        // In ten millionths of a second, and the other in thousandths.
+        let (second, hour) = (10_000_000, 36_000_000_000);
+        let (day, old, new) = (24 * hour, id(1, 23 * hour), id(2, 24 * hour + second));
+        let mut met = Met::default();
+        met.meet(&[old], day, 90_000_000);
+        assert_eq!(met.0[&old], 90_000_000 - 3_600_000);
+        // It is set back by an hour: what began since is known from now on, whatever it says.
+        met.meet(&[old, new], day - hour, 90_002_000);
+        assert_eq!((met.0[&old], met.0[&new]), (86_400_000, 90_002_000));
+        met.meet(&[new], day - hour, 90_003_000);
+        assert_eq!((met.0.len(), met.0[&new]), (1, 90_002_000));
+        // Of two that cannot be told from each other the second has nothing of the first.
+        let unknown = Identity {
+            created: None,
+            sequence: Sequence::Unread,
+            ..new
+        };
+        met.meet(&[new, unknown], day, 90_004_000);
+        assert!(!unknown.is_known() && !met.0.contains_key(&unknown));
+        // The same at the first look: it is not there for longer than is known.
+        let mut met = Met::default();
+        met.meet(&[new], day - hour, 90_003_000);
+        assert_eq!(met.0[&new], 90_003_000);
     }
 
     #[test]

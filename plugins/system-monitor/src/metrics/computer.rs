@@ -21,6 +21,8 @@ pub struct Processors {
     pub each: Vec<Vec<Shown<f64>>>,
     /// In hertz, on average of those that work.
     pub clock: Shown<u64>,
+    /// In degrees, of the whole of it.
+    pub warmth: Shown<f64>,
     pub chip: Arc<Chip>,
 }
 
@@ -56,6 +58,7 @@ impl ProcessorReader {
             let chip = chip.unwrap_or_else(|| Arc::new(chip::chip()));
             processors.chip = self.chip.insert(chip).clone();
             processors.clock = self.clock(gap);
+            processors.warmth = crate::heat::client::now();
         }
         Ok(processors)
     }
@@ -124,6 +127,7 @@ impl ProcessorReader {
             all,
             each,
             clock: Shown::Unavailable(Lack::NotProvided),
+            warmth: Shown::Unavailable(Lack::NotProvided),
             chip: Arc::default(),
         }
     }

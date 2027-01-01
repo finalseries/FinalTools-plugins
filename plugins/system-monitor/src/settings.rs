@@ -55,12 +55,17 @@ pub const SHORTCUT: usize = 11;
 /// Whether what the computer does is written down (10), and how much of that stays.
 pub const HISTORY: usize = 12;
 pub const KEEP: usize = 13;
+/// Whether the person was told about the service and asked for it. It is not among those that are shown.
+pub const READER_ASKED: usize = 14;
+const READER_ASKED_KEY: &str = "administrator_asked";
+/// Whether the service is listened to, for what Windows tells an administrator only (C20).
+pub const ADMINISTRATOR: usize = 15;
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 14;
+pub const COLUMN: usize = 16;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 36] = [
+pub static ITEMS: [Item; 38] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -259,15 +264,27 @@ pub static ITEMS: [Item; 36] = [
                 raw: "\"state\"",
                 name: links::Field::State.name(),
             },
+            Choice {
+                raw: "\"received\"",
+                name: links::Field::Received.name(),
+            },
+            Choice {
+                raw: "\"sent\"",
+                name: links::Field::Sent.name(),
+            },
+            Choice {
+                raw: "\"speed\"",
+                name: links::Field::Speed.name(),
+            },
         ],
-        default: 0,
+        default: links::ORDERS.len() - 1,
     },
     Item {
         key: "links_order",
         name: words::LINKS_ORDER,
         what: words::ORDER_WHAT,
         choices: &ORDERS,
-        default: 1,
+        default: 0,
     },
     Item {
         key: "shortcut",
@@ -311,6 +328,38 @@ pub static ITEMS: [Item; 36] = [
             },
         ],
         default: 1,
+    },
+    Item {
+        key: READER_ASKED_KEY,
+        name: words::READER_ASKED,
+        what: words::READER_ASKED,
+        choices: &[
+            Choice {
+                raw: "false",
+                name: words::READER_ASKED_NOT,
+            },
+            Choice {
+                raw: "true",
+                name: words::READER_ASKED_YES,
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "administrator",
+        name: words::READER,
+        what: words::READER_WHAT,
+        choices: &[
+            Choice {
+                raw: "true",
+                name: words::READER_ON,
+            },
+            Choice {
+                raw: "false",
+                name: words::READER_OFF,
+            },
+        ],
+        default: 0,
     },
     column("processes_show_pid", Field::Pid, true),
     column("processes_show_processor", Field::Processor, true),

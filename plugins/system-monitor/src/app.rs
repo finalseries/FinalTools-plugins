@@ -16,6 +16,7 @@ use gpui::{App, Application, KeyBinding, QuitMode};
 use crate::between::WINDOW;
 use crate::diagnostics::{self, note, short, Event};
 use crate::disk::Folder;
+use crate::heat::ask::{self, Verb};
 use crate::mail::Mail;
 use crate::resident::{self, life, Way};
 use crate::settings::store;
@@ -260,7 +261,10 @@ fn say_farewell(way: Remote) {
         #[cfg(feature = "trial")]
         let roots = crate::trial::startup::roots(of.path());
         let all = left::read(&roots, &of, &left::awake_beside(&of));
-        to.send(farewell::Letter::Found(all));
+        to.send(farewell::Letter::Found(
+            all,
+            crate::heat::client::is_in_place(),
+        ));
     });
     let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
         return;
@@ -271,6 +275,7 @@ fn say_farewell(way: Remote) {
         look: Look::now(),
         mail,
         answer: Box::new(move |go| way.removal(go)),
+        cools: |owner| ask::have(Verb::Remove, owner),
     };
     Application::with_platform(Rc::new(platform))
         .with_quit_mode(QuitMode::LastWindowClosed)

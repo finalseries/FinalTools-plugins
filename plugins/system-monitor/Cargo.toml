@@ -1,6 +1,6 @@
 [package]
 name = "system-monitor"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,12 +17,22 @@ trial = []
 name = "system-monitor-plugin"
 path = "src/main.rs"
 
+# With the rights of an administrator or of the system, for the temperature of the processor (src/heat/mod.rs). It is packed
+# under this name.
+[[bin]]
+name = "system-monitor-reader"
+path = "src/reader_main.rs"
+
 # A library that leaves a mark when it is loaded, to stand beside the program under the names of the system's.
 [[example]]
 name = "planted"
 crate-type = ["cdylib"]
 
 # The acceptance that needs the ways to make it fail: cargo test -p system-monitor --features trial
+[[test]]
+name = "acts"
+required-features = ["trial"]
+
 [[test]]
 name = "trial"
 required-features = ["trial"]
@@ -71,6 +81,10 @@ required-features = ["trial"]
 
 [[test]]
 name = "hosted"
+required-features = ["trial"]
+
+[[test]]
+name = "heat"
 required-features = ["trial"]
 
 [[test]]
@@ -140,6 +154,7 @@ features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Etw",
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Ioctl",

@@ -14,3 +14,6 @@
 *.mkv binary
 crates/preview-media/samples/* binary
 *.7z binary
+plugins/system-monitor/pawnio/*.bin binary
+plugins/system-monitor/pawnio/*.exe binary
+plugins/system-monitor/pawnio/*.gz binary

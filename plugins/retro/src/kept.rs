@@ -252,6 +252,11 @@ impl Folder {
         self.0.join("es-de.png")
     }
 
+    /// The home that the person's ES-DE is given when it comes sooner from there.
+    pub fn es_de_home(&self) -> PathBuf {
+        self.0.join("es-de")
+    }
+
     /// No larger than it is shown anywhere.
     pub fn put_es_de(&self, picture: &image::RgbaImage) -> io::Result<()> {
         const WIDE: u32 = 1280;

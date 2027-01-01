@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString, Task, Window};
 
+use super::acts::why_not_done;
 use super::listed::List;
 use super::{Letter, Page, Question, Shell, READY};
+use crate::acts;
 use crate::metrics::outside::{Outside, LONG};
 use crate::metrics::sys::device::Power;
 use crate::metrics::sys::file::{NotRead, Unread};
@@ -24,7 +26,7 @@ use crate::processes::field::State as Lacking;
 use crate::source::{Lack, Shown};
 use crate::startup::change::{Ask, Outcome, Seen, Why};
 use crate::startup::hub::{Did, Do, Hub, Row, Snapshot, Told, With};
-use crate::startup::item::{Program, State};
+use crate::startup::item::{Locked, Program, State};
 use crate::startup::records::{self, NotBegun};
 use crate::startup::sys::is_refusal;
 use crate::startup::table::{is_doubtful, name_of, notes, why_locked, Field};
@@ -48,6 +50,8 @@ pub struct Startup {
     hub: Option<Hub>,
     timer: Option<Task<()>>,
     pub page: List<OfStartup>,
+    /// One for every account is being switched, or the person is being asked by Windows.
+    acting: bool,
     places: Vec<(Origin, Shown<Result<(), Unread>>)>,
     records: Option<Told>,
     /// Which ones the button that switches was drawn for, and whether it switched off when it last was. Another may be
@@ -74,6 +78,7 @@ impl Startup {
             hub: None,
             timer: None,
             page: List::new((Field::Name, false), colors, window, cx),
+            acting: false,
             places: Vec::new(),
             records: None,
             offered: RefCell::default(),
@@ -86,7 +91,7 @@ impl Startup {
     }
 
     fn is_busy(&self) -> bool {
-        self.hub.as_ref().is_some_and(Hub::is_busy)
+        self.acting || self.hub.as_ref().is_some_and(Hub::is_busy)
     }
 }
 
@@ -263,6 +268,14 @@ impl Shell {
         }
     }
 
+    /// One that is there for every account is only for an administrator.
+    fn locked(&self, row: &Row) -> Option<Locked> {
+        match row.item.key.origin.is_machine() && self.can_act() {
+            true => row.item.locked_for_all(),
+            false => row.item.locked(),
+        }
+    }
+
     /// Why this one cannot be switched now.
     fn why_not_switched(&self, row: &Row) -> Option<SharedString> {
         if self.startup.is_busy() {
@@ -271,8 +284,12 @@ impl Shell {
         if self.closing {
             return Some(words::END_CLOSING.text());
         }
-        if let Some(locked) = row.item.locked() {
+        if let Some(locked) = self.locked(row) {
             return Some(why_locked(locked));
+        }
+        // Nothing is written down of those (C20).
+        if row.item.key.origin.is_machine() {
+            return None;
         }
         let word = match (row.item.state, &self.startup.records) {
             (State::On, Some(Told::Known { .. })) => return None,
@@ -328,6 +345,9 @@ impl Shell {
             return self.say(word.with(&[&why]), cx);
         }
         let Some(seen) = row.seen() else { return };
+        if seen.key.origin.is_machine() {
+            return self.switch_for_all(&seen, to_off, name(row), window, cx);
+        }
         match (to_off, row.ask, &row.item.command) {
             (true, _, _) => self.startup_does(Do::Off(seen), name(row), cx),
             (false, None, _) => self.startup_does(Do::On(seen, None), name(row), cx),
@@ -341,6 +361,60 @@ impl Shell {
                 self.ask(Question::Enable(Box::new(enabling)), window, cx);
             }
             (false, Some(_), None) => {}
+        }
+    }
+
+    /// Windows asks the person, and a program of its own does it.
+    fn switch_for_all(
+        &mut self,
+        seen: &Seen,
+        to_off: bool,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let switch = match acts::Switch::new(seen, to_off) {
+            Ok(switch) => switch,
+            Err(acts::NoSwitch::Unread) => {
+                return self.say(why_locked(Locked::NotRead(None)), cx);
+            }
+            Err(acts::NoSwitch::TooLong) => {
+                let why = words::SWITCH_WHY_LONG.text();
+                return self.say(words::SWITCH_UNCHANGED.with(&[&name, &why]), cx);
+            }
+        };
+        self.startup.acting = true;
+        let owner = crate::system::handle(window).map(|own| own.0 as isize);
+        let (mail, key) = (self.mail.clone(), seen.key.clone());
+        std::thread::spawn(move || {
+            let came = acts::have(&acts::Act::Startup(switch), owner);
+            mail.send(Letter::StartupDone(key, to_off, came));
+        });
+        self.say(words::ACT_ASKS.with(&[&name]), cx);
+    }
+
+    pub(super) fn startup_acted(
+        &mut self,
+        key: &Key,
+        to_off: bool,
+        came: acts::Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.startup.acting = false;
+        let name = name_of(key, &Outside::new(&key.name, LONG));
+        let word = match why_not_done(came) {
+            Some(why) => words::SWITCH_UNCHANGED.with(&[&name, &why]),
+            None if came == acts::Outcome::Done => self.switched(key, to_off, Outcome::Done),
+            None => words::SWITCH_UNSURE.with(&[&name, &words::LACK_UNKNOWN.text()]),
+        };
+        self.say_on(Page::Startup, word, cx);
+        // Whatever came of it, it is looked at once more.
+        if let Some(hub) = &mut self.startup.hub {
+            if came != acts::Outcome::Refused {
+                hub.was_switched(key);
+            }
+            self.read_startup(window, cx);
         }
     }
 

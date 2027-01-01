@@ -1,6 +1,9 @@
 //! Draws the panel's one picture, by Windows' own Direct2D and DirectWrite, as a PNG file for FinalTools: a dial over a
 //! road at night, as a camera sees it that stays open for long. Tail lights leave on the left and headlights come on the
-//! right, and the faster the line is, the longer their traces. It is dark in every theme, as in a car.
+//! right, and the faster the line is, the longer their traces. It is dark in every theme, as in a car. The cards about the
+//! line ([`card`]) are as large and as dark.
+
+mod card;
 
 use std::f32::consts::PI;
 
@@ -18,6 +21,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::dial::{part, Face, Shown};
+use crate::line::{Card, Pill};
 use crate::measure::Stage;
 use crate::panel::{ms_text, speed_digits};
 
@@ -40,11 +44,14 @@ const FROM: f32 = 0.75 * PI;
 const ROUND: f32 = 1.5 * PI;
 /// Around the picture, and from its sides to what is written there.
 const CORNER: f32 = 14.0;
-const EDGE: f32 = 22.0;
+pub const EDGE: f32 = 22.0;
 /// The last line on both sides, by its middle.
-const FOOT: f32 = 274.0;
-/// The button for the results before: left, top, width and height.
-pub const PAST: [f32; 4] = [WIDE - EDGE - 48.0, FOOT - 12.0, 48.0, 24.0];
+pub const FOOT: f32 = 274.0;
+/// The buttons for the results before and for the line: left, top, width and height.
+const PAST: [f32; 4] = [WIDE - EDGE - 48.0, FOOT - 12.0, 48.0, 24.0];
+const CHECK: [f32; 4] = [WIDE - EDGE - 74.0, FOOT - 12.0, 74.0, 24.0];
+/// Between two buttons.
+const APART: f32 = 8.0;
 /// The height at which the road ends, far away.
 const HORIZON: f32 = 128.0;
 /// How many lights are on it.
@@ -102,6 +109,8 @@ const GROUND: u32 = 0x060608;
 const WHITE: u32 = 0xffffff;
 /// Of what moves now, and of the speed up on the scale. The one down is white.
 const RED: u32 = 0xff2a24;
+/// The same for letters, which are thin.
+const LOUD: u32 = 0xff5a50;
 /// The lights on the road.
 const TAIL: u32 = 0xff221e;
 const HEAD: u32 = 0xffeeda;
@@ -145,9 +154,11 @@ pub struct Painter {
     huge: IDWriteTextFormat,
     large: IDWriteTextFormat,
     number: IDWriteTextFormat,
+    head: IDWriteTextFormat,
     title: IDWriteTextFormat,
     small: IDWriteTextFormat,
     tiny: IDWriteTextFormat,
+    count: IDWriteTextFormat,
     // Last: the objects above are COM's.
     _com: Com,
 }
@@ -238,15 +249,26 @@ impl Painter {
                 huge: digits(66.0, DWRITE_FONT_STRETCH_SEMI_CONDENSED)?,
                 large: digits(44.0, DWRITE_FONT_STRETCH_SEMI_CONDENSED)?,
                 number: digits(12.5, DWRITE_FONT_STRETCH_NORMAL)?,
+                head: plain(25.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 title: plain(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 small: plain(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 tiny: plain(12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                count: digits(11.0, DWRITE_FONT_STRETCH_NORMAL)?,
                 _com: com,
             })
         }
     }
 
     pub fn png(&self, face: &Face) -> Result<Vec<u8>> {
+        self.sheet(|sheet| sheet.face(face))
+    }
+
+    /// `time`, in seconds, is for what moves on it.
+    pub fn card(&self, card: &Card, time: f32) -> Result<Vec<u8>> {
+        self.sheet(|sheet| sheet.card(card, time))
+    }
+
+    fn sheet(&self, draw: impl FnOnce(&Sheet) -> Result<()>) -> Result<Vec<u8>> {
         // SAFETY: calls on live objects of this thread.
         let bitmap = unsafe {
             self.imaging.CreateBitmap(
@@ -272,11 +294,10 @@ impl Painter {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             target.BeginDraw();
             target.Clear(None);
-            let drawn = Sheet {
+            let drawn = draw(&Sheet {
                 painter: self,
                 target: &target,
-            }
-            .face(face);
+            });
             target.EndDraw(None, None)?;
             drawn?;
         }
@@ -322,24 +343,20 @@ struct Sheet<'a> {
 
 impl Sheet<'_> {
     fn face(&self, face: &Face) -> Result<()> {
-        let ground = self.plain((GROUND, 1.0))?;
-        let whole = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: WIDE,
-                bottom: HIGH,
-            },
-            radiusX: CORNER,
-            radiusY: CORNER,
-        };
-        // SAFETY: a call on live objects of this thread; the place lives through it.
-        unsafe { self.target.FillRoundedRectangle(&whole, &ground) };
+        self.ground()?;
         self.road(face)?;
         self.sides(&face.shown)?;
         self.foot(&face.shown)?;
         self.dial(face)?;
         self.middle(face)
+    }
+
+    fn ground(&self) -> Result<()> {
+        let ground = self.plain((GROUND, 1.0))?;
+        let whole = round_box([0.0, 0.0, WIDE, HIGH], CORNER);
+        // SAFETY: a call on live objects of this thread; the place lives through it.
+        unsafe { self.target.FillRoundedRectangle(&whole, &ground) };
+        Ok(())
     }
 
     /// The traces of the lights. Each goes straight from the horizon behind the dial to a side, faster the nearer it is.
@@ -425,8 +442,8 @@ impl Sheet<'_> {
         Ok(())
     }
 
-    /// The last line: how long an answer takes and what a test costs on the left; on the right the city it comes from and
-    /// the button for the results before.
+    /// The last lines: how long an answer takes and what a test costs on the left; on the right the city it comes from and
+    /// the buttons.
     fn foot(&self, shown: &Shown) -> Result<()> {
         let painter = self.painter;
         let pale = self.plain((WHITE, 0.6))?;
@@ -443,29 +460,13 @@ impl Sheet<'_> {
         self.write(&shown.note, &painter.tiny, Side::Left, (EDGE, note), &paler);
         // `Cloudflare 台北`: the city is what differs.
         let city = shown.server.split_once(' ').map_or("", |(_, city)| city);
-        let [left, top, wide, high] = PAST;
-        let right = if shown.can_past {
-            left - 10.0
-        } else {
-            WIDE - EDGE
-        };
-        self.write(city, &painter.tiny, Side::Right, (right, FOOT), &pale);
-        if shown.can_past {
-            let place = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: left + 0.5,
-                    top: top + 0.5,
-                    right: left + wide - 0.5,
-                    bottom: top + high - 0.5,
-                },
-                radiusX: high / 2.0,
-                radiusY: high / 2.0,
-            };
-            let line = self.plain((WHITE, 0.3))?;
-            // SAFETY: a call on live objects of this thread; the place lives through it.
-            unsafe { self.target.DrawRoundedRectangle(&place, &line, 1.0, None) };
-            let white = self.plain((WHITE, 0.9))?;
-            self.text("历史", &painter.tiny, (left + wide / 2.0, FOOT), &white);
+        // Over the buttons, which are there when nothing runs.
+        let pills = pills(shown);
+        let high = if pills.is_empty() { FOOT } else { FOOT - 23.0 };
+        let right = (WIDE - EDGE, high);
+        self.write(city, &painter.tiny, Side::Right, right, &pale);
+        for pill in &pills {
+            self.pill(pill)?;
         }
         Ok(())
     }
@@ -720,6 +721,37 @@ impl Sheet<'_> {
             self.target
                 .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
         }
+    }
+}
+
+/// The buttons under the dial.
+pub fn pills(shown: &Shown) -> Vec<Pill> {
+    let pill = |id, label, place| Pill {
+        id,
+        label,
+        strong: false,
+        place,
+    };
+    let [left, top, wide, high] = CHECK;
+    let moved = [left - PAST[2] - APART, top, wide, high];
+    match (shown.can_check, shown.can_past) {
+        (false, _) => Vec::new(),
+        (true, false) => vec![pill("line", "检查线路", CHECK)],
+        (true, true) => vec![pill("line", "检查线路", moved), pill("past", "历史", PAST)],
+    }
+}
+
+/// Left, top, width and height, and how round the corners are.
+fn round_box([left, top, wide, high]: [f32; 4], far: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left,
+            top,
+            right: left + wide,
+            bottom: top + high,
+        },
+        radiusX: far,
+        radiusY: far,
     }
 }
 

@@ -387,6 +387,79 @@ impl World for Real<'_> {
     }
 }
 
+/// The same for what is there for every account, by an administrator. There are no records of these (C9, C20): each is
+/// switched as Windows' own settings do it, and back again in the same way.
+pub struct ForAll<'a> {
+    pub roots: &'a Roots,
+}
+
+impl ForAll<'_> {
+    /// They are on the disk Windows is on, which never sleeps while it is asked.
+    fn read(&self, key: &Key) -> Result<Option<What>, NotRead> {
+        let awake: Awake = std::sync::Arc::new(|_| crate::metrics::sys::device::Power::On);
+        item::now(self.roots, &awake, key)
+    }
+}
+
+impl World for ForAll<'_> {
+    type Held = Held;
+
+    fn hold(&mut self, wait: Duration) -> Result<Option<Held>, i32> {
+        self.roots.hold(wait)
+    }
+
+    fn what(&mut self, key: &Key) -> Result<Option<What>, NotRead> {
+        self.read(key)
+    }
+
+    fn saved(&mut self, key: &Key) -> Result<Saved, i32> {
+        self.roots.saved(key)
+    }
+
+    fn set(&mut self, key: &Key, to: &Saved) -> Result<(), i32> {
+        self.roots.set_for_all(key, to)
+    }
+
+    fn flush(&mut self, key: &Key) -> bool {
+        self.roots.flush(key.origin)
+    }
+
+    fn records(&mut self) -> Records {
+        Records::Known(Book::default())
+    }
+
+    fn save(&mut self, _: &Book) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn now(&mut self) -> u64 {
+        sys::now()
+    }
+}
+
+/// `is_it` says whether it is still what was shown: what that was is not here.
+pub fn switch_for_all(
+    roots: &Roots,
+    key: &Key,
+    saved: Saved,
+    to_off: bool,
+    is_it: impl Fn(&What) -> bool,
+) -> Outcome {
+    let mut world = ForAll { roots };
+    let what = match world.what(key) {
+        Ok(Some(what)) if is_it(&what) => what,
+        Ok(Some(_)) => return Outcome::Unchanged(Why::Other),
+        Ok(None) => return Outcome::Unchanged(Why::Gone),
+        Err(why) => return Outcome::Unchanged(Why::NotRead(why)),
+    };
+    let key = key.clone();
+    let seen = Seen { key, what, saved };
+    match to_off {
+        true => switch_off(&mut world, &seen),
+        false => switch_on(&mut world, &seen, None),
+    }
+}
+
 /// Keeps the records that cannot be read, and begins anew. Not while anybody changes something.
 pub fn begin_anew(roots: &Roots, folder: &Folder) -> Result<Option<String>, NotBegun> {
     match roots.hold(WAIT) {

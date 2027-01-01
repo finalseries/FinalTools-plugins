@@ -3,13 +3,18 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod acts;
 pub mod app;
 pub mod between;
 pub mod clipboard;
 pub mod diagnostics;
 pub mod disk;
+pub mod ear;
 pub mod ending;
+pub mod facts;
+pub mod flows;
 pub mod frame;
+pub mod heat;
 pub mod history;
 pub mod hosts;
 pub mod keys;

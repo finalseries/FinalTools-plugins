@@ -29,6 +29,7 @@ icons! {
     play r##"<path d="M8 5.500l10 6.500-10 6.500z"/>"##
     more r##"<path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.800"/>"##
     beside r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500"/><path d="M14.500 5v14"/>"##
+    shield r##"<path d="M12 3l7.500 3v5.500c0 4.500-3.100 7.800-7.500 9.500-4.400-1.700-7.500-5-7.500-9.500V6z"/>"##
     lock r##"<rect x="5.500" y="10.500" width="13" height="9" rx="2"/><path d="M8.500 10.500V8a3.500 3.500 0 0 1 7 0v2.500"/>"##
     closed r##"<path d="M9 5l7 7-7 7" stroke-width="2.600"/>"##
     opened r##"<path d="M5 9l7 7 7-7" stroke-width="2.600"/>"##

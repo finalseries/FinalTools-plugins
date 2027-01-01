@@ -126,6 +126,7 @@ impl Computer {
                     all,
                     each,
                     clock: Shown::Unavailable(Lack::NotProvided),
+                    warmth: Shown::Unavailable(Lack::NotProvided),
                     chip: Arc::default(),
                 };
                 hub.processors.give(Ok(processors), at, gap);

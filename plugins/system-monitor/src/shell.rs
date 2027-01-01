@@ -2,11 +2,13 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod acts;
 mod aloud;
 mod background;
 mod controls;
 pub mod farewell;
 mod going;
+mod heat;
 mod history;
 pub mod icons;
 mod links;
@@ -15,6 +17,7 @@ mod pages;
 mod performance;
 mod processes;
 mod reading;
+mod served;
 mod services;
 mod startup;
 mod steady;
@@ -57,6 +60,7 @@ use aloud::{Aloud, NEWS_STAY};
 use background::Background;
 use controls::{Controls, Region};
 use going::Going;
+use heat::Heat;
 use history::{Asked, History};
 use links::{order_of_links, Links};
 use performance::Performance;
@@ -110,6 +114,14 @@ pub enum Letter {
     Ends(u64, stop::News),
     /// Whether all was kept, before the window closes.
     Kept(Result<(), Failure>),
+    /// What gives the temperature of the processor was found to be there, or not.
+    Heat,
+    /// It was put into place or taken away, or not.
+    HeatDone(crate::heat::ask::Verb, crate::heat::ask::Outcome),
+    /// One that is started for every account was switched, or not: which, whether off, and what came of it.
+    StartupDone(crate::startup::Key, bool, crate::acts::Outcome),
+    /// A service was started or stopped, or not.
+    ServiceDone(services::Came),
     #[cfg(feature = "trial")]
     Trial,
 }
@@ -229,6 +241,12 @@ enum Question {
     End,
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
+    /// To read as an administrator, and whether with the temperature of the processor, where there is any use in that. The only
+    /// one that comes by itself, and once: also where another account has put the service there, as `is_there` says.
+    Reader {
+        heat: Option<bool>,
+        is_there: bool,
+    },
 }
 
 struct Asking {
@@ -337,6 +355,9 @@ pub struct Shell {
     before: Before,
     look: Look,
     elevated: bool,
+    /// As if the program were in its place that does what an administrator may.
+    #[cfg(test)]
+    has_acts: bool,
     build: u32,
     shown_as: String,
     private: bool,
@@ -353,6 +374,8 @@ pub struct Shell {
     history: History,
     going: Going,
     background: Background,
+    heat: Heat,
+    served: served::Served,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -483,6 +506,8 @@ impl Shell {
             before: start.before,
             look: start.look,
             elevated: start.elevated,
+            #[cfg(test)]
+            has_acts: false,
             build: start.build,
             shown_as: start.shown_as,
             private: start.private,
@@ -497,6 +522,8 @@ impl Shell {
             history: History::default(),
             going: Going::default(),
             background,
+            heat: Heat::default(),
+            served: served::Served::default(),
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -526,6 +553,10 @@ impl Shell {
         shell.processes_opened(window, cx);
         shell.sync_keys();
         shell.tells_plan();
+        // Only as long as the window can be seen: one that begins minimized does not listen, and each change of that is told,
+        // too. The process that stays in the background is another one and never listens.
+        shell.heat_seen();
+        shell.heat_opened();
         if start.hello.to_background {
             shell.go_to_background(window, cx);
         }
@@ -605,6 +636,8 @@ impl Shell {
                 self.dress(window);
                 self.list_as_set(cx);
                 self.sync_keys();
+                self.sync_reader();
+                self.offer_reader(window, cx);
                 if self.leaves_after_all(window) {
                     return;
                 }
@@ -631,7 +664,9 @@ impl Shell {
             Letter::Ends(number, news) => self.ends_news(number, news, window, cx),
             Letter::News(News::Minimized(is)) => {
                 self.minimized = is;
+                self.heat_seen();
                 self.begin_or_end_looking(window, cx);
+                self.offer_reader(window, cx);
             }
             Letter::News(_) => {
                 self.look = Look::now();
@@ -666,6 +701,12 @@ impl Shell {
                 }
             }
             Letter::Kept(result) => self.kept(result, window, cx),
+            Letter::Heat => self.offer_reader(window, cx),
+            Letter::HeatDone(verb, outcome) => self.heat_done(verb, outcome, window, cx),
+            Letter::StartupDone(key, to_off, came) => {
+                self.startup_acted(&key, to_off, came, window, cx)
+            }
+            Letter::ServiceDone(came) => self.service_done(came, window, cx),
             #[cfg(feature = "trial")]
             // Twenty a second: without them the window is to be drawn as seldom as in what is shipped.
             Letter::Trial => return trial::look(self, cx),
@@ -872,6 +913,7 @@ impl Shell {
         self.keep(ask);
         self.dress(window);
         self.list_as_set(cx);
+        self.sync_reader();
         cx.notify();
     }
 
@@ -879,7 +921,12 @@ impl Shell {
         self.close_popup(window, cx);
         let controls = self.controls.get_mut();
         let back = controls.focused(window);
-        let cancel = controls.handle(controls::CANCEL, cx);
+        // Nothing is lost by this one, and Windows asks again.
+        let first = match question {
+            Question::Reader { .. } => controls::CONFIRM,
+            _ => controls::CANCEL,
+        };
+        let first = controls.handle(first, cx);
         self.asked += 1;
         let number = self.asked;
         self.asking = Some(Asking {
@@ -889,7 +936,7 @@ impl Shell {
             back,
         });
         self.question_scroll.set_offset(gpui::Point::default());
-        window.focus(&cancel, cx);
+        window.focus(&first, cx);
         // It counts from when it can be seen, however long that takes: the second frame begins when the first is there.
         cx.on_next_frame(window, move |_, window, cx| {
             cx.on_next_frame(window, move |this, _, _| this.is_drawn(number));
@@ -919,6 +966,9 @@ impl Shell {
         let question = self.answered(window, cx);
         if let Some(Question::History(asked)) = &question {
             self.history_not_confirmed(asked);
+        }
+        if matches!(question, Some(Question::Reader { .. })) {
+            self.reader_refused(window, cx);
         }
         question
     }
@@ -975,6 +1025,9 @@ impl Shell {
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
+            Some(Question::Reader { heat, is_there }) => {
+                self.reader_agreed(heat == Some(true), is_there, window, cx);
+            }
             Some(Question::Leave(_)) => {
                 self.answered_before_the_end(true);
                 let ask = self.settings.drop_changes();

@@ -57,10 +57,12 @@ impl Shell {
             ));
         }
         let of_lists: Vec<_> = of_services.into_iter().chain(of_links).collect();
+        let of_reader = vec![self.reader_row(cx), self.heat_row(cx)];
         div()
             .flex()
             .flex_col()
             .gap(rems(1.4))
+            .child(self.group_of("reader-group", words::READER_BADGE.text(), of_reader))
             .child(self.group_of("general", words::LOOKS.text(), general))
             .child(self.background_card(cx))
             .child(self.group_of(
@@ -390,6 +392,7 @@ impl Shell {
                     words::PRIVACY_LINKS.text(),
                     words::PRIVACY_BACKGROUND.text(),
                     words::PRIVACY_KEYS.text(),
+                    words::PRIVACY_HEAT.text(),
                 ],
             ))
             .child(self.part(words::PRIVACY_WHERE, vec![place.with(&[&self.shown_as])]))

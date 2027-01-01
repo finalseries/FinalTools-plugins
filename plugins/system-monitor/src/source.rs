@@ -24,6 +24,10 @@ pub enum Lack {
     Unused,
     /// This computer has no such thing.
     NotProvided,
+    /// It takes something that is not in place, and can be put there in the settings.
+    NotInstalled,
+    /// It could be had, and is left out because there may be something in it that is nobody's business.
+    Withheld,
     Unreasonable,
     Unknown,
 }

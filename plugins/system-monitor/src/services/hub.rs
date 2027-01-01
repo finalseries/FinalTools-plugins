@@ -106,6 +106,11 @@ impl Hub {
         self.is_broken = true;
     }
 
+    /// One of them was changed just now: it is not waited for.
+    pub fn hurry(&mut self) {
+        self.asked = None;
+    }
+
     /// What the file says of itself that is looked at closer, which is read although all else may rest. The services are not
     /// asked anything for it.
     pub fn look_at(&mut self, file: Option<&Vec<u16>>, now: Instant) -> Shown<Arc<About>> {
