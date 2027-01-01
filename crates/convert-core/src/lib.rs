@@ -13,6 +13,7 @@
 //! - `media`: sound and moving pictures, by FFmpeg;
 //! - `words`: Word, Markdown and text files;
 //! - [`seen`]: a picture's dots, for a window that shows it;
+//! - [`photo`]: one picture as dots, for a program that changes them;
 //! - [`kit`]: where FFmpeg is, or is fetched from;
 //! - `place`: where a result goes. No file that is there is ever replaced, and one that is not whole never has its name.
 //!
@@ -29,6 +30,7 @@ mod job;
 #[allow(unsafe_code)]
 pub mod kit;
 mod media;
+pub mod photo;
 #[allow(unsafe_code)]
 mod picture;
 #[allow(unsafe_code)]
