@@ -93,7 +93,7 @@ impl Netspeed {
                     What::Check(goal) => {
                         let tell = |route: &_| with(&|panel| panel.found(&stop, route));
                         let result = route::run(&route::Real, &goal, route::PACE, &stop, tell);
-                        with(&|panel| panel.checked(&stop, result.clone()));
+                        with(&|panel| panel.checked(&stop, result.clone(), http::now()));
                     }
                 }
             }

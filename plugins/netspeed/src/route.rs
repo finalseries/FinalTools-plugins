@@ -71,7 +71,10 @@ impl Goal {
     /// The host in `text`, which may be a whole address of a page. Only what looks like one.
     pub fn typed(text: &str) -> Option<Goal> {
         let text = text.trim();
-        let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+        // Only one that it begins with: a page's address may have another in it.
+        let scheme = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric());
+        let rest = text.split_once("://").filter(|(before, _)| scheme(before));
+        let rest = rest.map_or(text, |(_, rest)| rest);
         let host = rest.split(['/', '?', '#']).next()?;
         let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
         if let Ok(at) = host.parse::<IpAddr>() {
@@ -239,7 +242,8 @@ pub fn run(
         (Goal::Own(..), None) => NAMELESS,
         (Goal::Host(_), None) => return Err(Fail::Unknown),
     };
-    let mut all = vec![Hop::default(); MOST.into()];
+    let mut rounds: Vec<Vec<Answer>> = Vec::new();
+    let mut steps = MOST;
     let mut route = Route {
         at,
         link: net.link(at),
@@ -255,7 +259,7 @@ pub fn run(
         let next = Instant::now() + pace;
         let answers: Vec<Answer> = thread::scope(|threads| {
             let ask = |steps| threads.spawn(move || net.ask(at, steps));
-            let asked: Vec<_> = (1..=all.len() as u8).map(ask).collect();
+            let asked: Vec<_> = (1..=steps).map(ask).collect();
             let none = |_| Answer::None;
             asked
                 .into_iter()
@@ -263,29 +267,9 @@ pub fn run(
                 .collect()
         });
         wanted()?;
-        for (hop, answer) in all.iter_mut().zip(&answers) {
-            hop.asked += 1;
-            match *answer {
-                Answer::Passed(who, ms) => {
-                    hop.who.get_or_insert(who);
-                    hop.took.push(ms);
-                }
-                Answer::Arrived(who, ms) => {
-                    hop.who = Some(who);
-                    hop.took.push(ms);
-                }
-                Answer::None => {}
-            }
-        }
-        let arrives = |a: &Answer| matches!(a, Answer::Arrived(..));
-        if let Some(end) = answers.iter().position(arrives) {
-            // All that goes further ends there too.
-            all.truncate(end + 1);
-            route.arrived = true;
-        }
-        let known = all.iter().rposition(Hop::answers).map_or(0, |n| n + 1);
-        let known = if route.arrived { all.len() } else { known };
-        route.hops = all[..known].to_vec();
+        rounds.push(answers);
+        (route.hops, route.arrived) = devices(&rounds);
+        steps = next_steps(&rounds, steps);
         if is_near(&route) {
             return Err(Fail::Proxy);
         }
@@ -303,6 +287,71 @@ pub fn run(
         wanted()?;
     }
     Ok(route)
+}
+
+/// Where a round arrived, if it did.
+fn arrival(round: &[Answer]) -> Option<usize> {
+    round.iter().position(|a| matches!(a, Answer::Arrived(..)))
+}
+
+fn passed(round: &[Answer], from: usize) -> bool {
+    let after = round.iter().skip(from);
+    after.into_iter().any(|a| matches!(a, Answer::Passed(..)))
+}
+
+/// How far the next round asks: to the end, or as far as a way can be when that is not known or has moved on.
+fn next_steps(rounds: &[Vec<Answer>], steps: u8) -> u8 {
+    let Some(last) = rounds.last() else {
+        return steps;
+    };
+    match arrival(last) {
+        Some(end) => end as u8 + 1,
+        None if passed(last, usize::from(steps) - 1) => MOST,
+        None => steps,
+    }
+}
+
+/// What all rounds together say of each device, as far as one answered, and whether the last of them is the end.
+///
+/// The way may get longer or shorter meanwhile. So the end is counted by itself, wherever it was, and a round in which a
+/// device stood in its place, with nothing asked beyond that, does not count for it.
+fn devices(rounds: &[Vec<Answer>]) -> (Vec<Hop>, bool) {
+    let end = rounds.iter().rev().find_map(|round| arrival(round));
+    let on_the_way = |n: usize| {
+        let mut hop = Hop::default();
+        for round in rounds {
+            // Asked this far, and not at the end yet.
+            if n >= arrival(round).unwrap_or(round.len()) {
+                continue;
+            }
+            hop.asked += 1;
+            if let Answer::Passed(who, ms) = round[n] {
+                hop.who.get_or_insert(who);
+                hop.took.push(ms);
+            }
+        }
+        hop
+    };
+    let mut hops: Vec<Hop> = (0..end.unwrap_or(MOST.into())).map(on_the_way).collect();
+    if end.is_none() {
+        let known = hops.iter().rposition(Hop::answers).map_or(0, |n| n + 1);
+        hops.truncate(known);
+        return (hops, false);
+    }
+    let mut last = Hop::default();
+    for round in rounds {
+        match arrival(round).map(|n| round[n]) {
+            Some(Answer::Arrived(who, ms)) => {
+                last.who = Some(who);
+                last.took.push(ms);
+            }
+            _ if round.len() < MOST.into() && passed(round, round.len() - 1) => continue,
+            _ => {}
+        }
+        last.asked += 1;
+    }
+    hops.push(last);
+    (hops, true)
 }
 
 /// The addresses that a proxy gives to names, to see what is sent to them.
@@ -435,10 +484,17 @@ impl Route {
                 let hop = *hop;
                 let after = answering.iter().filter(|n| **n > hop).count();
                 // The last one that answers may lose for reasons of its own, when it is not the end.
-                if self.arrived || after >= ENOUGH {
-                    Blame::Here { stretch, hop }
-                } else {
-                    Blame::Nobody
+                let enough = self.arrived || after >= ENOUGH;
+                // Where nobody answers, all may be well or not.
+                let before = stretches[..stretch].last().map(|s| s.hops.end - 1);
+                let seen = match before {
+                    Some(before) => self.hops[before].answers(),
+                    None => hop == 0 || stretches[stretch].kind == Kind::Home,
+                };
+                match (enough, seen) {
+                    (false, _) => Blame::Nobody,
+                    (true, false) => Blame::Unsure,
+                    (true, true) => Blame::Here { stretch, hop },
                 }
             }
             _ if self.arrived => Blame::Unsure,
@@ -534,6 +590,11 @@ mod tests {
             ("2001:db8::1", "2001:db8::1"),
             ("http://[2001:db8::1]:80/", "2001:db8::1"),
             ("example.com.", "example.com"),
+            ("example.com/?next=https://other.example", "example.com"),
+            (
+                "https://example.com/?next=http://other.example/",
+                "example.com",
+            ),
         ] {
             assert_eq!(host(text).as_deref(), Some(wanted), "{text}");
         }
@@ -608,6 +669,57 @@ mod tests {
     }
 
     #[test]
+    fn what_was_not_seen_is_not_taken_for_well() {
+        let hidden = |hops: &[usize]| {
+            let mut route = usual([0, 4, 4, 4, 4]);
+            for hop in hops {
+                route.hops[*hop] = silent();
+            }
+            route.blame()
+        };
+        // The router does not say whether it is at home already.
+        assert_eq!(hidden(&[0]), Blame::Unsure);
+        assert_eq!(hidden(&[0, 1, 2, 4]), Blame::Unsure);
+        assert!(matches!(hidden(&[1, 2, 4]), Blame::Here { hop: 5, .. }));
+    }
+
+    #[test]
+    fn a_way_that_gets_longer_is_followed() {
+        // It arrives in three steps, then in four. The end is never lost, or not any more after the first round.
+        fn longer(steps: u8, round: u32) -> Answer {
+            match (steps, round) {
+                (1, _) => Answer::Passed(ROUTER, 0.5),
+                (3, 0) => Answer::Arrived(END, 5.0),
+                (2 | 3, _) => Answer::Passed(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 2.0),
+                _ => Answer::Arrived(END, 5.0),
+            }
+        }
+        let route = go(&told(longer), &own()).0.unwrap();
+        assert!(route.arrived && route.hops.len() == 4);
+        let end = &route.hops[3];
+        // The round that stopped short of it does not count.
+        assert_eq!((end.who, end.asked, end.lost()), (Some(END), ROUNDS - 1, 0));
+        assert_eq!((route.hops[2].asked, route.hops[2].lost()), (ROUNDS - 1, 0));
+        // It is gone for good: what others answer in its place is not its answer.
+        let gone = |steps, round| match longer(steps, round) {
+            Answer::Arrived(..) if round > 0 => Answer::None,
+            other => other,
+        };
+        let route = go(&told(gone), &own()).0.unwrap();
+        let end = route.hops.last().unwrap();
+        assert_eq!((end.took.len(), end.who), (1, Some(END)));
+        assert!(end.lost() >= ROUNDS - 2 && route.blame() != Blame::Nobody);
+        // And one that gets shorter.
+        let shorter = |steps, round| match steps {
+            1 => Answer::Passed(ROUTER, 0.5),
+            2 | 3 if round == 0 => Answer::None,
+            _ => Answer::Arrived(END, 5.0),
+        };
+        let route = go(&told(shorter), &own()).0.unwrap();
+        assert_eq!((route.hops.len(), route.hops[1].lost()), (2, 0));
+    }
+
+    #[test]
     fn where_the_end_does_not_answer_the_loss_before_it_still_counts() {
         let short = |lost| {
             let mut route = usual(lost);
@@ -652,7 +764,7 @@ mod tests {
         open: bool,
         answer: fn(u8, u32) -> Answer,
         asked: Mutex<Vec<(IpAddr, u8)>>,
-        /// Questions with one step, which count the rounds.
+        /// The rounds that are over.
         round: AtomicU32,
     }
 
@@ -665,11 +777,7 @@ mod tests {
         }
         fn ask(&self, to: IpAddr, steps: u8) -> Answer {
             self.asked.lock().unwrap().push((to, steps));
-            let round = if steps == 1 {
-                self.round.fetch_add(1, Relaxed)
-            } else {
-                self.round.load(Relaxed)
-            };
+            let round = self.round.load(Relaxed);
             (self.answer)(steps, round)
         }
         fn open(&self, _: IpAddr) -> bool {
@@ -701,7 +809,11 @@ mod tests {
     fn go(net: &Told, goal: &Goal) -> (Result<Route, Fail>, Vec<u32>) {
         let mut rounds = Vec::new();
         let never = AtomicBool::new(false);
-        let tell = |route: &Route| rounds.push(route.round);
+        net.round.store(0, Relaxed);
+        let tell = |route: &Route| {
+            rounds.push(route.round);
+            net.round.store(route.round, Relaxed);
+        };
         let result = run(net, goal, Duration::ZERO, &never, tell);
         (result, rounds)
     }
@@ -796,7 +908,7 @@ mod tests {
         let tell = |_: &Route| stop.store(true, Relaxed);
         let result = run(&net, &own(), Duration::ZERO, &stop, tell);
         assert_eq!(result, Err(Fail::Stopped));
-        assert_eq!(net.round.load(Relaxed), 1);
+        assert_eq!(net.asked.lock().unwrap().len(), usize::from(MOST));
     }
 
     /// This computer, which answers itself: no rights and no internet are needed.

@@ -17,7 +17,7 @@ use crate::line::{Line, Pill};
 use crate::measure::{Fail, Report, Speed, Stage};
 use crate::paint::{pills, HIGH, MIDDLE, OUTER, WIDE};
 use crate::route::{Fail as NoRoute, Goal, Route};
-use crate::{http, server};
+use crate::server;
 
 const COST: &str = "约 15 秒，几十 MB 到几 GB";
 const LOST: &str = "关掉面板后，这些结果不会保留";
@@ -120,8 +120,9 @@ impl Panel {
             Event::Clicked { id } | Event::SpotClicked { spot: id, .. } => id.as_str(),
             // An address is a line to check. A text after the keyword comes with the Enter that opened the panel: any
             // other begins nothing there.
-            Event::Entered { text } if !text.trim().is_empty() => {
+            Event::Entered { text } if !text.is_empty() => {
                 return match Goal::typed(text) {
+                    _ if text.trim().is_empty() => None,
                     Some(goal) => self.check(goal),
                     None if line.is_some() && self.running.is_none() => {
                         self.leave();
@@ -163,13 +164,13 @@ impl Panel {
             "halt" => {
                 let line = self.line.as_mut()?;
                 line.running()?.store(true, Relaxed);
-                line.ended(Err(NoRoute::Stopped));
+                line.ended(Err(NoRoute::Stopped), String::new());
             }
             "dial" => self.leave(),
             "hops" => self.line.as_mut()?.unfold(),
             "shut" => self.line.as_mut()?.fold(),
             "tell" => {
-                let text = self.line.as_ref()?.copy(&http::now())?;
+                let text = self.line.as_ref()?.copy()?;
                 return Some(Wish::Copy(Copied::Line, text));
             }
             hop if hop.starts_with("hop-") => {
@@ -247,10 +248,10 @@ impl Panel {
         }
     }
 
-    /// `check` is over.
-    pub fn checked(&mut self, check: &Stop, result: Result<Route, NoRoute>) {
+    /// `check` is over, at this time.
+    pub fn checked(&mut self, check: &Stop, result: Result<Route, NoRoute>, at: String) {
         if let Some(line) = self.checks(check) {
-            line.ended(result);
+            line.ended(result, at);
             self.draw();
         }
     }
@@ -1010,7 +1011,7 @@ mod tests {
         panel.found(&check, &route);
         // The tree is not sent again for every round.
         assert!(sent().is_empty());
-        panel.checked(&check, Ok(route));
+        panel.checked(&check, Ok(route), "01-01 15:20".into());
         assert_eq!(pressable(&panel), ["hops", "again", "dial"]);
         act(&mut panel, "hops");
         let hops = (0..6).map(|n| format!("hop-{n}"));
@@ -1026,7 +1027,7 @@ mod tests {
         let Some(Wish::Copy(Copied::Line, text)) = act(&mut panel, "tell") else {
             panic!("nothing to copy")
         };
-        assert!(text.contains("203.0.113.1"));
+        assert!(text.contains("203.0.113.1") && text.contains("01-01 15:20"));
         panel.copied(Copied::Line, true);
         let labels = panel.line.as_ref().unwrap().card().pills;
         assert_eq!(labels[0].label, "已复制");
@@ -1045,7 +1046,7 @@ mod tests {
     #[test]
     fn a_typed_address_is_checked_and_nothing_else_is() {
         let mut panel = panel();
-        for text in ["x", "300", "a b"] {
+        for text in [" ", "x", "300", "a b"] {
             assert!(enter(&mut panel, text).is_none() && panel.line.is_none());
         }
         let (first, goal) = checks(enter(&mut panel, "https://github.com/x"));
@@ -1053,9 +1054,9 @@ mod tests {
         // The next one takes its place, and the first has nothing to say any more.
         let (second, _) = checks(enter(&mut panel, "1.1.1.1"));
         assert!(first.load(Relaxed) && !second.load(Relaxed));
-        panel.checked(&first, Ok(line::usual([0; 6])));
+        panel.checked(&first, Ok(line::usual([0; 6])), String::new());
         assert!(panel.line.as_ref().unwrap().running().is_some());
-        panel.checked(&second, Err(NoRoute::Proxy));
+        panel.checked(&second, Err(NoRoute::Proxy), String::new());
         // The same once more.
         assert_eq!(
             checks(act(&mut panel, "again")).1,
@@ -1244,7 +1245,7 @@ mod tests {
         // With each of these: what it looks like, folded and not.
         let mut show = |lost, folded: &str, unfolded: &str| {
             let (check, _) = checks(act(&mut panel, "line"));
-            panel.checked(&check, Ok(line::usual(lost)));
+            panel.checked(&check, Ok(line::usual(lost)), String::new());
             shots.take(seen(&panel));
             shots.save(folded, "");
             act(&mut panel, "hops");

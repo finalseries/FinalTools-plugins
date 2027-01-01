@@ -108,7 +108,8 @@ const SLOW: f64 = 20.0;
 enum State {
     /// With what the last round found.
     Runs(Stop, Option<Route>),
-    Done(Route),
+    /// And when.
+    Done(Route, String),
     Failed(Fail),
     /// What was typed is no address.
     Wrong,
@@ -162,9 +163,10 @@ impl Line {
         }
     }
 
-    pub fn ended(&mut self, result: Result<Route, Fail>) {
+    /// `at` is when.
+    pub fn ended(&mut self, result: Result<Route, Fail>, at: String) {
         self.state = match result {
-            Ok(route) => State::Done(route),
+            Ok(route) => State::Done(route, at),
             Err(fail) => State::Failed(fail),
         };
     }
@@ -172,7 +174,7 @@ impl Line {
     /// Whether there is one to show device by device.
     fn done(&self) -> Option<&Route> {
         match &self.state {
-            State::Done(route) if !route.hops.is_empty() => Some(route),
+            State::Done(route, _) if !route.hops.is_empty() => Some(route),
             _ => None,
         }
     }
@@ -208,12 +210,20 @@ impl Line {
 
     /// Where it goes, as a person calls it, in at most `most` letters.
     fn name(&self, most: usize) -> String {
-        if self.goal.is_own() {
-            return "测速服务器".into();
-        }
-        let host = self.goal.host();
+        let route = match &self.state {
+            State::Runs(_, route) => route.as_ref(),
+            State::Done(route, _) => Some(route),
+            _ => None,
+        };
+        let other = route.filter(|route| !route.names);
+        let host = match other {
+            // It goes to another one, for want of the name.
+            Some(route) => route.at.to_string(),
+            None if self.goal.is_own() => return "测速服务器".into(),
+            None => self.goal.host().into(),
+        };
         if host.chars().count() <= most {
-            return host.into();
+            return host;
         }
         host.chars().take(most - 1).chain(['…']).collect()
     }
@@ -223,7 +233,7 @@ impl Line {
         let again = ("again", "再查一次", true);
         let mut low: Vec<(&str, &str, bool)> = Vec::new();
         match (&self.state, self.chosen) {
-            (State::Done(route), Some(chosen)) => return self.devices(route, chosen),
+            (State::Done(route, _), Some(chosen)) => return self.devices(route, chosen),
             (State::Runs(_, route), _) => {
                 let (round, rounds) = route.as_ref().map_or((0, ROUNDS), |r| (r.round, r.rounds));
                 card.title = "正在检查线路".into();
@@ -233,7 +243,7 @@ impl Line {
                 card.moves = true;
                 low.push(("halt", "停止", false));
             }
-            (State::Done(route), None) => {
+            (State::Done(route, _), None) => {
                 let said = self.say(route);
                 (card.title, card.text, card.foot) = (said.title, said.text, said.foot);
                 card.bad = said.bad;
@@ -340,7 +350,9 @@ impl Line {
                     },
                     Kind::Far | Kind::Beyond => said(
                         "外面的网络有问题",
-                        if hop + 1 == route.hops.len() {
+                        if has(Kind::Home) && !has(Kind::Line) {
+                            "家里正常，再往外才丢包。中途的站不回应，看不出是哪里"
+                        } else if hop + 1 == route.hops.len() {
                             "到最后一站才丢包，可能是对方忙，或不理会太多询问"
                         } else {
                             "前面都正常，再往外才丢包。换个服务器，或过一会儿再试"
@@ -586,9 +598,12 @@ impl Line {
         }
     }
 
-    /// For somebody else to read: what was found, and each device. `at` is when.
-    pub fn copy(&self, at: &str) -> Option<String> {
+    /// For somebody else to read: when it was, what was found, and each device.
+    pub fn copy(&self) -> Option<String> {
         let route = self.done()?;
+        let State::Done(_, at) = &self.state else {
+            return None;
+        };
         let said = self.say(route);
         let host = self.goal.host();
         let to = match route.at.to_string() {
@@ -747,7 +762,7 @@ pub mod tests {
 
     fn done(goal: Goal, route: Route) -> Line {
         let (mut line, _) = Line::begin(goal);
-        line.ended(Ok(route));
+        line.ended(Ok(route), "01-01 15:20".into());
         line
     }
 
@@ -863,12 +878,19 @@ pub mod tests {
         let (title, _, line) = short(own(), 0, false);
         assert_eq!(title, "没有任何一站回应");
         // There is nothing to unfold or to copy.
-        assert_eq!((ids(&line), line.copy("")), (vec!["again", "dial"], None));
+        assert_eq!((ids(&line), line.copy()), (vec!["again", "dial"], None));
         let nameless = Route {
             names: false,
             ..usual([0; 6])
         };
-        let card = done(own(), nameless).card();
+        let line = done(own(), nameless);
+        // That is another server, and it is called by its address.
+        assert_eq!(names(&line)[3], "192.0.2.80");
+        assert!(line
+            .copy()
+            .unwrap()
+            .ends_with("6　192.0.2.80　192.0.2.80　5 ms　10 次都有回应"));
+        let card = line.card();
         assert_eq!(
             (card.title.as_str(), card.bad),
             ("线路正常，但查不到网址", true)
@@ -896,7 +918,7 @@ pub mod tests {
         assert!(line
             .running()
             .is_some_and(|s| std::sync::Arc::ptr_eq(s, &stop)));
-        line.ended(Err(Fail::Stopped));
+        line.ended(Err(Fail::Stopped), String::new());
         assert!(line.running().is_none() && !line.card().moves);
     }
 
@@ -970,7 +992,7 @@ pub mod tests {
         for fail in [Fail::Unknown, Fail::Proxy, Fail::Stopped] {
             let (mut line, _) = Line::begin(long.clone());
             fits(&line.card());
-            line.ended(Err(fail));
+            line.ended(Err(fail), String::new());
             fits(&line.card());
         }
         fits(&Line::wrong("x").card());
@@ -987,7 +1009,7 @@ pub mod tests {
     #[test]
     fn it_is_copied_for_somebody_else() {
         let line = done(own(), usual([0, 4, 4, 0, 4, 4]));
-        let text = line.copy("01-01 15:20").unwrap();
+        let text = line.copy().unwrap();
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(
             lines[0],
