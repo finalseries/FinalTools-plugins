@@ -306,10 +306,20 @@ impl Folder {
     pub fn put_copies(&self, tells: String, same: bool) -> io::Result<()> {
         let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = self.copies();
-        if all.len() >= 2000 {
-            all.clear();
-        }
         all.insert(tells, same);
+        let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
+        put(&self.0.join(COPIES), &all)
+    }
+
+    /// Forgets all but these.
+    pub fn keep_copies(&self, used: &BTreeSet<String>) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.copies();
+        let was = all.len();
+        all.retain(|tells, _| used.contains(tells));
+        if all.len() == was {
+            return Ok(());
+        }
         let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
         put(&self.0.join(COPIES), &all)
     }
@@ -345,9 +355,6 @@ impl Folder {
                 }
                 !is_whole
             });
-            // Those that were deleted since are never whole again.
-            let many = moves.len().saturating_sub(50);
-            moves.drain(..many);
         });
         apart
     }

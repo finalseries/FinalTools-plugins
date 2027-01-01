@@ -196,6 +196,30 @@ fn number(file: &std::fs::File) -> std::io::Result<[u32; 3]> {
     Ok([about.dwVolumeSerialNumber, high, low])
 }
 
+/// What tells a file as it is now from any other one, and from what it was before: not only when it was written to, which whoever
+/// copies may set as they like, but also when anything of it changed at all.
+pub fn mark(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::*;
+    let mut how = std::fs::OpenOptions::new();
+    // Also while another program has it.
+    how.access_mode(FILE_READ_ATTRIBUTES.0);
+    let file = how.open(path)?;
+    let mut about = FILE_BASIC_INFO::default();
+    let long = size_of_val(&about) as u32;
+    let to = (&raw mut about).cast();
+    // SAFETY: the handle is this file's, and what is written to is as long as it says and lives through the call.
+    unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileBasicInfo, to, long) }
+        .map_err(|e| std::io::Error::other(e.message()))?;
+    let times = (about.CreationTime, about.LastWriteTime, about.ChangeTime);
+    Ok(format!(
+        "{:?} {times:?} {}",
+        number(&file)?,
+        file.metadata()?.len()
+    ))
+}
+
 /// A new file that nobody else changes, moves or deletes for as long as this is there.
 pub fn create(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;

@@ -802,10 +802,11 @@ fn whole(path: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// Only what was read to its end is taken for a copy: one that is there twice does less harm than one that is not to be seen.
-fn alike(one: &Path, other: &Path, copies: &Copies) -> Alike {
+/// `used` is given what it was told by.
+fn alike(one: &Path, other: &Path, copies: &Copies, used: &mut BTreeSet<String>) -> Alike {
     let long = |p: &PathBuf| {
         let about = fs::metadata(p).ok()?;
-        Some((if about.is_dir() { 0 } else { about.len() }, about))
+        Some(if about.is_dir() { 0 } else { about.len() })
     };
     let (Some(one), Some(other)) = (whole(one), whole(other)) else {
         return Alike::Not;
@@ -813,18 +814,15 @@ fn alike(one: &Path, other: &Path, copies: &Copies) -> Alike {
     if one.len() != other.len() {
         return Alike::Not;
     }
-    let (mut all, mut tells) = (0, String::new());
+    let mut all = 0;
     for (one, other) in one.iter().zip(&other) {
-        let (Some((a, first)), Some((b, second))) = (long(one), long(other)) else {
+        let (Some(a), Some(b)) = (long(one), long(other)) else {
             return Alike::Not;
         };
         if a != b || called(one) != called(other) {
             return Alike::Not;
         }
         all += a;
-        for (path, about) in [(one, first), (other, second)] {
-            tells += &format!("{}\n{a} {:?}\n", known_by(path), about.modified().ok());
-        }
     }
     if all <= READ {
         return match is_same(&one, &other, &|| true) {
@@ -832,7 +830,15 @@ fn alike(one: &Path, other: &Path, copies: &Copies) -> Alike {
             _ => Alike::Not,
         };
     }
-    let tells = id(&tells);
+    let tells = |path: &PathBuf| match path.is_dir() {
+        true => Some(known_by(path)),
+        false => Some(format!("{}\n{}", known_by(path), win::mark(path).ok()?)),
+    };
+    let tells: Option<Vec<_>> = one.iter().chain(&other).map(tells).collect();
+    let Some(tells) = tells.map(|t| id(&t.join("\n"))) else {
+        return Alike::Not;
+    };
+    used.insert(tells.clone());
     match copies.get(&tells) {
         Some(true) => Alike::Copies,
         Some(false) => Alike::Not,
@@ -875,13 +881,15 @@ fn is_same(one: &[PathBuf], other: &[PathBuf], goes: &dyn Fn() -> bool) -> io::R
 pub fn read_copies(setup: &Setup, folder: &Folder, goes: &dyn Fn() -> bool) -> bool {
     let (mut found, mut tried) = (false, BTreeSet::new());
     loop {
-        let (_, seen) = all(setup, false, &folder.copies());
+        let (_, seen) = all(setup, true, &folder.copies());
         let is_near = |files: &Vec<PathBuf>| files.iter().all(|f| !win::is_far(f));
         let maybe = seen.maybe.into_iter();
         let maybe: Vec<_> = maybe
             .filter(|(tells, files)| files.iter().all(is_near) && tried.insert(tells.clone()))
             .collect();
         if maybe.is_empty() {
+            // What was found of files that are not there any more, or are others now, is of no use.
+            let _ = folder.keep_copies(&seen.used);
             return found;
         }
         for (tells, [one, other]) in maybe {
@@ -929,6 +937,8 @@ struct Seen {
     games: BTreeMap<String, Vec<PathBuf>>,
     /// Those of which it is not known yet whether they are copies.
     maybe: Vec<(String, [Vec<PathBuf>; 2])>,
+    /// What those that were asked for, and are known, are told by, and these.
+    used: BTreeSet<String>,
 }
 
 /// The games of one console that are in this folder. Each is there once, wherever it is as well.
@@ -973,8 +983,8 @@ fn add(
         );
         let same = seen.games.entry(named.clone()).or_default();
         // A copy in another folder is the same game.
-        let maybe = &mut seen.maybe;
-        let mut is_copy = |other: &PathBuf| match alike(other, &path, copies) {
+        let (maybe, used) = (&mut seen.maybe, &mut seen.used);
+        let mut is_copy = |other: &PathBuf| match alike(other, &path, copies, used) {
             Alike::Copies => true,
             Alike::Not => false,
             Alike::Maybe(tells, files) => {
@@ -1700,7 +1710,8 @@ pub mod tests {
         }
         let is = |one: &str, other: &str| {
             let of = |folder: &str| own.0.join(folder).join("Game");
-            matches!(alike(&of(one), &of(other), &Copies::new()), Alike::Copies)
+            let is = alike(&of(one), &of(other), &Copies::new(), &mut BTreeSet::new());
+            matches!(is, Alike::Copies)
         };
         assert!(is("a", "b") && !is("a", "c"));
     }
@@ -1729,9 +1740,20 @@ pub mod tests {
         assert!(read_copies(&setup, &folder, &|| true));
         assert_eq!(count(), 2);
         assert!(!read_copies(&setup, &folder, &|| panic!()));
-        // Another one in its place is looked at again.
-        fs::write(own.0.join("two/psp/Disc.iso"), vec![3; READ as usize + 9]).unwrap();
+        let known = folder.copies();
+        // Another one in its place is looked at again, also when it says that it is as old.
+        let two = own.0.join("two/psp/Disc.iso");
+        let at = fs::metadata(&two).unwrap().modified().unwrap();
+        fs::write(&two, vec![3; READ as usize + 9]).unwrap();
+        let file = fs::File::options().write(true).open(&two).unwrap();
+        file.set_modified(at).unwrap();
+        drop(file);
         assert_eq!(count(), 3);
+        // What is known of the old one goes, and what is still so stays.
+        assert!(!read_copies(&setup, &folder, &|| true));
+        let now = folder.copies();
+        assert_eq!((known.len(), now.len()), (2, 3));
+        assert_eq!(now.keys().filter(|k| known.contains_key(*k)).count(), 1);
     }
 
     #[test]
