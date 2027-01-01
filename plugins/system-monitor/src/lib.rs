@@ -10,6 +10,7 @@ pub mod diagnostics;
 pub mod disk;
 pub mod ending;
 pub mod frame;
+pub mod heat;
 pub mod history;
 pub mod hosts;
 pub mod keys;

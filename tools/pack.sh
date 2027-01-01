@@ -57,9 +57,14 @@ for manifest in "${manifests[@]}"; do
     if [[ -f "$folder/UNRELEASED" ]]; then continue; fi
     id=$(basename "$folder")
     # The program where cargo says it is, which a target chosen in its settings changes.
-    exe=$(cargo build --locked --release --bins -p "$id" --target-dir target/plugins --message-format json-render-diagnostics |
-        sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g' | grep "/$id-plugin\.exe\$" | tail -n 1)
+    built=$(cargo build --locked --release --bins -p "$id" --target-dir target/plugins --message-format json-render-diagnostics |
+        sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g')
+    exe=$(grep "/$id-plugin\.exe\$" <<< "$built" | tail -n 1)
     extras=()
+    # Any other program of it goes along under its own name (system-monitor has one).
+    while read -r other; do
+        if [[ -n "$other" && "$other" != "$exe" ]]; then extras+=(--extra "$other"); fi
+    done <<< "$built"
     if [[ -f "$folder/icon.png" ]]; then extras+=(--icon "$folder/icon.png"); fi
     for file in LICENSE-APACHE NOTICE "$folder"/LICENSE*; do
         if [[ -f "$file" ]]; then extras+=(--extra "$file"); fi

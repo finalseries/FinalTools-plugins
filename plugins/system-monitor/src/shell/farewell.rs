@@ -19,12 +19,14 @@ use gpui::{
 };
 
 use super::controls::{as_chosen, faced, round, Kind};
+use super::heat::why_not;
 use super::values::full;
 use super::view::words_of;
 use super::{presses, scroll_by, Armed, Down, Next, PageDown, PageUp, Previous, Up, READY};
 use super::{Dismiss, End, Home};
 use crate::disk::Folder;
 use crate::frame::{middle, Screen};
+use crate::heat::ask::Outcome;
 use crate::mail::Mail;
 use crate::metrics::outside::{Outside, LONG};
 use crate::own_data;
@@ -43,10 +45,14 @@ const DELETE: &str = "delete";
 const CANCEL: &str = "cancel";
 const REMOVE: &str = "remove";
 const DONE: &str = "done";
+const AGAIN: &str = "again";
+const ANYWAY: &str = "anyway";
 
 pub enum Letter {
-    /// What stays switched off.
-    Found(All),
+    /// What stays switched off, and whether there is a service for the temperature of the processor.
+    Found(All, bool),
+    /// What gives the temperature of the processor was taken away, or not.
+    HeatDone(Outcome),
     /// The data was deleted, but for these.
     Deleted(own_data::Left),
     Look,
@@ -59,6 +65,10 @@ type Answer = Box<dyn FnOnce(bool)>;
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
     Asking,
+    /// The service and the driver for the temperature are on their way out, for which Windows asks the person.
+    Cooling,
+    /// They are still there, and why.
+    HeatLeft(Outcome),
     Deleting,
     /// Something is left, which the person is told before the program goes.
     Left(own_data::Left),
@@ -70,6 +80,8 @@ pub struct Start {
     pub look: Look,
     pub mail: Mail<Letter>,
     pub answer: Answer,
+    /// Takes what gives the temperature of the processor away. The window is the one Windows asks the person at.
+    pub cools: fn(Option<isize>) -> Outcome,
 }
 
 pub struct Farewell {
@@ -78,7 +90,9 @@ pub struct Farewell {
     look: Look,
     mail: Mail<Letter>,
     answer: Option<Answer>,
+    cools: fn(Option<isize>) -> Outcome,
     found: Option<All>,
+    has_heat: bool,
     deletes: bool,
     step: Step,
     /// When an answer counts: it could be read by then. None as long as it was not drawn.
@@ -145,7 +159,9 @@ impl Farewell {
             look: start.look,
             mail: start.mail.clone(),
             answer: Some(start.answer),
+            cools: start.cools,
             found: None,
+            has_heat: false,
             deletes: false,
             step: Step::Asking,
             ready: None,
@@ -196,9 +212,16 @@ impl Farewell {
 
     fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
         match letter {
-            Letter::Found(all) => {
+            Letter::Found(all, has_heat) => {
                 self.found = Some(all);
+                self.has_heat = has_heat;
                 self.shows_something_new(REMOVE, window, cx);
+            }
+            Letter::HeatDone(outcome) if outcome.is_good() => self.go_on(window, cx),
+            Letter::HeatDone(outcome) => {
+                self.step = Step::HeatLeft(outcome);
+                self.scroll.set_offset(gpui::Point::default());
+                self.shows_something_new(AGAIN, window, cx);
             }
             Letter::Deleted(left) if left.is_empty() => self.say(true, window),
             Letter::Deleted(left) => {
@@ -256,10 +279,11 @@ impl Farewell {
     /// The window is to close. Whether it does so at once.
     fn leaves(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.step {
-            Step::Asking => self.say(false, window),
+            // The data is still there, and so is the plug-in.
+            Step::Asking | Step::HeatLeft(_) => self.say(false, window),
             // The program goes all the same: the data is not there any more.
             Step::Left(_) => self.say(true, window),
-            Step::Deleting => cx.notify(),
+            Step::Cooling | Step::Deleting => cx.notify(),
         }
         self.answer.is_none()
     }
@@ -269,6 +293,34 @@ impl Farewell {
         if !counts || self.step != Step::Asking {
             return;
         }
+        match self.has_heat {
+            true => self.cool(window, cx),
+            false => self.go_on(window, cx),
+        }
+    }
+
+    /// First, while nothing else has been done: whoever does not agree can still think better of it all.
+    fn cool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step = Step::Cooling;
+        let (mail, cools) = (self.mail.clone(), self.cools);
+        let owner = system::handle(window).map(|own| own.0 as isize);
+        std::thread::spawn(move || mail.send(Letter::HeatDone(cools(owner))));
+        cx.notify();
+    }
+
+    /// An answer to what is left of the temperature.
+    fn after_heat(&mut self, is_again: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let counts = self.armed.take() && self.is_ready();
+        if !counts || !matches!(self.step, Step::HeatLeft(_)) {
+            return;
+        }
+        match is_again {
+            true => self.cool(window, cx),
+            false => self.go_on(window, cx),
+        }
+    }
+
+    fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.deletes {
             return self.say(true, window);
         }
@@ -434,6 +486,9 @@ impl Farewell {
         if found.has_more {
             all.push(self.line("has-more", words::REMOVE_HAS_MORE.text()));
         }
+        if self.has_heat {
+            all.push(self.line("heat", words::REMOVE_HEAT.text()));
+        }
         all.push(self.heading("data", words::REMOVE_DATA.text()));
         let keep = words::REMOVE_KEEP_WHAT.with(&[&self.shown_as]);
         let choices = [
@@ -559,6 +614,29 @@ impl Render for Farewell {
                         .aria_description(words::REMOVE_READING.text()),
                 };
                 (self.asking(cx), vec![cancel, remove])
+            }
+            Step::Cooling => (
+                vec![self.line("cooling", words::REMOVE_HEAT_GOING.text())],
+                Vec::new(),
+            ),
+            Step::HeatLeft(outcome) => {
+                let why = why_not(outcome).map(Word::text).unwrap_or_default();
+                let inside = vec![
+                    self.heading("title", words::REMOVE_HEAT_LEFT.text()),
+                    self.line("heat-left", words::REMOVE_HEAT_LEFT_WHAT.with(&[&why])),
+                ];
+                let buttons = [
+                    (CANCEL, words::CANCEL, Kind::Button),
+                    (ANYWAY, words::REMOVE_ANYWAY, Kind::Button),
+                    (AGAIN, words::REMOVE_HEAT_AGAIN, Kind::Main),
+                ];
+                let buttons = buttons.map(|(name, label, kind)| {
+                    self.control(name, label, kind, cx, move |this, window, cx| match name {
+                        CANCEL => this.say(false, window),
+                        _ => this.after_heat(name == AGAIN, window, cx),
+                    })
+                });
+                (inside, buttons.into())
             }
             Step::Deleting => (
                 vec![self.line("deleting", words::REMOVE_DELETING.text())],

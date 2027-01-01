@@ -17,6 +17,12 @@ trial = []
 name = "system-monitor-plugin"
 path = "src/main.rs"
 
+# With the rights of an administrator or of the system, for the temperature of the processor (src/heat/mod.rs). It is packed
+# under this name.
+[[bin]]
+name = "system-monitor-reader"
+path = "src/reader_main.rs"
+
 # A library that leaves a mark when it is loaded, to stand beside the program under the names of the system's.
 [[example]]
 name = "planted"
@@ -71,6 +77,10 @@ required-features = ["trial"]
 
 [[test]]
 name = "hosted"
+required-features = ["trial"]
+
+[[test]]
+name = "heat"
 required-features = ["trial"]
 
 [[test]]

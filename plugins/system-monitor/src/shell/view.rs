@@ -670,6 +670,12 @@ impl Shell {
                 Some(words::END_CONFIRM),
                 words::CANCEL,
             ),
+            Question::Heat => (
+                words::HEAT_ASK,
+                words::HEAT_ASK_WHAT.text(),
+                Some(words::HEAT_INSTALL),
+                words::HEAT_LATER,
+            ),
             Question::Leave(why) => {
                 let names: Vec<_> = self
                     .settings
@@ -726,10 +732,12 @@ impl Shell {
                 )
                 .child(self.long_text(command))
         });
+        // The one the keyboard is at is the one that stands out.
+        let is_offer = asking.question == Question::Heat;
         let cancel = self.control(
             CANCEL,
             cancel.text(),
-            Kind::Main,
+            if is_offer { Kind::Button } else { Kind::Main },
             Some(Region::Question),
             cx,
             |this, window, cx| this.cancel(window, cx),
@@ -753,6 +761,7 @@ impl Shell {
             };
             let kind = match why {
                 Some(_) => Kind::Off,
+                None if is_offer => Kind::Main,
                 None if is_harmless => Kind::Button,
                 None => Kind::Warns,
             };

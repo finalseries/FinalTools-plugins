@@ -1015,7 +1015,8 @@ fn of_processors(of: Shown<&Processors>, running: Shown<Memory>, seats: &[(u16, 
     let all = of.and_then(|p| p.all);
     let usage = cell(all, percent);
     let clock = cell(of.and_then(|p| p.clock), units::gigahertz);
-    let main = dotted([usage.clone(), clock.clone()]);
+    let warmth = cell(of.and_then(|p| p.warmth), degrees);
+    let main = dotted([usage.clone(), clock.clone(), warmth.clone()]);
     let running = running.map(|m| m.running);
     let cores = of.and_then(|p| p.chip.cores);
     let counted = |n: u32| words::COUNT.with(&[&n.to_string()]);
@@ -1024,6 +1025,7 @@ fn of_processors(of: Shown<&Processors>, running: Shown<Memory>, seats: &[(u16, 
             .about(words::USAGE_WHAT)
             .at(Place::First),
         main_or_rest(Fact::new(words::CLOCK.text(), clock)),
+        main_or_rest(Fact::new(words::TEMPERATURE.text(), warmth)),
         Fact::new(
             words::PROCESS_COUNT.text(),
             cell(running, |r| count(r.processes.into())),

@@ -438,7 +438,10 @@ mod tests {
                     look(&path, found);
                     continue;
                 }
-                let is_here = path.ends_with("metrics/sys/device.rs");
+                // The driver for the temperature of the processor is none of a disk or a card.
+                let is_here = ["metrics/sys/device.rs", "heat/driver.rs"]
+                    .iter()
+                    .any(|name| path.ends_with(name));
                 let text = std::fs::read(&path).unwrap();
                 let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
                 let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
