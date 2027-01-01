@@ -290,10 +290,13 @@ foreach ($id in $keeps) {
   $plugin = $taken | Where-Object { $_.Id -eq $id }
   $listed = $store.plugins | Where-Object { $_.id -eq $id }
   if (-not $plugin -or -not $listed) { throw "-Keep $id`: there is no such plug-in in both the store and the run" }
-  if ($plugin.Version -ne $listed.version) { Write-Host "$id $($plugin.Version) is not released; the store keeps $($listed.version)" }
+  # Before anything is released: a Release missing here would stop the loop below halfway.
+  $tag = "$($plugin.Id)-v$($listed.version)"
+  if (-not $released.ContainsKey($tag) -or $released[$tag].draft) { throw "the store has $tag, and there is no such Release to keep" }
+  if ($plugin.Version -ne $listed.version) { Write-Host "$($plugin.Id) $($plugin.Version) is not released; the store keeps $($listed.version)" }
   $plugin.Kept = $true
   $plugin.Version = $listed.version
-  $plugin.File = "$id-$($listed.version).zip"
+  $plugin.File = "$($plugin.Id)-$($listed.version).zip"
 }
 
 foreach ($plugin in $taken) {
@@ -302,8 +305,6 @@ foreach ($plugin in $taken) {
   if ($released.ContainsKey($tag) -and $released[$tag].draft) { throw "there is a draft Release $tag, left by an upload that failed or made by hand; delete it and run again" }
   if ($released.ContainsKey($tag)) {
     Write-Host "$tag is released already; that package stays"
-  } elseif ($plugin.Kept) {
-    throw "the store has $tag, and there is no such Release to keep"
   } elseif ($Packages) {
     $notes = "$work\$tag.md"
     [IO.File]::WriteAllText($notes, "$($plugin.Description)`n")
