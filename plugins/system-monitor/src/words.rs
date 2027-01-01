@@ -1275,6 +1275,7 @@ words! {
     READER_IS_OFF = "已关闭。只看得到你自己账号的程序，网络是估算";
     READER_IS_OFF_THERE = "已关闭，服务还在这台电脑上，但不会运行";
     READER_MISSING = "读取服务还没有安装，现在用一般权限读取";
+    READER_OLDER = "读取服务是旧版，更新前用一般权限读取";
     READER_INSTALLING = "正在安装读取服务。请在 Windows 的询问里选择是否允许";
     READER_REMOVING = "正在移除读取服务。请在 Windows 的询问里选择是否允许";
     READER_INSTALLED = "已打开管理员。";

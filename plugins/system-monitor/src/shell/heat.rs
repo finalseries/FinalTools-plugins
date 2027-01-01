@@ -109,7 +109,7 @@ impl Shell {
         self.begin_or_end_served();
     }
 
-    /// Once, when it is not there, and only to somebody who can see it. Whoever has answered is not asked again: it is in the
+    /// Once, when it is not there or is an older one, and only to somebody who can see it. Whoever has answered is not asked again: it is in the
     /// settings.
     pub(super) fn offer_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = !self.settings.is_locked() && self.settings.value(READER_ASKED) == 0;
@@ -160,7 +160,7 @@ impl Shell {
             if !is_on {
                 self.change(ADMINISTRATOR, 0, window, cx);
             }
-            if client::is_in_place() {
+            if client::is_of_now() {
                 return self.is_done(words::READER_INSTALLED.text());
             }
             return self.open_reader(Verb::Reader, window, cx);
@@ -208,12 +208,15 @@ impl Shell {
             true => client::is_there(),
             false => (!cfg!(test)).then(client::is_in_place),
         };
+        // It does nothing for this window, and can be taken away all the same.
+        let is_older = !cfg!(test) && is_there == Some(false) && client::is_in_place();
         let now = match (self.heat.working, is_on, is_there) {
             (Some(Verb::Reader), ..) => words::READER_INSTALLING,
             (Some(Verb::Install), ..) if self.heat.opens => words::READER_INSTALLING,
             (Some(Verb::Remove), ..) => words::READER_REMOVING,
             (_, true, None) => words::LOADING,
             (_, true, Some(true)) => words::READER_IS_ON,
+            (_, true, Some(false)) if is_older => words::READER_OLDER,
             (_, true, Some(false)) => words::READER_MISSING,
             (_, false, Some(true)) => words::READER_IS_OFF_THERE,
             (_, false, _) => words::READER_IS_OFF,
@@ -221,7 +224,7 @@ impl Shell {
         let is_free = self.heat.working.is_none() && !self.settings.is_locked();
         let is_used = is_on && is_there != Some(false);
         let control = is_free.then(|| {
-            let remove = (is_there == Some(true)).then(|| {
+            let remove = (is_there == Some(true) || is_older).then(|| {
                 let does = |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
                     this.have_heat(Verb::Remove, window, cx)
                 };

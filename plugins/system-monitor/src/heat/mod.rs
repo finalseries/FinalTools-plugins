@@ -27,7 +27,8 @@ pub const PIPE: &str = r"\\.\pipe\FinalTools.SystemMonitor.Reader";
 /// The program that is packed beside the plug-in's.
 pub const PROGRAM: &str = "system-monitor-reader.exe";
 /// Which one of these it is, written down where it is put into place. One that is there is not replaced without the person,
-/// so whoever changes what it says or does counts this up, and has the window ask once more where a lower one is found.
+/// so whoever changes what it says or does counts this up. A window takes a lower one for none at all: the person is asked as
+/// where there is none, and it is replaced. 0.2.0's has no number.
 pub const EDITION: u32 = 1;
 
 /// What was said once: a mark with the version of this form, what kind of answer it is, the temperature in tenths of a

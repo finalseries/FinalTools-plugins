@@ -26,7 +26,7 @@ const NOBODY: u32 = 0;
 enum Now {
     /// It is not known yet.
     Begins,
-    /// There is no such service.
+    /// There is no such service, or only one from before this program, which cannot do what is asked of it.
     Missing,
     /// And when it was measured, in [`ticks`].
     Heard(Said, u64),
@@ -167,13 +167,27 @@ pub fn is_there() -> Option<bool> {
     }
 }
 
-/// The same, asked just now.
+/// Whether there is one just now, be it an older one.
 pub fn is_in_place() -> bool {
+    #[cfg(feature = "trial")]
+    if let Some(now) = made_up() {
+        return now != Now::Missing || crate::trial::wants("reader-older");
+    }
+    matches!(Service::find(), Ok(Some(_)))
+}
+
+/// Whether there is one just now that does what this program asks of it.
+pub fn is_of_now() -> bool {
     #[cfg(feature = "trial")]
     if let Some(now) = made_up() {
         return now != Now::Missing;
     }
-    matches!(Service::find(), Ok(Some(_)))
+    is_in_place() && !is_older()
+}
+
+/// What cannot be told is not held against it.
+fn is_older() -> bool {
+    super::setup::is_older() == Some(true)
 }
 
 /// In degrees.
@@ -290,13 +304,16 @@ fn wait(limit: Duration) {
     }
 }
 
-/// Until it says nothing more. None when there is no such service. `found` is called with each thing it says.
+/// Until it says nothing more. None when there is no such service, or an older one, which is not begun. `found` is called with each thing it says.
 fn listen(found: &mut dyn FnMut()) -> Option<()> {
     let service = match Service::find() {
         Ok(Some(service)) => service,
         Ok(None) => return None,
         Err(_) => return Some(()),
     };
+    if is_older() {
+        return None;
+    }
     let Some(process) = service.runs(BEGINS) else {
         return Some(());
     };

@@ -91,6 +91,33 @@ fn it_is_not_offered_where_it_is() {
     person.closes();
 }
 
+/// One from before this program cannot do what is asked of it: it is as if there were none, but it can be taken away.
+#[test]
+fn an_older_one_is_replaced() {
+    let place = Place::new("heat-older");
+    place.wish("heat-offer");
+    place.wish("heat-impossible");
+    place.wish("reader-older");
+    let person = place.open(exe());
+    person.answers(words::READER_ASK, words::READER_LATER);
+    until("it is off", LONG, || {
+        (setting(&place, "administrator") == Some(false)).then_some(())
+    });
+    to_settings(&person);
+    person.waits_for(&t(words::READER_IS_OFF_THERE), LONG);
+    assert!(has_button(&person, words::READER_REMOVE));
+
+    // It is not said to be on before it is replaced.
+    answers(&place, Outcome::Done);
+    person.presses(&t(words::READER));
+    person.waits_for(&t(words::READER_OLDER), LONG);
+    assert!(has_button(&person, words::READER_REMOVE));
+    place.wish("reader");
+    person.waits_for(&t(words::READER_IS_ON), LONG);
+    person.closes();
+    assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
+}
+
 /// The driver is only for a processor it is of use with, and can be left out.
 #[test]
 fn the_service_comes_without_the_driver() {

@@ -94,6 +94,15 @@ pub fn driver() -> Option<(bool, bool)> {
     Some((is, number(PAWNIO_KEY, OURS).ok()? == Some(1)))
 }
 
+/// Whether the service was put there by a program before this one. Anybody may see that. None when it cannot be told.
+pub fn is_older() -> Option<bool> {
+    Some(is_before(number(OWN_KEY, w!("Edition")).ok()?))
+}
+
+fn is_before(edition: Option<u32>) -> bool {
+    edition.is_none_or(|of| of < EDITION)
+}
+
 fn go(does: impl FnOnce(&Windows, &Path, &Path) -> Outcome) -> Outcome {
     if !crate::system::is_elevated() {
         return Outcome::NotAdministrator;
@@ -565,6 +574,14 @@ mod tests {
     use super::*;
 
     /// They are given on unchanged: the driver's setup as its maker published it, and the modules as they were signed.
+    #[test]
+    fn what_has_no_number_or_a_lower_one_is_older() {
+        assert!(is_before(None), "0.2.0");
+        assert!(is_before(Some(EDITION - 1)));
+        assert!(!is_before(Some(EDITION)));
+        assert!(!is_before(Some(EDITION + 1)), "of a later program");
+    }
+
     #[test]
     fn whoever_got_the_number_of_the_service_is_not_waited_for() {
         let is = |now, is_named| is_of_service(7, now, || Ok(is_named)).unwrap();
