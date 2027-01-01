@@ -39,12 +39,17 @@ const QUIET: Duration = Duration::from_millis(100);
 const RESAYS: Duration = Duration::from_millis(20);
 /// How long nothing may come until the other one is gone.
 const GONE: Duration = Duration::from_secs(10);
+/// How long the saves may get no further. Some networks let small packets through and no large ones.
+const STUCK: Duration = Duration::from_secs(20);
 /// How many times the way there and back is measured before a game begins.
 const MEASURES: usize = 8;
 /// How many parts of a save are on their way at once.
 const PARTS: usize = 32;
 /// No save is as large, packed or not.
 const LARGEST: usize = 200 << 10;
+/// What a clock may say, in milliseconds: until the year 2200. And how many seconds one of a cartridge may be away from it.
+const CLOCKS: std::ops::Range<i64> = 0..7_258_118_400_000;
+const LATEST: u64 = mgba_core::LATEST as u64;
 /// How many pictures later buttons are felt, at least and at most.
 const DELAYS: (u32, u32) = (2, 12);
 /// The pictures of a GBA in a millisecond.
@@ -92,6 +97,8 @@ pub enum End {
     Version,
     /// The two did not stay the same.
     Apart,
+    /// They hear each other, but the saves do not get through.
+    Stuck,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +171,8 @@ struct State {
     /// What was said of this one's save, and which part is next.
     other_has: usize,
     next: usize,
+    /// When more of either save was there than before.
+    moved: Instant,
     delay: u8,
     flow: Flow,
     said: Instant,
@@ -279,6 +288,7 @@ impl Link {
             met: None,
             other_has: 0,
             next: 0,
+            moved: now,
             delay: 0,
             flow: Flow {
                 mine: VecDeque::new(),
@@ -375,6 +385,10 @@ impl Link {
         let mut state = self.0.lock();
         let until = Instant::now() + wait;
         loop {
+            // First: what came with the news that it ended is not played any more.
+            if state.is_over() {
+                return None;
+            }
             let flow = &state.flow;
             // Not further than where the other one stands, so that both have got as far when it ends there.
             let stands = flow.other_stands && at >= flow.other_at;
@@ -385,7 +399,7 @@ impl Link {
                 }
             }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || matches!(state.phase, Phase::Ends(_)) {
+            if left.is_zero() {
                 return None;
             }
             let waited = self.0.told.wait_timeout(state, left);
@@ -518,28 +532,29 @@ impl Inside {
     }
 
     fn say(&self, state: &mut State, say: Say) {
-        state.number += 1;
-        let heard = state.heard.map(|(sent, at)| {
-            let ago = at.elapsed().as_millis().min(u128::from(u16::MAX));
-            (sent, ago as u16)
-        });
-        let packet = Packet {
-            from: state.own,
-            to: state.other,
-            number: state.number,
-            sent: self.now(),
-            heard,
-            say,
-        };
+        let mut to: Vec<_> = state.place.map(|p| (p, state.other)).into_iter().collect();
+        // Until it answered, the one that was heard may have gone, and another may be at the other places: for whoever it is.
+        if !state.sure {
+            let others = state.places.iter().filter(|p| state.place != Some(**p));
+            to.extend(others.map(|p| (*p, 0)));
+        }
         state.said = Instant::now();
-        let Some(sealed) = self.seal.close(&packet) else {
-            return;
-        };
-        // What does not get out is as what is lost on the way.
-        if let Some(place) = state.place {
-            let _ = self.socket.send_to(&sealed, place);
-        } else {
-            for place in &state.places {
+        for (place, other) in to {
+            state.number += 1;
+            let heard = state.heard.map(|(sent, at)| {
+                let ago = at.elapsed().as_millis().min(u128::from(u16::MAX));
+                (sent, ago as u16)
+            });
+            let packet = Packet {
+                from: state.own,
+                to: other,
+                number: state.number,
+                sent: self.now(),
+                heard: heard.filter(|_| other != 0),
+                say: say.clone(),
+            };
+            // What does not get out is as what is lost on the way.
+            if let Some(sealed) = self.seal.close(&packet) {
                 let _ = self.socket.send_to(&sealed, place);
             }
         }
@@ -622,7 +637,9 @@ impl Inside {
             (state.other, state.heard_number) = (packet.from, 0);
         }
         // It answers this run: it is no old packet that somebody kept.
-        state.sure |= packet.to == state.own;
+        if !state.sure && packet.to == state.own {
+            (state.sure, state.moved) = (true, Instant::now());
+        }
         // An older one, or the same again, says nothing new of where the other is and how far away.
         if packet.number > state.heard_number {
             let now = Instant::now();
@@ -662,6 +679,7 @@ impl Inside {
                     Bye::Lacks => End::Lacked,
                     Bye::Version => End::Version,
                     Bye::Apart => End::Apart,
+                    Bye::Stuck => End::Stuck,
                 };
                 self.end(state, end, None);
             }
@@ -672,7 +690,14 @@ impl Inside {
         if meet.version != VERSION {
             return self.end(state, End::Version, Some(Bye::Version));
         }
-        state.other_has = usize::from(meet.has);
+        // It is sealed, so it was made so.
+        if !CLOCKS.contains(&meet.clock) || meet.late.unsigned_abs() > LATEST {
+            return self.end(state, End::Version, Some(Bye::Version));
+        }
+        let has = usize::from(meet.has);
+        if has > std::mem::replace(&mut state.other_has, has) {
+            state.moved = Instant::now();
+        }
         if !self.room && meet.delay != 0 {
             state.delay = meet.delay;
         }
@@ -712,7 +737,10 @@ impl Inside {
         {
             return;
         }
-        part.get_or_insert(bytes);
+        if part.is_none() {
+            *part = Some(bytes);
+            state.moved = Instant::now();
+        }
         met.has += met.parts[met.has..]
             .iter()
             .take_while(|p| p.is_some())
@@ -865,6 +893,9 @@ impl Inside {
         }
         let quiet = now.saturating_duration_since(state.said);
         let plays = state.phase == Phase::Ready;
+        if state.sure && !plays && now.saturating_duration_since(state.moved) > STUCK {
+            return self.end(state, End::Stuck, Some(Bye::Stuck));
+        }
         if !plays || self.room && !state.flow.begun {
             // Once it is there the rest is quick, and it is measured how far it is.
             let pause = if state.sure { MEETS / 2 } else { MEETS };

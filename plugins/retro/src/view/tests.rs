@@ -1442,6 +1442,7 @@ fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
         End::Lacked,
         End::Version,
         End::Apart,
+        End::Stuck,
     ] {
         lang::with(lang::Lang::En, || {
             assert!(!lang::has_chinese(crate::play::words(end).s()));

@@ -158,10 +158,15 @@ impl Game {
     }
 
     /// How many seconds the clock of the cartridge is behind this computer's, by what came with the save. Another computer finds
-    /// something else when it is in another time zone.
+    /// something else when it is in another time zone. Never more than [`LATEST`]: a save that says so is broken, and its clock
+    /// goes by the computer's.
     pub fn late(&self) -> i64 {
         // SAFETY: only asks.
-        unsafe { game_late(self.raw) }
+        let late = unsafe { game_late(self.raw) };
+        match late.unsigned_abs() > LATEST as u64 {
+            true => 0,
+            false => late,
+        }
     }
 
     /// How many samples of sound a second has now. A game for the GBA sets it, mostly as it begins: ask after each picture.
@@ -224,6 +229,9 @@ impl Drop for Game {
         unsafe { game_close(self.raw) }
     }
 }
+
+/// How many seconds the clock of a cartridge can be away from a computer's, before or behind: it has no more than a hundred years.
+pub const LATEST: i64 = 100 * 366 * 86_400;
 
 /// The clock of a cartridge as a pair begins. It goes on with the pictures.
 #[derive(Clone, Copy, Debug, Default)]

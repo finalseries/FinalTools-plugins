@@ -61,6 +61,10 @@ pub fn words(end: End) -> Text {
             "两边的游戏对不上了，联机已结束。进度都还在",
             "The two games got out of step, so the session ended. Your progress is kept",
         ),
+        End::Stuck => Text::new(
+            "连上了对方，但存档传不过去。换一个网络再试",
+            "You’re connected, but the saves can’t get through. Try another network",
+        ),
     }
 }
 
@@ -135,13 +139,9 @@ impl Linked {
         ))?;
         // By what each found where its save is from: the same on both computers, wherever they are.
         let clock = |late: i64| {
-            let wall = deal.clock.wrapping_sub(late.wrapping_mul(1000));
-            let says = when::to_unix(wall);
-            Clock {
-                says,
-                ahead: wall.div_euclid(1000) - says / 1000,
-                late,
-            }
+            // Neither is out of bounds: the link and the game see to it.
+            let (says, ahead) = when::from_the_wall(deal.clock - late * 1000);
+            Clock { says, ahead, late }
         };
         let clocks = [clock(own.late()), clock(deal.late)];
         let (games, clocks) = match deal.seat {

@@ -358,3 +358,116 @@ fn nobody_goes_further_than_where_the_other_stands() {
     links[0].stand(false);
     (3..delay + 5).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
 }
+
+#[test]
+fn another_guest_gets_in_when_the_first_gave_up() {
+    let game = tiny::gba();
+    let mine = || offer(&game, Vec::new(), &[(&game, "here")]);
+    let here = || Servers::Test(Vec::new());
+    let v4 = |socket: &UdpSocket| match socket.local_addr().unwrap() {
+        SocketAddr::V4(own) => own,
+        SocketAddr::V6(_) => unreachable!(),
+    };
+    let room = Link::new(mine(), [5; 16], true, Vec::new(), here()).unwrap();
+    let Code::Invitation { secret, places } = Code::find(&waits(&room)).unwrap() else {
+        panic!("no invitation")
+    };
+    // The room hears the first one, who never hears the room.
+    let way = UdpSocket::bind("127.0.0.1:0").unwrap();
+    way.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let first = Link::new(mine(), secret, false, vec![v4(&way)], here()).unwrap();
+    let mut all = [0; 2048];
+    let long = way.recv(&mut all).unwrap();
+    way.send_to(&all[..long], places[0]).unwrap();
+    until(|| (room.0.lock().place == Some(v4(&way))).then_some(()));
+    drop(first);
+    // The next one does not get to the room by itself.
+    let nobody = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let next = Link::new(mine(), secret, false, vec![v4(&nobody)], here()).unwrap();
+    assert!(room.answer(&Code::find(&waits(&next)).unwrap()));
+    assert_eq!((deal(&room).seat, deal(&next).seat), (0, 1));
+}
+
+#[test]
+fn nothing_is_played_once_it_has_ended() {
+    let game = tiny::gba();
+    let offers = [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")]));
+    let links = two(offers, |place| place);
+    links.iter().for_each(|l| drop(deal(l)));
+    links[0].put(1);
+    until(|| (!links[1].0.lock().flow.theirs.is_empty()).then_some(()));
+    links[0].mark(60, 1);
+    links[1].mark(60, 2);
+    until(|| links[1].ends());
+    assert!(!links[1].0.lock().flow.theirs.is_empty());
+    assert_eq!(links[1].take(0, Duration::ZERO), None);
+}
+
+/// A way for small packets only.
+fn narrow_way(to: SocketAddrV4) -> SocketAddrV4 {
+    let way = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(own) = way.local_addr().unwrap() else {
+        unreachable!()
+    };
+    way.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    std::thread::spawn(move || {
+        let mut all = [0; 2048];
+        let mut guest = None;
+        loop {
+            let (long, from) = match way.recv_from(&mut all) {
+                Ok(came) => came,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(_) => return,
+            };
+            let to = if from == SocketAddr::V4(to) {
+                guest
+            } else {
+                guest = Some(from);
+                Some(to.into())
+            };
+            if let Some(to) = to.filter(|_| long < 500) {
+                let _ = way.send_to(&all[..long], to);
+            }
+        }
+    });
+    own
+}
+
+#[test]
+fn saves_that_do_not_get_through_end_it() {
+    let game = tiny::gba();
+    let offers = [0, 1].map(|n| offer(&game, noise(3 * PART + n), &[(&game, "here")]));
+    let links = two(offers, narrow_way);
+    until(|| {
+        let all = links.iter().all(|l| l.phase() == Phase::Swaps(0));
+        all.then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    // They hear each other all the time, and that is not enough.
+    for link in &links {
+        let state = link.0.lock();
+        assert!(state.heard.unwrap().1.elapsed() < Duration::from_millis(400));
+        assert!(state.moved.elapsed() > Duration::from_millis(500));
+    }
+    links[0].0.lock().moved -= STUCK;
+    for link in &links {
+        assert_eq!(until(|| link.ends()), End::Stuck);
+    }
+}
+
+#[test]
+fn a_clock_that_cannot_be_is_not_taken() {
+    let game = tiny::gba();
+    for (clock, late) in [(i64::MIN, 0), (i64::MAX, 0), (0, i64::MIN), (0, i64::MAX)] {
+        let mine = || offer(&game, Vec::new(), &[(&game, "here")]);
+        let bad = Offer {
+            clock,
+            late,
+            ..mine()
+        };
+        let links = two([bad, mine()], |place| place);
+        for link in &links {
+            assert_eq!(until(|| link.ends()), End::Version);
+        }
+    }
+}

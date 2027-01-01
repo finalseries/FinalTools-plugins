@@ -134,13 +134,14 @@ pub fn on_the_wall(unix: u64) -> i64 {
     (unix as i64 + ahead(unix)) * 1000
 }
 
-/// When the clock on the person's wall says so, in milliseconds since 1970: what is given to somebody who reads it by that clock.
-/// In an hour that is left out here in spring there is no such moment, and it is one beside it: a game for two keeps how far that is
-/// from the wall, and goes by the wall ([`mgba_core::Clock::ahead`]).
-pub fn to_unix(wall: i64) -> i64 {
+/// When the clock on the person's wall says so, in milliseconds since 1970, and how many seconds the wall is ahead of that. The two
+/// together are always what the wall says, also in an hour that is left out here in spring: whoever reads the clock with both
+/// reads the same everywhere, as a game for two does ([`mgba_core::Clock`]).
+pub fn from_the_wall(wall: i64) -> (i64, i64) {
     let seconds = wall.div_euclid(1000);
     let near = seconds - ahead(seconds.max(0) as u64);
-    (seconds - ahead(near.max(0) as u64)) * 1000
+    let ahead = ahead(near.max(0) as u64);
+    ((seconds - ahead) * 1000, ahead)
 }
 
 /// How many days after 1601-01-01 it is.
@@ -173,7 +174,9 @@ mod tests {
     fn the_wall_is_read_back() {
         for unix in [1_800_000_000, 1_790_000_030, 1_780_000_059] {
             let wall = on_the_wall(unix);
-            assert_eq!(to_unix(wall), unix as i64 * 1000);
+            let (back, ahead) = from_the_wall(wall);
+            assert_eq!(back, unix as i64 * 1000);
+            assert_eq!(back + ahead * 1000, wall);
             // No place is further from the others.
             assert!((wall / 1000 - unix as i64).abs() <= 14 * 3600);
             let there = clock(unix);

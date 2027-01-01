@@ -364,6 +364,11 @@ fn a_clock_says_the_same_in_every_time_zone() {
     let hours: i64 = zone.parse().unwrap();
     assert_eq!(games[0].late() == LATE, hours == 8);
     assert_eq!(games[1].late(), 0);
+    // A broken one says nothing.
+    let mut broken = save.clone();
+    let end = broken.len() - 8;
+    broken[end..].copy_from_slice(&i64::MAX.to_le_bytes());
+    assert_eq!(Game::open(clock(), &broken).unwrap().late(), 0);
     // It is 2027-01-20 10:00:00 on the wall, wherever that is.
     let wall = 1_800_000_000 + 5 * 86_400 + 2 * 3600 - hours * 3600;
     let clocks = [LATE, 0].map(|late| Clock {
