@@ -1,0 +1,31 @@
+{
+  "version": "0.4.0",
+  "released": "2027-01-01",
+  "summary": "按住 Ctrl 拖文件，在圆环上选格式就转好",
+  "features": [
+    "先按住 Ctrl 再拖文件，鼠标旁出现圆环，拖到要的格式上放开就开始转",
+    "HEIC、WebP、AVIF、TIFF、相机 RAW 等图片转成 JPG、PNG 或 PDF",
+    "多个图片和 PDF 按文件名的顺序合成一个 PDF，保留链接、批注和书签",
+    "PDF 拆成单页，或每页转成一张图片",
+    "视频转成 MP4、WebM、GIF，或只留声音；音频转成 MP3、WAV、FLAC、M4A",
+    "Word、Markdown 和 TXT 互转，或转成网页",
+    "结果存在原文件旁边，不改原文件，也不覆盖任何文件",
+    "不用圆环也行：把文件拖进面板，或右键点文件，选「显示更多选项」›「文件工具」"
+  ],
+  "changes": [
+    "文件的右键菜单里多了「文件工具」：转换、压缩、调整尺寸、旋转、清除拍摄信息、合并和拆分 PDF",
+    "可以和「快捷圆环」一起用：同一个圆环既能打开应用，也能选格式；没装它时和以前一样"
+  ],
+  "needs": "HEIC、AVIF 和相机 RAW 要装微软商店里对应的扩展，没装时会说明",
+  "network": "平时不联网，文件不上传。只有第一次转视频或音频时，问过你才从 GitHub 下载 FFmpeg",
+  "running": "在后台等你按住 Ctrl 拖文件；可以在「管理中心 › 我的扩展」里关掉",
+  "cost": "免费",
+  "note": "以管理员身份运行的窗口里没有圆环",
+  "shots": [
+    { "file": "ring.png", "title": "按住 Ctrl 拖，选一个格式" },
+    { "file": "film.png", "title": "视频转 MP4、GIF，或只留声音" },
+    { "file": "words.png", "title": "Word 转 Markdown、网页、TXT" },
+    { "file": "files.png", "title": "也可以拖进面板" },
+    { "file": "made.png", "title": "每个文件都看得到结果" }
+  ]
+}

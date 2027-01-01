@@ -1,0 +1,1 @@
+For read-only inspection use Read when available. A PowerShell wrapper may add flags that a plain-read hook rejects. Refresh an existing file before modifying it if its revision changed. Follow AGENTS.md for checks and review.

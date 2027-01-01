@@ -23,8 +23,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
-use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, WriteOutcome};
+use ft_common::lang::Text;
+use ft_plugin_core::process::{self, AskFrom, FromProcess, ToProcess, MAX_FRAME};
+use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::settings::Value;
+use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
@@ -50,7 +53,7 @@ const LAST_READ: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What the person is told when something they typed or dropped is longer than a frame holds.
-pub const TOO_LONG: &str = "内容过长，插件没有收到，请减少后再试";
+pub const TOO_LONG: Text = Text::new("内容过长，扩展没有收到，请减少后再试", "This text is too long for the extension. Shorten it and try again");
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,12 +63,19 @@ pub struct Launch {
     /// The plug-in's own folder, there already. The process works in it.
     pub data_dir: PathBuf,
     pub dark: bool,
+    /// What the interface is in, as a tag: `en`.
+    pub language: &'static str,
+    /// Whether the program shows what the plug-in sends for its settings ([`Host::open_settings`]).
+    pub settings: bool,
+    /// Whether it is kept running, for a plug-in that may be ([`Host::stays`]). `None` for any other.
+    pub stays: Option<bool>,
 }
 
 /// What [`Host::next`] gives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    /// For the program to do, in order. It answers `Read`, `Write`, `Http` and `Save` with the number in the action.
+    /// For the program to do, in order. It answers `Read`, `Write`, `Http`, `Save` and `Tool` with the number in
+    /// the action.
     Action(Action),
     /// The plug-in is done with the last thing it was handed; everything it sent while at it came before this.
     Done,
@@ -195,8 +205,10 @@ impl Host {
             // Neither is what it reads of use, though a program it left behind may hold that pipe as well.
             writer.stop();
         })?;
-        let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark }, &[]));
+        let mut session = Session::new(limits);
+        session.may_stay = launch.stays.is_some();
+        let host = Host { process, job, out: started.outgoing, inbox, session, limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, language: launch.language.into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, previews: true, rings: true, answers: true, pastes: true, host: std::process::id(), stays: launch.stays }, &[]));
         Ok(host)
     }
 
@@ -247,7 +259,36 @@ impl Host {
 
     /// The panel opens, with what is kept for the plug-in; without a record the program keeps none.
     pub fn open(&mut self, record: Option<Record>) {
-        self.tell(|s| s.open(record));
+        self.open_from(None, record);
+    }
+
+    /// As [`Host::open`], from the plug-in's answer to the [`Host::ask`] of this number. The text it was about follows with
+    /// [`Host::input`].
+    pub fn open_from(&mut self, answer: Option<u32>, record: Option<Record>) {
+        self.tell(|s| s.open(answer, record));
+    }
+
+    /// Asks the plug-in, whose manifest has `answers`, what it has to say to `text`, with a panel open or not. The number is a higher
+    /// one each time, and [`Action::Answer`] names it. What was asked before is asked no more: its answer is passed over, and it is
+    /// not told of it if it waits still. None when nothing is asked: `text` is empty but for white space or longer than
+    /// [`process::MAX_ASK`], or the plug-in ends. Whether the text is one for this plug-in the program has seen before
+    /// ([`ft_plugin_core::manifest::Answers`]). One made with an SDK from before this never answers: it is [`Step::Done`] with the
+    /// question all the same.
+    pub fn ask(&mut self, text: &str, from: AskFrom) -> Option<u32> {
+        let mut asked = None;
+        self.tell(|s| asked = s.ask(text, from));
+        asked
+    }
+
+    /// How the service stands that the plug-in is an app of: before the first [`Host::open`], and whenever it changes. Never
+    /// for a plug-in that is no app: it is told of none, and its tools are refused.
+    pub fn app(&mut self, app: AppState) {
+        self.tell(|s| s.app(app));
+    }
+
+    /// How the person's account stands for the plug-in, as [`Host::app`]: never for one that does not use it.
+    pub fn account(&mut self, account: AccountState) {
+        self.tell(|s| s.account(account));
     }
 
     /// The panel closes, and the process goes on; [`Host::quit`] ends it.
@@ -255,8 +296,72 @@ impl Host {
         self.tell(Session::close);
     }
 
+    /// The person looks at the plug-in's settings, with its panel open or not, with what is kept for it. `session` is another
+    /// each time; [`Action::Settings`] names it.
+    pub fn open_settings(&mut self, session: u32, record: Option<Record>) {
+        self.tell(|s| s.open_settings(session, record));
+    }
+
+    /// The person set row `id` of them. The page as it is, when that is not to be had any more: the plug-in is not told then.
+    pub fn set(&mut self, id: &str, value: Value) -> Option<Action> {
+        let mut back = None;
+        self.tell(|s| back = s.set(id, value));
+        back
+    }
+
+    /// They look at them no more.
+    pub fn close_settings(&mut self) {
+        self.tell(Session::close_settings);
+    }
+
+    /// Whether they are open, to the program.
+    pub fn has_settings_open(&self) -> bool {
+        self.session.has_settings_open()
+    }
+
     pub fn theme(&mut self, dark: bool) {
         self.tell(|s| s.theme(dark));
+    }
+
+    /// The interface is in another language from now on, given as [`Launch::language`] is.
+    pub fn language(&mut self, language: &'static str) {
+        self.tell(|s| s.language(language));
+    }
+
+    /// The input window came up.
+    pub fn shown(&mut self) {
+        self.tell(Session::shown);
+    }
+
+    /// The person did this on the plug-in's strip.
+    pub fn strip(&mut self, act: Act) {
+        self.tell(|s| s.strip(act));
+    }
+
+    /// Show the file, or the folder, at `path`, in UTF-16 as Windows has it, beside the results. `number` is another one each time;
+    /// [`Action::Preview`] names it. What was wanted before is not any more.
+    pub fn preview(&mut self, number: u32, folder: bool, path: Vec<u16>) {
+        self.tell(|s| s.preview(Some((number, folder, path))));
+    }
+
+    /// Nothing is to be seen there any more.
+    pub fn preview_over(&mut self) {
+        self.tell(|s| s.preview(None));
+    }
+
+    /// Whether process `pid` is one the plug-in runs in: its own, or one it started.
+    pub fn has_process(&self, pid: u32) -> bool {
+        pid != 0 && (pid == self.process.id() || self.job.has(pid))
+    }
+
+    /// Whether it is kept running from now on, for a plug-in that was told so at its start ([`Launch::stays`]).
+    pub fn stays(&mut self, on: bool) {
+        self.tell(|s| s.stays(on));
+    }
+
+    /// The person is about to remove the plug-in. [`Action::Removal`] is its answer, which takes as long as the person does.
+    pub fn removing(&mut self) {
+        self.tell(Session::removing);
     }
 
     /// What was typed after the keyword, whole.
@@ -275,7 +380,7 @@ impl Host {
     }
 
     /// The answer to an [`Action::Read`]: `bytes` with `Data`. One to a request that is not open any more is passed over,
-    /// here and in the three below.
+    /// here and in the five below.
     pub fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) {
         self.tell(|s| s.file_read(request, outcome, bytes));
     }
@@ -295,6 +400,16 @@ impl Host {
         self.tell(|s| s.saved(request, outcome));
     }
 
+    /// The answer to an [`Action::Tool`]: `result` with `Done`.
+    pub fn tool_done(&mut self, request: RequestId, outcome: ToolOutcome, result: Vec<u8>) {
+        self.tell(|s| s.tool_done(request, outcome, result));
+    }
+
+    /// The answer to an [`Action::Pass`]: the pass with `Granted`.
+    pub fn passed(&mut self, request: RequestId, outcome: PassOutcome, pass: Vec<u8>) {
+        self.tell(|s| s.passed(request, outcome, pass));
+    }
+
     /// Tells the plug-in to end, and ends it when it has not after [`QUIT_GRACE`]. Nothing it sends from now on counts;
     /// what is left is [`Step::Ended`]. With its panel open it is told `Close` first, unless it is at work: then it hears of
     /// the end alone, which does not wait for it to get done.
@@ -302,7 +417,9 @@ impl Host {
         if !matches!(self.state, State::Starting(_) | State::Running) {
             return;
         }
+        // The panel's first: one that is not at work takes up one of the two before the end.
         self.session.close();
+        self.session.close_settings();
         self.hand_over();
         self.session.drop_waiting();
         // The writer's queue holds the few frames that may be on their way.
@@ -433,19 +550,28 @@ impl Host {
         if self.handling.is_some() || !matches!(self.state, State::Running) {
             return;
         }
-        let frame = loop {
+        let (frame, payload) = loop {
             let (message, payload) = match self.session.hand_over() {
                 Some(Outgoing::Message(message, payload)) => (message, payload),
                 Some(Outgoing::Own(message)) => (message, Vec::new()),
-                Some(Outgoing::Theme(dark)) => break wire::encode(&ToProcess::Theme { dark }, &[]),
+                Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
+                Some(Outgoing::Language(language)) => break (wire::encode(&ToProcess::Language { language: language.into() }, &[]), Vec::new()),
+                Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
+                Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
+                Some(Outgoing::Preview(Some((number, folder, path)))) => break (wire::encode(&ToProcess::Preview { number, folder }, &[]), ft_plugin_core::preview::payload(&path)),
+                Some(Outgoing::Preview(None)) => break (wire::encode(&ToProcess::PreviewOver, &[]), Vec::new()),
+                Some(Outgoing::Stays(on)) => break (wire::encode(&ToProcess::Stays { on }, &[]), Vec::new()),
+                Some(Outgoing::Ask { ask, text, from }) => break (wire::encode(&ToProcess::Ask { ask, text, from }, &[]), Vec::new()),
+                Some(Outgoing::Removing) => break (wire::encode(&ToProcess::Removing, &[]), Vec::new()),
                 None => return,
             };
-            let frame = wire::to_plugin(&message, &payload);
-            if wire::fits(&frame) {
-                break frame;
+            let frame = wire::to_plugin(&message, &[]);
+            if wire::fits(&frame) && payload.len() <= wire::MAX_PAYLOAD {
+                break (frame, payload);
             }
             self.session.too_long(message);
         };
+        let parts = frame_parts(frame, payload);
         // Not before the frame is made: that may take a while, and is not the plug-in's time.
         let (now, read) = {
             let state = self.inbox.state();
@@ -453,16 +579,21 @@ impl Host {
         };
         self.handed = read;
         self.handling = Some(now + self.limits.time_per_message);
-        self.say(frame);
+        if let Some([first, second]) = parts {
+            self.enqueue(first, second);
+        }
     }
 
-    /// In two pieces, so that a large frame is not copied once more. It [`wire::fits`]. One that does not go out is not
-    /// waited for longer than any other: a process that is gone is the reader's to tell, and one that reads nothing any
-    /// more runs out of time.
     fn say(&self, frame: Vec<u8>) {
         if let Ok(length) = process::prefix(&frame) {
-            let _ = self.out.enqueue(length.to_vec()).and_then(|()| self.out.enqueue(frame));
+            self.enqueue(length.to_vec(), frame);
         }
+    }
+
+    /// One that does not go out is not waited for longer than any other: a process that is gone is the reader's
+    /// to tell, and one that reads nothing any more runs out of time.
+    fn enqueue(&self, first: Vec<u8>, second: Vec<u8>) {
+        let _ = self.out.enqueue(first).and_then(|()| self.out.enqueue(second));
     }
 
     fn finish(&mut self, end: End) {
@@ -471,6 +602,20 @@ impl Host {
         self.session.drop_waiting();
         (self.state, self.handling) = (State::Ending(end, Some(Instant::now() + LAST_WAIT)), None);
     }
+}
+
+/// Keep two writer slots per frame. With a payload the JSON goes with the stream prefix
+/// so the writer can take the payload itself, without keeping a file read's spare capacity.
+fn frame_parts(frame: Vec<u8>, mut payload: Vec<u8>) -> Option<[Vec<u8>; 2]> {
+    let length = process::prefix_for_len(frame.len().checked_add(payload.len())?).ok()?;
+    if payload.is_empty() {
+        return Some([length.to_vec(), frame]);
+    }
+    let mut head = Vec::with_capacity(length.len() + frame.len());
+    head.extend_from_slice(&length);
+    head.extend_from_slice(&frame);
+    payload.shrink_to_fit();
+    Some([head, payload])
 }
 
 impl Drop for Host {
@@ -680,6 +825,37 @@ mod tests {
     }
 
     #[test]
+    fn both_writer_slots_together_are_the_original_stream() {
+        let mut expected = Vec::new();
+        let mut stream = Vec::new();
+        for size in [0, 1, 4096] {
+            let message = protocol::ToPlugin::File { request: RequestId(7), outcome: FileOutcome::Data { size } };
+            let payload = vec![0xff; size as usize];
+            process::write_frame(&mut expected, &wire::to_plugin(&message, &payload)).unwrap();
+            let original = payload.as_ptr();
+            let [first, second] = frame_parts(wire::to_plugin(&message, &[]), payload).unwrap();
+            if size == 0 {
+                assert_eq!(first.len(), wire::HEADER);
+            } else {
+                assert_eq!(second.as_ptr(), original);
+            }
+            stream.extend(first);
+            stream.extend(second);
+        }
+        assert_eq!(stream, expected);
+    }
+
+    #[test]
+    fn the_writer_does_not_hold_spare_payload_capacity() {
+        let mut bytes = Vec::with_capacity(1 << 20);
+        bytes.extend_from_slice(b"abc");
+        let message = protocol::ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Data { size: 3 } };
+        let [_, payload] = frame_parts(wire::to_plugin(&message, &[]), bytes).unwrap();
+        assert_eq!(payload, b"abc");
+        assert_eq!(payload.capacity(), payload.len());
+    }
+
+    #[test]
     fn the_reader_waits_for_room_and_the_end_comes_after_every_frame() {
         let to = inbox();
         let reader = {
@@ -791,7 +967,7 @@ mod tests {
 
     /// A host whose process is one that says nothing and goes on; what a plug-in would say is put in its inbox.
     fn silent() -> Host {
-        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
+        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, language: "en", settings: true, stays: None }, Limits::default(), || {}).unwrap();
         says(&host, &FromProcess::Ready { api: API });
         host
     }
@@ -913,6 +1089,23 @@ mod tests {
         assert_eq!(ended(&mut host), End::Fault(Fault::Request(RequestId(1))));
     }
 
+    /// One whose SDK is from before the questions says nothing to them, and is done with them.
+    #[test]
+    fn a_question_is_handed_over_as_any_message_and_may_come_to_nothing() {
+        let mut host = silent();
+        assert_eq!(host.ask("love", AskFrom::Typed), Some(1), "before it is ready");
+        assert_eq!(host.next(), None);
+        assert!(host.at_work());
+        does(&mut host);
+        assert!(!host.busy());
+        assert_eq!(host.ask("love", AskFrom::Keyword), Some(2));
+        says(&host, &FromProcess::Taken);
+        says_to(&host, &protocol::FromPlugin::Answer { ask: 2, answer: None });
+        assert_eq!(host.next(), Some(Step::Action(Action::Answer { ask: 2, answer: None })));
+        host.quit();
+        assert_eq!(host.ask("love", AskFrom::Typed), None);
+    }
+
     fn says_to(host: &Host, message: &protocol::FromPlugin) {
         assert!(host.inbox.put(wire::encode(message, &[])));
     }
@@ -966,7 +1159,7 @@ mod tests {
         assert!(!host.busy());
         // Not even ready, with `Open` waiting.
         let exe = host_program();
-        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
+        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, language: "en", settings: true, stays: None }, Limits::default(), || {}).unwrap();
         host.open(None);
         assert!(host.busy());
         host.quit();

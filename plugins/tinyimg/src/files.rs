@@ -21,6 +21,9 @@ pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// How much of an original's name is kept in the result's, in the UTF-16 units a file system counts, which takes 255.
 const MAX_STEM: usize = 200;
 
+/// Feed the hasher the same slices in memory and on disk. A Hasher may care where each write ends.
+const HASH_CHUNK: usize = 64 * 1024;
+
 /// A file as it was when this plug-in wrote or read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
@@ -45,12 +48,9 @@ impl Known {
     /// Reads a file of `most` bytes at most; a longer one is [`ErrorKind::FileTooLarge`], also one that grows meanwhile.
     pub fn read(path: &Path, most: u64) -> io::Result<(Known, Vec<u8>)> {
         let file = File::open(path)?;
-        let modified = file.metadata()?.modified()?;
-        let mut bytes = Vec::new();
-        file.take(most + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > most {
-            return Err(ErrorKind::FileTooLarge.into());
-        }
+        let metadata = file.metadata()?;
+        let modified = metadata.modified()?;
+        let bytes = read_bytes(file, metadata.len(), most)?;
         Ok((Known::new(path, &bytes, modified), bytes))
     }
 
@@ -66,9 +66,35 @@ impl Known {
 
     /// The file at `path` is this one.
     fn is_at(&self, path: &Path) -> bool {
-        self.seems_at(path)
-            && Known::read(path, self.size)
-                .is_ok_and(|(now, _)| now.same(self) && now.modified == self.modified)
+        self.seems_at(path) && self.check_file(path).unwrap_or(false)
+    }
+
+    fn check_file(&self, path: &Path) -> io::Result<bool> {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.len() != self.size || metadata.modified()? != self.modified {
+            return Ok(false);
+        }
+        self.matches_contents(file)
+    }
+
+    fn matches_contents(&self, mut reader: impl Read) -> io::Result<bool> {
+        let mut left = usize::try_from(self.size).map_err(|_| ErrorKind::FileTooLarge)?;
+        let mut buffer = vec![0; left.min(HASH_CHUNK)];
+        let mut hasher = DefaultHasher::new();
+        while left > 0 {
+            let part = &mut buffer[..left.min(HASH_CHUNK)];
+            reader.read_exact(part)?;
+            hasher.write(part);
+            left -= part.len();
+        }
+        // A file that grew while we read it no longer matches.
+        loop {
+            match reader.read(&mut [0]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                n => return Ok(n? == 0 && hasher.finish() == self.hash),
+            }
+        }
     }
 
     /// By its length and time alone, without reading it.
@@ -78,11 +104,8 @@ impl Known {
     }
 
     /// Takes it away again, unless somebody changed it.
-    pub fn remove(&self) -> io::Result<()> {
-        if let Some(aside) = self.take_aside()? {
-            let _ = fs::remove_file(aside);
-        }
-        Ok(())
+    pub fn remove(&self) -> io::Result<Option<String>> {
+        Ok(self.take_aside()?.and_then(discard))
     }
 
     /// Moves the file out of its place, where it still is what it was. It is looked at once more after the move, when
@@ -102,9 +125,49 @@ impl Known {
     }
 }
 
+/// Leave room to check for EOF without doubling the buffer. The length may already be out of date.
+fn read_bytes(file: impl Read, len: u64, most: u64) -> io::Result<Vec<u8>> {
+    let hint = len.min(most).min(crate::state::MAX_FILE_BYTES);
+    let capacity = usize::try_from(hint + 1).map_err(|_| ErrorKind::OutOfMemory)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity)?;
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    // A much smaller picture needn't keep the original allocation while waiting for compression.
+    if bytes.len() < capacity / 2 {
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(bytes.len()).is_ok() {
+            smaller.extend_from_slice(&bytes);
+            return Ok(smaller);
+        }
+    }
+    Ok(bytes)
+}
+
+/// The old name is free even if Windows refuses to delete the file under its temporary name.
+fn discard(aside: PathBuf) -> Option<String> {
+    #[cfg(test)]
+    let _lock = crate::tests::LOCK_DISCARD.replace(false).then(|| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&aside)
+            .unwrap()
+    });
+    match fs::remove_file(&aside) {
+        Ok(()) => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => Some(format!("旧结果未能删除，临时文件在 {}", aside.display())),
+    }
+}
+
 fn hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
+    for part in bytes.chunks(HASH_CHUNK) {
+        hasher.write(part);
+    }
     hasher.finish()
 }
 
@@ -162,13 +225,13 @@ fn bring_back(bin: &Path, path: &Path) -> io::Result<()> {
     })
 }
 
-/// The result for `original`, in place of `before` when there is one.
+/// The result for `original`, in place of `before` when there is one, and any cleanup warning.
 pub fn write(
     original: &Path,
     format: Format,
     before: Option<&Known>,
     bytes: &[u8],
-) -> io::Result<Known> {
+) -> io::Result<(Known, Option<String>)> {
     if let Some(before) = before.filter(|b| b.seems_at(&b.path)) {
         if let Some(written) = replace(before, bytes)? {
             return Ok(written);
@@ -183,7 +246,7 @@ pub fn write(
         };
         let path = original.with_file_name(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok(fill(file, &path, bytes)?.known),
+            Ok(file) => return Ok((fill(file, &path, bytes)?.known, None)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -253,8 +316,13 @@ fn time_to_keep(file: &File, now: SystemTime) -> SystemTime {
 
 /// Whole or not at all: a file that could not be filled goes.
 fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
+    let written = if bytes.is_empty() {
+        Err(ErrorKind::InvalidData.into())
+    } else {
+        file.write_all(bytes)
+    };
     // Set by hand the time is final, whenever the file is closed.
-    let filled = file.write_all(bytes).and_then(|()| {
+    let filled = written.and_then(|()| {
         file.set_modified(time_to_keep(&file, SystemTime::now()))?;
         file.metadata()?.modified()
     });
@@ -272,7 +340,7 @@ fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
 }
 
 /// The old file goes when the new one is there whole. `None`: somebody changed the old one, which stays.
-fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
+fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<(Known, Option<String>)>> {
     let new = New::beside(&before.path, bytes)?;
     let placed = before.take_aside().and_then(|old| {
         let Some(old) = old else { return Ok(None) };
@@ -285,8 +353,7 @@ fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
         new.remove();
         return placed.map(|_| None);
     };
-    let _ = fs::remove_file(&old);
-    Ok(Some(new.known_at(&before.path)))
+    Ok(Some((new.known_at(&before.path), discard(old))))
 }
 
 /// A file just written, and still open.
@@ -357,6 +424,17 @@ mod tests {
     use super::*;
     use crate::tests::Folder;
 
+    fn write(
+        original: &Path,
+        format: Format,
+        before: Option<&Known>,
+        bytes: &[u8],
+    ) -> io::Result<Known> {
+        let (written, warning) = super::write(original, format, before, bytes)?;
+        assert_eq!(warning, None);
+        Ok(written)
+    }
+
     fn name(written: &Known) -> String {
         written
             .path
@@ -383,6 +461,18 @@ mod tests {
         assert_eq!(long.chars().count(), MAX_STEM + 4);
         let long = output_name(&format!("{}.png", "𠮷".repeat(120)), Format::Png).0;
         assert_eq!(long.encode_utf16().count(), MAX_STEM + 4);
+    }
+
+    #[test]
+    fn an_empty_result_never_reaches_the_recycle_bin_or_the_output() {
+        let dir = Folder::new();
+        let original = dir.file("a.png", b"original");
+        let (known, _) = Known::read(&original, 100).unwrap();
+        let recycle = |_: &Path| panic!("the original must stay where it is");
+        assert!(replace_original(&known, &[], recycle).is_err());
+        assert!(write(&original, Format::Png, None, &[]).is_err());
+        assert_eq!(dir.names(), ["a.png"]);
+        assert_eq!(fs::read(&original).unwrap(), b"original");
     }
 
     #[test]
@@ -475,19 +565,84 @@ mod tests {
         assert_eq!(fs::read(&stream).unwrap(), b"the person's");
     }
 
+    #[test]
+    fn verification_reads_whole_chunks_even_across_short_reads() {
+        let dir = Folder::new();
+        let n = HASH_CHUNK;
+        for len in [0, 1, n - 1, n, n + 1, 2 * n] {
+            let bytes: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = dir.file("a.png", &bytes);
+            let (known, _) = Known::read(&path, len as u64).unwrap();
+            assert!(known.untouched());
+            let (first, rest) = bytes.split_at(len.min(3));
+            assert!(known.matches_contents(first.chain(rest)).unwrap());
+            let longer = bytes.as_slice().chain(&b"x"[..]);
+            assert!(!known.matches_contents(longer).unwrap());
+            if len > 0 {
+                let short = known.matches_contents(&bytes[..len - 1]).unwrap_err();
+                assert_eq!(short.kind(), ErrorKind::UnexpectedEof);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_error_is_not_the_end_of_the_file() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failed"))
+            }
+        }
+        let known = Known::new(Path::new("a.png"), b"abc", UNIX_EPOCH);
+        assert!(known.matches_contents((&b"ab"[..]).chain(Broken)).is_err());
+        assert!(known.matches_contents((&b"abc"[..]).chain(Broken)).is_err());
+    }
+
+    fn edit_at_same_time(path: &Path, bytes: &[u8], modified: SystemTime) {
+        let mut file = File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_last_moment_edit_to_the_original_comes_back_from_the_bin() {
+        let dir = Folder::new();
+        let mut bytes = vec![1; HASH_CHUNK + 1];
+        let path = dir.file("a.png", &bytes);
+        let (original, _) = Known::read(&path, bytes.len() as u64).unwrap();
+        bytes[HASH_CHUNK] = 2;
+        let changed = replace_original(&original, b"new", |from| {
+            let bin = dir.0.join("bin.png");
+            move_new(from, &bin).unwrap();
+            edit_at_same_time(&bin, &bytes, original.modified);
+            assert!(original.seems_at(&bin));
+            Some(bin)
+        });
+        assert_eq!(changed.err().unwrap().kind(), ErrorKind::ResourceBusy);
+        assert_eq!(dir.names(), ["a.png"]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
     /// Regression: length and time alone were compared.
     #[test]
     fn a_change_of_the_same_length_and_time_is_seen() {
         let dir = Folder::new();
-        let written = write(&dir.file("a.png", b""), Format::Png, None, b"one").unwrap();
-        let time = fs::metadata(&written.path).unwrap().modified().unwrap();
-        fs::write(&written.path, b"two").unwrap();
-        let file = OpenOptions::new().write(true).open(&written.path).unwrap();
-        file.set_modified(time).unwrap();
-        drop(file);
-        assert!(!written.untouched());
-        written.remove().unwrap();
-        assert_eq!(fs::read(&written.path).unwrap(), b"two");
+        let path = dir.file("a.png", b"original");
+        let mut bytes = vec![1; 2 * HASH_CHUNK + 1];
+        let written = write(&path, Format::Png, None, &bytes).unwrap();
+        assert!(written.untouched());
+        for i in [0, HASH_CHUNK, bytes.len() - 1] {
+            bytes[i] = 2;
+            edit_at_same_time(&written.path, &bytes, written.modified);
+            assert!(written.seems_at(&written.path));
+            assert!(!written.untouched());
+            written.remove().unwrap();
+            assert_eq!(fs::read(&written.path).unwrap(), bytes);
+            bytes[i] = 1;
+        }
+        let next = write(&path, Format::Png, Some(&written), b"new").unwrap();
+        assert_eq!(name(&next), "a.min (1).png");
+        assert_eq!(fs::read(path).unwrap(), b"original");
     }
 
     /// Regression: it stayed under its passing name, and nobody was told.
@@ -543,6 +698,26 @@ mod tests {
         assert_eq!(Known::read(&path, 5).unwrap().1, b"12345");
         let long = Known::read(&path, 4).unwrap_err();
         assert_eq!(long.kind(), ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn read_checks_the_limit_even_when_the_file_grows() {
+        let mut input = &b"123456"[..];
+        let err = read_bytes(&mut input, 2, 4).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(input, b"6");
+        assert_eq!(read_bytes(input, 0, 1).unwrap(), b"6");
+    }
+
+    #[test]
+    fn read_uses_the_actual_size_when_the_file_shrinks() {
+        let bytes = read_bytes(&b"abc"[..], u64::MAX, 65_536).unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(bytes.capacity() < 65_536);
+        let dir = Folder::new();
+        let path = dir.file("empty.png", b"");
+        assert!(Known::read(&path, 0).unwrap().1.is_empty());
+        assert!(Known::read(&path, u64::MAX).unwrap().1.is_empty());
     }
 
     #[test]

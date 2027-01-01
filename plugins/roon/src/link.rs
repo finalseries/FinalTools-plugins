@@ -1,20 +1,26 @@
 //! The one thread that speaks with the Roon Server: it finds the server, connects, registers this extension, listens to
 //! the zones and does what the person asks. Whatever breaks, it starts over, until it is told to stop.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::browse::{self, Heard, Page, Step};
-use crate::kept::Kept;
+use crate::air::Far;
+use crate::browse;
+use crate::here::{self, Here};
+use crate::kept::{Kept, Look, Source};
 use crate::keys::{Keys, Press};
 use crate::moo::{Body, Message, Verb};
 use crate::queue::{self, Queued};
+use crate::random;
 use crate::socket;
 use crate::sood::Server;
+use crate::stage::Nest;
+use crate::tube;
 use crate::zones::{clean, Zones};
 
 /// Roon knows this extension by it. Another one would have to be enabled anew by everybody.
@@ -27,12 +33,52 @@ const PAIRING: &str = "com.roonlabs.pairing:1";
 const PING: &str = "com.roonlabs.ping:1";
 /// The first port a Roon Server tries, for an address typed without one.
 const USUAL_PORT: u16 = 9330;
-/// A cover's sides in pixels: twice the height the panel draws it with, for a screen at 200 %.
-const COVER: u32 = 320;
-/// And those of one in a list.
-const THUMB: u32 = 96;
+/// After so many attempts for nothing they are made less often, until the person looks.
+const TRIES: u32 = 20;
+/// How large a cover is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// What plays, on a TV.
+    Screen,
+    /// What plays.
+    Large,
+    /// One of the covers of the person's own lists.
+    Middle,
+    /// One in a list.
+    Small,
+}
 
-/// What the person, or the panel for them, wants.
+impl Side {
+    /// In pixels: twice what the window draws it with, for a screen at 200 %; and what a TV draws it with.
+    pub(crate) fn pixels(self) -> u32 {
+        match self {
+            Side::Screen => 800,
+            Side::Large => 512,
+            Side::Middle => 224,
+            Side::Small => 144,
+        }
+    }
+}
+
+/// Where a song is to go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The list with this id, which is called this.
+    List(String, String),
+    /// One that is made for it, with this name.
+    New(String),
+}
+
+impl Target {
+    /// What the list is called.
+    pub fn name(&self) -> &str {
+        match self {
+            Target::List(_, name) | Target::New(name) => name,
+        }
+    }
+}
+
+/// What the person, or the window for them, wants.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
     /// `play`, `pause`, `stop`, `previous` or `next`.
@@ -69,6 +115,19 @@ pub enum Order {
     },
     /// Tell no queue any more.
     Unqueue,
+    /// What plays from YouTube has a heart from here on, or none any more.
+    Love(bool),
+    /// What was heard from YouTube is not to be known any more.
+    Forget,
+    /// What plays from YouTube is to be in one of the person's lists. Which there are is told next.
+    Save,
+    /// The song that was asked about with this number goes there.
+    SaveIn {
+        ask: u64,
+        list: Target,
+    },
+    /// Claude is to choose songs that the person may like.
+    Pick,
     /// These outputs play the same, which is what the first one's zone has.
     Group(Vec<String>),
     /// This output plays by itself.
@@ -101,22 +160,11 @@ pub enum Order {
         output: String,
         on: bool,
     },
-    /// A step of a search. What it has to play it plays on `output`.
-    Browse {
-        output: String,
-        step: Step,
-        ask: u64,
-    },
-    /// The items from this one on of the list at this level.
-    More {
-        level: u64,
-        from: usize,
-        ask: u64,
-    },
-    Cover(String),
-    /// A small one.
-    Thumb {
+    /// A cover, told as a [`News::Picture`].
+    Picture {
         key: String,
+        side: Side,
+        /// Comes back with the answer.
         ask: u64,
     },
     /// Remember the zone of this output.
@@ -125,17 +173,65 @@ pub enum Order {
     Shown(String),
     /// These hotkeys from now on.
     Keys(Keys),
+    /// How the window is to be the next time.
+    Look(Look),
+    /// The person looks: no longer rest between two attempts.
+    Now,
     Choose(Server),
     /// A server's address as typed.
     Address(String),
     /// Leave this server and look at which there are.
     Leave,
+    /// The music comes from there from now on.
+    Source(Source),
+    /// YouTube is played by a browser that is not seen, or not.
+    Compat(bool),
+    /// It is, because the other way did not do it, until the player is opened the next time. That is not remembered.
+    CompatOnce,
+    /// Songs of YouTube's are played as in their films, or not.
+    Film(bool),
+    /// Whether a film would be seen just now.
+    Watch(bool),
+    /// This computer is one of Roon's speakers, or not.
+    Here(bool),
+    /// What this computer plays is heard on the TV that shows it, or here again. With `hush` it rests first: nobody is to be
+    /// surprised by it.
+    Air {
+        on: bool,
+        hush: bool,
+    },
+    /// YouTube is heard on this TV, or on this computer.
+    Place(Option<u64>),
+    /// Link the TV that shows this code, or forget how that went the last time.
+    Link(Option<String>),
+    Unlink(u64),
+    /// The person's own account at YouTube. The page for it is in this window, or in one of its own.
+    SignIn(Option<Nest>),
+    SignOut,
+    /// Once more what did not play.
+    Retry,
+    /// No more of the ad before the song.
+    Skip,
     Stop,
 }
 
 /// What there is to show.
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
+    /// The music comes from there from now on, and this output was chosen there. All from before is over.
+    Source {
+        source: Source,
+        output: Option<String>,
+    },
+    /// How it is with this computer as one of Roon's speakers; none when it is not to be one.
+    Here(Option<here::Standing>),
+    /// How things are with YouTube, each time that is another.
+    Tube(tube::Standing),
+    /// There is this to say.
+    Said {
+        text: String,
+        wrong: bool,
+    },
     Looking,
     /// The servers to choose from, or none, and the typed address that did not answer.
     Found {
@@ -149,12 +245,10 @@ pub enum News {
     /// The server does not take the extension, and says why.
     Refused(String),
     Zones(Zones),
-    Cover {
+    /// The answer to an [`Order::Picture`].
+    Picture {
         key: String,
-        picture: Option<Vec<u8>>,
-    },
-    /// The answer to an [`Order::Thumb`].
-    Thumb {
+        side: Side,
         ask: u64,
         picture: Option<Vec<u8>>,
     },
@@ -163,9 +257,10 @@ pub enum News {
         ask: u64,
         items: Option<Vec<Queued>>,
     },
-    /// An [`Order::Transfer`] was done.
+    /// An [`Order::Transfer`] was done, or was not, which is told as well.
     Moved {
         ask: u64,
+        done: bool,
     },
     /// The hotkeys there are, and which of them another program has.
     Keys {
@@ -174,7 +269,7 @@ pub enum News {
         /// Whether they are remembered: none when they are the ones from before.
         kept: Option<bool>,
     },
-    /// The hotkeys are for the zone from before again, once the process starts anew.
+    /// The local copy of the settings could not be saved.
     Unkept,
     /// The server did not do something that was asked.
     Failed,
@@ -183,18 +278,27 @@ pub enum News {
         ask: u64,
         done: bool,
     },
-    /// What became of an [`Order::Browse`] or an [`Order::More`]. Nothing for one that another came after.
-    Browse {
-        ask: u64,
-        heard: Heard,
-    },
     Lost,
 }
 
 pub enum Input {
     Order(Order),
+    /// A request to the server's browser, by its method. The answer's body comes back; nothing does when it was refused or
+    /// there is no connection, and then the other end is told by `answer` being dropped.
+    Call {
+        method: &'static str,
+        body: Value,
+        answer: Sender<Value>,
+        opening: Option<crate::finder::Opening>,
+    },
     /// From the thread that listens to connection `.0`: a message, or none at its end.
     Heard(u64, Option<Vec<u8>>),
+    /// From this computer as a speaker, the one with this number.
+    Here(u64, here::Standing),
+    /// For the source that is YouTube.
+    Tube(tube::Heard),
+    /// What is not saved yet is to be saved now, and all goes on. The other end is dropped once that is done.
+    Save(Sender<()>),
 }
 
 /// How long to wait for what. Shorter in tests.
@@ -202,6 +306,8 @@ pub enum Input {
 pub struct Patience {
     /// Between two attempts.
     pub rest: Duration,
+    /// The same after [`TRIES`] of them: the server may be off, or the computer elsewhere, for days.
+    pub long: Duration,
     /// Until a server without an answer to the registration is taken to wait for the person.
     pub enable: Duration,
     /// Until a server that was sent a token and says nothing is asked again without it: one whose leave was taken back
@@ -216,6 +322,7 @@ impl Default for Patience {
     fn default() -> Patience {
         Patience {
             rest: Duration::from_secs(3),
+            long: Duration::from_secs(30),
             enable: Duration::from_millis(700),
             token: Duration::from_secs(5),
             silence: Duration::from_secs(10),
@@ -233,15 +340,76 @@ pub trait Way {
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server>;
 }
 
+/// What the thread has whatever it speaks with: the way out, and what is remembered.
+pub struct Desk<W> {
+    pub way: W,
+    pub kept: Kept,
+    /// The last save went wrong. It is tried once more at the end.
+    pub unsaved: bool,
+    /// The way of the sound to a TV.
+    pub far: Arc<Far>,
+}
+
+impl<W: Way> Desk<W> {
+    pub fn new(way: W, kept: Kept) -> Desk<W> {
+        Desk {
+            way,
+            kept,
+            unsaved: false,
+            far: Arc::default(),
+        }
+    }
+
+    pub fn save(&mut self) -> bool {
+        self.kept.saved += 1;
+        let saved = self.way.save(&self.kept);
+        self.unsaved = !saved;
+        saved
+    }
+
+    pub fn save_or_warn(&mut self) {
+        if !self.save() {
+            self.way.tell(News::Unkept);
+        }
+    }
+
+    pub fn keys(&mut self, kept: Option<bool>) {
+        let keys = self.kept.keys.clone();
+        let taken = self.way.keys(&keys);
+        self.way.tell(News::Keys { keys, taken, kept });
+    }
+
+    /// Does an order that is the same for every source; gives any other back.
+    pub fn does(&mut self, order: Order) -> Option<Order> {
+        match order {
+            Order::Keys(keys) => {
+                self.kept.keys = keys;
+                let kept = self.save();
+                self.keys(Some(kept));
+            }
+            Order::Look(look) => {
+                self.kept.look = look;
+                self.save_or_warn();
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    /// What is remembered may not be saved yet.
+    pub fn close(&mut self) {
+        if self.unsaved {
+            self.save();
+        }
+    }
+}
+
 pub struct Link<W> {
-    way: W,
+    desk: Desk<W>,
     inputs: Receiver<Input>,
     /// For the threads that listen.
     back: Sender<Input>,
     patience: Patience,
-    kept: Kept,
-    /// The last save went wrong. It is tried once more at the end.
-    unsaved: bool,
     /// The address the person typed, while it is not known to be right.
     typed: Option<String>,
     /// The person left a server: the next one is theirs to name, also when only one answers.
@@ -249,10 +417,24 @@ pub struct Link<W> {
     /// Leave the token out of the next registration.
     without_token: bool,
     connections: u64,
+    /// Attempts since a server was there, or the person looked.
+    tries: u32,
+    /// This stays, and so may be a speaker.
+    pub stays: bool,
+    speaker: Option<Speaker>,
+}
+
+/// This computer as a speaker of the server there.
+struct Speaker {
+    number: u64,
+    of: IpAddr,
+    here: Here,
 }
 
 enum End {
     Stop,
+    /// The music is to come from elsewhere.
+    Switch,
     /// Start over at once.
     Again,
     /// Start over after a rest.
@@ -266,13 +448,8 @@ enum Asked {
     Zones,
     Action,
     Volume(u64),
-    Step(u64),
-    Load {
-        ask: u64,
-        from: usize,
-    },
-    Cover(String),
-    Thumb(u64),
+    Call(Sender<Value>),
+    Picture(String, Side, u64),
     /// The subscription with this key.
     Queue(u64),
     Moved(u64),
@@ -295,27 +472,9 @@ struct Talk {
     subscribed: bool,
     waiting_told: bool,
     zones: Zones,
-    browsing: Browsing,
     /// The queue that is told: which order it was, its zone and the key of the subscription.
     queue: Option<(u64, String, u64)>,
     queues: u64,
-}
-
-/// The place in what was found, as the server has it.
-#[derive(Default)]
-struct Browsing {
-    /// The last step that was asked for.
-    ask: u64,
-    output: String,
-    /// That step opens something.
-    opens: bool,
-    level: u64,
-    /// The one before the last step.
-    before: u64,
-    /// The levels under this one that led to one thing only, and were passed through both ways.
-    passed: Vec<u64>,
-    /// The last of them while the step after it has no answer. If that leads nowhere, this is the place.
-    through: Option<Page>,
 }
 
 impl Drop for Talk {
@@ -327,30 +486,32 @@ impl Drop for Talk {
 impl<W: Way> Link<W> {
     /// `back` leads to `inputs`.
     pub fn new(
-        way: W,
+        desk: Desk<W>,
         patience: Patience,
-        kept: Kept,
         back: Sender<Input>,
         inputs: Receiver<Input>,
     ) -> Link<W> {
         Link {
-            way,
+            desk,
             inputs,
             back,
             patience,
-            kept,
-            unsaved: false,
             typed: None,
             choosing: false,
             without_token: false,
-            connections: 0,
+            // What is still to come from a connection of one before this is not for it.
+            connections: random() as u64 >> 1,
+            tries: 0,
+            stays: false,
+            speaker: None,
         }
     }
 
-    /// Until it is told to stop.
-    pub fn work(mut self) {
-        self.way.tell(News::Looking);
-        self.keys(None);
+    /// Until it is told to stop; then nothing comes back. All comes back when the music is to come from elsewhere.
+    pub fn work(mut self) -> Option<(Desk<W>, Receiver<Input>)> {
+        self.desk.way.tell(News::Looking);
+        // It is asked for anew.
+        self.desk.far.place(false);
         loop {
             let end = match self.reach() {
                 Ok((at, connection)) => self.talk(at, connection),
@@ -360,11 +521,13 @@ impl<W: Way> Link<W> {
                 End::Later => self.rest(),
                 end => end,
             };
-            if let End::Stop = end {
-                if self.unsaved {
-                    self.save();
+            match end {
+                End::Stop => {
+                    self.desk.close();
+                    return None;
                 }
-                return;
+                End::Switch => return Some((self.desk, self.inputs)),
+                End::Again | End::Later => {}
             }
         }
     }
@@ -372,15 +535,15 @@ impl<W: Way> Link<W> {
     /// Finds a server and connects: the one used last where it was last, or where it is now, or the only one there is.
     fn reach(&mut self) -> Result<(SocketAddr, (socket::Sender, socket::Receiver)), End> {
         if let Some(typed) = &self.typed {
-            self.kept.at = resolve(typed);
+            self.desk.kept.at = resolve(typed);
         }
-        if let Some(at) = self.kept.at {
+        if let Some(at) = self.desk.kept.at {
             if let Ok(connection) = socket::connect(at) {
                 return Ok((at, connection));
             }
         }
-        let mut servers = self.way.find(self.kept.server.as_deref());
-        let wanted = |s: &Server| self.kept.server.as_ref().is_none_or(|id| *id == s.id);
+        let mut servers = self.desk.way.find(self.desk.kept.server.as_deref());
+        let wanted = |s: &Server| self.desk.kept.server.as_ref().is_none_or(|id| *id == s.id);
         let mut fitting = servers.iter().filter(|s| wanted(s));
         // Nor is an address that was typed exchanged for another in silence.
         let free = !self.choosing && self.typed.is_none();
@@ -390,7 +553,7 @@ impl<W: Way> Link<W> {
             }
         }
         servers.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-        self.way.tell(News::Found {
+        self.desk.way.tell(News::Found {
             servers,
             failed: self.typed.clone(),
         });
@@ -399,18 +562,29 @@ impl<W: Way> Link<W> {
 
     /// Lets some time go by, unless the person wants something.
     fn rest(&mut self) -> End {
-        let by = Instant::now() + self.patience.rest;
+        self.tries += 1;
+        let rest = match self.tries > TRIES {
+            true => self.patience.long,
+            false => self.patience.rest,
+        };
+        let by = Instant::now() + rest;
         loop {
             match self
                 .inputs
                 .recv_timeout(by.saturating_duration_since(Instant::now()))
             {
+                Ok(Input::Order(Order::Now)) => {
+                    self.tries = 0;
+                    return End::Again;
+                }
                 Ok(Input::Order(order)) => {
                     if let Some(end) = self.order(order) {
                         return end;
                     }
                 }
-                Ok(Input::Heard(..)) => {}
+                Ok(Input::Here(from, standing)) => self.speaks(from, standing),
+                Ok(Input::Save(_done)) => self.desk.close(),
+                Ok(Input::Heard(..) | Input::Call { .. } | Input::Tube(_)) => {}
                 Err(RecvTimeoutError::Timeout) => return End::Again,
                 Err(RecvTimeoutError::Disconnected) => return End::Stop,
             }
@@ -419,72 +593,68 @@ impl<W: Way> Link<W> {
 
     /// An order about which server, or none of the kind.
     fn order(&mut self, order: Order) -> Option<End> {
-        match order {
+        match self.desk.does(order)? {
             Order::Stop => return Some(End::Stop),
+            Order::Source(source) => {
+                if self.desk.kept.source == source {
+                    return None;
+                }
+                self.desk.kept.source = source;
+                self.desk.save_or_warn();
+                return Some(End::Switch);
+            }
             Order::Keep(output) => {
-                self.kept.output = Some(output.clone());
-                self.kept.shown = Some(output);
-                self.save_shown();
+                self.desk.kept.output = Some(output.clone());
+                self.desk.kept.shown = Some(output);
+                self.desk.save_or_warn();
                 return None;
             }
             Order::Shown(output) => {
-                if self.kept.shown.as_ref() != Some(&output) {
-                    self.kept.shown = Some(output);
-                    self.save_shown();
+                if self.desk.kept.shown.as_ref() != Some(&output) {
+                    self.desk.kept.shown = Some(output);
+                    self.desk.save_or_warn();
                 }
                 return None;
             }
-            Order::Keys(keys) => {
-                self.kept.keys = keys;
-                let kept = self.save();
-                self.keys(Some(kept));
+            Order::Here(on) => {
+                self.desk.kept.here.on = on;
+                self.desk.save_or_warn();
+                self.be_speaker(self.desk.kept.at.map(|at| at.ip()));
+                return None;
+            }
+            Order::Air { on, hush } => {
+                if let Some(speaker) = self.speaker.as_ref().filter(|_| hush) {
+                    speaker.here.hush();
+                }
+                self.desk.far.place(on);
                 return None;
             }
             Order::Choose(server) => {
                 self.choosing = false;
                 self.typed = None;
-                self.kept.server = Some(server.id);
-                self.kept.at = Some(server.at);
+                self.desk.kept.server = Some(server.id);
+                self.desk.kept.at = Some(server.at);
             }
             Order::Address(address) => {
                 self.choosing = false;
                 self.typed = Some(address);
-                self.kept.server = None;
+                self.desk.kept.server = None;
             }
             // Too late, or no server.
             Order::Press { .. } => {
-                self.way.tell(News::Failed);
+                self.desk.way.tell(News::Failed);
                 return None;
             }
             Order::Leave => {
                 self.choosing = true;
                 self.typed = None;
-                self.kept.server = None;
-                self.kept.at = None;
+                self.desk.kept.server = None;
+                self.desk.kept.at = None;
             }
             _ => return None,
         }
-        self.way.tell(News::Looking);
+        self.desk.way.tell(News::Looking);
         Some(End::Again)
-    }
-
-    fn save(&mut self) -> bool {
-        self.kept.saved += 1;
-        let saved = self.way.save(&self.kept);
-        self.unsaved = !saved;
-        saved
-    }
-
-    fn save_shown(&mut self) {
-        if !self.save() {
-            self.way.tell(News::Unkept);
-        }
-    }
-
-    fn keys(&mut self, kept: Option<bool>) {
-        let keys = self.kept.keys.clone();
-        let taken = self.way.keys(&keys);
-        self.way.tell(News::Keys { keys, taken, kept });
     }
 
     fn talk(
@@ -516,7 +686,6 @@ impl<W: Way> Link<W> {
             subscribed: false,
             waiting_told: false,
             zones: Zones::default(),
-            browsing: Browsing::default(),
             queue: None,
             queues: 0,
         };
@@ -531,6 +700,26 @@ impl<W: Way> Link<W> {
                     Some(other) => self.order(other),
                     None => None,
                 },
+                Ok(Input::Call {
+                    method,
+                    body,
+                    answer,
+                    ..
+                }) => {
+                    if talk.registered.is_some() {
+                        talk.ask(browse::SERVICE, method, Some(body), Asked::Call(answer));
+                    }
+                    None
+                }
+                Ok(Input::Here(from, standing)) => {
+                    self.speaks(from, standing);
+                    None
+                }
+                Ok(Input::Save(_done)) => {
+                    self.desk.close();
+                    None
+                }
+                Ok(Input::Tube(_)) => None,
                 Ok(Input::Heard(from, _)) if from != number => None,
                 Ok(Input::Heard(_, Some(bytes))) => {
                     (talk.heard, talk.alive_asked) = (Instant::now(), false);
@@ -538,7 +727,7 @@ impl<W: Way> Link<W> {
                     Message::decode(&bytes).and_then(|m| self.hear(&mut talk, m))
                 }
                 Ok(Input::Heard(_, None)) => {
-                    self.way.tell(News::Lost);
+                    self.desk.way.tell(News::Lost);
                     Some(End::Later)
                 }
                 Err(RecvTimeoutError::Timeout) => None,
@@ -564,7 +753,7 @@ impl<W: Way> Link<W> {
             _ => false,
         };
         if quiet > silence * 2 || late {
-            self.way.tell(News::Lost);
+            self.desk.way.tell(News::Lost);
             return Some(End::Later);
         }
         if quiet > silence && !talk.alive_asked {
@@ -581,7 +770,7 @@ impl<W: Way> Link<W> {
             }
         } else if !talk.waiting_told && talk.began.elapsed() > enable {
             talk.waiting_told = true;
-            self.way.tell(News::Waiting {
+            self.desk.way.tell(News::Waiting {
                 server: name.clone(),
             });
         }
@@ -617,102 +806,63 @@ impl<W: Way> Link<W> {
             Asked::Register => {
                 let why = message.json()["message"].as_str();
                 let why = clean(why.unwrap_or(&message.name));
-                self.way.tell(News::Refused(why));
+                self.desk.way.tell(News::Refused(why));
                 return Some(End::Later);
             }
             Asked::Zones if message.verb == Verb::Continue => {
                 talk.subscribed = true;
                 talk.zones.hear(&message.name, message.json());
-                self.way.tell(News::Zones(talk.zones.clone()));
+                self.desk.way.tell(News::Zones(talk.zones.clone()));
             }
             // The subscription is over, and with it all that is to show.
             Asked::Zones => {
-                self.way.tell(News::Lost);
+                self.desk.way.tell(News::Lost);
                 return Some(End::Later);
             }
-            Asked::Cover(key) => {
+            Asked::Picture(key, side, ask) => {
                 let picture = match &message.body {
                     Body::Bytes(picture) if good => Some(picture.clone()),
                     _ => None,
                 };
-                self.way.tell(News::Cover {
-                    key: key.clone(),
+                let (key, side, ask) = (key.clone(), *side, *ask);
+                self.desk.way.tell(News::Picture {
+                    key,
+                    side,
+                    ask,
                     picture,
                 });
             }
-            Asked::Thumb(ask) => {
-                let picture = match &message.body {
-                    Body::Bytes(picture) if good => Some(picture.clone()),
-                    _ => None,
-                };
-                let ask = *ask;
-                self.way.tell(News::Thumb { ask, picture });
-            }
+            // Nobody may wait for it any more.
+            Asked::Call(answer) if good => drop(answer.send(message.json().clone())),
+            Asked::Call(_) => {}
             Asked::Queue(key) => {
                 let (ask, zone, _) = talk.queue.clone().filter(|q| q.2 == *key)?;
                 if message.name == "Subscribed" {
                     let items = Some(queue::items(message.json()));
-                    self.way.tell(News::Queue { ask, items });
+                    self.desk.way.tell(News::Queue { ask, items });
                 } else if message.verb == Verb::Continue {
                     // What a change looks like is nowhere written. The whole is told to whoever asks anew.
                     talk.tell_queue(ask, zone);
                 } else {
                     talk.queue = None;
-                    self.way.tell(News::Queue { ask, items: None });
+                    self.desk.way.tell(News::Queue { ask, items: None });
                 }
             }
-            Asked::Moved(ask) if good => self.way.tell(News::Moved { ask: *ask }),
-            Asked::Moved(_) => self.way.tell(News::Failed),
+            Asked::Moved(ask) => {
+                let ask = *ask;
+                self.desk.way.tell(News::Moved { ask, done: good });
+                if !good {
+                    self.desk.way.tell(News::Failed);
+                }
+            }
             Asked::Volume(ask) => {
                 let ask = *ask;
-                self.way.tell(News::Volume { ask, done: good });
+                self.desk.way.tell(News::Volume { ask, done: good });
                 if !good {
-                    self.way.tell(News::Failed);
+                    self.desk.way.tell(News::Failed);
                 }
             }
-            Asked::Step(ask) | Asked::Load { ask, .. } if *ask != talk.browsing.ask => {}
-            Asked::Step(ask) => {
-                let ask = *ask;
-                match browse::answer(good, message.json()) {
-                    // The server is there now, whether or not the list can be had.
-                    Ok(level) => {
-                        let place = &mut talk.browsing;
-                        (place.before, place.level) = (place.level, level);
-                        place.through = None;
-                        place.passed.retain(|l| *l < level);
-                        talk.load(level, 0, ask);
-                    }
-                    Err(heard) => {
-                        if let Some(page) = talk.browsing.through.take() {
-                            talk.browsing.passed.pop();
-                            let heard = Heard::Page(page);
-                            self.way.tell(News::Browse { ask, heard });
-                        }
-                        self.way.tell(News::Browse { ask, heard });
-                    }
-                }
-            }
-            Asked::Load { ask, from } => {
-                let (ask, from) = (*ask, *from);
-                let page = browse::page(message.json(), from).filter(|_| good);
-                if let Some(page) = page.as_ref().filter(|_| from == 0) {
-                    let place = &mut talk.browsing;
-                    let further = place.level > place.before;
-                    if let (Some(key), true, true) = (page.only(), place.opens, further) {
-                        place.passed.push(place.level);
-                        place.through = Some(page.clone());
-                        talk.step(&Step::Open(key.clone()));
-                        return None;
-                    }
-                }
-                let heard = match page {
-                    Some(page) if from == 0 => Heard::Page(page),
-                    Some(page) => Heard::More(page),
-                    None => Heard::Failed,
-                };
-                self.way.tell(News::Browse { ask, heard });
-            }
-            Asked::Action if !good => self.way.tell(News::Failed),
+            Asked::Action if !good => self.desk.way.tell(News::Failed),
             Asked::Action | Asked::Life => {}
         }
         None
@@ -722,10 +872,10 @@ impl<W: Way> Link<W> {
     fn met(&mut self, talk: &mut Talk, info: &Value) -> Option<End> {
         let id = info["core_id"].as_str().unwrap_or_default().to_string();
         let name = clean(info["display_name"].as_str().unwrap_or_default());
-        let another = self.kept.server.as_ref().is_some_and(|w| *w != id) && !id.is_empty();
+        let another = self.desk.kept.server.as_ref().is_some_and(|w| *w != id) && !id.is_empty();
         if id.is_empty() || another {
             // Its address belongs to something else today.
-            self.kept.at = None;
+            self.desk.kept.at = None;
             return Some(if another { End::Again } else { End::Later });
         }
         let mut me = json!({
@@ -740,7 +890,7 @@ impl<W: Way> Link<W> {
             "optional_services": [],
             "provided_services": [PAIRING, PING],
         });
-        if let (Some(token), false) = (self.kept.tokens.get(&id), self.without_token) {
+        if let (Some(token), false) = (self.desk.kept.tokens.get(&id), self.without_token) {
             me["token"] = json!(token);
             talk.token_sent = true;
         }
@@ -751,14 +901,53 @@ impl<W: Way> Link<W> {
         None
     }
 
+    /// This computer becomes a speaker of the server there, or stops being one, as the person wants.
+    fn be_speaker(&mut self, of: Option<IpAddr>) {
+        if !self.stays {
+            return;
+        }
+        let of = of.filter(|_| self.desk.kept.here.on);
+        let Some(of) = of else {
+            self.speaker = None;
+            return self.desk.way.tell(News::Here(None));
+        };
+        if self.speaker.as_ref().is_some_and(|s| s.of == of) {
+            return;
+        }
+        // The one before goes first: the server takes the two for the same.
+        self.speaker = None;
+        let id = self.desk.kept.here.id.unwrap_or_else(|| {
+            let id = here::new_id();
+            self.desk.kept.here.id = Some(id);
+            self.desk.save_or_warn();
+            id
+        });
+        self.desk.way.tell(News::Here(Some(here::Standing::Asks)));
+        let (number, back) = (random() as u64, self.back.clone());
+        let on = move |standing| drop(back.send(Input::Here(number, standing)));
+        self.speaker = Some(Speaker {
+            number,
+            of,
+            here: here::start(of, id, here::name(), self.desk.far.clone(), on),
+        });
+    }
+
+    fn speaks(&mut self, from: u64, standing: here::Standing) {
+        if self.speaker.as_ref().is_some_and(|s| s.number == from) {
+            self.desk.way.tell(News::Here(Some(standing)));
+        }
+    }
+
     fn registered(&mut self, talk: &mut Talk, body: &Value) {
         if let (Some(token), Some((id, _))) = (body["token"].as_str(), &talk.server) {
-            self.kept.tokens.insert(id.clone(), token.into());
-            self.kept.server = Some(id.clone());
-            self.kept.at = Some(talk.at);
+            self.desk.kept.tokens.insert(id.clone(), token.into());
+            self.desk.kept.server = Some(id.clone());
+            self.desk.kept.at = Some(talk.at);
             self.typed = None;
-            self.save();
+            self.desk.save_or_warn();
         }
+        self.tries = 0;
+        self.be_speaker(Some(talk.at.ip()));
         if talk.registered.replace(Instant::now()).is_none() {
             talk.ask(
                 TRANSPORT,
@@ -798,19 +987,6 @@ impl Talk {
         let (key, body) = (self.queues, queue::subscribe(&zone, self.queues));
         self.queue = Some((ask, zone, key));
         self.ask(TRANSPORT, "subscribe_queue", Some(body), Asked::Queue(key));
-    }
-
-    fn step(&mut self, step: &Step) {
-        let place = &self.browsing;
-        let kept = (0..place.level).rev().find(|l| !place.passed.contains(l));
-        let back = place.level - kept.unwrap_or(0);
-        let (ask, body) = (place.ask, browse::step(step, &place.output, back));
-        self.ask(browse::SERVICE, "browse", Some(body), Asked::Step(ask));
-    }
-
-    fn load(&mut self, level: u64, from: usize, ask: u64) {
-        let body = Some(browse::load(level, from));
-        self.ask(browse::SERVICE, "load", body, Asked::Load { ask, from });
     }
 
     /// The server asks: whether we are there, and which server we belong to, which is the one we are connected to.
@@ -901,24 +1077,9 @@ impl Talk {
                     Asked::Action,
                 )
             }
-            Order::Browse { output, step, ask } => {
-                if self.registered.is_some() {
-                    let opens = matches!(step, Step::Open(_));
-                    (self.browsing.ask, self.browsing.output) = (ask, output);
-                    self.browsing.opens = opens;
-                    self.browsing.through = None;
-                    self.step(&step);
-                }
-                return None;
-            }
-            Order::More { level, from, ask } => {
-                self.browsing.ask = ask;
-                let body = browse::load(level, from);
-                (browse::SERVICE, "load", body, Asked::Load { ask, from })
-            }
-            Order::Cover(key) => (IMAGE, "get_image", image(&key, COVER), Asked::Cover(key)),
-            Order::Thumb { key, ask } => {
-                (IMAGE, "get_image", image(&key, THUMB), Asked::Thumb(ask))
+            Order::Picture { key, side, ask } => {
+                let body = image(&key, side.pixels());
+                (IMAGE, "get_image", body, Asked::Picture(key, side, ask))
             }
             other => return Some(other),
         };
@@ -939,9 +1100,8 @@ fn image(key: &str, side: u32) -> Value {
 /// The address as typed, with or without a port.
 fn resolve(typed: &str) -> Option<SocketAddr> {
     let first = |found: std::io::Result<std::vec::IntoIter<SocketAddr>>| {
-        let found: BTreeSet<SocketAddr> = found.ok()?.collect();
         // An IPv4 address comes first in this order, and is where a Roon Server listens.
-        found.into_iter().next()
+        found.ok()?.min()
     };
     first(typed.to_socket_addrs()).or_else(|| first((typed, USUAL_PORT).to_socket_addrs()))
 }
@@ -956,6 +1116,7 @@ mod tests {
     const SOON: Duration = Duration::from_secs(10);
     const HASTY: Patience = Patience {
         rest: Duration::from_millis(50),
+        long: Duration::from_millis(200),
         enable: Duration::from_millis(100),
         token: Duration::from_millis(1500),
         silence: Duration::from_secs(30),
@@ -998,14 +1159,21 @@ mod tests {
     }
 
     fn run(servers: &[Server], kept: Kept, patience: Patience) -> Running {
+        run_as(false, servers, kept, patience)
+    }
+
+    fn run_as(stays: bool, servers: &[Server], kept: Kept, patience: Patience) -> Running {
         let (orders, inputs) = channel();
         let (say, said) = channel();
         let way = Test {
             said: say,
             servers: servers.into(),
         };
-        let link = Link::new(way, patience, kept, orders.clone(), inputs);
-        let thread = std::thread::spawn(move || link.work());
+        let mut desk = Desk::new(way, kept);
+        desk.keys(None);
+        let mut link = Link::new(desk, patience, orders.clone(), inputs);
+        link.stays = stays;
+        let thread = std::thread::spawn(move || drop(link.work()));
         Running {
             orders,
             said,
@@ -1080,6 +1248,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn this_computer_is_a_speaker_when_the_person_wants_that() {
+        let core = Core::new();
+        let on = |s| match s {
+            Said::News(News::Here(standing)) => Some(standing),
+            _ => None,
+        };
+        let run = run_as(true, &[], known(&core), HASTY);
+        let (mut guest, register) = core.guest();
+        guest.registered(&register);
+        assert_eq!(run.until(on), None, "nobody asked for it");
+        run.order(Order::Here(true));
+        let id = run.until(|s| match s {
+            Said::Saved(kept) if kept.here.on => kept.here.id,
+            _ => None,
+        });
+        assert_eq!(id[0] & 3, 2, "its own, and of one device");
+        assert_eq!(run.until(on), Some(here::Standing::Asks));
+        run.order(Order::Here(false));
+        let kept = run.until(|s| match s {
+            Said::Saved(kept) if !kept.here.on => Some(kept),
+            _ => None,
+        });
+        assert_eq!(kept.here.id, Some(id), "Roon knows it by that");
+        while run.until(on).is_some() {}
+        run.stop(guest);
+        // The next time it is one at once, as the same; but not for a single hotkey.
+        let mut kept = known(&core);
+        (kept.here.on, kept.here.id) = (true, Some(id));
+        for stays in [true, false] {
+            let run = run_as(stays, &[], kept.clone(), HASTY);
+            let (mut guest, register) = core.guest();
+            guest.registered(&register);
+            let first = run.until(|s| match s {
+                Said::News(News::Here(standing)) => Some(standing),
+                Said::Saved(_) if !stays => Some(None),
+                _ => None,
+            });
+            assert_eq!(first, stays.then_some(here::Standing::Asks));
+            run.stop(guest);
+        }
+    }
+
     /// An address nobody listens at. Not a port that was free a moment ago: another test may have it by now.
     fn nobody() -> SocketAddr {
         ([127, 0, 0, 1], 1).into()
@@ -1091,7 +1302,7 @@ mod tests {
         let run = run(&[server(ID, &core)], Kept::default(), HASTY);
         let (mut guest, register) = core.guest();
         let me = register.json();
-        assert_eq!(me["extension_id"], EXTENSION);
+        assert_eq!(me["extension_id"], "com.finalseries.finaltools.roon");
         assert_eq!(me["email"], "");
         assert!(me.get("token").is_none());
         run.news(News::Waiting {
@@ -1397,17 +1608,31 @@ mod tests {
         let request = guest.asked("com.roonlabs.transport:2/control");
         assert_eq!(request.json()["control"], "previous");
         for (picture, name) in [(Some(b"jpeg".to_vec()), "Success"), (None, "NotFound")] {
-            run.order(Order::Cover("k".into()));
-            let request = guest.asked("com.roonlabs.image:1/get_image");
-            assert_eq!(request.json()["scale"], "fit");
-            match &picture {
-                Some(bytes) => guest.picture(&request, bytes),
-                None => guest.complete(&request, name, None),
+            for (side, pixels) in [(Side::Large, 512), (Side::Small, 144)] {
+                let key = "k".to_string();
+                run.order(Order::Picture {
+                    key: key.clone(),
+                    side,
+                    ask: 7,
+                });
+                let request = guest.asked("com.roonlabs.image:1/get_image");
+                let asked = request.json();
+                assert_eq!(
+                    (&asked["scale"], &asked["width"]),
+                    (&json!("fit"), &json!(pixels))
+                );
+                match &picture {
+                    Some(bytes) => guest.picture(&request, bytes),
+                    None => guest.complete(&request, name, None),
+                }
+                let picture = picture.clone();
+                run.news(News::Picture {
+                    key,
+                    side,
+                    ask: 7,
+                    picture,
+                });
             }
-            run.news(News::Cover {
-                key: "k".into(),
-                picture,
-            });
         }
         run.stop(guest);
     }
@@ -1466,7 +1691,7 @@ mod tests {
         left(&mut guest, &fourth);
         run.order(Order::Unqueue);
         for (ends, news) in [
-            ("Success", News::Moved { ask: 7 }),
+            ("Success", News::Moved { ask: 7, done: true }),
             ("ZoneNotFound", News::Failed),
         ] {
             let (from, to) = ("o1".into(), "o2".into());
@@ -1498,157 +1723,61 @@ mod tests {
         run.order(Order::Shown("unsaved".into()));
         let failed = run.saved().saved;
         run.news(News::Unkept);
-        let (key, ask) = ("k".into(), 7);
-        run.order(Order::Thumb { key, ask });
-        let request = guest.asked("com.roonlabs.image:1/get_image");
-        assert_eq!(request.json()["width"], THUMB);
-        guest.picture(&request, b"jpeg");
-        let picture = Some(b"jpeg".to_vec());
-        run.news(News::Thumb { ask, picture });
+        run.order(Order::Look(Look::default()));
+        assert_eq!(run.saved().saved, failed + 1);
+        run.news(News::Unkept);
         // Tried once more at the end.
         run.order(Order::Stop);
-        assert_eq!(run.saved().saved, failed + 1);
+        assert_eq!(run.saved().saved, failed + 2);
         run.thread.join().unwrap();
         while guest.next().is_some() {}
     }
 
     #[test]
-    fn a_step_of_a_search_ends_with_a_list_or_without() {
+    fn a_call_is_answered_or_its_end_is_dropped() {
         let core = Core::new();
         let run = run(&[], known(&core), HASTY);
         let (mut guest, _) = core.listener(json!([]));
         run.zones();
-        let go = |ask, step| {
-            let output = "o1".into();
-            run.order(Order::Browse { output, step, ask });
+        let call = || {
+            let (answer, answered) = channel();
+            let (method, body) = ("browse", json!({"a": 1}));
+            let input = Input::Call {
+                method,
+                body,
+                answer,
+                opening: None,
+            };
+            run.orders.send(input).unwrap();
+            answered
         };
-        let list =
-            |level| json!({"action": "list", "list": {"title": "L", "level": level, "count": 2}});
-        let items = |title: &str| {
-            let item = json!({"title": title, "item_key": "k"});
-            json!({"list": {"title": "L", "level": 1, "count": 2}, "items": [item]})
+        let mut asked = || {
+            let answered = call();
+            let request = guest.asked("com.roonlabs.browse:1/browse");
+            assert_eq!(*request.json(), json!({"a": 1}));
+            (answered, request)
         };
-        go(1, Step::Search("a".into()));
-        let first = guest.asked("com.roonlabs.browse:1/browse");
-        assert_eq!(first.json()["input"], "a");
-        assert_eq!(first.json()["pop_all"], true);
-        assert_eq!(first.json()["zone_or_output_id"], "o1");
-        // Another search before the answer: nothing more is asked or told of this one.
-        go(2, Step::Search("b".into()));
-        let second = guest.asked("com.roonlabs.browse:1/browse");
-        guest.complete(&first, "Success", Some(list(1)));
-        guest.complete(&second, "Success", Some(list(1)));
-        let load = guest.asked("com.roonlabs.browse:1/load");
+        let ((first, one), (second, two), (third, _)) = (asked(), asked(), asked());
+        guest.complete(&two, "InvalidItemKey", None);
+        guest.complete(&one, "Success", Some(json!({"b": 2})));
+        assert_eq!(first.recv_timeout(SOON), Ok(json!({"b": 2})));
         assert_eq!(
-            (&load.json()["level"], &load.json()["offset"]),
-            (&json!(1), &json!(0))
+            second.recv_timeout(SOON),
+            Err(RecvTimeoutError::Disconnected)
         );
-        guest.complete(&load, "Success", Some(items("b")));
-        let page = |title: &str, from| browse::page(&items(title), from).unwrap();
-        let news = |ask, heard| run.news(News::Browse { ask, heard });
-        news(2, Heard::Page(page("b", 0)));
-        let (level, from) = (1, 1);
-        run.order(Order::More {
-            level,
-            from,
-            ask: 3,
-        });
-        let load = guest.asked("com.roonlabs.browse:1/load");
-        assert_eq!(load.json()["offset"], 1);
-        guest.complete(&load, "Success", Some(items("c")));
-        news(3, Heard::More(page("c", 1)));
-        go(4, Step::Open("k".into()));
-        let open = guest.asked("com.roonlabs.browse:1/browse");
-        assert_eq!(open.json()["item_key"], "k");
-        guest.complete(&open, "Success", Some(json!({"action": "none"})));
-        news(4, Heard::Done);
-        go(5, Step::Back);
-        let back = guest.asked("com.roonlabs.browse:1/browse");
-        assert_eq!(back.json()["pop_levels"], 1);
-        guest.complete(&back, "InvalidLevels", None);
-        news(5, Heard::Failed);
-        go(6, Step::Back);
-        let back = guest.asked("com.roonlabs.browse:1/browse");
-        guest.complete(&back, "Success", Some(list(0)));
-        let load = guest.asked("com.roonlabs.browse:1/load");
-        guest.complete(&load, "InvalidLevel", None);
-        news(6, Heard::Failed);
-        run.stop(guest);
-    }
-
-    #[test]
-    fn a_list_of_one_is_passed_through_both_ways() {
-        let core = Core::new();
-        let run = run(&[], known(&core), HASTY);
-        let (mut guest, _) = core.listener(json!([]));
-        run.zones();
-        let told = |guest: &mut Guest, level: u64, titles: &[&str]| {
-            let step = guest.asked("com.roonlabs.browse:1/browse");
-            let list = json!({"title": "L", "level": level, "count": titles.len()});
-            let body = json!({"action": "list", "list": list});
-            guest.complete(&step, "Success", Some(body));
-            let load = guest.asked("com.roonlabs.browse:1/load");
-            let item =
-                |t: &&str| json!({"title": t, "item_key": format!("{level}:{t}"), "hint": "list"});
-            let items: Vec<Value> = titles.iter().map(item).collect();
-            let body = json!({"list": list, "items": items});
-            guest.complete(&load, "Success", Some(body.clone()));
-            (
-                step.json().clone(),
-                Heard::Page(browse::page(&body, 0).unwrap()),
-            )
-        };
-        let go = |ask, step| {
-            let output = "o1".into();
-            run.order(Order::Browse { output, step, ask });
-        };
-        let news = |ask, heard| run.news(News::Browse { ask, heard });
-        // One result of a search is shown.
-        go(1, Step::Search("a".into()));
-        let (_, page) = told(&mut guest, 0, &["A"]);
-        news(1, page);
-        go(2, Step::Open("0:A".into()));
-        told(&mut guest, 1, &["B"]);
-        let (opened, _) = told(&mut guest, 2, &["C"]);
-        assert_eq!(opened["item_key"], "1:B");
-        let (opened, page) = told(&mut guest, 3, &["D", "E"]);
-        assert_eq!(opened["item_key"], "2:C");
-        news(2, page);
-        go(3, Step::Open("3:D".into()));
-        let (_, page) = told(&mut guest, 4, &["F", "G"]);
-        news(3, page);
-        for (ask, back, level, titles) in [(4, 1, 3, ["D", "E"].as_slice()), (5, 3, 0, &["A"])] {
-            go(ask, Step::Back);
-            let (asked, page) = told(&mut guest, level, titles);
-            assert_eq!(asked["pop_levels"], back);
-            news(ask, page);
-        }
-        // The one thing there is does not open: the list with it is where the server is, and is shown.
-        go(6, Step::Open("0:A".into()));
-        told(&mut guest, 1, &["B"]);
-        let (_, page) = told(&mut guest, 2, &["C"]);
-        let open = guest.asked("com.roonlabs.browse:1/browse");
-        let no = json!({"action": "message", "message": "no", "is_error": true});
-        guest.complete(&open, "Success", Some(no));
-        news(6, page);
-        let (text, error) = ("no".into(), true);
-        news(6, Heard::Said { text, error });
-        go(7, Step::Back);
-        let (asked, _) = told(&mut guest, 0, &["A"]);
-        assert_eq!(asked["pop_levels"], 2);
-        // A list that cannot be had: the way back is from there all the same.
-        go(8, Step::Open("0:A".into()));
-        told(&mut guest, 1, &["B"]);
-        let open = guest.asked("com.roonlabs.browse:1/browse");
-        let list = json!({"title": "L", "level": 2, "count": 1});
-        let body = json!({"action": "list", "list": list});
-        guest.complete(&open, "Success", Some(body));
-        let load = guest.asked("com.roonlabs.browse:1/load");
-        guest.complete(&load, "InvalidLevel", None);
-        news(8, Heard::Failed);
-        go(9, Step::Back);
-        let (asked, _) = told(&mut guest, 0, &["A"]);
-        assert_eq!(asked["pop_levels"], 2);
+        // The connection ends before the answer, and there is none yet for the next one.
+        drop(guest);
+        assert_eq!(
+            third.recv_timeout(SOON),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        run.news(News::Lost);
+        let early = call();
+        let (guest, _) = core.guest();
+        assert_eq!(
+            early.recv_timeout(SOON),
+            Err(RecvTimeoutError::Disconnected)
+        );
         run.stop(guest);
     }
 
@@ -1656,9 +1785,11 @@ mod tests {
     fn the_servers_own_requests_are_answered() {
         let core = Core::new();
         let run = run(&[], known(&core), HASTY);
-        let (mut guest, _) = core.listener(json!([]));
+        let (mut guest, zones) = core.listener(json!([]));
+        assert_eq!(run.zones(), Zones::default());
         let paired = json!({"paired_core_id": ID});
-        // The numbers are those of requests of ours, which stay as they are.
+        // The last request collides with our pending subscription.
+        assert_eq!(zones.request, 2);
         let requests = [
             ("com.roonlabs.ping:1/ping", "Success", Value::Null),
             (
@@ -1683,6 +1814,12 @@ mod tests {
         }
         guest.send(Message::new(Verb::Request, "other:1/thing", 9, None));
         assert_eq!(guest.next().unwrap().name, "InvalidRequest");
+        guest.go_on(
+            &zones,
+            "Changed",
+            json!({"zones_added": [zone(1, "playing", "A", 30)]}),
+        );
+        assert_eq!(run.zones().all.len(), 1);
         run.stop(guest);
     }
 

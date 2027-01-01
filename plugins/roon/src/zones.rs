@@ -8,7 +8,7 @@ use crate::keys::Press;
 
 /// Numbers this near to each other are one step of a volume.
 const NEAR: f64 = 1e-6;
-/// Characters of a name or a title that are kept: the host refuses a panel with a text that is very long.
+/// Characters of a name or a title that are kept: nobody reads more, and it is laid out each time.
 const LONGEST: usize = 300;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -158,6 +158,15 @@ pub fn near(a: f64, b: f64) -> bool {
 }
 
 impl Lines {
+    /// The song as people write it for each other: 「林俊杰 - 江南」. None when it has no name.
+    pub fn written(&self) -> Option<String> {
+        let title = self.line1.as_ref()?;
+        Some(match &self.line2 {
+            Some(by) => format!("{by} - {title}"),
+            None => title.clone(),
+        })
+    }
+
     pub fn cleaned(self) -> Lines {
         let line = |l: Option<String>| l.map(|l| clean(&l)).filter(|l| !l.is_empty());
         Lines {
@@ -193,6 +202,37 @@ impl Volume {
         (!limits.into_iter().flatten().any(over)).then_some(to)
     }
 
+    /// From where to where it goes: not further than is comfortable, unless it is there already.
+    fn range(&self) -> Option<(f64, f64)> {
+        let least = [self.min, self.hard_limit_min].into_iter().flatten();
+        let most = [self.max, self.soft_limit, self.hard_limit_max];
+        let least = least.reduce(f64::max)?;
+        let most = most.into_iter().flatten().reduce(f64::min)?;
+        (most > least).then_some((least, most))
+    }
+
+    /// Where it is, as a part of that.
+    pub fn part(&self) -> Option<f64> {
+        let (least, most) = self.range().filter(|_| !self.blind())?;
+        Some(((self.value? - least) / (most - least)).clamp(0.0, 1.0))
+    }
+
+    /// How much of that one step is.
+    pub fn step_part(&self) -> Option<f64> {
+        let (least, most) = self.range()?;
+        Some(self.step.filter(|s| *s > 0.0).unwrap_or(1.0) / (most - least))
+    }
+
+    /// The step next to a part of it.
+    pub fn at(&self, part: f64) -> Option<f64> {
+        let (least, most) = self.range().filter(|_| !self.blind())?;
+        let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
+        let all = (most - least) / step;
+        let steps = (part.clamp(0.0, 1.0) * all).round();
+        // The last one may not be a whole step.
+        Some(least + steps.min((all + NEAR).floor()) * step)
+    }
+
     pub fn may(&self, up: bool) -> bool {
         self.blind() || self.value.is_some_and(|v| self.stepped(v, up).is_some())
     }
@@ -211,6 +251,23 @@ impl Volume {
 }
 
 impl Zone {
+    /// What the large button does, as the server calls it; None when it can do nothing.
+    pub fn main(&self) -> Option<&'static str> {
+        match self.state {
+            State::Playing | State::Loading if self.pause => Some("pause"),
+            State::Playing | State::Loading => Some("stop"),
+            _ => self.play.then_some("play"),
+        }
+    }
+
+    /// Whether all outputs that can be muted are; None when none can.
+    pub fn muted(&self) -> Option<bool> {
+        let muted = |o: &Output| o.volume.as_ref()?.muted;
+        let mut all = self.outputs.iter().filter_map(muted).peekable();
+        all.peek()?;
+        Some(all.all(|m| m))
+    }
+
     /// What the server calls that which a hotkey is for, or why it cannot be done now. The server itself decides between
     /// playing and pausing: pressed twice quickly, the second time is the other way.
     pub fn pressed(&self, press: Press) -> Result<&'static str, &'static str> {
@@ -218,11 +275,11 @@ impl Zone {
         match press {
             Press::Play if plays && !self.pause => Ok("stop"),
             Press::Play if plays || self.play => Ok("playpause"),
-            Press::Play => Err("Roon 里没有可以播放的音乐"),
+            Press::Play => Err("没有可以播放的音乐"),
             Press::Previous if self.previous => Ok("previous"),
-            Press::Previous => Err("Roon 里没有上一首"),
+            Press::Previous => Err("没有上一首"),
             Press::Next if self.next => Ok("next"),
-            Press::Next => Err("Roon 里没有下一首"),
+            Press::Next => Err("没有下一首"),
         }
     }
 }
@@ -274,6 +331,13 @@ impl Zones {
             (_, 1) => playing().next(),
             _ => None,
         }
+    }
+
+    /// How loud an output is, where that is told.
+    pub fn value_mut(&mut self, id: &str) -> Option<&mut f64> {
+        let mut outputs = self.all.iter_mut().flat_map(|z| &mut z.outputs);
+        let volume = outputs.find(|o| o.id == id)?.volume.as_mut()?;
+        volume.value.as_mut()
     }
 
     pub fn output(&self, id: &str) -> Option<&Output> {
@@ -420,6 +484,35 @@ mod tests {
         let number = volume("number", 0.0, 100.0, 45.0, 1.0);
         assert_eq!(number.shown().unwrap(), "45");
         assert_eq!(volume("number", 0.0, 9.0, -0.01, 1.0).shown().unwrap(), "0");
+    }
+
+    #[test]
+    fn a_bar_ends_where_it_is_comfortable() {
+        let db = Volume {
+            soft_limit: Some(-20.0),
+            ..volume("db", -80.0, 0.0, -50.0, 0.5)
+        };
+        assert_eq!(db.part(), Some(0.5));
+        assert_eq!((db.at(1.0), db.at(0.0)), (Some(-20.0), Some(-80.0)));
+        assert_eq!(db.at(0.504), Some(-50.0));
+        assert_eq!(db.at(0.505), Some(-49.5));
+        // Over it already: the bar is full, and it does not get louder.
+        let value = Some(-10.0);
+        let over = Volume { value, ..db };
+        assert_eq!((over.part(), over.may(true)), (Some(1.0), false));
+        // Where the pointer is on a bar is not told as exactly.
+        for most in [100.0, 1000.0] {
+            let volume = volume("number", 0.0, most, 0.0, 1.0);
+            for n in 0..=most as u32 {
+                let part = f64::from(n as f32 / most as f32);
+                assert_eq!(volume.at(part), Some(f64::from(n)));
+            }
+        }
+        // Three steps and a half: there is nothing past the third.
+        let uneven = volume("number", 0.0, 7.0, 0.0, 2.0);
+        assert_eq!((uneven.at(1.0), uneven.at(0.5)), (Some(6.0), Some(4.0)));
+        assert_eq!(volume("number", 5.0, 5.0, 5.0, 1.0).part(), None);
+        assert_eq!(volume("incremental", 0.0, 9.0, 5.0, 1.0).part(), None);
     }
 
     #[test]

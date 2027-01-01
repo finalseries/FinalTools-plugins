@@ -17,10 +17,16 @@ pub enum Format {
     Zip,
     Heic,
     Avif,
+    /// By its extension alone: its beginning is too short to tell it by.
+    Ico,
+    /// So are these. Of the one what tells it is not at the beginning, and of the other it is too short.
+    Tar,
+    Gzip,
+    SevenZ,
 }
 
 impl Format {
-    pub const ALL: [Format; 10] = [
+    pub const ALL: [Format; 14] = [
         Format::Png,
         Format::Jpeg,
         Format::Gif,
@@ -31,6 +37,10 @@ impl Format {
         Format::Zip,
         Format::Heic,
         Format::Avif,
+        Format::Ico,
+        Format::Tar,
+        Format::Gzip,
+        Format::SevenZ,
     ];
 
     pub fn name(self) -> &'static str {
@@ -45,13 +55,17 @@ impl Format {
             Format::Zip => "ZIP",
             Format::Heic => "HEIC",
             Format::Avif => "AVIF",
+            Format::Ico => "ICO",
+            Format::Tar => "TAR",
+            Format::Gzip => "GZIP",
+            Format::SevenZ => "7Z",
         }
     }
 
     /// The extensions its files have.
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            Format::Png => &["png"],
+            Format::Png => &["png", "apng"],
             Format::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
             Format::Gif => &["gif"],
             Format::WebP => &["webp"],
@@ -61,6 +75,10 @@ impl Format {
             Format::Zip => &["zip"],
             Format::Heic => &["heic", "heif", "hif"],
             Format::Avif => &["avif"],
+            Format::Ico => &["ico"],
+            Format::Tar => &["tar"],
+            Format::Gzip => &["gz", "tgz"],
+            Format::SevenZ => &["7z"],
         }
     }
 
@@ -68,6 +86,14 @@ impl Format {
         let has = |f: &Format| f.extensions().contains(&extension);
         Format::ALL.into_iter().find(has)
     }
+}
+
+/// Whether it is what a part of an archive that was cut in several is called: `001` and on, or `z01`, `r00`.
+pub fn is_part(extension: &str) -> bool {
+    let digits = extension.strip_prefix(['z', 'r']);
+    let long = if digits.is_some() { 2 } else { 3 };
+    let digits = digits.unwrap_or(extension);
+    digits.len() == long && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The format a file's first bytes say it has. `head` is the first [`HEAD`] of them, or all there are; more is not looked
@@ -86,6 +112,10 @@ pub fn by_head(head: &[u8], extension: Option<&str>) -> Option<Format> {
             Format::Tiff
         }
         [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] if named(Format::Zip) => Format::Zip,
+        // The first part of one that was cut in several begins so as well, and has no index.
+        [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, ..] if !extension.is_some_and(is_part) => {
+            Format::SevenZ
+        }
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => return by_brand(head),
         _ => return None,
     };
@@ -156,6 +186,7 @@ mod tests {
             (b"GIF89a....", Format::Gif),
             (b"RIFF\x01\x02\x03\x04WEBPVP8 ", Format::WebP),
             (b"%PDF-1.7", Format::Pdf),
+            (b"7z\xBC\xAF\x27\x1C", Format::SevenZ),
         ] {
             for extension in [None, Some("txt"), Some("png"), Some("bin")] {
                 assert_eq!(by_head(head, extension), Some(format), "{head:?}");
@@ -224,6 +255,25 @@ mod tests {
         assert_eq!(of(&ftyp(0, b"heic", &[])), None);
         assert_eq!(of(&ftyp(20, b"mif1", &[b"heic"])[..18]), None);
         assert_eq!(of(b"\0\0\0\x18ftyphe"), None);
+    }
+
+    #[test]
+    fn a_part_of_a_7z_is_none() {
+        let head = b"7z\xBC\xAF\x27\x1C\0\x04";
+        assert_eq!(by_head(head, Some("001")), None);
+        assert_eq!(by_head(head, Some("7z")), Some(Format::SevenZ));
+    }
+
+    #[test]
+    fn parts_have_a_number() {
+        for part in ["001", "002", "999", "z01", "z10", "r00"] {
+            assert!(is_part(part), "{part}");
+        }
+        for other in [
+            "", "1", "01", "0001", "z1", "z001", "7z", "zip", "zz1", "00a", "a01", "rar",
+        ] {
+            assert!(!is_part(other), "{other}");
+        }
     }
 
     #[test]

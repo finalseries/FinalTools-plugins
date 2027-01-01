@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::strip::Act;
 use crate::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
 #[cfg(test)]
 use crate::API;
@@ -24,12 +25,104 @@ pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToProcess {
-    /// The first message. `data_dir` is the plug-in's own folder, there already.
-    Hello { api: u32, data_dir: String, dark: bool },
+    /// The first message. `data_dir` is the plug-in's own folder, there already. `gauges`: this host takes
+    /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it. `strip`: so
+    /// with [`crate::protocol::FromPlugin::Strip`]. `blocks`: the layout form of that message. `hosted`: so with [`crate::ui::Kind::Window`] and
+    /// [`crate::protocol::FromPlugin::Front`]. `host`: the number of the host's process, which alone is then let come to the front. `stacks`: it shows
+    /// what stands over a gauge ([`crate::protocol::Gauge::others`]) and the small cards of dials ([`crate::ui::Kind::Dials`]). `six`: it takes
+    /// that many gauges and three rings around an icon; one from before it takes five and two, and would end the plug-in for sending more.
+    /// `settings`: it shows the plug-in's settings in 我的扩展 ([`crate::protocol::ToPlugin::SettingsOpen`]); where it does not, they belong
+    /// in the panel. `moving`: it plays a picture around a gauge ([`crate::protocol::Gauge::moving`]), in a layout
+    /// ([`crate::blocks::Kind::Moving`]) and in the settings ([`crate::settings::Look::Moving`]); one from before it would end the plug-in for
+    /// the first, and leaves the other two out. `previews`: it has a place for a window beside the results
+    /// ([`ToProcess::Preview`]), and takes [`crate::protocol::FromPlugin::Preview`]. `rings`: it draws [`crate::ui::Kind::Rings`]. `stays`: whether the plug-in, whose manifest has
+    /// `may_stay`, is kept running now. Without it, this host keeps no such plug-in, and would end one for asking. `answers`: it asks
+    /// the plug-in ([`ToProcess::Ask`]) and shows what it says. `pastes`: it takes [`crate::protocol::FromPlugin::Paste`] and draws
+    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either. `language`: what the interface is in,
+    /// as a tag: `zh-CN` or `en` now, and others may come. Empty from a host from before it.
+    Hello {
+        api: u32,
+        data_dir: String,
+        dark: bool,
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        gauges: bool,
+        #[serde(default)]
+        strip: bool,
+        #[serde(default)]
+        blocks: bool,
+        #[serde(default)]
+        hosted: bool,
+        #[serde(default)]
+        stacks: bool,
+        #[serde(default)]
+        six: bool,
+        #[serde(default)]
+        settings: bool,
+        #[serde(default)]
+        moving: bool,
+        #[serde(default)]
+        previews: bool,
+        #[serde(default)]
+        rings: bool,
+        #[serde(default)]
+        answers: bool,
+        #[serde(default)]
+        pastes: bool,
+        #[serde(default)]
+        host: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<bool>,
+    },
     /// The person changed the theme.
     Theme { dark: bool },
+    /// The person changed the language of the interface to this one, a tag as in [`ToProcess::Hello`]. A panel or settings that are
+    /// open are sent again in it. An SDK from before it passes it over.
+    Language { language: String },
+    /// The input window came up, with the plug-in's gauges in it or its strip over it: the time to see whether they are still right. The SDK
+    /// from before it passes it over.
+    Shown,
+    /// The person did this on the plug-in's strip, which offered it.
+    Strip(Act),
+    /// What the plug-in, whose manifest has `answers`, has to say to `text`, with no panel open for it: the answer is
+    /// [`crate::protocol::FromPlugin::Answer`] with the same number, which is a higher one each time. `text` has no white space at
+    /// either end and is of at most [`MAX_ASK`] characters. The newest is the one that counts: the text of one before it is no longer
+    /// there. An SDK from before it passes it over, and says nothing.
+    Ask { ask: u32, text: String, from: AskFrom },
+    /// The person is about to remove the plug-in, whose manifest has a `removal`, and no panel opens: it says what stays behind
+    /// and asks what it has to in a window of its own, and answers with [`crate::protocol::FromPlugin::Removal`] once that is done.
+    /// However long the person takes over it, this message is handled when the window is up.
+    Removing,
+    /// Show this file, or this folder, beside the results of the input window: it is selected there, and stayed so for a moment. The
+    /// payload is its full path as Windows has it ([`crate::preview::path`]). `number` is another one each time, and
+    /// [`crate::protocol::FromPlugin::Preview`] names it once there is something of the file to be seen. The one before is of no use
+    /// any more. The person types on in the input window meanwhile, so nothing of the preview takes the keyboard or
+    /// makes a sound by itself.
+    Preview { number: u32, folder: bool },
+    /// There is nothing to show there any more, and the window is hidden: what was shown is stopped and let go of. The window
+    /// itself may be kept for the next [`ToProcess::Preview`].
+    PreviewOver,
+    /// Whether the plug-in is kept running, from now on: the person said so in 我的扩展, or this answers a
+    /// [`crate::protocol::FromPlugin::Stay`]. Then it is how it is, which is as before where that could not be written down.
+    Stays { on: bool },
     /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
     Quit,
+}
+
+/// Characters of what a plug-in is asked about.
+pub const MAX_ASK: usize = crate::manifest::MAX_ATTACHED as usize;
+
+/// Where the text of an [`ToProcess::Ask`] is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskFrom {
+    /// The person brought it along: selected or copied before the input window came up.
+    Attached,
+    /// Typed, without a keyword.
+    Typed,
+    /// Typed after the plug-in's keyword.
+    Keyword,
 }
 
 /// Plug-in to host, about the process.
@@ -53,10 +146,15 @@ pub fn write_frame(to: &mut impl Write, frame: &[u8]) -> io::Result<()> {
 
 /// What goes before a frame: its length, unless that is over [`MAX_FRAME`].
 pub fn prefix(frame: &[u8]) -> io::Result<[u8; HEADER]> {
-    if frame.len() > MAX_FRAME {
+    prefix_for_len(frame.len())
+}
+
+/// As [`prefix`], for a frame held in separate buffers.
+pub fn prefix_for_len(len: usize) -> io::Result<[u8; HEADER]> {
+    if len > MAX_FRAME {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    u32::try_from(frame.len()).map(u32::to_le_bytes).map_err(io::Error::other)
+    u32::try_from(len).map(u32::to_le_bytes).map_err(io::Error::other)
 }
 
 /// The next frame, or none when the stream ended between two. One that ends inside a frame is `UnexpectedEof`, a
@@ -71,7 +169,15 @@ pub fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     if len > MAX_FRAME {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut frame = Vec::new();
+    // A large payload plus its wire header can just cross a doubling boundary. Work back from
+    // the frame size with room for read_to_end's last read, so Vec's usual doubling lands nearby.
+    // The prefix alone can cost at most 4 KiB. Small frames keep the default growth.
+    const MAX_INITIAL: usize = 4 * 1024;
+    let mut initial = if len >= 64 * 1024 { len + MAX_INITIAL } else { 0 };
+    while initial > MAX_INITIAL {
+        initial = initial.div_ceil(2);
+    }
+    let mut frame = Vec::with_capacity(initial);
     from.by_ref().take(len as u64).read_to_end(&mut frame)?;
     if frame.len() != len {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -113,6 +219,10 @@ mod tests {
 
     #[test]
     fn a_stream_cut_inside_a_frame_or_with_a_length_over_the_limit_is_an_error() {
+        assert_eq!(prefix_for_len(MAX_FRAME).unwrap(), (MAX_FRAME as u32).to_le_bytes());
+        for len in [MAX_FRAME + 1, usize::MAX] {
+            assert_eq!(prefix_for_len(len).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
         let whole = b"\x03\0\0\0abc";
         for end in 1..whole.len() {
             assert_eq!(read_frame(&mut Drip(&whole[..end])).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{end}");
@@ -125,8 +235,14 @@ mod tests {
     }
 
     #[test]
+    fn an_older_hello_offers_only_the_original_fields() {
+        let hello: ToProcess = serde_json::from_str(r#"{"type":"hello","api":2,"data_dir":"test","dark":false,"strip":true}"#).unwrap();
+        assert!(matches!(&hello,ToProcess::Hello{strip:true,blocks:false,previews:false,answers:false,pastes:false,stays:None,language,..} if language.is_empty()));
+    }
+
+    #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true }, ToProcess::Theme { dark: false }, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Language { language: "zh-CN".into() }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

@@ -2,10 +2,17 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
-use crate::money::{by_code, Currency};
+use crate::history::is_day;
+use crate::money::{self, Currency};
 use crate::typed::Money;
+
+/// What a coin costs changes by the minute: it is not one of a day's rates, also where a source has it among them.
+fn by_code(code: &str) -> Option<Money> {
+    money::by_code(code).filter(|m| !m.is_coin())
+}
 
 /// Who gives the rates. The next one is asked when one does not answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +21,12 @@ pub enum Source {
     Frankfurter,
     /// CC0, on Cloudflare's servers.
     CurrencyApi,
+}
+
+impl Serialize for Source {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Source {
@@ -43,11 +56,12 @@ impl Source {
 }
 
 /// How much of each currency one US dollar is, and the day that is from, as `2026-12-24`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Rates {
     pub source: Source,
     /// When they were fetched, in seconds since 1970.
     pub at: i64,
+    #[serde(rename = "usd")]
     of: BTreeMap<&'static str, (f64, String)>,
 }
 
@@ -98,12 +112,17 @@ impl Rates {
         self.of.get(of.code).map(|(_, day)| day.as_str())
     }
 
+    /// The day of the rate between two: that of the older one.
+    pub fn pair_day(&self, from: Money, to: Money) -> Option<&str> {
+        self.day(from).min(self.day(to))
+    }
+
     pub fn newest(&self) -> &str {
         self.of.get("USD").map_or("", |(_, day)| day)
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "source": self.source.name(), "at": self.at, "usd": self.of })
+        json!(self)
     }
 
     pub fn from_json(kept: &Value) -> Option<Rates> {
@@ -122,18 +141,11 @@ impl Rates {
     }
 }
 
-fn is_day(text: &str) -> bool {
-    let shape = |(i, b): (usize, u8)| match i {
-        4 | 7 => b == b'-',
-        _ => b.is_ascii_digit(),
-    };
-    text.len() == 10 && text.bytes().enumerate().all(shape)
-}
-
 /// An amount as a price is written, to be read by a program: `1299.50`. One too small for that has its first digits.
 pub fn price(amount: f64, of: &Currency) -> String {
     let decimals = match amount {
-        a if a > 0.0 && a < 1.0 => return short(a, 4),
+        // The fourth digit of a bitcoin's part is still some cents.
+        a if a > 0.0 && a < 1.0 => return short(a, if of.is_coin() { 6 } else { 4 }),
         a if a < 100.0 => of.decimals.max(2),
         _ => of.decimals,
     };
@@ -181,7 +193,7 @@ pub fn grouped(number: &str) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::money::CURRENCIES;
+    use crate::money::{by_code, CURRENCIES};
 
     /// Rates of all currencies: these, and 10 for the others.
     pub fn body(rates: &[(&str, f64)], day: &str) -> Vec<u8> {

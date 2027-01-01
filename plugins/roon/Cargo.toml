@@ -1,11 +1,11 @@
 [package]
 name = "roon"
-version = "0.4.2"
+version = "0.22.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Roon 播放器, the FinalTools plug-in: what a Roon Server on the local network is playing, its transport controls, zones and volumes, and a search for more."
+description = "音乐, the FinalTools plug-in: what a Roon Server on the local network is playing, its transport controls, zones and volumes, and a search for more; and this computer as one of its speakers."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `roon.exe`.
 [[bin]]
@@ -14,21 +14,83 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+line-field = { path = "../../crates/line-field", version = "0.1.0" }
+own-window = { path = "../../crates/own-window", version = "0.0.0" }
 # What the Roon Server says and the kept record are JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The window. The same as 文件编辑器's.
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+raw-window-handle = "0.6"
+# The covers.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# What Roon sends to this computer when it is one of its speakers.
+claxon = "0.4"
+# What a TV with Google Cast is spoken with, the same as Home Assistant's.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
 features = [
+    "Foundation",
+    "Media",
+    "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
     "Win32_System_Threading",
+    "Win32_System_WinRT",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(windows)'.dependencies]
+# For what listens to Media Foundation: the attribute that writes it names this crate.
+windows-core = "0.101"
+# YouTube's own page in a browser that is not seen, and the window the person signs in with.
+webview2-com = "0.39.1"
+
+# The version that one speaks with.
+[target.'cfg(windows)'.dependencies.windows062]
+package = "windows"
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
 
 [dev-dependencies]
 # FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
 ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# A window that is not on the screen, for `src/window/tests.rs`.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = ["Media_Control", "Win32_UI_HiDpi"]

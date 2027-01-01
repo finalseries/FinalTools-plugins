@@ -4,13 +4,14 @@
 //! recycle bin. Compression is this computer's own (`tinyimg-core`); with Tinify chosen and the person's own key, the
 //! picture goes to that service instead (`https://api.tinify.com`), and the panel says so.
 //!
-//! [`state`] is what there is and what happens to it, [`panel`] how it is shown, [`work`] the threads that do the work,
-//! [`files`] what is written, [`tinify`] the service, [`desktop`] what Windows is asked for.
+//! [`state`] is what there is and what happens to it, [`panel`] how it is shown, [`page`] its settings in FinalTools, [`work`]
+//! the threads that do the work, [`files`] what is written, [`tinify`] the service, [`desktop`] what Windows is asked for.
 
 #![deny(unsafe_code)]
 
 mod desktop;
 mod files;
+mod page;
 mod panel;
 mod settings;
 mod state;
@@ -20,10 +21,11 @@ mod work;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{Level as Loud, ToPlugin};
+use ft_plugin_guest::core::protocol::{Level as Loud, RecordOutcome, ToPlugin};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin};
 
@@ -42,6 +44,8 @@ pub struct TinyImg {
     /// The work goes on by itself. Off in tests, which do it step by step.
     threads: bool,
     started: bool,
+    /// Whether this FinalTools has a page for the settings, so that the panel has none.
+    apart: fn(&Host) -> bool,
 }
 
 #[cfg(windows)]
@@ -60,6 +64,7 @@ impl TinyImg {
             copies: Arc::default(),
             threads,
             started: false,
+            apart: |host| host.takes_settings(),
         }
     }
 
@@ -90,11 +95,13 @@ impl TinyImg {
             }
             Event::Clicked { id } => match id.as_str() {
                 "choose" if state.choosing.is_none() => {
+                    let opening = state.opening;
                     state.choosing = Some(state.order());
                     drop(state);
                     self.aside(move |shared, desktop| {
                         let chosen = desktop.choose();
-                        if let Some(order) = shared.change(|s| s.dialog_closed(chosen.is_empty())) {
+                        let order = shared.change(|s| s.dialog_closed(opening, chosen.is_empty()));
+                        if let Some(order) = order {
                             take_in(shared, chosen, order);
                         }
                     });
@@ -105,19 +112,21 @@ impl TinyImg {
                     // What is there now is meant, and not what another program puts there meanwhile.
                     let at = self.desktop.clipboard();
                     self.aside(move |shared, desktop| {
-                        let Some(copied) = desktop.copied(at) else {
-                            let why = "没有添加：剪贴板正被占用，或内容刚变了，请再试一次";
-                            return shared.lock().warn(why);
+                        let why = match desktop.copied(at) {
+                            Some(paths) if !paths.is_empty() => {
+                                return take_in(shared, paths, order)
+                            }
+                            Some(_) => "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C",
+                            None => "没有添加：剪贴板正被占用，或内容刚变了，请再试一次",
                         };
-                        if copied.is_empty() {
-                            let how = "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C";
-                            shared.lock().warn(how);
+                        let state = shared.lock();
+                        if state.open && state.opening == order.opening {
+                            state.warn(why);
                         }
-                        take_in(shared, copied, order);
                     });
                 }
                 "copy" => {
-                    let files: Vec<PathBuf> = state.results().iter().map(|f| (*f).into()).collect();
+                    let files: Vec<PathBuf> = state.results().map(Path::to_path_buf).collect();
                     drop(state);
                     let copies = self.copies.clone();
                     let asked = copies.ask(&*self.desktop);
@@ -147,7 +156,7 @@ impl TinyImg {
                 "change_key" => state.change_key(),
                 id => {
                     if let Some(level) = Level::ALL.into_iter().find(|l| l.id() == id) {
-                        state.set_level(level);
+                        state.settings.level = level;
                     }
                 }
             },
@@ -230,13 +239,12 @@ impl Copies {
 fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
     let (mut found, mut others, mut gone) = (Vec::new(), 0, 0);
     for path in paths {
-        let is_file = |m: &std::fs::Metadata| m.is_file();
         if !files::is_picture(&path) {
             others += 1;
             continue;
         }
         match std::fs::metadata(&path) {
-            Ok(meta) if is_file(&meta) => found.push(Found {
+            Ok(meta) if meta.is_file() => found.push(Found {
                 name: path
                     .file_name()
                     .unwrap_or_default()
@@ -250,7 +258,7 @@ fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
         }
     }
     shared.change(|s| {
-        if !s.open {
+        if !s.open || s.opening != order.opening {
             return;
         }
         if others > 0 {
@@ -261,6 +269,17 @@ fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
         }
         s.add(found, order);
     });
+}
+
+impl TinyImg {
+    /// What came of something the person or FinalTools did is saved, shown and worked on.
+    fn go_on(&self, mut state: MutexGuard<'_, State>) {
+        state.pump();
+        state.save();
+        state.draw();
+        drop(state);
+        self.shared.wake();
+    }
 }
 
 impl Plugin for TinyImg {
@@ -277,6 +296,8 @@ impl Plugin for TinyImg {
                     ToPlugin::Open { record, .. } => {
                         state.remote = host.remote();
                         state.opened(record, payload);
+                        // Not before: that clears away what the panel before left.
+                        state.apart = (self.apart)(host);
                     }
                     ToPlugin::Close => state.closed(),
                     ToPlugin::Input { text } => state.type_in(&text),
@@ -286,12 +307,43 @@ impl Plugin for TinyImg {
                 }
             }
         }
+        self.go_on(self.shared.lock());
+        // How often Tinify was used this month is there too.
         let mut state = self.shared.lock();
-        state.pump();
-        state.save();
-        state.draw();
-        drop(state);
-        self.shared.wake();
+        if state.page.is_some() {
+            let page = page::page(&state);
+            if state.page.as_ref() != Some(&page) {
+                state.remote.settings(page.clone());
+                state.page = Some(page);
+            }
+        }
+    }
+
+    fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {
+        let mut state = self.shared.lock();
+        state.remote = host.remote();
+        state.apart = true;
+        state.settings_opened(record, bytes);
+    }
+
+    fn settings(&mut self, _: &mut Host) -> Page {
+        let mut state = self.shared.lock();
+        let page = page::page(&state);
+        state.page = Some(page.clone());
+        page
+    }
+
+    fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
+        let mut state = self.shared.lock();
+        page::set(&mut state, id, &value)?;
+        self.go_on(state);
+        Ok(())
+    }
+
+    fn settings_closed(&mut self, _: &mut Host) {
+        let mut state = self.shared.lock();
+        state.page = None;
+        state.settings_closed();
     }
 
     fn quit(&mut self, _: &mut Host) {

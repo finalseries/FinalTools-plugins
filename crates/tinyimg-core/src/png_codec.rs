@@ -8,8 +8,8 @@
 
 use std::borrow::Cow;
 
-use crate::quant::Quantized;
 use crate::decode::Channels;
+use crate::quant::Quantized;
 use crate::{Image, Metadata};
 
 /// How the pixels are laid out in the file.
@@ -21,7 +21,10 @@ pub(crate) enum Layout {
     Rgba8,
     /// `palette` has fully transparent entries first, then by rising alpha, so `tRNS` stops at the last entry under
     /// 255; `depth` is 1, 2, 4 or 8.
-    Indexed { palette: Vec<[u8; 4]>, depth: u8 },
+    Indexed {
+        palette: Vec<[u8; 4]>,
+        depth: u8,
+    },
 }
 
 impl Layout {
@@ -79,7 +82,11 @@ fn order_palette(palette: &mut [[u8; 4]]) {
 pub(crate) fn choose_layout(image: &Image, channels: Channels) -> Layout {
     let opaque = image.is_opaque();
     if channels == Channels::Grey {
-        return if opaque { Layout::Grey8 } else { Layout::GreyAlpha8 };
+        return if opaque {
+            Layout::Grey8
+        } else {
+            Layout::GreyAlpha8
+        };
     }
     let grey = channels == Channels::Any && image.is_grey();
     if let Some(mut palette) = image.colours(256) {
@@ -109,9 +116,17 @@ fn rows<'a>(image: &'a Image, layout: &Layout) -> Cow<'a, [u8]> {
         Layout::Rgb8 => out.extend(image.pixels().flat_map(|p| [p[0], p[1], p[2]])),
         Layout::Rgba8 => return Cow::Borrowed(&image.rgba),
         Layout::Indexed { palette, depth } => {
-            let index_of = |p: [u8; 4]| palette.iter().position(|c| *c == p).expect("every colour is in the palette") as u8;
+            let index_of = |p: [u8; 4]| {
+                palette
+                    .iter()
+                    .position(|c| *c == p)
+                    .expect("every colour is in the palette") as u8
+            };
             let mut lookup = std::collections::HashMap::new();
-            let indices: Vec<u8> = image.pixels().map(|p| *lookup.entry(p).or_insert_with(|| index_of(p))).collect();
+            let indices: Vec<u8> = image
+                .pixels()
+                .map(|p| *lookup.entry(p).or_insert_with(|| index_of(p)))
+                .collect();
             pack(&indices, width, *depth, &mut out);
         }
     }
@@ -152,9 +167,12 @@ pub fn encode_lossless(image: &Image, meta: &Metadata) -> Vec<u8> {
 /// A quantized picture as a palette PNG, `meta` written back.
 pub fn encode_indexed(q: &Quantized, meta: &Metadata) -> Vec<u8> {
     let mut palette = q.palette.clone();
-    let before = palette.clone();
     order_palette(&mut palette);
-    let remap: Vec<u8> = before.iter().map(|c| palette.iter().position(|d| d == c).unwrap_or(0) as u8).collect();
+    let remap: Vec<u8> = q
+        .palette
+        .iter()
+        .map(|c| palette.iter().position(|d| d == c).unwrap_or(0) as u8)
+        .collect();
     let indices: Vec<u8> = q.indices.iter().map(|&i| remap[i as usize]).collect();
     let depth = palette_depth(palette.len());
     let layout = Layout::Indexed { palette, depth };
@@ -164,15 +182,37 @@ pub fn encode_indexed(q: &Quantized, meta: &Metadata) -> Vec<u8> {
     encode_layout(q.width, q.height, &layout, &data, meta)
 }
 
-const FILTERS: [png::Filter; 7] = [png::Filter::NoFilter, png::Filter::Sub, png::Filter::Up, png::Filter::Avg, png::Filter::Paeth, png::Filter::Adaptive, png::Filter::MinEntropy];
+const FILTERS: [png::Filter; 7] = [
+    png::Filter::NoFilter,
+    png::Filter::Sub,
+    png::Filter::Up,
+    png::Filter::Avg,
+    png::Filter::Paeth,
+    png::Filter::Adaptive,
+    png::Filter::MinEntropy,
+];
 /// Deflate level of the ranking pass: fast, and it orders the filters the way the full level does.
 const QUICK: u8 = 1;
 const FULL: u8 = 9;
 
 /// Each filter's size at the quick level, best first: a flat picture wants no filter, a smooth one `Sub` or
 /// `Paeth`, and the adaptive heuristics are not always right, so all seven are tried cheaply.
-fn rank_filters(width: u32, height: u32, layout: &Layout, data: &[u8]) -> Vec<(png::Filter, usize)> {
-    let mut ranked: Vec<(png::Filter, usize)> = FILTERS.iter().map(|&f| (f, with_png_crate(width, height, layout, data, f, QUICK).len())).filter(|(_, n)| *n > 0).collect();
+fn rank_filters(
+    width: u32,
+    height: u32,
+    layout: &Layout,
+    data: &[u8],
+) -> Vec<(png::Filter, usize)> {
+    let mut ranked: Vec<(png::Filter, usize)> = FILTERS
+        .iter()
+        .map(|&f| {
+            (
+                f,
+                with_png_crate(width, height, layout, data, f, QUICK).len(),
+            )
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
     ranked.sort_by_key(|(_, n)| *n);
     ranked
 }
@@ -185,7 +225,11 @@ pub fn candidates(image: &Image) -> Vec<(String, usize, u128)> {
     let mut out = Vec::new();
     let t = std::time::Instant::now();
     let ranked = rank_filters(image.width, image.height, &layout, &data);
-    out.push((format!("ranking pass ({:?} first)", ranked.first().map(|r| r.0)), ranked.first().map_or(0, |r| r.1), t.elapsed().as_millis()));
+    out.push((
+        format!("ranking pass ({:?} first)", ranked.first().map(|r| r.0)),
+        ranked.first().map_or(0, |r| r.1),
+        t.elapsed().as_millis(),
+    ));
     for filter in FILTERS {
         let t = std::time::Instant::now();
         let bytes = with_png_crate(image.width, image.height, &layout, &data, filter, FULL);
@@ -196,7 +240,13 @@ pub fn candidates(image: &Image) -> Vec<(String, usize, u128)> {
 
 /// The smaller of the two best-ranked filters at the full deflate level, one candidate held at a time, with
 /// `meta.png_chunks` put in after `IHDR`.
-fn encode_layout(width: u32, height: u32, layout: &Layout, data: &[u8], meta: &Metadata) -> Vec<u8> {
+fn encode_layout(
+    width: u32,
+    height: u32,
+    layout: &Layout,
+    data: &[u8],
+    meta: &Metadata,
+) -> Vec<u8> {
     let ranked = rank_filters(width, height, layout, data);
     let mut best: Vec<u8> = Vec::new();
     for (filter, _) in ranked.iter().take(2) {
@@ -221,7 +271,14 @@ fn trns(palette: &[[u8; 4]]) -> Option<Vec<u8>> {
     Some(palette[..=last].iter().map(|c| c[3]).collect())
 }
 
-fn with_png_crate(width: u32, height: u32, layout: &Layout, data: &[u8], filter: png::Filter, level: u8) -> Vec<u8> {
+fn with_png_crate(
+    width: u32,
+    height: u32,
+    layout: &Layout,
+    data: &[u8],
+    filter: png::Filter,
+    level: u8,
+) -> Vec<u8> {
     let mut info = png::Info::with_size(width, height);
     info.color_type = layout.colour_type();
     info.bit_depth = match layout.depth() {
@@ -231,14 +288,24 @@ fn with_png_crate(width: u32, height: u32, layout: &Layout, data: &[u8], filter:
         _ => png::BitDepth::Eight,
     };
     if let Layout::Indexed { palette, .. } = layout {
-        info.palette = Some(palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect::<Vec<u8>>().into());
+        info.palette = Some(
+            palette
+                .iter()
+                .flat_map(|c| [c[0], c[1], c[2]])
+                .collect::<Vec<u8>>()
+                .into(),
+        );
         info.trns = trns(palette).map(Cow::Owned);
     }
     let mut out = Vec::new();
-    let Ok(mut encoder) = png::Encoder::with_info(&mut out, info) else { return Vec::new() };
+    let Ok(mut encoder) = png::Encoder::with_info(&mut out, info) else {
+        return Vec::new();
+    };
     encoder.set_deflate_compression(png::DeflateCompression::Level(level));
     encoder.set_filter(filter);
-    let written = encoder.write_header().and_then(|mut w| w.write_image_data(data).and_then(|()| w.finish()));
+    let written = encoder
+        .write_header()
+        .and_then(|mut w| w.write_image_data(data).and_then(|()| w.finish()));
     if written.is_err() {
         return Vec::new();
     }
@@ -255,35 +322,81 @@ mod tests {
     #[test]
     fn the_layout_is_the_narrowest_that_is_exact() {
         assert_eq!(choose_layout(&grey(40, 40), Channels::Any), Layout::Grey8);
-        assert_eq!(choose_layout(&gradient(40, 40, false), Channels::Any), Layout::Rgb8);
-        assert_eq!(choose_layout(&gradient(40, 40, true), Channels::Any), Layout::Rgba8);
+        assert_eq!(
+            choose_layout(&gradient(40, 40, false), Channels::Any),
+            Layout::Rgb8
+        );
+        assert_eq!(
+            choose_layout(&gradient(40, 40, true), Channels::Any),
+            Layout::Rgba8
+        );
         let two = flat(20, 20, &[[0, 0, 0, 255], [255, 255, 255, 255]]);
-        assert_eq!(choose_layout(&two, Channels::Any), Layout::Indexed { palette: vec![[0, 0, 0, 255], [255, 255, 255, 255]], depth: 1 });
+        assert_eq!(
+            choose_layout(&two, Channels::Any),
+            Layout::Indexed {
+                palette: vec![[0, 0, 0, 255], [255, 255, 255, 255]],
+                depth: 1
+            }
+        );
         let three = flat(20, 20, &[[9, 9, 9, 255], [1, 1, 1, 255], [5, 5, 5, 255]]);
-        assert!(matches!(choose_layout(&three, Channels::Any), Layout::Indexed { depth: 2, .. }), "grey with few shades is still a palette");
+        assert!(
+            matches!(
+                choose_layout(&three, Channels::Any),
+                Layout::Indexed { depth: 2, .. }
+            ),
+            "grey with few shades is still a palette"
+        );
         let mut g = grey(40, 40);
         g.rgba[7] = 0;
         assert_eq!(choose_layout(&g, Channels::Any), Layout::GreyAlpha8);
-        assert_eq!(choose_layout(&g, Channels::Colour), Layout::Rgba8, "no grey layout under an RGB profile");
-        assert!(!matches!(choose_layout(&grey(40, 40), Channels::Colour), Layout::Grey8 | Layout::GreyAlpha8));
-        assert_eq!(choose_layout(&three, Channels::Grey), Layout::Grey8, "no palette under a GRAY profile");
+        assert_eq!(
+            choose_layout(&g, Channels::Colour),
+            Layout::Rgba8,
+            "no grey layout under an RGB profile"
+        );
+        assert!(!matches!(
+            choose_layout(&grey(40, 40), Channels::Colour),
+            Layout::Grey8 | Layout::GreyAlpha8
+        ));
+        assert_eq!(
+            choose_layout(&three, Channels::Grey),
+            Layout::Grey8,
+            "no palette under a GRAY profile"
+        );
         assert_eq!(choose_layout(&g, Channels::Grey), Layout::GreyAlpha8);
         let with_alpha = flat(20, 20, &[[1, 2, 3, 255], [1, 2, 3, 0], [4, 5, 6, 128]]);
-        let Layout::Indexed { palette, depth } = choose_layout(&with_alpha, Channels::Any) else { panic!() };
+        let Layout::Indexed { palette, depth } = choose_layout(&with_alpha, Channels::Any) else {
+            panic!()
+        };
         assert_eq!(depth, 2);
-        assert_eq!(palette, vec![[1, 2, 3, 0], [4, 5, 6, 128], [1, 2, 3, 255]], "transparent first, opaque last, hidden colour kept");
+        assert_eq!(
+            palette,
+            vec![[1, 2, 3, 0], [4, 5, 6, 128], [1, 2, 3, 255]],
+            "transparent first, opaque last, hidden colour kept"
+        );
         assert_eq!(trns(&palette), Some(vec![0, 128]));
         assert_eq!(trns(&[[1, 1, 1, 255]]), None);
         // Two transparent colours are two palette entries: the hidden colour is part of the picture.
         let two_hidden = flat(20, 20, &[[1, 2, 3, 0], [9, 9, 9, 0], [4, 5, 6, 255]]);
-        let Layout::Indexed { palette, .. } = choose_layout(&two_hidden, Channels::Any) else { panic!() };
+        let Layout::Indexed { palette, .. } = choose_layout(&two_hidden, Channels::Any) else {
+            panic!()
+        };
         assert_eq!(palette.len(), 3);
     }
 
     #[test]
     fn packed_depths_round_trip_through_a_decoder() {
         for n in [2usize, 3, 4, 5, 16, 17, 200] {
-            let colours: Vec<[u8; 4]> = (0..n).map(|i| [(i * 37 % 256) as u8, (i * 91 % 256) as u8, (i * 11 % 256) as u8, if i % 5 == 0 { 100 } else { 255 }]).collect();
+            let colours: Vec<[u8; 4]> = (0..n)
+                .map(|i| {
+                    [
+                        (i * 37 % 256) as u8,
+                        (i * 91 % 256) as u8,
+                        (i * 11 % 256) as u8,
+                        if i % 5 == 0 { 100 } else { 255 },
+                    ]
+                })
+                .collect();
             let img = flat(33, 17, &colours);
             let bytes = encode_lossless(&img, &Metadata::default());
             assert_eq!(decode(&bytes).unwrap().image, img, "{n} colours");
@@ -292,10 +405,19 @@ mod tests {
 
     #[test]
     fn a_quantized_picture_is_written_as_a_palette() {
-        let q = Quantized { width: 4, height: 2, palette: vec![[1, 1, 1, 255], [0, 0, 0, 0], [2, 2, 2, 255]], indices: vec![0, 1, 2, 0, 1, 1, 2, 2] };
+        let q = Quantized {
+            width: 4,
+            height: 2,
+            palette: vec![[1, 1, 1, 255], [0, 0, 0, 0], [2, 2, 2, 255]],
+            indices: vec![0, 1, 2, 0, 1, 1, 2, 2],
+        };
         let bytes = encode_indexed(&q, &Metadata::default());
         let back = decode(&bytes).unwrap().image;
-        let expected: Vec<u8> = q.indices.iter().flat_map(|&i| q.palette[i as usize]).collect();
+        let expected: Vec<u8> = q
+            .indices
+            .iter()
+            .flat_map(|&i| q.palette[i as usize])
+            .collect();
         assert_eq!(back.rgba, expected);
     }
 
@@ -322,18 +444,30 @@ mod tests {
             let lossless = encode_lossless(&before.image, &before.meta);
             let mut outputs = vec![lossless.clone()];
             if space != Some(b"GRAY") {
-                outputs.push(encode_indexed(&crate::quantize(&before.image, 0.5), &before.meta));
+                outputs.push(encode_indexed(
+                    &crate::quantize(&before.image, 0.5),
+                    &before.meta,
+                ));
             }
             for bytes in outputs {
                 let after = decode(&bytes).unwrap();
                 assert_eq!(after.meta, before.meta, "{space:?}");
-                assert_eq!((after.image.width, after.image.height), (img.width, img.height));
+                assert_eq!(
+                    (after.image.width, after.image.height),
+                    (img.width, img.height)
+                );
             }
             assert_eq!(decode(&lossless).unwrap().image, img);
             match space {
                 // A grey picture under an RGB profile keeps three channels (or a palette), as the profile is for.
-                Some(b"RGB ") => assert!(!matches!(colour_type(&lossless), png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha)),
-                Some(b"GRAY") => assert!(matches!(colour_type(&lossless), png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha)),
+                Some(b"RGB ") => assert!(!matches!(
+                    colour_type(&lossless),
+                    png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+                )),
+                Some(b"GRAY") => assert!(matches!(
+                    colour_type(&lossless),
+                    png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha
+                )),
                 _ => {}
             }
         }

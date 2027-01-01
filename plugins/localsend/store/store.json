@@ -1,0 +1,29 @@
+{
+  "version": "0.5.0",
+  "released": "2026-12-31",
+  "summary": "和手机、电脑互传文件和文字，不用登录",
+  "features": [
+    "把文件拖进面板，看得到缩略图，按一下就发过去，文件夹也行",
+    "就在 FinalTools 的面板里，接着打的字按 Enter 就发过去",
+    "对方装免费的 LocalSend 就行，iPhone、Android、Mac、Windows、Linux 都有",
+    "收文件前先问你，也可以让信任的设备直接发来",
+    "默认加密传输；对方关掉了加密时，会标明「未加密」",
+    "只在局域网里传，不经过互联网"
+  ],
+  "changes": [
+    "设置搬到「管理中心 › 我的扩展 › LocalSend」：接收开关、名称、保存位置、自动接收的设备",
+    "这一页需要比 0.17.0 更新的 FinalTools；旧版的设置还在面板里",
+    "「通过 IP 添加设备」还在面板里",
+    "原来的设置照旧，不用重新设置"
+  ],
+  "needs": "对方的设备上有 LocalSend，而且在同一个局域网里",
+  "network": "只连接局域网里的设备",
+  "running": "会一直在后台运行，等别的设备发来；可以关掉",
+  "cost": "免费",
+  "note": "兼容 LocalSend 协议，不是 LocalSend 官方产品",
+  "shots": [
+    { "file": "window.png", "title": "拖进来，按一下就发" },
+    { "file": "moving.png", "title": "进度显示在设备上" },
+    { "file": "ask.png", "title": "收之前先问你" }
+  ]
+}

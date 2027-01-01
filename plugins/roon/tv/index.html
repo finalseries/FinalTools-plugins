@@ -1,0 +1,1357 @@
+<!doctype html>
+<!-- What a TV shows while 音乐, the FinalTools plug-in, plays something: there, or elsewhere. The TV opens this page by Google Cast; the
+     computer that plays tells it the song, its cover and its words (`src/cast/tell.rs`), and may hand it the sound as well. It asks
+     nobody for anything itself, and keeps nothing. A TV is slow: what moves only changes its place and how clear it is, and what is blurred is painted once. -->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FinalTools</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+/* What is measured is also what cuts it off: a TV may lay a page out wider than it is, for what sticks out of it. */
+#screen { position: fixed; inset: 0; overflow: hidden; }
+#stage {
+  position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0;
+  overflow: hidden; color: #fff; -webkit-font-smoothing: antialiased;
+  font-family: "SF Pro Display", "Segoe UI Variable Display", "Google Sans", Roboto, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  --spring: cubic-bezier(.22, 1, .3, 1);
+}
+:where(#stage *) { box-sizing: border-box; margin: 0; }
+
+/* The light: the cover itself, tiny, blurred once and turned slowly. */
+.sky { position: absolute; inset: 0; }
+.sky canvas { position: absolute; left: 50%; top: 50%; will-change: transform; animation: turn linear infinite; }
+.sky canvas:nth-child(1) { width: 2300px; height: 2300px; margin: -1150px 0 0 -1150px; animation-duration: 150s; }
+.sky canvas:nth-child(2) { width: 1700px; height: 1700px; margin: -1500px 0 0 -100px; animation-duration: 97s; animation-direction: reverse; opacity: .75; }
+.sky canvas:nth-child(3) { width: 1800px; height: 1800px; margin: -300px 0 0 -1500px; animation-duration: 121s; opacity: .8; }
+@keyframes turn { to { transform: rotate(360deg); } }
+/* In the chorus all is lighter; and who sings has a light on their side, in their colour. Both are painted once a song. */
+#lift { position: absolute; inset: 0; opacity: 0; will-change: opacity; transition: opacity 1.8s ease; }
+.chorus #lift { opacity: 1; }
+#lamps { position: absolute; inset: 0; transition: opacity 1s ease; }
+#lamps i { position: absolute; left: -800px; top: -110px; width: 1600px; height: 1160px; opacity: 0; will-change: transform, opacity; transform: translateX(1370px) scale(.8); transition: transform 1.5s var(--spring), opacity 1s ease; }
+.held #lamps { opacity: .4; }
+#grain { position: absolute; inset: 0; opacity: .028; }
+#night { position: absolute; inset: 0; background: #000; opacity: 0; transition: opacity 2.4s ease; }
+
+/* The cover goes from one place to the other, it is not another one. */
+#art { position: absolute; left: 0; top: 0; width: 680px; height: 680px; will-change: transform; transition: transform 1.1s var(--spring), opacity 1.6s ease; }
+#art div { position: absolute; inset: 0; border-radius: 18px; background: rgba(255, 255, 255, .1) center / cover; }
+#art .shade { box-shadow: 0 50px 110px rgba(0, 0, 0, .42), 0 14px 34px rgba(0, 0, 0, .26); }
+#art svg { position: absolute; left: 34%; top: 34%; width: 32%; fill: rgba(255, 255, 255, .5); }
+
+.who { position: absolute; will-change: transform, opacity; }
+.who h1, .who p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who h1 { font-weight: 700; line-height: 1.2; letter-spacing: -.01em; }
+.who p { font-weight: 500; line-height: 1.3; margin-top: 4px; opacity: .66; }
+#side { left: 120px; top: 832px; width: 680px; transition: opacity .7s ease .45s, transform 1.1s var(--spring); }
+#side h1 { font-size: 52px; } #side p { font-size: 34px; }
+#mid { left: 260px; top: 870px; width: 1400px; text-align: center; opacity: 0; transform: translateX(-440px); transition: opacity .25s ease, transform 1.1s var(--spring); }
+#mid h1 { font-size: 68px; } #mid p { font-size: 38px; }
+#rest { left: 0; top: 0; width: 900px; opacity: 0; transform: translate(calc(var(--x) + 560px), calc(var(--y) + 270px)); transition: opacity .3s ease, transform 1.1s var(--spring); }
+#rest h1 { font-size: 52px; } #rest p { font-size: 34px; }
+#bar { position: absolute; left: 120px; top: 974px; width: 680px; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, .22); overflow: hidden; transition: opacity .7s ease, transform .4s var(--spring); }
+#bar i { position: absolute; inset: 0; border-radius: 3px; background: rgba(255, 255, 255, .88); transform-origin: 0 50%; transform: scaleX(0); }
+/* Where the remote is about to go. */
+#time { position: absolute; left: 120px; top: 996px; width: 680px; font-size: 30px; font-weight: 500; line-height: 36px; white-space: nowrap; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, .6); opacity: 0; transition: opacity .4s ease; }
+#time b { font-weight: 600; color: #fff; }
+
+/* The words. Each line has a copy that is out of focus, which is a shadow without the letters: it is painted once. */
+#words { position: absolute; left: 930px; top: 0; width: 880px; height: 1080px; transition: opacity .7s ease .2s, transform 1.1s var(--spring); }
+.line { position: absolute; left: 0; top: 0; width: 880px; will-change: transform, opacity; transition: transform 1s var(--spring), opacity .7s ease; }
+.line.far { display: none; }
+.in { position: relative; transform-origin: 0 40%; transform: scale(.94); transition: transform 1s var(--spring); }
+.now .in { transform: none; }
+.sharp, .soft { transition: opacity .55s ease; }
+.sharp { opacity: 0; } .soft { position: absolute; inset: 0; color: transparent; text-shadow: 0 0 7px var(--c, rgba(255, 255, 255, .95)); }
+.now .sharp { opacity: 1; } .now .soft { opacity: 0; }
+.line b, .line em { display: block; font-style: normal; text-wrap: balance; overflow-wrap: anywhere; }
+.line b { font-weight: 700; font-size: 76px; line-height: 1.14; letter-spacing: -.018em; }
+.line b.han { font-size: 80px; line-height: 1.24; letter-spacing: 0; }
+.line em { font-weight: 600; font-size: 38px; line-height: 1.35; margin-top: 12px; opacity: .74; }
+.line em + em { margin-top: 4px; }
+.line em.large { font-size: 42px; opacity: .92; }
+/* Who sings opposite. */
+.line.right { text-align: right; }
+.right .in { transform-origin: 100% 40%; }
+/* Letters with how they are read over them, which are lit together. */
+.k { display: inline-block; text-align: center; }
+.k i { display: block; font-style: normal; font-weight: 600; font-size: .36em; line-height: 1.2; margin-bottom: -.2em; letter-spacing: 0; white-space: nowrap; }
+.large .k i { font-size: .46em; }
+.part { display: inline-block; }
+.w { display: inline-block; white-space: pre; padding-bottom: .12em; margin-bottom: -.12em; transition: transform .7s cubic-bezier(.2, .7, .2, 1); }
+.sung .w { color: rgba(255, 255, 255, .36); }
+.sung .w.on { color: transparent; -webkit-background-clip: text; background-clip: text; background-image: linear-gradient(90deg, var(--c, #fff) calc(var(--p) - 14%), rgba(255, 255, 255, .36) calc(var(--p) + 14%)); }
+.sung .w.done { color: var(--c, #fff); }
+.sung .w.on, .sung .w.done { transform: translateY(-3px); }
+/* A word that is sung quickly jumps. One that is held grows and shines, which is a copy of it that is only its light. */
+.sung .w.hop { animation: hop .44s cubic-bezier(.3, .6, .4, 1); }
+@keyframes hop { 0% { transform: none; } 38% { transform: translateY(-13px); } 100% { transform: translateY(-3px); } }
+.sung .w.long { position: relative; transform-origin: 50% 78%; animation: swell var(--d) ease-in-out; }
+@keyframes swell { 0% { transform: none; } 60% { transform: translateY(-7px) scale(var(--s)); } 100% { transform: translateY(-3px); } }
+.g { position: absolute; left: 0; top: 0; opacity: 0; color: transparent; text-shadow: 0 0 14px var(--c, #fff), 0 0 38px var(--c, #fff); }
+.long .g { animation: glow var(--d) ease-in-out; }
+@keyframes glow { 0%, 100% { opacity: 0; } 62% { opacity: .95; } }
+/* What others sing meanwhile comes out from behind the line, and goes on out of sight. */
+.line .back { position: absolute; left: 0; right: 0; top: 100%; z-index: -1; margin-top: 14px; font-size: 48px; line-height: 1.24; opacity: 0; transform-origin: 0 0; transform: translateY(-46px) scale(.8); transition: opacity .5s ease, transform .9s var(--spring); }
+.right .back { transform-origin: 100% 0; }
+.both .back { transform-origin: 50% 0; }
+.line .back.out { opacity: .96; transform: none; }
+.line .back.over { opacity: 0; transform: translateY(16px); }
+/* Each comes from their side, and all of them from the middle. */
+.duet .line.left .in { transform: translateX(-36px) scale(.94); }
+.duet .line.right .in { transform: translateX(36px) scale(.94); }
+.duet .line.both { text-align: center; }
+.duet .line.both .in { transform-origin: 50% 40%; transform: scale(.84); }
+.duet .line.now .in { transform: none; }
+.dots { display: flex; gap: 20px; padding: 14px 0 18px; transform-origin: 0 50%; }
+.dots i { width: 24px; height: 24px; border-radius: 50%; background: #fff; opacity: .28; }
+.jump, .jump * { transition: none !important; }
+
+/* How it is. */
+.lyrics #art { transform: translate(120px, 118px); }
+.lyrics.held #art { transform: translate(120px, 118px) scale(.84); }
+.lyrics.held #words { opacity: .5; } .lyrics.held #bar { opacity: .5; }
+.cover #art { transform: translate(620px, calc(130px - var(--up, 0px))) scale(1.06); }
+.cover.held #art { transform: translate(620px, calc(130px - var(--up, 0px))) scale(.9); }
+.cover #mid { opacity: 1; transform: translateY(calc(0px - var(--up, 0px))); transition: opacity .7s ease .5s, transform 1.1s var(--spring); }
+.cover #side { opacity: 0; transform: translateX(360px); transition: opacity .25s ease, transform 1.1s var(--spring); }
+.cover #bar { opacity: 0; left: 650px; top: 986px; width: 620px; }
+.cover #words { opacity: 0; transform: translateX(160px); transition: opacity .3s ease, transform 1.1s var(--spring); }
+.night #night { opacity: 1; }
+.night #art { transform: translate(var(--x), var(--y)) scale(.46); opacity: var(--dim, .45); z-index: 1; }
+.night #rest { opacity: .42; transition: opacity 1.6s ease .7s, transform 1.1s var(--spring); z-index: 1; }
+.night #side, .night #mid, .night #bar, .night #words { opacity: 0; transition: opacity .3s ease; }
+.night #bar { left: calc(var(--x) + 560px); top: calc(var(--y) + 408px); width: 620px; z-index: 1; }
+/* It is out of sight before it goes to its other place. */
+.cover #bar, .night #bar { transition: opacity .25s ease, transform .4s var(--spring), left 0s .3s, top 0s .3s, width 0s .3s; }
+/* While the remote seeks it is to be seen everywhere, below the names, which make room for it. */
+.cover.seeks { --up: 46px; }
+.cover #time { left: 650px; top: 1008px; width: 620px; text-align: center; }
+.night #time { left: calc(var(--x) + 560px); top: calc(var(--y) + 430px); text-align: left; z-index: 1; }
+#stage.seeks #bar { opacity: 1; transform: scaleY(1.67); }
+#stage.seeks #time { opacity: 1; }
+#stage.night.seeks #bar, #stage.night.seeks #time { opacity: .42; }
+.seeks #bar i { transition: transform .2s ease-out; }
+.night .sky canvas { animation-play-state: paused; }
+.empty #art { opacity: 0; }
+</style>
+</head>
+<body>
+<div id="screen"><div id="stage" class="night empty" style="--x: 60px; --y: 200px">
+  <div class="sky"></div><div id="lift"></div><div id="lamps"><i></i><i></i><i></i><i></i></div><div id="grain"></div>
+  <div id="words"></div><div id="bar"><i></i></div><div id="time"><b></b><span></span></div>
+  <div id="side" class="who"><h1></h1><p></p></div>
+  <div id="mid" class="who"><h1></h1><p></p></div>
+  <div id="night"></div>
+  <div id="art"><div class="shade"></div></div>
+  <div id="rest" class="who"><h1></h1><p></p></div>
+</div></div>
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<script>
+"use strict";
+const SPACE = "urn:x-cast:com.finaltools.nowplaying";
+const $ = (s) => document.querySelector(s), stage = $("#stage"), box = $("#words");
+const MINUTE = 60e3;
+/** Where the line that is sung begins, and between which heights lines are to be seen. */
+const HERE = 360, TOP = 70, BOTTOM = 1030, GAP = 52;
+/** Without words there is only the cover, but not before it is known that none come. */
+const WAITS = 6e3;
+/** Paused for so long it is night; and after so long there is nobody any more. */
+const NIGHT = 3 * MINUTE, GONE = 30 * MINUTE;
+/** Without a word for longer than this the break between two lines is shown. */
+const BREAK = 5e3;
+
+const fit = () => {
+  const { clientWidth: w, clientHeight: h } = stage.parentElement, k = Math.min(w / 1920, h / 1080);
+  stage.style.transform = `translate(${(w - 1920 * k) / 2}px, ${(h - 1080 * k) / 2}px) scale(${k})`;
+};
+new ResizeObserver(fit).observe(stage.parentElement);
+fit();
+
+/** What was told: the song, where it was and when that was, and its words. */
+let song = null, place = { at: 0, since: 0, state: "stopped" }, words = null, big = false;
+/** The words move and shine as they are sung. */
+let effects = false;
+/** Since when words are waited for, and since when nothing moves. */
+let waits = 0, still = performance.now();
+
+// The light.
+
+{
+  // Fine grain, or a dark sky has steps on a TV.
+  const tile = document.createElement("canvas");
+  tile.width = tile.height = 192;
+  const x = tile.getContext("2d"), d = x.createImageData(192, 192);
+  for (let i = 0; i < d.data.length; i += 4) {
+    d.data[i] = d.data[i + 1] = d.data[i + 2] = Math.random() * 255;
+    d.data[i + 3] = 255;
+  }
+  x.putImageData(d, 0, 0);
+  $("#grain").style.background = `url(${tile.toDataURL()})`;
+}
+
+/** The colours of a cover on 48 by 48 points, so dark that white letters can be read on any of them. */
+function colours(img) {
+  const n = 48, c = document.createElement("canvas");
+  c.width = c.height = n;
+  const x = c.getContext("2d", { willReadFrequently: true });
+  const side = Math.min(img.naturalWidth, img.naturalHeight);
+  const [left, top] = [(img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2];
+  x.filter = "blur(2.5px)";
+  x.drawImage(img, left, top, side, side, -4, -4, n + 8, n + 8);
+  x.filter = "none";
+  const d = x.getImageData(0, 0, n, n), p = d.data, N = n * n, light = new Float32Array(N);
+  let mean = 0, chroma = 0;
+  // By its hue, how much there is of it.
+  const hues = Array.from({ length: 12 }, () => [0, 0, 0, 0]);
+  for (let i = 0; i < N; i++) {
+    const o = i * 4, y = light[i] = (.3 * p[o] + .59 * p[o + 1] + .11 * p[o + 2]) / 255;
+    const much = (Math.max(p[o], p[o + 1], p[o + 2]) - Math.min(p[o], p[o + 1], p[o + 2])) / 255;
+    mean += y / N;
+    chroma += much / N;
+    const u = p[o] - (p[o + 1] + p[o + 2]) / 2, v = (p[o + 1] - p[o + 2]) * .866;
+    const hue = hues[Math.floor((Math.atan2(v, u) / Math.PI + 1) * 5.999)];
+    hue[3] += much;
+    for (let k = 0; k < 3; k++) hue[k] += (p[o + k] / 255 - y) * much;
+  }
+  const lead = hues.reduce((a, b) => (b[3] > a[3] ? b : a));
+  tones = singers(hues, lead, N);
+  let apart = 0;
+  for (const y of light) apart += (y - mean) ** 2 / N;
+  // A pale cover has little of a colour: it is brought out, but a grey one stays grey.
+  const pale = Math.max(0, 1 - chroma / .2) * Math.min(1, chroma / .02), more = 1.75 + pale * 3.2;
+  const base = .125 + .205 * Math.min(1, mean * 1.3), gain = Math.min(1.5, .085 / Math.max(Math.sqrt(apart), .02));
+  for (let i = 0; i < N; i++) {
+    const o = i * 4, y = Math.min(.46, Math.max(.05, base + (light[i] - mean) * gain));
+    const with_ = more * Math.min(1.5, y / Math.max(.12, base));
+    const own = [0, 1, 2].map((k) => ((p[o + k] / 255 - light[i]) * (1 - .6 * pale) + lead[k] / (lead[3] || 1) * .6 * pale) * with_);
+    const wide = Math.max(...own) - Math.min(...own), soft = wide > .001 ? .46 * Math.tanh(wide / .46) / wide : 1;
+    for (let k = 0; k < 3; k++) p[o + k] = 255 * Math.max(0, Math.min(1, y + own[k] * soft));
+    p[o + 3] = 255;
+  }
+  x.putImageData(d, 0, 0);
+  return [c, mean];
+}
+
+/** The hues, in degrees, of four who sing: the two there are most of in the cover, and two between them. */
+const PLAIN = [28, 205, 130, 310];
+let tones = PLAIN;
+function singers(hues, lead, points) {
+  if (lead[3] / points < .02) return PLAIN;
+  const angle = ([r, g, b]) => (Math.atan2((g - b) * .866, r - (g + b) / 2) * 180 / Math.PI + 360) % 360;
+  const apart = (a, b) => Math.abs((a - b + 540) % 360 - 180);
+  const first = angle(lead), all = hues.reduce((sum, h) => sum + h[3], 0);
+  const far = hues.filter((h) => h[3] > all * .08 && apart(angle(h), first) >= 70).sort((a, b) => b[3] - a[3])[0];
+  const second = far ? angle(far) : (first + 150) % 360, on = (second - first + 360) % 360;
+  const between = [first + on / 2, second + (360 - on) / 2];
+  return [first, second, ...(on > 180 ? between : between.reverse())].map((h) => h % 360);
+}
+
+/** Of a hue, a light one to write with or a strong one to shine with, as red, green and blue. */
+function rgb(hue, much, light) {
+  const wide = much * Math.min(light, 1 - light);
+  return [0, 8, 4].map((n) => {
+    const k = (n + hue / 30) % 12;
+    return Math.round(255 * (light - wide * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+  });
+}
+const pen = (n) => rgb(tones[n], 1, .82);
+/** Green is lighter than blue: none is so light that what is not sung yet cannot be read on it. */
+function lamp(n) {
+  for (let light = .54; ; light -= .02) {
+    const c = rgb(tones[n], .8, light);
+    if (light < .2 || .3 * c[0] + .59 * c[1] + .11 * c[2] < 100) return c;
+  }
+}
+/** More than four begin anew after the first. */
+const tone = (by) => (by < 4 ? by : 1 + (by - 1) % 3);
+
+/** Every light and every line in the colours of this cover. */
+function paint() {
+  const fades = [[0, .62], [.25, .47], [.5, .24], [.75, .07], [1, 0]];
+  const round = (c) => `radial-gradient(closest-side, ${fades.map(([at, a]) => `rgba(${c}, ${a}) ${at * 100}%`)})`;
+  document.querySelectorAll("#lamps i").forEach((e, n) => { e.style.background = round(lamp(n)); });
+  $("#lift").style.background = `radial-gradient(1500px 1100px at 62% 42%, rgba(${rgb(tones[0], .7, .66)}, .4), rgba(${lamp(0)}, .1))`;
+  for (const { e, line } of rows) {
+    if (line?.by === undefined) continue;
+    if (line.by >= 0) { e.style.setProperty("--c", `rgb(${pen(tone(line.by))})`); continue; }
+    // From the one's to the other's, a word at a time.
+    const [from, to] = [pen(0), pen(1)];
+    for (const own of e.querySelectorAll("b, .large, .back")) {
+      const all = own.querySelectorAll(".w");
+      all.forEach((w, i) => {
+        const part = all.length > 1 ? i / (all.length - 1) : .5;
+        w.style.setProperty("--c", `rgb(${from.map((v, k) => Math.round(v + (to[k] - v) * part))})`);
+      });
+    }
+  }
+}
+
+/** One that is whole, and two that end nowhere. */
+function sky(from) {
+  const sky = document.createElement("div");
+  sky.className = "sky";
+  for (let i = 0; i < 3; i++) {
+    const c = document.createElement("canvas"), x = c.getContext("2d");
+    c.width = c.height = 48;
+    x.drawImage(from, 0, 0);
+    if (i) {
+      const round = x.createRadialGradient(24, 24, 3.6, 24, 24, 23.5);
+      round.addColorStop(0, "#000");
+      round.addColorStop(1, "transparent");
+      x.globalCompositeOperation = "destination-in";
+      x.fillStyle = round;
+      x.fillRect(0, 0, 48, 48);
+    }
+    sky.append(c);
+  }
+  return sky;
+}
+
+let shown = 0;
+/** `one` comes over what is there, which goes once it is not seen any more. */
+function over(one, before, ms) {
+  one.animate([{ opacity: 0 }, {}], { duration: ms, easing: "ease" });
+  setTimeout(() => before.forEach((e) => e.remove()), ms + 50);
+}
+function cover(data) {
+  const own = ++shown, art = $("#art");
+  const put = (img) => {
+    if (own !== shown) return;
+    const one = document.createElement("div");
+    let from, mean = .3;
+    if (img) {
+      one.style.backgroundImage = `url("${data}")`;
+      [from, mean] = colours(img);
+    } else {
+      one.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 17.5V6.200a1 1 0 0 1 .78-.98l8-1.780A1 1 0 0 1 19 4.420V15.500a2.900 2.900 0 1 1-1.800-2.680V8.200L10.800 9.600v7.900A2.900 2.900 0 1 1 9 14.820z"/></svg>';
+      tones = PLAIN;
+      from = document.createElement("canvas");
+      from.width = from.height = 48;
+      const x = from.getContext("2d"), down = x.createLinearGradient(0, 0, 48, 48);
+      [[0, "#3a3f55"], [1, "#17181f"]].forEach(([at, colour]) => down.addColorStop(at, colour));
+      x.fillStyle = down;
+      x.fillRect(0, 0, 48, 48);
+    }
+    stage.style.setProperty("--dim", mean > .56 ? .26 : .45);
+    const before = [...art.children].slice(1), skies = [...document.querySelectorAll(".sky")], light = sky(from);
+    skies.at(-1).after(light);
+    art.append(one);
+    paint();
+    run();
+    over(light, skies, 1600);
+    over(one, before, 700);
+  };
+  if (!data) return put(null);
+  const img = new Image();
+  img.onload = () => put(img);
+  img.onerror = () => put(null);
+  img.src = data;
+}
+
+// The words.
+
+/** Letters that are written without spaces between the words. */
+const HAN = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]/;
+const isHan = (text) => { const all = [...text.replace(/\s/g, "")]; return all.filter((c) => HAN.test(c)).length * 2 > all.length; };
+
+const MARK = /\p{P}/u, OPENS = /^[\p{Ps}\p{Pi}]+$/u;
+
+/** What is lit one after another: a word, or a letter where there are no spaces, with the marks that are written close to it.
+    Each with how many letters of the line are before it, and are over with it. Letters that are read as one stay together, with
+    the marks before and after them. */
+function pieces(text, ruby = []) {
+  const all = [];
+  let n = 0, apart = true;
+  for (const c of text) {
+    const last = all.at(-1), own = ruby.find((r) => r[0] <= n && n < r[1]);
+    n += 1;
+    if (own) {
+      if (last?.read === own[2] && last.start === own[0]) [last.text, last.to] = [last.text + c, n];
+      else {
+        const opens = last && !apart && !last.read && OPENS.test(last.text) ? all.pop() : null;
+        all.push({ text: c, from: opens ? opens.from : n - 1, to: n, space: false, read: own[2], start: own[0], before: opens?.text ?? "", after: "" });
+      }
+      apart = false;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      apart = true;
+      if (last) last.space = true;
+      continue;
+    }
+    const mark = MARK.test(c) && !OPENS.test(c);
+    const joins = last && !apart && (mark || !last.read && (OPENS.test(last.text) || !(HAN.test(c) || HAN.test(last.text))));
+    if (joins && last.read) [last.after, last.to] = [last.after + c, n];
+    else if (joins) [last.text, last.to] = [last.text + c, n];
+    else all.push({ text: c, from: n - 1, to: n, space: false });
+    apart = false;
+  }
+  return all;
+}
+
+/** The milliseconds after which so many letters of a line are sung. */
+function when(marks, letters) {
+  let before = [0, 0];
+  for (const mark of marks) {
+    if (mark[1] >= letters) {
+      const much = mark[1] - before[1];
+      return much ? before[0] + (mark[0] - before[0]) * (letters - before[1]) / much : mark[0];
+    }
+    before = mark;
+  }
+  return before[0];
+}
+
+function text(into, text, marks, ruby) {
+  const all = pieces(text, ruby), lit = [];
+  let part = null;
+  for (const one of all) {
+    if (!part) into.append(part = Object.assign(document.createElement("span"), { className: isHan(text) ? "part" : "" }));
+    const w = document.createElement("span");
+    w.className = "w";
+    if (one.read) {
+      const k = Object.assign(document.createElement("span"), { className: "k" });
+      k.append(Object.assign(document.createElement("i"), { textContent: one.read }), one.text);
+      w.append(one.before, k, one.after);
+    } else w.textContent = one.text;
+    part.append(w);
+    if (one.space) part.append(" ");
+    // A line of them ends rather after a comma than anywhere.
+    if (/[，。！？、；]$/.test(one.after || one.text)) part = null;
+    if (marks) lit.push(sungAs({ w, from: when(marks, one.from), to: when(marks, one.to) }));
+    else w.classList.add("done");
+  }
+  return lit;
+}
+
+/** With how it moves, by how long it is sung: one that is held as long as this, or longer when it has many letters. */
+const HELD = 1000, QUICK = 240;
+function sungAs(one) {
+  const long = one.to - one.from;
+  if (!effects) return one;
+  let much = 0;
+  for (const c of one.w.textContent) if (/[\p{L}\p{N}]/u.test(c)) much += HAN.test(c) ? 3 : 1;
+  if (much && long >= Math.max(HELD, much * 150)) {
+    one.moves = " long";
+    const light = one.w.cloneNode(true);
+    light.className = "g";
+    one.w.append(light);
+    // A long one has no room to grow as much before it touches the one before it.
+    one.w.style.setProperty("--s", 1 + Math.min(.1, .4 / much));
+    one.w.style.setProperty("--d", `${Math.min(long * 1.15 + 200, 9000)}ms`);
+  } else if (long > 0 && long < QUICK) one.moves = " hop";
+  return one;
+}
+
+/** The line without what others sing behind it, and that alone. */
+function split({ text, ruby = [], sung = [], behind }) {
+  const all = [...text], from = behind?.from;
+  if (!from) return [{ text, ruby, sung }];
+  return [
+    { text: all.slice(0, from).join("").trimEnd(), ruby: ruby.filter((r) => r[1] <= from), sung: sung.filter((m) => m[1] <= from) },
+    {
+      text: all.slice(from).join(""), sung: behind.sung.map(([at, n]) => [at, n - from]),
+      ruby: ruby.filter((r) => r[0] >= from).map(([a, b, how]) => [a - from, b - from, how]),
+    },
+  ];
+}
+
+/** The lines and the breaks between them, each from when to when. */
+let rows = [], now = -1;
+/** Those that are sung now, the first of them first. */
+let sings = [];
+function build() {
+  box.classList.add("jump");
+  box.replaceChildren();
+  [rows, now, sings] = [[], -1, []];
+  mood();
+  const lines = (words || []).filter((l) => l.text || l.text === "");
+  if (!lines.some((l) => l.text)) return;
+  const rest = (from, to) => { if (to - from > BREAK) rows.push({ at: from, to, dots: true }); };
+  rest(0, lines[0].at);
+  lines.forEach((l, i) => {
+    const next = lines[i + 1]?.at ?? song?.of ?? l.at + 1e4;
+    if (!l.text) return rest(l.at, next);
+    rows.push({ at: l.at, line: l });
+    const ends = l.sung?.length ? l.at + l.sung.at(-1)[0] : null;
+    if (ends && lines[i + 1]?.text && next - ends > BREAK + 1500) rest(ends + 700, next);
+  });
+  const duet = effects && lines.some((l) => l.right);
+  stage.classList.toggle("duet", duet);
+  for (const row of rows) {
+    const e = row.e = document.createElement("div");
+    e.className = `line ${row.line?.right ? "right" : duet && row.line?.by < 0 ? "both" : "left"}`;
+    const into = document.createElement("div");
+    into.className = "in";
+    e.append(into);
+    if (row.dots) into.innerHTML = '<div class="dots"><i></i><i></i><i></i></div>';
+    else {
+      const { under, roman } = row.line, first = big && under;
+      const [{ text: own, ruby, sung }, back] = first ? [row.line] : split(row.line);
+      for (const kind of ["sharp", "soft"]) {
+        const side = document.createElement("div"), b = document.createElement("b"), em = document.createElement("em");
+        side.className = kind === "sharp" ? "sharp sung" : kind;
+        b.className = isHan(first ? under : own) ? "han" : "";
+        const marks = kind === "sharp" && sung?.length ? sung : null;
+        const lit = text(first ? em : b, own, marks, ruby);
+        if (marks) row.lit = lit;
+        side.append(b);
+        // It is under the words, wherever they are.
+        const latin = roman ? Object.assign(document.createElement("em"), { textContent: roman }) : "";
+        if (!first) side.append(latin);
+        if (first) { em.className = "large"; text(b, under, null); } else if (under) em.textContent = under;
+        if (under) side.append(em);
+        if (first) side.append(latin);
+        into.append(side);
+      }
+      if (back) {
+        row.back = Object.assign(document.createElement("em"), { className: "back sung" });
+        row.behind = text(row.back, back.text, back.sung.length ? back.sung : null, back.ruby);
+        const sung = back.sung;
+        row.over = sung.length ? [sung[0][0], sung.at(-1)[0]] : [0, Infinity];
+        into.append(row.back);
+      }
+    }
+    box.append(e);
+    row.high = e.offsetHeight;
+    row.more = row.back ? row.back.offsetHeight + 14 : 0;
+  }
+  paint();
+}
+
+/** The rows that are sung at `t`, of which `to` began last: two may sing at once, each their own line. */
+function together(to, t) {
+  const all = [to];
+  let high = rows[to].high + rows[to].more;
+  for (let i = to - 1; effects && i >= Math.max(0, to - 2); i--) {
+    const row = rows[i], ends = row.at + (row.line?.lasts ?? 0);
+    high += row.high + row.more + GAP;
+    // One that is over in a moment is let go of at once, and there has to be room for all.
+    if (ends <= t || ends - rows[i + 1].at < 300 || high > BOTTOM - HERE) break;
+    all.unshift(i);
+  }
+  return all;
+}
+
+/** The light goes to who sings, and is brighter and quicker in the chorus. */
+function mood() {
+  const own = sings.map((i) => rows[i].line).filter((l) => l), by = own.filter((l) => l.by !== undefined);
+  const chorus = !!own.at(-1)?.chorus;
+  if (stage.classList.contains("chorus") !== chorus) {
+    stage.classList.toggle("chorus", chorus);
+    run();
+  }
+  document.querySelectorAll("#lamps i").forEach((e, n) => {
+    const line = by.find((l) => (l.by < 0 ? n < 2 : tone(l.by) === n)), all = line?.by < 0;
+    const x = all ? [900, 1840][n] : line?.right ? 1800 : 960;
+    e.style.opacity = line ? 1 : 0;
+    e.style.transform = line ? `translateX(${x}px)` : "";
+  });
+}
+function run() {
+  const rate = stage.classList.contains("chorus") ? 2.6 : 1;
+  document.querySelectorAll(".sky canvas").forEach((c) => c.getAnimations().forEach((a) => a.updatePlaybackRate(rate)));
+}
+
+/** Every line to where it is when these are sung. */
+function go(all) {
+  const first = all[0], to = all.at(-1), jump = now < 0 || Math.abs(to - now) > 3, before = jump ? [] : sings;
+  box.classList.toggle("jump", jump);
+  [now, sings] = [to, all];
+  let y = 0;
+  const at = rows.map((row, i) => {
+    const own = y, sung = i >= first && i <= to;
+    if (!row.dots || i === to) y += row.high + GAP + (sung ? row.more : 0);
+    return own;
+  });
+  rows.forEach((row, i) => {
+    const d = i < first ? i - first : Math.max(0, i - to), top = HERE + at[i] - at[first], e = row.e;
+    const out = top < TOP - (d === -1 ? 60 : 0) || top + row.high > BOTTOM || row.dots && d;
+    // What was not there and is not to be is not drawn.
+    e.classList.toggle("far", Math.abs(d) > 6 && !e.classList.contains("near"));
+    e.classList.toggle("near", Math.abs(d) <= 5);
+    e.classList.toggle("now", !d);
+    e.style.transitionDelay = jump ? "0s" : `${Math.max(0, Math.min(6, d + 1)) * .045}s`;
+    e.style.transform = `translate3d(0, ${top}px, 0)`;
+    e.style.opacity = !d ? 1 : out ? 0 : d < 0 ? .4 : Math.max(.26, .62 - .12 * d);
+    // One that goes on is not begun anew.
+    if (!d && before.includes(i)) return;
+    [...row.lit ?? [], ...row.back ? row.behind : []].forEach((one) => { one.w.className = "w"; one.is = 0; });
+    row.back?.classList.remove("out", "over");
+  });
+  mood();
+  if (jump) requestAnimationFrame(() => requestAnimationFrame(() => box.classList.remove("jump")));
+}
+
+function sing(row, t) {
+  if (row.dots) {
+    const dots = row.e.querySelector(".dots"), gone = t - row.at, left = row.to - t, long = row.to - row.at - 900;
+    [...dots.children].forEach((dot, i) => { dot.style.opacity = .28 + .72 * Math.min(1, Math.max(0, gone / long * 3 - i)); });
+    dots.style.transform = `scale(${left < 600 ? Math.max(0, left / 600) : 1 + .07 * Math.sin(gone / 385)})`;
+    return;
+  }
+  const gone = t - row.at;
+  if (row.back) {
+    row.back.classList.toggle("out", gone > row.over[0] - 250 && gone < row.over[1] + 350);
+    row.back.classList.toggle("over", gone >= row.over[1] + 350);
+  }
+  for (const one of [...row.lit ?? [], ...row.behind ?? []]) {
+    const is = gone >= one.to ? 2 : gone >= one.from ? 1 : 0;
+    if (is === 1) one.w.style.setProperty("--p", `${-16 + 134 * (gone - one.from) / Math.max(1, one.to - one.from)}%`);
+    if (is !== one.is) {
+      // One that was over before anybody looked does not move any more.
+      if (!is || !one.is) one.how = is === 1 || is && gone - one.to < 120 ? one.moves ?? "" : "";
+      one.is = is;
+      one.w.className = ["w", "w on", "w done"][is] + (is ? one.how : "");
+    }
+  }
+}
+
+// How it is.
+
+const moves = () => place.state === "playing";
+const rested = () => !moves() && place.state !== "loading";
+const at = () => sung(performance.now()) ?? place.at + (moves() ? performance.now() - place.since : 0);
+
+/** So far off from where the computer says the song is, it is not this song that is heard. */
+const FAR = 3e3;
+let clock = { at: 0, t: 0 };
+/** Where the song is by what is heard of it here, once it is, and known with which place of the song it began. The clock of the
+ *  sound may go in steps, and the words are not to. */
+function sung(t) {
+  if (sound.base === null || !sound.rate) return null;
+  const frames = hears(), is = sound.base + frames / sound.rate * 1000, told = place.at + (moves() ? t - place.since : 0);
+  if (!frames || Math.abs(is - told) > FAR) return null;
+  const { media, held, runs } = sound, plays = !held && (media ? media.plays() : runs.length > 0);
+  const goes = clock.at + t - clock.t, off = is - goes;
+  clock = { at: !plays || Math.abs(off) > 500 ? is : goes + off * .04, t };
+  return clock.at;
+}
+
+function settle() {
+  const t = performance.now(), has = rows.length > 0, rests = rested();
+  const night = !song || rests && t - still > NIGHT;
+  // The next song has words as well, as long as it is not known that it has none.
+  const lyrics = has || words === null && song && stage.classList.contains("lyrics") && t - waits < WAITS;
+  stage.classList.toggle("lyrics", !!lyrics);
+  stage.classList.toggle("cover", !lyrics);
+  stage.classList.toggle("held", rests && !night);
+  stage.classList.toggle("empty", !song);
+  if (stage.classList.toggle("night", night)) wander(t);
+  if (night && t - still > GONE) leave();
+}
+
+let wandered = 0;
+/** Nothing stays at one place for long at night, or it stays on the screen. */
+function wander(t) {
+  if (wandered && t - wandered < MINUTE) return;
+  wandered = t;
+  stage.style.setProperty("--x", `${Math.random() * 460 - 60}px`);
+  stage.style.setProperty("--y", `${Math.random() * 520 - 100}px`);
+}
+
+/** A line comes so much before it is sung, as it takes a moment to be there, if the one before is over. */
+const EARLY = 250;
+let barred = 0, drawn = 0;
+function draw(t) {
+  requestAnimationFrame(draw);
+  drawn++;
+  if (!song || stage.classList.contains("night") && seen === null) return;
+  const own = at();
+  if (rows.length) {
+    let to = rows.findLastIndex((r) => r.at <= own);
+    if (rows[to]?.dots && own > rows[to].to) to = Math.min(to + 1, rows.length - 1);
+    const is = rows[to], next = rows[to + 1];
+    if (next && !next.dots && next.at - own < EARLY && !(is?.lit?.length && is.at + is.lit.at(-1).to > own)) to++;
+    // Before the first one it is that which comes.
+    to = Math.max(0, to);
+    const all = together(to, own);
+    if (all.join() !== sings.join()) go(all);
+    all.forEach((i) => sing(rows[i], own));
+  }
+  if (t - barred > 200) {
+    barred = t;
+    if (seen !== null) follow(own);
+    const is = seek ? seek.to : own;
+    $("#bar i").style.transform = `scaleX(${song.of ? Math.min(1, Math.max(0, is / song.of)) : 0})`;
+  }
+}
+requestAnimationFrame(draw);
+setInterval(settle, 1000);
+
+// The sound, when it is to be heard here: samples as they are, 16 bits, left and right, some seconds ahead.
+
+//
+// The TV's own player has it, as one that plays films: that has a store of its own, and goes on evenly whatever is drawn meanwhile. It
+// takes no plain samples, so they are put in FLAC frames as they are. Without such a player, or when it fails, the page plays them.
+
+const FLAC = 'audio/mp4; codecs="flac"';
+const flac = { can: !!window.MediaSource?.isTypeSupported(FLAC) };
+
+/** So much is there before it begins, or goes on after nothing came in time: a network stops for a moment now and then. */
+const FIRST = .6;
+/** How often the computer is told how far it was heard, by which it knows how much more to hand over. */
+const TELLS = 250;
+/** A context needs a moment to begin, or to go on. One that takes longer is not let to by the TV. A player needs longer. */
+const WAKES = 1500, STARTS = 5000;
+/** So many samples in one frame at most, and at least, but for the last; and no player takes them faster than this. */
+const BLOCK = 4500, LEAST = 16, FASTEST = 96000;
+const sound = {
+  /** Goes up each time that what was handed over before is not wanted any more. */
+  id: null, context: null, gain: null, loud: 1, held: false,
+  /** What is on its way to be heard: from which frame, how many, and when by the clock of `context`. */
+  runs: [],
+  /** Came, and is not on its way yet; how many frames that is; the frame that comes next, and when. */
+  waits: [], frames: 0, next: 0, when: -1,
+  heard: 0, wrong: false,
+  /** It is to be played by the page in any case. */
+  plain: false,
+  /** The player that has it, if one does. */
+  media: null, rate: 0,
+  /** Where in the song it began, and when that was told. None when it is not known. */
+  base: null, told: 0,
+};
+
+const sums = (bits, by) => Uint16Array.from({ length: 256 }, (_, n) => {
+  let sum = n << bits - 8;
+  for (let i = 0; i < 8; i++) sum = sum & 1 << bits - 1 ? sum << 1 ^ by : sum << 1;
+  return sum;
+});
+const SUM8 = sums(8, 0x07), SUM16 = sums(16, 0x8005);
+
+/** `count` frames of `data` as they are. `n` is the number of the first. */
+function framed(data, from, count, n) {
+  const more = [0x80, 0x800, 0x10000, 0x200000, 0x4000000, 0x80000000, Infinity].findIndex((m) => n < m);
+  const digit = (i) => Math.floor(n / 64 ** i);
+  const number = more ? [0xff00 >> more + 1 & 0xff | digit(more), ...Array.from({ length: more }, (_, i) => 0x80 | digit(more - 1 - i) % 64)] : [n];
+  // Frames of any length, its length in 16 bits, the rate as in the head, left and right, 16 bits.
+  const head = [0xff, 0xf9, 0x70, 0x18, ...number, count - 1 >> 8, count - 1 & 0xff];
+  const all = new Uint8Array(head.length + 1 + 2 * (1 + count * 2) + 2);
+  all.set(head);
+  let at = head.length, sum = 0;
+  all[at++] = head.reduce((sum, b) => SUM8[(sum ^ b) & 0xff] & 0xff, 0);
+  for (const side of [0, 1]) {
+    all[at++] = 0x02;
+    for (let i = 0; i < count; i++) {
+      const v = data[(from + i) * 2 + side];
+      all[at++] = v >> 8;
+      all[at++] = v;
+    }
+  }
+  for (let i = 0; i < at; i++) sum = (sum << 8 ^ SUM16[sum >> 8 ^ all[i]]) & 0xffff;
+  all[at++] = sum >> 8;
+  all[at] = sum;
+  return all;
+}
+
+const u16 = (...all) => all.flatMap((n) => [n >> 8 & 0xff, n & 0xff]);
+const u32 = (...all) => all.flatMap((n) => [n >>> 24, n >>> 16 & 0xff, n >>> 8 & 0xff, n & 0xff]);
+const zeros = (n) => new Array(n).fill(0);
+/** One box of an MP4 file, of bytes and of others. */
+function boxed(kind, ...all) {
+  const size = all.reduce((sum, a) => sum + a.length, 8), whole = new Uint8Array(size);
+  whole.set([...u32(size), ...[...kind].map((c) => c.charCodeAt(0))]);
+  let at = 8;
+  for (const a of all) { whole.set(a, at); at += a.length; }
+  return whole;
+}
+
+/** The beginning of a file of this rate. */
+function headed(rate) {
+  const same = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
+  // What there is of a higher one is told in the FLAC part.
+  let told = rate;
+  while (told > 0xffff) told /= 2;
+  const info = [...u16(LEAST, BLOCK), ...zeros(6), ...u32((rate << 12 | 1 << 9 | 15 << 4) >>> 0), ...zeros(4 + 16)];
+  const entry = boxed("fLaC", [...zeros(6), ...u16(1), ...zeros(8), ...u16(2, 16, 0, 0), ...u32(told * 0x10000)],
+    boxed("dfLa", [...zeros(4), 0x80, 0, 0, info.length, ...info]));
+  const none = (kind, n) => boxed(kind, zeros(n));
+  const table = boxed("stbl", boxed("stsd", u32(0, 1), entry), none("stts", 8), none("stsc", 8), none("stsz", 12), none("stco", 8));
+  const media = boxed("minf", none("smhd", 8), boxed("dinf", boxed("dref", u32(0, 1), boxed("url ", u32(1)))), table);
+  const track = boxed("trak",
+    boxed("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0), u16(0, 0, 0x100, 0), u32(...same, 0, 0)),
+    boxed("mdia", boxed("mdhd", u32(0, 0, 0, rate, 0), u16(0x55c4, 0)), boxed("hdlr", u32(0, 0), [0x73, 0x6f, 0x75, 0x6e], zeros(13)), media));
+  const movie = boxed("mvhd", u32(0, 0, 0, 1000, 0, 0x10000), u16(0x100, 0), u32(0, 0, ...same), zeros(24), u32(2));
+  return [boxed("ftyp", [..."iso6\0\0\0\0iso6mp41"].map((c) => c.charCodeAt(0))),
+    boxed("moov", movie, track, boxed("mvex", boxed("trex", u32(0, 1, 1, 0, 0, 0))))];
+}
+
+/** These frames, of so many samples each, as a piece of that file that begins at `at`. */
+function pieced(number, at, frames, counts) {
+  const made = (offset) => boxed("moof", boxed("mfhd", u32(0, number)), boxed("traf",
+    boxed("tfhd", u32(0x20000, 1)),
+    boxed("tfdt", u32(0x1000000, Math.floor(at / 2 ** 32), at % 2 ** 32)),
+    boxed("trun", u32(0x301, frames.length, offset, ...frames.flatMap((f, i) => [counts[i], f.length])))));
+  return [made(made(0).length + 8), boxed("mdat", ...frames)];
+}
+
+class Media {
+  /** For what comes from this frame on. */
+  constructor(rate, from) {
+    Object.assign(this, { rate, from, came: 0, made: 0, rest: new Int16Array(0), number: 0, queue: headed(rate), kept: [], ends: false, over: null, buffer: null, moved: [0, performance.now()] });
+    const own = this.player = new Audio(), source = this.source = new MediaSource();
+    own.volume = sound.loud;
+    source.addEventListener("sourceopen", () => {
+      if (this.buffer || sound.media !== this) return;
+      URL.revokeObjectURL(own.src);
+      try {
+        this.buffer = source.addSourceBuffer(FLAC);
+        this.buffer.addEventListener("updateend", () => this.goes());
+        this.goes();
+      } catch (e) { this.fails(e); }
+    });
+    own.addEventListener("error", () => this.fails(own.error?.message));
+    // It has nothing any more: it goes on when there is enough again, and not with each little that comes.
+    own.addEventListener("waiting", () => { if (!this.ends && this.ahead() < .1) own.pause(); });
+    own.addEventListener("ended", () => { this.over = own.currentTime; });
+    own.src = URL.createObjectURL(source);
+  }
+
+  push(data) {
+    this.kept.push({ from: this.from + this.came, data });
+    this.came += data.length / 2;
+    this.ends = false;
+    const all = new Int16Array(this.rest.length + data.length);
+    all.set(this.rest);
+    all.set(data, this.rest.length);
+    // What is too little for a frame waits for more, or for the end.
+    const few = all.length / 2 < LEAST;
+    this.rest = few ? all : new Int16Array(0);
+    if (!few) this.puts(all);
+    this.goes();
+  }
+
+  end() {
+    if (this.rest.length) this.puts(this.rest);
+    this.rest = new Int16Array(0);
+    this.ends = true;
+    this.goes();
+  }
+
+  /** Puts these samples on their way. */
+  puts(data) {
+    const all = data.length / 2, frames = [], counts = [];
+    for (let from = 0; from < all;) {
+      let count = Math.min(BLOCK, all - from);
+      // None is left over that is too few.
+      if (all - from > count && all - from - count < LEAST) count -= LEAST;
+      frames.push(framed(data, from, count, this.made + from));
+      counts.push(count);
+      from += count;
+    }
+    this.queue.push(...pieced(++this.number, this.made, frames, counts));
+    this.made += all;
+  }
+
+  plays() {
+    const { player } = this;
+    return !player.paused && !player.ended && player.readyState > 2;
+  }
+
+  /** How many seconds there are to be heard. */
+  ahead() {
+    const has = this.buffer?.buffered;
+    return has?.length ? has.end(has.length - 1) - this.player.currentTime : 0;
+  }
+
+  /** The next step, if there is one now. */
+  goes() {
+    const { buffer, source, player, queue } = this;
+    if (sound.media !== this || !buffer || buffer.updating) return;
+    try {
+      if (queue.length) buffer.appendBuffer(queue.shift());
+      else if (this.ends && source.readyState === "open" && this.made) source.endOfStream();
+      else if (source.readyState === "open" && player.currentTime > 20 && buffer.buffered.start(0) < player.currentTime - 15) buffer.remove(0, player.currentTime - 5);
+      this.starts();
+    } catch (e) { this.fails(e); }
+  }
+
+  starts() {
+    const { player, queue, ends, from, made } = this, ahead = this.ahead();
+    if (sound.held || !player.paused || !(ahead >= FIRST - 1e-4 || ends && !queue.length && ahead > 0 && this.hears() < from + made)) return;
+    this.moved[1] = performance.now();
+    // More came after it was over, and it would begin at the beginning.
+    if (this.over !== null) [player.currentTime, this.over] = [this.over, null];
+    // One that is stopped again before it began is no failure.
+    player.play().catch((e) => { if (e.name !== "AbortError") this.fails(e); });
+  }
+
+  hold(on) {
+    this.moved[1] = performance.now();
+    if (on) this.player.pause(); else this.starts();
+  }
+
+  hears() {
+    const { player, rate, from, made } = this;
+    return from + (player.ended ? made : Math.min(made, Math.floor(player.currentTime * rate + .01)));
+  }
+
+  /** Now and then: whether it goes on as it should. */
+  looks() {
+    this.goes();
+    const t = performance.now(), at = this.hears();
+    while (this.kept.length > 1 && this.kept[1].from <= at) this.kept.shift();
+    // By what came, and not by what the player took of it: it may never open, or take nothing. With so much it is to go on.
+    const left = this.from + this.came - at, waits = this.ends ? left > 0 : left >= FIRST * this.rate;
+    if (at !== this.moved[0] || sound.held || !waits) this.moved = [at, t];
+    else if (t - this.moved[1] > STARTS) this.fails("it does not begin");
+  }
+
+  stops() {
+    const { player } = this;
+    if (sound.media === this) sound.media = null;
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+  }
+
+  /** The page plays what was not heard, and all that comes. */
+  fails(why) {
+    if (sound.media !== this) return;
+    console.error("player", why);
+    const at = this.hears(), left = this.kept.filter((k) => k.from + k.data.length / 2 > at);
+    if (left[0]?.from < at) left[0] = { from: at, data: left[0].data.subarray((at - left[0].from) * 2) };
+    flac.can = false;
+    this.stops();
+    try {
+      opens(this.rate);
+      const frames = left.reduce((sum, k) => sum + k.data.length / 2, 0);
+      Object.assign(sound, { waits: left, frames, when: -1, heard: at });
+      flow(this.ends);
+    } catch (e) { sound.wrong = true; console.error(e); }
+  }
+}
+
+/** What comes from here on goes through one of its own, so that what was before it can fade: a sound that is cut clicks. */
+function gains() {
+  const gain = sound.gain = sound.context.createGain();
+  gain.gain.value = sound.loud;
+  gain.connect(sound.context.destination);
+}
+
+/** A context of the song's own rate: one that is made to fit piece by piece clicks between them. */
+function opens(rate) {
+  if (sound.context?.sampleRate === rate) return;
+  sound.context?.close();
+  // It stays none when the TV has none for this rate.
+  Object.assign(sound, { context: null, gain: null, runs: [] });
+  sound.context = new AudioContext({ sampleRate: rate, latencyHint: "playback" });
+  gains();
+  // The computer waits with it until all before it was heard.
+  Object.assign(sound, { runs: [], when: -1, heard: sound.next });
+  if (sound.held) sound.context.suspend();
+}
+
+/** Nothing of what there is is heard any more. What comes next has this number. */
+function drop(id) {
+  const { context, gain, runs, media } = sound;
+  media?.stops();
+  if (context && runs.length) {
+    gain.gain.setTargetAtTime(0, context.currentTime, .01);
+    runs.forEach((r) => r.node.stop(context.currentTime + .06));
+    gains();
+  }
+  Object.assign(sound, { id, runs: [], waits: [], frames: 0, next: 0, when: -1, heard: 0, wrong: false, rate: 0 });
+}
+
+/** Puts what waits on its way, once there is enough, or no more comes (`all`). */
+function flow(all) {
+  const { context, gain } = sound, rate = context?.sampleRate, now = context?.currentTime;
+  if (!context || !sound.waits.length) return;
+  if (sound.when < now) {
+    if (!all && sound.frames < FIRST * rate) return;
+    // On a whole frame, or each piece would be put between two of them.
+    sound.when = Math.ceil((now + .05) * rate) / rate;
+  }
+  for (const { from, data } of sound.waits.splice(0)) {
+    const frames = data.length / 2, buffer = context.createBuffer(2, frames, rate), node = context.createBufferSource();
+    for (const side of [0, 1]) {
+      const to = buffer.getChannelData(side);
+      for (let i = 0; i < frames; i++) to[i] = data[i * 2 + side] / 32768;
+    }
+    node.buffer = buffer;
+    node.connect(gain);
+    node.start(sound.when);
+    sound.runs.push({ node, from, frames, at: sound.when });
+    sound.when = Math.round(sound.when * rate + frames) / rate;
+  }
+  sound.frames = 0;
+}
+
+/** How many frames were heard. */
+function hears() {
+  const { context, runs, media } = sound;
+  if (media) return sound.heard = Math.max(sound.heard, media.hears());
+  if (!context) return 0;
+  const now = context.currentTime - (context.outputLatency || context.baseLatency || 0);
+  while (runs.length) {
+    const { node, from, frames, at } = runs[0], gone = Math.floor((now - at) * context.sampleRate);
+    if (gone < frames) {
+      sound.heard = Math.max(sound.heard, from + Math.max(0, gone));
+      break;
+    }
+    sound.heard = from + frames;
+    node.disconnect();
+    runs.shift();
+  }
+  return sound.heard;
+}
+
+/** Goes on with what the computer says of the sound. */
+function play(told) {
+  switch (told.t) {
+    case "drop":
+      drop(told.id);
+      Object.assign(sound, { base: told.at ?? null, told: performance.now(), plain: told.by === "page" });
+      break;
+    case "pcm": {
+      if (told.id !== sound.id || sound.wrong) return;
+      const bytes = Uint8Array.from(atob(told.data), (c) => c.charCodeAt(0));
+      const data = new Int16Array(bytes.buffer);
+      sound.rate = told.rate;
+      if (flac.can && !sound.plain && told.rate <= FASTEST) {
+        // Of another rate it is another song, and the one before was heard.
+        if (sound.media?.rate !== told.rate) {
+          sound.media?.stops();
+          sound.media = new Media(told.rate, sound.next);
+        }
+        sound.next += data.length / 2;
+        sound.media.push(data);
+        break;
+      }
+      sound.media?.stops();
+      if (told.rate !== sound.context?.sampleRate) opens(told.rate);
+      sound.waits.push({ from: sound.next, data });
+      sound.next += data.length / 2;
+      sound.frames += data.length / 2;
+      flow(false);
+      break;
+    }
+    case "end":
+      if (told.id === sound.id) { if (sound.media) sound.media.end(); else flow(true); }
+      break;
+    case "hold":
+      sound.held = told.on;
+      sound.media?.hold(told.on);
+      if (sound.context) sound.context[told.on ? "suspend" : "resume"]();
+      break;
+    case "loud":
+      sound.loud = told.to;
+      if (sound.media) sound.media.player.volume = told.to;
+      sound.gain?.gain.setTargetAtTime(told.to, sound.context.currentTime, .02);
+      break;
+  }
+}
+
+// The remote of the TV. Which way its keys come is another one with each TV, and it may be two ways at once.
+
+/** Tells the computer something, once it said that it takes keys. Before that they do nothing. */
+let tell = null;
+/** What each key does, by its name, by its number, and by that of Android where the TV has no name for it. */
+const NAMES = {
+  ArrowLeft: "back", ArrowRight: "on", MediaRewind: "back", MediaFastForward: "on", Enter: "turn", MediaPlayPause: "turn",
+  MediaPlay: "play", MediaPause: "pause", MediaTrackNext: "next", MediaTrackPrevious: "prev",
+};
+const CODES = { 37: "back", 39: "on", 412: "back", 417: "on", 13: "turn", 179: "turn", 415: "play", 19: "pause", 176: "next", 177: "prev" };
+const ANDROID = { 21: "back", 22: "on", 89: "back", 90: "on", 23: "turn", 66: "turn", 85: "turn", 126: "play", 127: "pause", 87: "next", 88: "prev" };
+const means = ({ key, keyCode }) => NAMES[key] ?? CODES[keyCode] ?? (!key || key === "Unidentified" ? ANDROID[keyCode] : undefined);
+
+/** One press takes no longer than this to come by its second way. */
+const TWICE = 150;
+/** Without a sign that it was let go of, a key that comes again so soon is still held. One that is held takes longer to come the
+ *  first time, and is not to turn the music on again. The other ways never tell that it was let go of: nobody presses twice as
+ *  soon as a key that is held repeats. */
+const AGAIN = 300, FIRST_AGAIN = 700, REPEATS = 120;
+/** A held key goes on a step at a time, and its steps grow. */
+const STEP = 5000, EVERY = 200;
+/** The computer is told so long after the last press; and that is believed for so long, if nothing comes of it. */
+const LETS_GO = 450, BELIEVED = 3000;
+/** The bar stays for a moment after all is done. */
+const STAYS = 1500;
+
+/** Where the remote is about to go, and since when the computer knows. Until it is there the bar shows this. */
+let seek = null;
+/** When the bar was last of use to the remote. None when it is not shown for it. */
+let seen = null;
+/** The key that is held, and the last press with the ways it came. */
+let down = null, last = { ways: [] }, waiting = 0;
+
+const seeks = (does) => does === "back" || does === "on";
+/** One way may tell to pause what another one calls the key for both. */
+const kinds = (does) => (does === "play" || does === "pause" ? "turn" : does);
+
+/** Does what was pressed, unless it was done already when it came another way. A seek may say to where. */
+function press(does, by, { repeat = false, to } = {}) {
+  const t = performance.now(), kind = kinds(does), same = down?.kind === kind;
+  if (last.kind === kind && !last.ways.includes(by) && t - last.t < TWICE) {
+    last.ways.push(by);
+    // It is told when this one is let go of.
+    if (by === "key" && same) Object.assign(down, { by, does });
+    if (seek?.sent === null) later();
+    return;
+  }
+  // The other way is late with one that is still held.
+  if (by !== "key" && same && down.by === "key" && t - down.t < AGAIN) return;
+  last = { kind, ways: [by], t };
+  const long = by !== "key" ? REPEATS : kind === "turn" ? FIRST_AGAIN : AGAIN, held = repeat || down?.by === by && down.does === does && t - down.t < long;
+  if (!held || !same) down = { kind, steps: 0, stepped: -Infinity };
+  Object.assign(down, { by, does, t });
+  if (!seeks(does)) {
+    // By what is seen, so that it is never the opposite of what was meant.
+    if (!held) tell({ t: "key", do: does === "turn" ? (!song || rested() ? "play" : "pause") : does });
+    return;
+  }
+  if (down.over) return;
+  if (to !== undefined) slide({ to });
+  else if (!held || t - down.stepped >= EVERY) {
+    down.stepped = t;
+    const much = ++down.steps > 12 ? 4 : down.steps > 4 ? 2 : 1;
+    slide({ by: (does === "on" ? STEP : -STEP) * much });
+  }
+  if (seek?.sent === null) later();
+}
+
+/** Only the bar goes there. What is heard goes on until the key was let go of. */
+function slide({ by, to }) {
+  if (song?.id === undefined || !song.of) return;
+  const goes = to ?? (seek ? seek.to : at()) + by;
+  seek = { to: Math.round(Math.max(0, Math.min(song.of - 1000, goes))), sent: null };
+  [seen, barred] = [performance.now(), 0];
+  stage.classList.add("seeks");
+}
+
+/** A key that is still held may take a while to come again. */
+function later() {
+  clearTimeout(waiting);
+  waiting = setTimeout(() => {
+    if (!seek || seek.sent !== null) return;
+    seek.sent = performance.now();
+    tell?.({ t: "key", do: "seek", song: song.id, to: seek.to });
+  }, down?.by === "key" ? FIRST_AGAIN : LETS_GO);
+}
+
+/** Goes on with what is shown of it, while the song is at `own`. */
+function follow(own) {
+  const t = performance.now();
+  if (seek && seek.sent !== null) {
+    const told = Math.max(place.since, sound.told) > seek.sent;
+    if (told && Math.abs(own - seek.to) < 1500 || t - seek.sent > BELIEVED) [seek, seen] = [null, t];
+  }
+  if (!seek && t - seen > STAYS) return hides();
+  $("#time b").textContent = clocked(seek ? seek.to : Math.min(own, song.of));
+  $("#time span").textContent = ` / ${clocked(song.of)}`;
+}
+
+/** The bar is as it was, and where it was about to go is forgotten. A key that is held does not go on in another song. */
+function drops() {
+  if (down) down.over = true;
+  hides();
+}
+function hides() {
+  [seek, seen] = [null, null];
+  clearTimeout(waiting);
+  stage.classList.remove("seeks");
+}
+
+function clocked(ms) {
+  const s = Math.floor(ms / 1000), two = (n) => String(n).padStart(2, "0"), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return `${h ? `${h}:${two(m)}` : m}:${two(s % 60)}`;
+}
+
+/** What a TV really sends is only known when it is told. A key that is held leaves room for the others, and the computer has
+ *  more to do than to listen to this. */
+let lately = [];
+function pressed(by, what, code, again) {
+  const t = performance.now();
+  lately = lately.filter((was) => t - was < 1000);
+  if (lately.length >= (again ? 2 : 5)) return;
+  lately.push(t);
+  tell({ t: "pressed", by, what, code });
+}
+
+function keyed(e) {
+  if (!tell) return;
+  const does = means(e);
+  pressed("key", e.key || "", e.keyCode || 0, e.repeat);
+  // All others are the TV's own.
+  if (!does) return;
+  e.preventDefault();
+  press(does, "key", { repeat: e.repeat });
+}
+
+function freed(e) {
+  if (!down || kinds(means(e)) !== down.kind) return;
+  down = null;
+  if (seek?.sent === null) later();
+}
+
+/** One that came by another way than as a key. */
+function came(by, what, does, far) {
+  if (!tell) return;
+  pressed(by, what, 0);
+  if (does) press(does, by, far);
+}
+/** To a place in the song, in seconds. */
+const goes = (by, what, s) => came(by, what, Number.isFinite(s) ? (s * 1000 < at() ? "back" : "on") : null, { to: s * 1000 });
+
+/** The keys that Chrome gives to who plays something. It would stop the player by itself if nobody took them. */
+function session(on) {
+  const ways = { play: "play", pause: "pause", previoustrack: "prev", nexttrack: "next", seekbackward: "back", seekforward: "on", seekto: null };
+  for (const [what, does] of Object.entries(ways)) {
+    const act = (e) => (does ? came("session", what, does) : goes("session", what, e.seekTime));
+    // Not every Chrome knows all of them.
+    try { navigator.mediaSession.setActionHandler(what, on ? act : null); } catch (e) { console.warn(what, e); }
+  }
+}
+
+/** Listens to the other ways, from the first time that somebody takes keys. */
+function listens(manager) {
+  addEventListener("keydown", keyed, true);
+  addEventListener("keyup", freed, true);
+  const asks = {
+    // The framework hands these on only for what it loaded itself, unless a TV does it another way.
+    PLAY: () => came("cast", "PLAY", "play"),
+    PAUSE: () => came("cast", "PAUSE", "pause"),
+    SEEK: ({ currentTime, relativeTime: by }) => (by ? came("cast", "SEEK", by < 0 ? "back" : "on") : goes("cast", "SEEK", currentTime)),
+    QUEUE_UPDATE: ({ jump }) => came("cast", "QUEUE_UPDATE", jump > 0 ? "next" : jump < 0 ? "prev" : null),
+  };
+  for (const [what, does] of Object.entries(asks)) {
+    // With nothing given back it does nothing about it itself.
+    const takes = (asked) => { if (!tell) return asked; does(asked); return null; };
+    try { manager().setMessageInterceptor(what, takes); } catch (e) { console.warn(what, e); }
+  }
+}
+
+/** The TV may show it, and it knows by this whether a key is to play or to pause. */
+function shows() {
+  if (!tell) return;
+  try {
+    const own = navigator.mediaSession, all = song?.of;
+    own.playbackState = !song ? "none" : rested() ? "paused" : "playing";
+    own.setPositionState(all ? { duration: all / 1000, position: Math.min(place.at, all) / 1000, playbackRate: 1 } : undefined);
+  } catch (e) { console.warn(e); }
+}
+
+// What the computer says.
+
+const parts = new Map();
+/** Goes on with a message from the computer. */
+function hear(told) {
+  const t = performance.now();
+  switch (told.t) {
+    case "part": {
+      // One that is not whole when the next begins never will be.
+      if (!parts.has(told.id)) { parts.clear(); parts.set(told.id, []); }
+      const all = parts.get(told.id);
+      all[told.n] = told.text;
+      if (all.filter((p) => p !== undefined).length === told.of) { parts.clear(); hear(JSON.parse(all.join(""))); }
+      return;
+    }
+    case "drop": case "pcm": case "end": case "hold": case "loud":
+      // One the TV cannot play is told, and the picture stays.
+      try { play(told); } catch (e) { sound.wrong = true; console.error(e); }
+      return;
+    case "look":
+      if (big !== told.big) { big = told.big; build(); }
+      break;
+    case "none":
+      drops();
+      [song, words, still] = [null, null, t];
+      build();
+      name("没有在播放", "");
+      break;
+    case "song":
+      drops();
+      [song, words, waits] = [told, null, t];
+      // What is heard still may be of the one before.
+      if (t - sound.told > 1500) sound.base = null;
+      place = { at: 0, since: t, state: "loading" };
+      build();
+      name(told.title, told.artist || "", told.album || "");
+      $("#bar").style.visibility = told.of ? "" : "hidden";
+      break;
+    case "words":
+      if (told.lines === null) waits = t;
+      [words, effects] = [told.lines, !!told.effects];
+      build();
+      break;
+    case "cover":
+      cover(told.data);
+      break;
+    case "at":
+      if (told.state !== place.state) still = t;
+      place = { at: told.at, since: t, state: told.state };
+      break;
+  }
+  settle();
+  shows();
+}
+
+function name(title, artist, album) {
+  document.querySelectorAll(".who h1").forEach((e) => { e.textContent = title; });
+  $("#side p").textContent = $("#rest p").textContent = artist;
+  $("#mid p").textContent = [artist, album].filter(Boolean).join(" — ");
+}
+
+let leave = () => {};
+cover(null);
+name("正在连接", "");
+
+if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
+  const context = cast.framework.CastReceiverContext.getInstance(), id = Math.random();
+  leave = () => context.stop();
+  const hello = (to) => context.sendCustomMessage(SPACE, to, { t: "hello", id, sound: 1, flac: flac.can });
+  let heard = performance.now();
+  context.addCustomMessageListener(SPACE, (e) => {
+    heard = performance.now();
+    if (e.data.t === "drop") from = e.senderId;
+    if (e.data.t === "hello") {
+      takes(e.senderId, e.data.keys);
+      hello(e.senderId);
+    } else hear(e.data);
+  });
+  // The one that takes keys, if one does. An older one does not say so, and nothing is new for it.
+  let taker = null, listening = false;
+  const takes = (one, keys) => {
+    if (!keys && one !== taker) return;
+    // What is on its way was meant for the one before.
+    if (taker !== null && taker !== one) {
+      drops();
+      [down, last] = [null, { ways: [] }];
+    }
+    const was = taker !== null;
+    taker = keys ? one : null;
+    tell = keys ? (told) => context.sendCustomMessage(SPACE, one, told) : null;
+    if (was !== !!keys) session(!!keys);
+    if (!keys) return drops();
+    if (!listening) listens(() => context.getPlayerManager());
+    listening = true;
+    shows();
+  };
+  let from = null, last = null, ran = 0;
+  setInterval(() => {
+    const { id, held, wrong, media, context: plays } = sound;
+    media?.looks();
+    // Each one has its own time to begin.
+    if (plays !== last || !plays || held || media || plays.state === "running") [last, ran] = [plays, performance.now()];
+    if (id === null || !from) return;
+    const mute = wrong || performance.now() - ran > WAKES;
+    // Who plays it, and how often the picture was drawn since: only to be looked at when something is wrong.
+    context.sendCustomMessage(SPACE, from, { t: "heard", id, at: hears(), mute, by: sound.media ? "player" : "page", drawn });
+    drawn = 0;
+  }, TELLS);
+  // The computer says hello every few seconds. Some TVs do not tell that it is gone; it may be back in a moment.
+  setInterval(() => { if (performance.now() - heard > MINUTE) leave(); }, 5000);
+  const options = new cast.framework.CastReceiverOptions();
+  options.disableIdleTimeout = true;
+  options.skipPlayersLoad = true;
+  options.statusText = "FinalTools 音乐";
+  options.customNamespaces = { [SPACE]: cast.framework.system.MessageType.JSON };
+  context.start(options);
+}
+</script>
+</body>
+</html>

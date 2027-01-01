@@ -8,6 +8,7 @@ use ft_plugin_run::host::Record;
 use ft_plugin_run::{build, Run};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -87,8 +88,8 @@ fn a_window_opens_and_what_is_typed_outlives_the_end() {
         GetClientRect(window, &mut client).unwrap();
         GetDpiForWindow(window) as f32 / 96.
     };
-    let x = client.right as f32 / 2. - 130. * scale;
-    let at = ((111. * scale) as isize) << 16 | x as isize;
+    let x = client.right as f32 / 2. - 10. * scale;
+    let at = ((client.bottom as f32 / 2. - 17. * scale) as isize) << 16 | x as isize;
     for (message, button) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
         post(window, message, button, at);
     }
@@ -97,6 +98,14 @@ fn a_window_opens_and_what_is_typed_outlives_the_end() {
             .contains(&window)
             .then_some(())
     });
+    // The title is set as the document is made, a frame before it is drawn; and GPUI takes what is typed only for what
+    // is drawn. So it is drawn before the typing. The call returns once the window has painted.
+    // SAFETY: the window is there, and nothing is pointed to.
+    unsafe {
+        RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_UPDATENOW)
+            .ok()
+            .unwrap()
+    };
     for unit in "没存的字".encode_utf16() {
         post(window, WM_CHAR, unit.into(), 1);
     }

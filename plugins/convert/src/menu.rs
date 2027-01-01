@@ -1,0 +1,186 @@
+//! What File Explorer's right-click menu shows for each kind of file, and to whom it tells what was chosen.
+
+use std::path::{Path, PathBuf};
+
+use convert_core::{extensions, Kind, To, BARE, SMALLER};
+use file_menu::{Group, Item, Menu, Owner, Told};
+
+use crate::work::{into as said, label, number};
+
+pub const TITLE: &str = "FinalTools";
+/// Beside the program.
+const DLL: &str = "file_menu_shell.dll";
+const CLASS: u128 = 0x7c3e9d52_41b8_4f0a_9a6d_d2b05e8f1c34;
+
+/// For as long as the plug-in runs, and this is there. `folder` is the plug-in's own.
+pub fn start(
+    folder: &Path,
+    chosen: impl Fn(Vec<PathBuf>, u8) + Send + 'static,
+) -> std::io::Result<Menu> {
+    let program = std::env::current_exe()?;
+    let owner = Owner {
+        key: "FinalTools.Files",
+        class: CLASS,
+        dll: program.with_file_name(DLL),
+        folder: folder.to_owned(),
+    };
+    let told = Told {
+        title: TITLE.into(),
+        icon: Some(program.display().to_string()),
+        groups: groups(),
+    };
+    Menu::start(owner, told, move |files, number| {
+        if let Ok(number) = u8::try_from(number) {
+            chosen(files, number);
+        }
+    })
+}
+
+fn item(to: To) -> Item {
+    Item::new(label(to), number(to).into())
+}
+
+/// Where nothing above it says what is done.
+fn whole(to: To) -> Item {
+    Item::new(said(to), number(to).into())
+}
+
+/// Not for what is one already.
+fn other(to: To, is: &[&str]) -> Item {
+    item(to).not(is)
+}
+
+fn into(items: Vec<Item>) -> Item {
+    Item::more("转换", items)
+}
+
+fn group(kind: Kind, items: Vec<Item>) -> Group {
+    Group {
+        extensions: extensions(kind).iter().map(|e| (*e).to_owned()).collect(),
+        items,
+    }
+}
+
+/// In the order of Flect's.
+fn pictures() -> Vec<Item> {
+    let sizes = [50, 25].map(|n| item(To::Scaled(n)));
+    let limits = [10, 5, 3, 1].map(|n| item(To::Smaller(Some(n))).over(u64::from(n) << 20));
+    let mut smaller = vec![item(To::Smaller(None))];
+    smaller.extend(limits);
+    smaller[1].line = true;
+    let turns = [90, 270, 180, 45].map(|n| item(To::Turned(n)));
+    let formats = vec![
+        other(To::Jpg, &["jpg", "jpeg", "jpe", "jfif"]),
+        other(To::Png, &["png"]),
+        other(To::Webp, &["webp"]),
+        other(To::Avif, &["avif"]),
+        other(To::Heic, &["heic", "heif"]),
+        item(To::Ico),
+        other(To::GifPicture, &["gif"]),
+        other(To::Bmp, &["bmp", "dib"]),
+        item(To::Svg),
+        item(To::Pdf).line(),
+        item(To::OnePdf).several(),
+    ];
+    vec![
+        Item::more("调整尺寸", sizes.into()),
+        Item::more("压缩", smaller).only(&SMALLER),
+        Item::more("旋转", turns.into()),
+        into(formats),
+        item(To::Bare).only(&BARE),
+    ]
+}
+
+fn groups() -> Vec<Group> {
+    use Kind::*;
+    let sounds = |is_film: bool| {
+        let own = |own: &'static [&'static str]| if is_film { &[] } else { own };
+        vec![
+            other(To::Mp3, own(&["mp3"])),
+            other(To::M4a, own(&["m4a"])),
+            other(To::Wav, own(&["wav"])),
+            other(To::Flac, own(&["flac"])),
+        ]
+    };
+    vec![
+        group(Picture, pictures()),
+        group(
+            Pdf,
+            vec![
+                item(To::OnePdf).several(),
+                item(To::Pages),
+                whole(To::Jpg).line(),
+                whole(To::Png),
+            ],
+        ),
+        group(
+            Video,
+            vec![
+                into(vec![
+                    other(To::Mp4, &["mp4"]),
+                    other(To::Webm, &["webm"]),
+                    item(To::Gif),
+                ]),
+                Item::more("提取音频", sounds(true)),
+            ],
+        ),
+        group(Sound, vec![into(sounds(false))]),
+        group(
+            Word,
+            vec![into(vec![
+                item(To::Markdown),
+                item(To::Html),
+                item(To::Text),
+            ])],
+        ),
+        group(
+            Markdown,
+            vec![into(vec![item(To::Word), item(To::Html), item(To::Text)])],
+        ),
+        group(Text, vec![into(vec![item(To::Word), item(To::Html)])]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use file_menu::What;
+
+    use super::*;
+    use crate::work::numbered;
+
+    fn check(items: &[Item]) {
+        assert!(!items.is_empty());
+        for item in items {
+            match &item.what {
+                What::Do(n) => {
+                    let to = numbered(*n as u8).unwrap();
+                    assert!([label(to), &said(to)].contains(&item.label.as_str()));
+                }
+                What::More(items) => check(items),
+            }
+        }
+    }
+
+    #[test]
+    fn every_kind_of_file_has_a_menu_and_each_entry_does_what_it_says() {
+        let groups = groups();
+        let mut all: Vec<_> = groups.iter().flat_map(|g| &g.extensions).collect();
+        let had = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), had);
+        for kind in [
+            Kind::Picture,
+            Kind::Pdf,
+            Kind::Video,
+            Kind::Sound,
+            Kind::Word,
+            Kind::Markdown,
+            Kind::Text,
+        ] {
+            let of = extensions(kind);
+            assert!(of.iter().all(|e| all.iter().any(|a| a == e)), "{kind:?}");
+        }
+        groups.iter().for_each(|group| check(&group.items));
+    }
+}

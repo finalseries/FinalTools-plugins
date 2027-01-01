@@ -51,7 +51,7 @@ pub struct Screen {
     pub model: Option<String>,
     /// Windows' path of it, by which the person's name for it is kept. The same the next time, in the same socket.
     pub path: Option<String>,
-    /// A laptop's own, which cannot be asked this way.
+    /// A laptop's own, whose brightness Windows sets and not the monitor.
     pub built_in: bool,
     /// The number of the maker's logo in [`crate::maker`].
     pub logo: u32,
@@ -225,8 +225,7 @@ pub fn work(desk: &mut impl Desk, orders: &Receiver<Order>, mut tell: impl FnMut
             if let Some(screens) = desk.screens(std::mem::take(&mut anew)) {
                 doubted.clear();
                 silent.clear();
-                let asked = screens.iter().filter(|s| !s.built_in);
-                ids = asked.map(|s| s.id).collect();
+                ids = screens.iter().map(|s| s.id).collect();
                 tell(News::Screens(screens));
             }
             to_read = ids.iter().copied().collect();
@@ -270,7 +269,6 @@ mod tests {
         /// How often it says from here on that it cannot be seen.
         hidden: Rc<Cell<u32>>,
         away: bool,
-        built_in: Option<u32>,
         did: Vec<Did>,
         during: Vec<(Did, Order)>,
         to: Sender<Order>,
@@ -285,7 +283,6 @@ mod tests {
                 takes: true,
                 hidden: Rc::default(),
                 away: false,
-                built_in: None,
                 did: vec![],
                 during: vec![],
                 to,
@@ -320,7 +317,6 @@ mod tests {
             self.done(Did::Listed { anew });
             let screen = |id| Screen {
                 id: id as u32,
-                built_in: self.built_in == Some(id as u32),
                 ..Screen::default()
             };
             let there = self.levels.len();
@@ -442,8 +438,7 @@ mod tests {
     /// Takes [`EVERY`].
     #[test]
     fn one_that_answers_later_is_there_again() {
-        let (mut desk, orders) = Fake::new(&[None, None]);
-        desk.built_in = Some(1);
+        let (mut desk, orders) = Fake::new(&[None]);
         let to = desk.to.clone();
         let mut news = Vec::new();
         work(&mut desk, &orders, |n| {
@@ -466,7 +461,7 @@ mod tests {
             Did::ReadOnce(0),
             Did::Set(0, 50),
         ];
-        assert_eq!(desk.did, expected, "and a laptop's own is never asked");
+        assert_eq!(desk.did, expected);
         let answered = News::Read {
             id: 0,
             percent: Some(50),
@@ -483,6 +478,10 @@ mod tests {
         let began = Instant::now();
         let mut left = 0;
         work(&mut desk, &orders, |n| {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "only {left} Left events"
+            );
             if n == News::Left {
                 left += 1;
                 assert!(began.elapsed() >= GRACE);

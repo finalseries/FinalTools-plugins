@@ -221,7 +221,7 @@ fn write_queued(queue: Receiver<Vec<u8>>, mut pipe: File, stopped: &AtomicBool) 
 
 impl Writer {
     pub fn start(pipe: File, name: &str) -> io::Result<Self> {
-        let (tx, rx) = sync_channel::<Vec<u8>>(8);
+        let (tx, rx) = sync_channel::<Vec<u8>>(9);
         let stopped = Arc::new(AtomicBool::new(false));
         let seen = stopped.clone();
         let thread = std::thread::Builder::new()
@@ -386,6 +386,20 @@ impl Job {
         }
     }
 
+    /// Whether the process with this number is in it. Not when it is gone or cannot be asked.
+    pub fn has(&self, pid: u32) -> bool {
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob
+        // SAFETY: the process handle is owned until the end of the block, and the job handle throughout the call.
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+            let process = OwnedHandle::from_raw_handle(process.0);
+            let mut inside = windows::core::BOOL(0);
+            IsProcessInJob(HANDLE(process.as_raw_handle()), Some(HANDLE(self.0.as_raw_handle())), &mut inside).is_ok() && inside.as_bool()
+        }
+    }
+
     /// Asks Windows to end every process in it now. The job stays usable.
     pub fn end(&self) -> io::Result<()> {
         use windows::Win32::System::JobObjects::TerminateJobObject;
@@ -413,6 +427,16 @@ mod tests {
             process.wait(Some(Duration::from_secs(10))),
             "the process did not end"
         );
+    }
+
+    #[test]
+    fn a_job_knows_the_processes_in_it() {
+        let (path, line) = cmd("/d /q /c set /p x=");
+        let (job, other) = (Job::new().unwrap(), Job::new().unwrap());
+        let child = start(&path, line, None, Some(&job), "test-writer").unwrap();
+        assert!(job.has(child.process.id()) && !other.has(child.process.id()));
+        assert!(!job.has(std::process::id()) && !job.has(0));
+        job.end().unwrap();
     }
 
     #[test]

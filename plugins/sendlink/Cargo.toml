@@ -1,0 +1,44 @@
+[package]
+name = "sendlink"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "发链接, the FinalTools plug-in: files become a link that anybody can download them by, sent with the person's FinalTools account."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `sendlink.exe`.
+[[bin]]
+name = "sendlink-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# What the site says, and the upload that is kept until it is through.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.101"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

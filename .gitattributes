@@ -3,3 +3,14 @@
 *.jpg binary
 *.jpeg binary
 *.webp binary
+*.heic binary
+*.avif binary
+*.mp4 binary
+*.m4a binary
+*.mp3 binary
+*.wma binary
+*.flac binary
+*.ogg binary
+*.mkv binary
+crates/preview-media/samples/* binary
+*.7z binary

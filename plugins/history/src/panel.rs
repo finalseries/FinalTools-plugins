@@ -1,23 +1,30 @@
-//! The panel: the pages with what is typed in them, the last visited first, and under them which browser and which time they
-//! are from. The list comes right after the input box, so that one press of Down is in it.
+//! The panel: the pages with what is typed in them, and nothing else until it is asked for. Who opens a history wants one page
+//! back, and most often one word brings it: the room is the list's. It comes right after the input box, so that one press of
+//! Down is in it. Which browser and which time the pages are from is chosen under it, once the person wants to (筛选).
 
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
-use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
+use ft_plugin_guest::core::protocol::{Level, PictureId};
 use ft_plugin_guest::core::ui::{
     Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
+use shown_pictures::Pictures;
 
 use crate::browsers::{Source, BROWSERS};
-use crate::pages::{shown, Hit, Pages};
+use crate::icons::{places, site, Icon, Look, Places, Wanted};
+use crate::pages::{shown, Candidates, Hit, Pages};
 
-/// Rows at once. Who does not find it among them types another word.
+/// Pages at once. Who does not find it among them types another word, as one more row says.
 const MAX_ROWS: usize = 200;
 /// Characters of a title or an address: more than a row has room for.
 const MAX_TEXT: usize = 200;
+/// Characters of an address in a notice, which is one line.
+const MAX_SAID: usize = 60;
 /// What was read longer ago than this, in seconds, is read again when the person types.
 const OLD: i64 = 30;
 const DAY: i64 = 86_400;
@@ -54,6 +61,12 @@ pub struct Panel {
     desktop: Box<dyn Desktop>,
     /// Asks for the histories to be read, for [`Panel::loaded`].
     ask: Sender<()>,
+    /// Asks for the pictures of sites, for [`Panel::pictured`].
+    look: Sender<Look>,
+    /// Where they are in the histories as they were read last.
+    places: Places,
+    /// The ones that were told to who finds the pictures.
+    told: Places,
     pages: Option<Pages>,
     /// When they were asked for last, until they come.
     asked: Option<i64>,
@@ -62,12 +75,124 @@ pub struct Panel {
     /// The ids of what is chosen.
     from: String,
     when: &'static str,
-    /// The addresses of the pages in the list, by their rows' ids.
-    rows: Vec<(String, String)>,
-    /// The browsers whose picture was asked for.
-    pictured: Vec<usize>,
+    /// The choices are shown.
+    filter: bool,
+    /// The last search in these pages, including the addresses for the row actions.
+    results: Option<Results>,
+    icons: Icons,
+    pictures: Pictures,
     drawn: Option<Tree>,
+    /// `Open` still waits for the first tree to be whole: nothing is shown yet.
+    opening: bool,
     closed: bool,
+}
+
+/// The pictures of the pages that were on show, by their numbers. Pages with the same picture share it.
+#[derive(Default)]
+struct Icons {
+    /// Those that were asked for, since the last reading or with success.
+    asked: HashSet<Seen>,
+    pages: HashMap<Seen, u32>,
+    /// The last one of each site.
+    sites: HashMap<Seen, u32>,
+    numbers: HashMap<Icon, u32>,
+}
+
+/// An address, and the browser's database for the pictures it was seen with: another browser may have another one.
+type Seen = (PathBuf, String);
+
+/// The number of what a page has without a picture of its own.
+const GLOBE: u32 = 0;
+
+impl Icons {
+    /// The page's, or until that is known, the one of its site.
+    fn of(&self, page: &Seen) -> Picture {
+        let site = || Some((page.0.clone(), site(&page.1)?.to_owned()));
+        let known = self.pages.get(page);
+        let known = known.or_else(|| self.sites.get(&site()?));
+        let picture = PictureId(*known.unwrap_or(&GLOBE));
+        Picture::Sent { picture }
+    }
+}
+
+fn seen(places: &Places, row: &Row) -> Seen {
+    (places[row.source].1.clone(), row.url.clone())
+}
+
+struct Results {
+    text: String,
+    from: String,
+    since: i64,
+    now: i64,
+    candidates: Option<Candidates>,
+    rows: Vec<Row>,
+    /// How many more there are.
+    more: usize,
+}
+
+struct Row {
+    url: String,
+    time: i64,
+    source: usize,
+    item: ListRow,
+}
+
+impl Results {
+    fn matches(&self, text: &str, from: &str, since: i64, now: i64) -> bool {
+        // Only the ranking depends on now. Without words, pages are ordered by visit time alone.
+        self.text == text
+            && self.from == from
+            && self.since == since
+            && (self.now == now || self.rows.len() < 2 || text.trim().is_empty())
+    }
+
+    fn find(
+        pages: &Pages,
+        text: &str,
+        from: &str,
+        since: i64,
+        now: i64,
+        previous: Option<Self>,
+    ) -> Self {
+        let mut candidates = previous
+            .filter(|r| r.from == from && r.since <= since)
+            .and_then(|r| r.candidates);
+        let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
+        let (found, total) = pages.first(
+            text,
+            since.saturating_mul(MICROS),
+            now.saturating_mul(MICROS),
+            counts,
+            MAX_ROWS,
+            &mut candidates,
+        );
+        let row = |hit: &Hit| {
+            let source = &pages.sources[hit.source];
+            let (title, subtitle) = about(hit, whose(pages, source, from));
+            Row {
+                url: hit.page.url.clone(),
+                time: hit.time.div_euclid(MICROS),
+                source: hit.source,
+                item: ListRow {
+                    id: row_id(&hit.page.url),
+                    icon: None,
+                    title,
+                    subtitle,
+                    right: String::new(),
+                    buttons: vec![option("copy", "复制")],
+                },
+            }
+        };
+        Self {
+            text: text.into(),
+            from: from.into(),
+            since,
+            now,
+            candidates,
+            rows: found.iter().map(row).collect(),
+            more: total.saturating_sub(MAX_ROWS),
+        }
+    }
 }
 
 const ALL: &str = "all";
@@ -80,24 +205,44 @@ const WHEN: [(&str, &str); 4] = [
 ];
 
 impl Panel {
-    pub fn new(remote: Remote, desktop: Box<dyn Desktop>, ask: Sender<()>) -> Panel {
+    pub fn new(
+        remote: Remote,
+        desktop: Box<dyn Desktop>,
+        ask: Sender<()>,
+        look: Sender<Look>,
+    ) -> Panel {
+        let mut pictures = Pictures::default();
+        let globe = &include_bytes!("../globe.png")[..];
+        pictures.put(&remote, PictureId(GLOBE), globe);
         let mut panel = Panel {
             remote,
             desktop,
             ask,
+            look,
+            places: Places::default(),
+            told: Places::default(),
             pages: None,
             asked: None,
             read_at: 0,
             text: String::new(),
             from: ALL.into(),
             when: ALL,
-            rows: Vec::new(),
-            pictured: Vec::new(),
+            filter: false,
+            results: None,
+            icons: Icons::default(),
+            pictures,
             drawn: None,
+            opening: true,
             closed: false,
         };
         panel.read();
         panel
+    }
+
+    /// The first tree is shown now, whatever there is.
+    pub fn opened(&mut self) {
+        self.opening = false;
+        self.draw();
     }
 
     /// Nothing is drawn from here on: the next tree would be the next panel's.
@@ -112,34 +257,40 @@ impl Panel {
         }
     }
 
-    /// The histories as they were read. Gives the programs whose pictures are needed, for [`Panel::picture`].
-    pub fn loaded(&mut self, pages: Pages) -> Vec<(u32, PathBuf)> {
+    /// The histories as they were read. Whether pictures of sites were asked for.
+    pub fn loaded(&mut self, pages: Pages) -> bool {
         self.read_at = self.asked.take().unwrap_or_default();
-        let mut wanted = Vec::new();
-        for source in &pages.sources {
-            let browser = place(source);
-            if let Some(exe) = source
-                .exe
-                .clone()
-                .filter(|_| !self.pictured.contains(&browser))
-            {
-                self.pictured.push(browser);
-                wanted.push((number(browser), exe));
-            }
-        }
         self.from = still(&self.from, &pages);
+        self.results = None;
+        self.places = places(&pages.sources);
+        // A site without a picture may have one by now.
+        let Icons {
+            asked,
+            pages: known,
+            ..
+        } = &mut self.icons;
+        asked.retain(|page| known.contains_key(page));
         self.pages = Some(pages);
-        self.draw();
-        wanted
+        self.draw()
     }
 
-    /// A picture that was asked for. False once the panel is closed.
-    pub fn picture(&self, number: u32, png: &[u8]) -> bool {
-        if !self.closed {
-            let picture = PictureId(number);
-            self.remote.send(&FromPlugin::Picture { picture }, png);
+    /// The pictures of the pages that were asked for, in their order. Nothing for one that has none.
+    pub fn pictured(&mut self, look: Look, found: Vec<Option<Icon>>) {
+        for (page, icon) in look.pages.into_iter().zip(found) {
+            let Some(icon) = icon else { continue };
+            let next = GLOBE + 1 + self.icons.numbers.len() as u32;
+            let number = *self.icons.numbers.entry(icon.clone()).or_insert(next);
+            if number == next {
+                self.pictures.put(&self.remote, PictureId(number), icon);
+            }
+            let place = look.places[page.source].1.clone();
+            if let Some(site) = site(&page.url) {
+                let site = (place.clone(), site.into());
+                self.icons.sites.insert(site, number);
+            }
+            self.icons.pages.insert((place, page.url), number);
         }
-        !self.closed
+        self.draw();
     }
 
     pub fn typed(&mut self, text: &str) {
@@ -153,10 +304,28 @@ impl Panel {
     pub fn event(&mut self, event: Event) {
         match event {
             Event::Acted { action, .. } if action == "open" => {
-                if let Some((_, url)) = self.rows.first() {
-                    self.open(url);
+                if let Some(row) = self.rows().first() {
+                    self.open(&row.url);
                 }
             }
+            Event::Acted { action, .. } if action == "copy" => {
+                if let Some(row) = self.rows().first() {
+                    self.copy(&row.url);
+                }
+            }
+            Event::Acted { action, .. } if action == "filter" => {
+                if self.filter {
+                    self.everything();
+                } else {
+                    self.filter = true;
+                }
+            }
+            Event::Acted { action, .. } if action == "when" => {
+                self.when = after(self.when).0;
+                // Put away again once it leaves nothing out.
+                self.filter = self.narrowed();
+            }
+            Event::Acted { action, .. } if action == "everything" => self.everything(),
             Event::Acted { action, .. } if action == "read" => self.read(),
             Event::RowClicked { row, .. } => {
                 if let Some(url) = self.row(&row) {
@@ -165,11 +334,7 @@ impl Panel {
             }
             Event::RowButton { row, .. } => {
                 if let Some(url) = self.row(&row) {
-                    if self.desktop.copy(url) {
-                        self.remote.notify("已复制链接", Level::Info);
-                    } else {
-                        self.remote.notify("没能复制链接，请再试一次", Level::Error);
-                    }
+                    self.copy(url);
                 }
             }
             Event::Chosen { id, option } if id == "from" => self.from = option,
@@ -184,9 +349,35 @@ impl Panel {
         self.draw();
     }
 
+    fn rows(&self) -> &[Row] {
+        self.results.as_ref().map_or(&[], |r| &r.rows)
+    }
+
     fn row(&self, id: &str) -> Option<&str> {
-        let row = self.rows.iter().find(|(row, _)| row == id)?;
-        Some(&row.1)
+        let row = self.rows().iter().find(|row| row.item.id == id)?;
+        Some(&row.url)
+    }
+
+    /// Asks for the pictures of the pages on show that were not asked for yet. Whether there are any.
+    fn look(&mut self) -> bool {
+        let rows = self.results.iter().flat_map(|r| &r.rows);
+        let mut pages = Vec::new();
+        for row in rows {
+            if self.icons.asked.insert(seen(&self.places, row)) {
+                pages.push(Wanted {
+                    url: row.url.clone(),
+                    source: row.source,
+                });
+            }
+        }
+        let any = !pages.is_empty();
+        // After each reading it is told of the places in any case: it lets go of its copies then.
+        if !any && Arc::ptr_eq(&self.told, &self.places) {
+            return false;
+        }
+        let places = self.places.clone();
+        self.told = places.clone();
+        self.look.send(Look { places, pages }).is_ok() && any
     }
 
     fn open(&self, url: &str) {
@@ -198,23 +389,44 @@ impl Panel {
         }
     }
 
-    pub fn draw(&mut self) {
-        if self.closed {
-            return;
+    fn copy(&self, url: &str) {
+        if self.desktop.copy(url) {
+            // Which one: the keys copy the first, wherever the person is in the list.
+            let page: String = clean(&shown(url)).chars().take(MAX_SAID).collect();
+            self.remote.notify(&format!("已复制 {page}"), Level::Info);
+        } else {
+            self.remote.notify("没能复制链接，请再试一次", Level::Error);
         }
-        let tree = self.tree();
-        if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
+    }
+
+    /// From every browser and of any time, with nothing left to choose.
+    fn everything(&mut self) {
+        (self.from, self.when, self.filter) = (ALL.into(), ALL, false);
+    }
+
+    fn narrowed(&self) -> bool {
+        self.from != ALL || self.when != ALL
+    }
+
+    fn show(&mut self, tree: Tree) {
+        if !self.opening && self.drawn.as_ref() != Some(&tree) {
+            self.pictures.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
 
-    fn tree(&mut self) -> Tree {
+    /// Whether pictures of sites were asked for.
+    fn draw(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
         let Some(pages) = &self.pages else {
-            let children = vec![hint("state", "正在读取浏览器的历史记录…")];
-            return Tree {
+            let bar = node("reading", Kind::Progress { value: None });
+            let children = vec![bar, hint("state", "正在读取浏览器的历史记录…")];
+            self.show(Tree {
                 root: node("all", Kind::Column { children }),
-            };
+            });
+            return false;
         };
         let now = self.desktop.now();
         let today = self.desktop.local(now);
@@ -225,43 +437,67 @@ impl Panel {
             "month" => now - 30 * DAY,
             _ => i64::MIN,
         };
-        let from = self.from.as_str();
-        let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
-        let found = pages.find(&self.text, since.saturating_mul(MICROS), counts);
         let yesterday = self.desktop.local(midnight - 1);
+        let narrowed = self.narrowed();
 
-        let state = match found.len() {
-            _ if pages.sources.is_empty() => "没有找到浏览器的历史记录".to_string(),
-            0 if pages.count() == 0 => "历史记录是空的".to_string(),
-            0 => "没有符合的网页".to_string(),
-            n if n > MAX_ROWS => format!("{n} 个网页，显示前 {MAX_ROWS} 个"),
-            n => format!("{n} 个网页"),
+        let cached = self
+            .results
+            .as_ref()
+            .is_some_and(|r| r.matches(&self.text, &self.from, since, now));
+        if !cached {
+            let found = Results::find(
+                pages,
+                &self.text,
+                &self.from,
+                since,
+                now,
+                self.results.take(),
+            );
+            self.results = Some(found);
+        }
+        // The date or the time zone may have changed even when the same pages are shown, and pictures may have come.
+        let row = |row: &Row| ListRow {
+            icon: Some(self.icons.of(&seen(&self.places, row))),
+            right: when(&self.desktop.local(row.time), &today, &yesterday),
+            ..row.item.clone()
         };
-        let mut lines = vec![hint("state", &state)];
-        let row = |hit: &Hit| ListRow {
-            id: row_id(&hit.page.url),
-            icon: icon(&pages.sources[hit.source]),
-            ..about(
-                hit,
-                &self.desktop.local(hit.time.div_euclid(MICROS)),
-                &today,
-                &yesterday,
-            )
-        };
-        let hits = &found[..found.len().min(MAX_ROWS)];
-        let rows: Vec<ListRow> = hits.iter().map(row).collect();
-        let kept = rows.iter().zip(hits);
-        self.rows = kept
-            .map(|(row, hit)| (row.id.clone(), hit.page.url.clone()))
-            .collect();
+        let mut rows: Vec<ListRow> = self.rows().iter().map(row).collect();
+        let more = self.results.as_ref().map_or(0, |r| r.more);
+        if more > 0 {
+            rows.push(ListRow {
+                id: "more".into(),
+                icon: None,
+                title: format!("还有 {more} 个网页"),
+                subtitle: "再打一个词，范围就会缩小".into(),
+                right: String::new(),
+                buttons: Vec::new(),
+            });
+        }
+        let mut lines = Vec::new();
         let any = !rows.is_empty();
         if any {
             lines.push(node("pages", Kind::List { rows }));
+        } else {
+            let state = if pages.sources.is_empty() {
+                "没有找到浏览器的历史记录"
+            } else if pages.failed.len() == pages.sources.len() {
+                "没能读取浏览器的历史记录，按 Ctrl+R 再试一次"
+            } else if pages.count() == 0 {
+                "历史记录是空的"
+            } else if narrowed {
+                "在筛选的范围里没有符合的网页"
+            } else {
+                "没有符合的网页"
+            };
+            lines.push(hint("state", state));
         }
-        if !pages.sources.is_empty() {
+        if self.filter && !pages.sources.is_empty() {
+            let options = choices(pages, &self.from);
+            // All of them, and the only one there is.
+            let one = options.len() < 3;
             let from = Kind::Select {
                 label: String::new(),
-                options: choices(pages, &self.from),
+                options,
                 chosen: self.from.clone(),
                 placeholder: String::new(),
                 enabled: true,
@@ -271,17 +507,31 @@ impl Panel {
                 options: WHEN.iter().map(|(id, label)| option(id, label)).collect(),
                 chosen: self.when.into(),
                 enabled: true,
+                arrows: false,
             };
-            let children = vec![node("from", from), node("when", when)];
+            let mut children = vec![node("from", from), node("when", when)];
+            if one {
+                children.remove(0);
+            }
             lines.push(node("filter", Kind::Row { children }));
         }
         if !pages.failed.is_empty() {
-            let failed = pages
-                .failed
-                .iter()
-                .map(|s| label(pages, &pages.sources[*s]));
-            let failed: Vec<String> = failed.collect();
-            lines.push(hint("failed", &format!("读取不到：{}", failed.join("、"))));
+            let mut message = String::from("读取不到：");
+            let mut room = ft_plugin_guest::core::ui::MAX_TEXT - message.chars().count();
+            for (i, &source) in pages.failed.iter().enumerate() {
+                let name = label(pages, &pages.sources[source]);
+                let len = name.chars().count() + usize::from(i != 0);
+                if len > room || (len == room && i + 1 < pages.failed.len()) {
+                    message.push('…');
+                    break;
+                }
+                if i != 0 {
+                    message.push('、');
+                }
+                message.push_str(&name);
+                room -= len;
+            }
+            lines.push(hint("failed", &message));
         }
         let action = |id: &str, label: &str, shortcut: &str, enabled| Action {
             id: id.into(),
@@ -290,47 +540,102 @@ impl Panel {
             enabled,
             danger: false,
         };
-        let actions = vec![
-            action("open", "打开第一个", "", any),
-            action("read", "重新读取", "ctrl+r", true),
-        ];
-        lines.push(node("actions", Kind::Actions { actions }));
-        Tree {
-            root: node("all", Kind::Column { children: lines }),
+        let mut actions = Vec::new();
+        // What Enter does then: the page may be there after all.
+        if !any && narrowed {
+            actions.push(action("everything", "在全部记录里找", "", true));
         }
+        let reading = self.asked.is_some();
+        let read = if reading {
+            "正在重新读取…"
+        } else {
+            "重新读取"
+        };
+        let filter = if self.filter {
+            "取消筛选"
+        } else {
+            "筛选浏览器和时间"
+        };
+        let some = pages.count() > 0;
+        actions.extend([
+            action("open", "打开第一个", "", any),
+            action("copy", "复制第一个的链接", "ctrl+shift+c", any),
+            action("filter", filter, "ctrl+f", some),
+            action("when", after(self.when).1, "ctrl+t", some),
+            action("read", read, "ctrl+r", !reading),
+        ]);
+        lines.push(node("actions", Kind::Actions { actions }));
+        self.show(Tree {
+            root: node("all", Kind::Column { children: lines }),
+        });
+        self.look()
     }
 }
 
-/// A row, but for its id and its icon.
-fn about(hit: &Hit, at: &Local, today: &Local, yesterday: &Local) -> ListRow {
+/// The time to choose after this one, and what choosing it does.
+fn after(when: &str) -> (&'static str, &'static str) {
+    match when {
+        ALL => ("today", "只看今天"),
+        "today" => ("week", "只看 7 天内"),
+        "week" => ("month", "只看 30 天内"),
+        _ => (ALL, "看全部时间"),
+    }
+}
+
+/// The browser and the profile that the page was visited in last, as far as they do not go without saying.
+fn whose(pages: &Pages, source: &Source, from: &str) -> String {
+    let others = pages.sources.iter().any(|s| s.browser != source.browser);
+    let browser = (from == ALL && others).then_some(source.browser.name);
+    let told = !several(pages, source) || from == profile(source);
+    let profile = (!told).then(|| clean(&source.profile));
+    let profile = profile.as_deref().filter(|name| !name.is_empty());
+    let parts = browser.into_iter().chain(profile);
+    parts.collect::<Vec<_>>().join(" · ")
+}
+
+/// What a row says of the page, and `whose` it is where that is to be said.
+fn about(hit: &Hit, whose: String) -> (String, String) {
     let address = clean(&shown(&hit.page.url));
     let title = clean(hit.title);
-    let (title, subtitle) = if title.is_empty() {
+    let (title, address) = if title.is_empty() {
         (address, String::new())
     } else {
         (title, address)
     };
-    ListRow {
-        id: String::new(),
-        icon: None,
-        title,
-        subtitle,
-        right: when(at, today, yesterday),
-        buttons: vec![option("copy", "复制链接")],
-    }
+    let parts = [whose, address].into_iter().filter(|p| !p.is_empty());
+    let subtitle = parts.collect::<Vec<_>>().join(" · ");
+    (title, subtitle)
 }
 
+/// When that was, as people remember it, and as short as it can be. Never how long ago: the panel may stay for hours, and
+/// that would be wrong by then.
 fn when(at: &Local, today: &Local, yesterday: &Local) -> String {
     let clock = format!("{:02}:{:02}", at.hour, at.minute);
     if at.date() == today.date() {
         format!("今天 {clock}")
     } else if at.date() == yesterday.date() {
         format!("昨天 {clock}")
+    } else if (1..7).contains(&(day(today) - day(at))) {
+        format!("{} {clock}", weekday(at))
     } else if at.year == today.year {
-        format!("{}月{}日 {clock}", at.month, at.day)
+        format!("{}月{}日", at.month, at.day)
     } else {
         format!("{}年{}月{}日", at.year, at.month, at.day)
     }
+}
+
+/// The number of a day, one more for each. Not how many times 24 hours: the clocks change.
+fn day(at: &Local) -> i64 {
+    // A year that begins in March has the day that may be there at its end.
+    let year = i64::from(at.year) - i64::from(at.month < 3);
+    let month = (i64::from(at.month) + 9) % 12;
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    365 * year + leaps + (153 * month + 2) / 5 + i64::from(at.day)
+}
+
+fn weekday(at: &Local) -> &'static str {
+    const DAYS: [&str; 7] = ["周二", "周三", "周四", "周五", "周六", "周日", "周一"];
+    DAYS[day(at).rem_euclid(7) as usize]
 }
 
 /// When the person's day began that `now` is in. It is looked for by the date: when the clocks change, the time of day is not
@@ -406,16 +711,6 @@ fn place(source: &Source) -> usize {
     place.unwrap_or_default()
 }
 
-/// The number of a browser's picture.
-fn number(browser: usize) -> u32 {
-    browser as u32 + 1
-}
-
-fn icon(source: &Source) -> Option<Picture> {
-    let picture = PictureId(number(place(source)));
-    source.exe.is_some().then_some(Picture::Sent { picture })
-}
-
 fn browser(source: &Source) -> String {
     format!("browser.{}", place(source))
 }
@@ -468,8 +763,10 @@ fn hint(id: &str, text: &str) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_plugin_guest::core::protocol::FromPlugin;
+    use std::cell::RefCell;
     use std::sync::mpsc::{channel, Receiver};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use crate::pages::tests::source;
     use crate::read::Visit;
@@ -547,9 +844,16 @@ mod tests {
     }
 
     fn panel(fake: &Fake) -> (Panel, Receiver<()>) {
-        let (ask, asked) = channel();
-        let panel = Panel::new(Host::default().remote(), Box::new(fake.clone()), ask);
+        let (panel, asked, _) = looking(fake);
         (panel, asked)
+    }
+
+    fn looking(fake: &Fake) -> (Panel, Receiver<()>, Receiver<Look>) {
+        let ((ask, asked), (look, looks)) = (channel(), channel());
+        let remote = Host::default().remote();
+        let mut panel = Panel::new(remote, Box::new(fake.clone()), ask, look);
+        panel.opened();
+        (panel, asked, looks)
     }
 
     fn open() -> (Panel, Receiver<()>, Fake) {
@@ -603,16 +907,251 @@ mod tests {
     }
 
     #[test]
+    fn the_same_pages_are_dated_again_but_a_new_cutoff_changes_the_list() {
+        let (mut panel, _asked, fake) = open();
+        sent();
+        panel.desktop = Box::new(Fake {
+            clocks: 3600,
+            ..fake.clone()
+        });
+        panel.draw();
+        assert_eq!(rows(&tree())[0].right, "今天 12:59");
+        *fake.later.lock().unwrap() = DAY;
+        panel.event(acted("filter"));
+        assert_eq!(rows(&tree())[0].right, "昨天 12:59");
+        assert_eq!(panel.results.as_ref().unwrap().now, NOW);
+
+        *fake.later.lock().unwrap() = 4 * DAY;
+        panel.event(chosen("when", "week"));
+        assert_eq!(titles(&tree()), ["New line", "a.b/yesterday", "Home"]);
+        *fake.later.lock().unwrap() += 1;
+        panel.draw();
+        assert_eq!(titles(&tree()), ["New line", "a.b/yesterday"]);
+    }
+
+    #[test]
+    fn a_moving_week_regroups_aliases_and_restores_expired_hits_on_clock_rollback() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let cutoff = NOW - 7 * DAY;
+        // The older alias puts a before b in a tie. Once it expires, b was seen first.
+        let mut visits = vec![
+            visit("https://a/?utm_source=old", "Rust", cutoff),
+            visit("https://b/", "Rust", NOW),
+            visit("https://a/", "Rust", NOW),
+        ];
+        visits.extend((2..MAX_ROWS).map(|i| visit(&format!("https://other/{i}"), "Rust", NOW)));
+        let mut last = visit("https://last/", "Rust", cutoff);
+        last.time += MICROS - 1;
+        visits.push(last);
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.event(chosen("when", "week"));
+        panel.typed("rust");
+        for (second, first, more) in [
+            (0, "https://a/", 1),
+            (1, "https://b/", 0),
+            (0, "https://a/", 1),
+        ] {
+            *fake.later.lock().unwrap() = second;
+            panel.draw();
+            assert_eq!(panel.rows().len(), MAX_ROWS);
+            assert_eq!(panel.rows()[0].url, first);
+            assert_eq!(panel.results.as_ref().unwrap().more, more);
+        }
+    }
+
+    #[test]
+    fn refining_and_backspacing_recheck_the_moving_cutoff() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let cutoff = NOW - 30 * DAY;
+        let visits = vec![
+            visit("https://a/", "Rust book", cutoff),
+            visit("https://b/", "Rust book", cutoff + 1),
+            visit("https://c/", "Rust blog", cutoff + 2),
+        ];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.event(chosen("when", "month"));
+        panel.typed("rust");
+        *fake.later.lock().unwrap() = 1;
+        panel.typed("rust book");
+        assert_eq!(panel.rows().len(), 1);
+        assert_eq!(panel.rows()[0].url, "https://b/");
+        *fake.later.lock().unwrap() = 2;
+        panel.typed("rust");
+        assert_eq!(panel.rows().len(), 1);
+        assert_eq!(panel.rows()[0].url, "https://c/");
+    }
+
+    #[test]
+    fn words_can_change_the_order_one_second_later() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        // A title prefix scores 3, a word elsewhere 2.5. The older page catches up after half a second.
+        let mut older = visit("https://a/", "Rust book", NOW - 34_560);
+        older.time -= MICROS / 10;
+        let newer = visit("https://b/", "Learn Rust", NOW);
+        panel.loaded(Pages::new(vec![(
+            source("Chrome", ""),
+            Some(vec![older, newer]),
+        )]));
+        panel.typed("rust");
+        let first = tree();
+        assert_eq!(titles(&first), ["Learn Rust", "Rust book"]);
+        let id = rows(&first)[0].id.clone();
+        *fake.later.lock().unwrap() = 1;
+        panel.draw();
+        assert_eq!(titles(&tree()), ["Rust book", "Learn Rust"]);
+        panel.event(acted("copy"));
+        panel.event(Event::RowButton {
+            list: "pages".into(),
+            row: id,
+            button: "copy".into(),
+        });
+        assert_eq!(fake.did(), ["copy https://a/", "copy https://b/"]);
+    }
+
+    #[test]
+    fn a_page_below_the_limit_can_catch_up_one_second_later() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let mut visits = Vec::new();
+        for i in 0..MAX_ROWS - 1 {
+            visits.push(visit(&format!("https://top/{i}"), "Rust", NOW));
+        }
+        let mut older = visit("https://a/", "Rust book", NOW - 34_560);
+        older.time -= MICROS / 10;
+        visits.extend([older, visit("https://b/", "Learn Rust", NOW)]);
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.typed("rust");
+        for (second, last) in [(0, "Learn Rust"), (1, "Rust book")] {
+            *fake.later.lock().unwrap() = second;
+            panel.draw();
+            for (i, row) in panel.rows()[..MAX_ROWS - 1].iter().enumerate() {
+                assert_eq!(row.url, format!("https://top/{i}"));
+            }
+            assert_eq!(panel.rows()[MAX_ROWS - 1].item.title, last);
+            assert_eq!(panel.results.as_ref().unwrap().more, 1);
+        }
+    }
+
+    #[test]
+    fn typing_can_find_an_address_hidden_by_a_later_visit() {
+        let (mut panel, _asked) = panel(&Fake::default());
+        let old = "https://a/?utm_source=你好";
+        let visits = vec![
+            visit(old, "Rust", NOW - DAY),
+            visit("https://a/", "Rust", NOW),
+        ];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.typed("ru");
+        assert_eq!(panel.rows()[0].url, "https://a/");
+        panel.typed("RUST %E4%BD%A0");
+        assert_eq!(panel.rows()[0].url, old);
+        panel.typed("rust 你好嗎");
+        assert!(panel.rows().is_empty());
+        panel.typed("rust 你好");
+        assert_eq!(panel.rows()[0].url, old);
+        panel.typed("rust");
+        assert_eq!(panel.rows()[0].url, "https://a/");
+    }
+
+    #[test]
+    fn backspacing_rechecks_the_first_word_in_the_current_history() {
+        let (mut panel, _asked) = panel(&Fake::default());
+        let visits = vec![
+            visit("https://a/", "Rust Book", NOW),
+            visit("https://b/", "Rust Blog", NOW),
+            visit("https://c/", "Ruby Blog", NOW),
+        ];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.typed("rust");
+        panel.typed("rust book");
+        assert_eq!(panel.rows().len(), 1);
+        panel.typed("RUST b");
+        assert_eq!(panel.rows().len(), 2);
+        panel.typed("rust missing");
+        assert!(panel.rows().is_empty());
+        panel.typed("rust");
+        assert_eq!(panel.rows().len(), 2);
+        panel.typed("rust blog");
+        panel.typed("ru blog");
+        assert_eq!(panel.rows().len(), 2);
+        panel.typed("ru");
+        assert_eq!(panel.rows().len(), 3);
+        panel.typed("ru book");
+        let fresh = vec![visit("https://new/", "Ruby", NOW)];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(fresh))]));
+        panel.typed("ru");
+        assert_eq!(panel.rows()[0].url, "https://new/");
+    }
+
+    #[test]
+    fn changing_profiles_and_dates_rechecks_even_a_miss() {
+        let (mut panel, _asked) = panel(&Fake::default());
+        let work = source("Chrome", "work");
+        let home = source("Chrome", "home");
+        let (a, b) = (profile(&work), profile(&home));
+        panel.loaded(Pages::new(vec![
+            (work, Some(vec![visit("https://a/", "Report", NOW)])),
+            (
+                home,
+                Some(vec![visit("https://a/", "Private", NOW - 10 * DAY)]),
+            ),
+        ]));
+        panel.event(chosen("from", &a));
+        panel.typed("priv");
+        assert!(panel.rows().is_empty());
+        panel.event(chosen("from", &b));
+        assert_eq!(panel.rows()[0].item.title, "Private");
+        panel.event(chosen("when", "week"));
+        assert!(panel.rows().is_empty());
+        panel.event(chosen("when", ALL));
+        assert_eq!(panel.rows()[0].source, 1);
+        panel.event(chosen("from", &a));
+        assert!(panel.rows().is_empty());
+    }
+
+    #[test]
+    fn reading_again_replaces_the_rows_even_for_the_same_search() {
+        let (mut panel, _asked, fake) = open();
+        panel.typed("home");
+        let old = rows(&tree())[0].id.clone();
+        panel.event(acted("read"));
+        assert!(!actions(&tree()).last().unwrap().enabled);
+        let visits = vec![visit("https://new/", "Home again", NOW)];
+        panel.loaded(Pages::new(vec![(source("Chrome", "家"), Some(visits))]));
+        assert_eq!(titles(&tree()), ["Home again"]);
+        panel.event(Event::RowClicked {
+            list: "pages".into(),
+            row: old,
+        });
+        panel.event(acted("copy"));
+        assert_eq!(fake.did(), ["copy https://new/"]);
+        sent();
+        panel.close();
+        panel.loaded(pages());
+        assert!(sent().is_empty());
+    }
+
+    #[test]
     fn the_last_visited_come_first_with_when_that_was() {
         let (_panel, _asked, _) = open();
         let tree = tree();
         assert_eq!(titles(&tree), ["New line", "a.b/yesterday", "Home", "Old"]);
         let right: Vec<String> = rows(&tree).into_iter().map(|r| r.right).collect();
+        // The 97th day of a January that began on a Thursday.
+        assert_eq!(right, ["今天 11:59", "昨天 12:00", "周二 12:00", "1月60日"]);
+        let below: Vec<String> = rows(&tree).into_iter().map(|r| r.subtitle).collect();
         assert_eq!(
-            right,
-            ["今天 11:59", "昨天 12:00", "1月97日 12:00", "1月60日 12:00"]
+            below,
+            [
+                "Chrome · 工作 · a.b/new",
+                "Chrome · 工作",
+                "Chrome · 家 · home",
+                "Chrome · 工作 · a.b/old"
+            ]
         );
-        assert_eq!(rows(&tree)[1].subtitle, "");
         assert_eq!(says(&tree, "failed"), "读取不到：Edge");
         let mut long_ago = Local {
             year: 2025,
@@ -620,15 +1159,41 @@ mod tests {
             day: 3,
             ..Local::default()
         };
-        assert_eq!(
-            when(&long_ago, &Local::default(), &Local::default()),
-            "2025年2月3日"
-        );
+        let none = Local::default();
+        assert_eq!(when(&long_ago, &none, &none), "2025年2月3日");
         long_ago.year = 0;
-        assert_eq!(
-            when(&long_ago, &Local::default(), &Local::default()),
-            "2月3日 00:00"
-        );
+        assert_eq!(when(&long_ago, &none, &none), "2月3日");
+        for (year, month, day, name) in [
+            (2026, 12, 25, "周五"),
+            (2024, 2, 29, "周四"),
+            (2027, 1, 3, "周日"),
+        ] {
+            let at = Local {
+                year,
+                month,
+                day,
+                ..Local::default()
+            };
+            assert_eq!(weekday(&at), name);
+        }
+    }
+
+    #[test]
+    fn a_page_of_the_last_seven_days_has_its_weekday() {
+        let at = |month, day, hour| Local {
+            year: 2026,
+            month,
+            day,
+            hour,
+            minute: 30,
+        };
+        // In New York the clocks change on the first of November.
+        let (today, yesterday) = (at(11, 4, 12), at(11, 3, 0));
+        let said = |time: Local| when(&time, &today, &yesterday);
+        assert_eq!(said(at(11, 2, 9)), "周一 09:30");
+        assert_eq!(said(at(10, 29, 0)), "周四 00:30");
+        assert_eq!(said(at(10, 28, 23)), "10月28日");
+        assert_eq!(said(at(11, 5, 0)), "11月5日", "a clock that was wrong");
     }
 
     #[test]
@@ -676,7 +1241,7 @@ mod tests {
         let shown = tree();
         assert_eq!(
             (titles(&shown).len(), says(&shown, "state").as_str()),
-            (0, "没有符合的网页")
+            (0, "在筛选的范围里没有符合的网页")
         );
         // Read again without that browser, there is nothing to choose any more.
         panel.loaded(Pages::new(vec![(
@@ -700,6 +1265,7 @@ mod tests {
             Pages::new(profiles.iter().map(one).chain([edge]).collect())
         };
         let (mut panel, _asked, _) = open();
+        panel.event(acted("filter"));
         let names: Vec<String> = (0..MAX_SELECT + 5).map(|n| format!("p{n}")).collect();
         let last = names.last().unwrap();
         panel.loaded(of(&names[MAX_SELECT..]));
@@ -722,10 +1288,87 @@ mod tests {
     }
 
     fn tree_options(panel: &mut Panel) -> Vec<String> {
-        match panel.tree().find("from").map(|n| &n.kind) {
+        panel.filter = true;
+        panel.draw();
+        match panel.drawn.as_ref().unwrap().find("from").map(|n| &n.kind) {
             Some(Kind::Select { options, .. }) => options.iter().map(|o| o.label.clone()).collect(),
             _ => Vec::new(),
         }
+    }
+
+    fn actions(tree: &Tree) -> Vec<Action> {
+        let (_, actions) = tree.actions().expect("actions");
+        actions.to_vec()
+    }
+
+    #[test]
+    fn the_choices_are_there_when_they_are_asked_for() {
+        let (mut panel, _asked, _) = open();
+        assert!(tree().find("filter").is_none());
+        panel.event(acted("filter"));
+        let shown = tree();
+        assert!(shown.find("from").is_some() && shown.find("when").is_some());
+        panel.event(chosen("when", "today"));
+        assert_eq!(titles(&tree()), ["New line"]);
+        // Put away, they are not at work unseen.
+        panel.event(acted("filter"));
+        let shown = tree();
+        assert!(shown.find("filter").is_none());
+        assert_eq!(titles(&shown).len(), 4);
+        // By its keys alone, and seen then.
+        let mut found = Vec::new();
+        for _ in 0..4 {
+            panel.event(acted("when"));
+            let shown = tree();
+            assert_eq!(shown.find("filter").is_some(), panel.when != ALL);
+            found.push((panel.when, titles(&shown).len()));
+        }
+        assert_eq!(found, [("today", 1), ("week", 3), ("month", 3), (ALL, 4)]);
+        // With one browser there is only the time to choose.
+        panel.event(acted("filter"));
+        let visits = vec![visit("https://a/", "A", NOW)];
+        panel.loaded(Pages::new(vec![(source("Chrome", "x"), Some(visits))]));
+        let shown = tree();
+        assert!(shown.find("from").is_none() && shown.find("when").is_some());
+        assert_eq!(
+            rows(&shown)[0].subtitle,
+            "a",
+            "whose it is goes without saying"
+        );
+    }
+
+    #[test]
+    fn nothing_found_in_a_part_is_looked_for_in_all() {
+        let (mut panel, _asked, fake) = open();
+        panel.event(acted("when"));
+        panel.typed("home");
+        let shown = tree();
+        assert_eq!(says(&shown, "state"), "在筛选的范围里没有符合的网页");
+        assert_eq!(actions(&shown)[0].id, "everything", "what Enter does");
+        panel.event(acted("everything"));
+        let shown = tree();
+        assert_eq!(titles(&shown), ["Home"]);
+        assert!(shown.find("filter").is_none());
+        assert_eq!(actions(&shown)[0].id, "open");
+        panel.typed("nowhere");
+        let shown = tree();
+        assert_eq!(says(&shown, "state"), "没有符合的网页");
+        assert!(!actions(&shown)[0].enabled);
+        panel.event(acted("open"));
+        panel.event(acted("copy"));
+        assert!(fake.did().is_empty());
+    }
+
+    #[test]
+    fn the_first_page_is_copied_without_going_to_it() {
+        let (mut panel, _asked, fake) = open();
+        panel.event(acted("copy"));
+        assert_eq!(fake.did(), ["copy https://a.b/new"]);
+        let said = sent().pop().unwrap().0;
+        assert!(
+            matches!(&said, FromPlugin::Notify { text, .. } if text == "已复制 a.b/new"),
+            "{said:?}"
+        );
     }
 
     #[test]
@@ -809,21 +1452,145 @@ mod tests {
         panel.loaded(pages());
         panel.typed("ab");
         assert_eq!(asked.try_iter().count(), 0);
+        sent();
         panel.event(acted("read"));
         assert_eq!(asked.try_iter().count(), 1);
+        let read = actions(&tree()).pop().unwrap();
+        assert_eq!((&*read.label, read.enabled), ("正在重新读取…", false));
+        panel.loaded(pages());
+        assert!(actions(&tree()).pop().unwrap().enabled);
+    }
+
+    /// Which of these pictures each row shows: 0 is the globe.
+    fn shown_icons(tree: &Tree) -> Vec<u32> {
+        let number = |row: ListRow| match row.icon {
+            Some(Picture::Sent { picture }) => picture.0,
+            other => panic!("{other:?}"),
+        };
+        rows(tree).into_iter().map(number).collect()
     }
 
     #[test]
-    fn each_browser_s_picture_is_asked_for_once() {
+    fn each_page_is_asked_for_its_picture_once_and_has_a_globe_until_then() {
         let fake = Fake::default();
-        let (mut panel, _asked) = panel(&fake);
-        let wanted = panel.loaded(pages());
-        let chrome = number(place(&source("Chrome", "")));
-        assert_eq!(wanted[0], (chrome, r"C:\Chrome.exe".into()));
-        assert_eq!(wanted.len(), 2);
-        assert!(panel.loaded(pages()).is_empty());
+        let (mut panel, _asked, looks) = looking(&fake);
+        let last = RefCell::new(None);
+        let asked = || -> Vec<(String, usize)> {
+            let Some(look) = looks.try_iter().last() else {
+                return Vec::new();
+            };
+            *last.borrow_mut() = Some(look.clone());
+            let pages = look.pages.into_iter();
+            pages.map(|page| (page.url, page.source)).collect()
+        };
+        sent();
+        assert!(panel.loaded(pages()));
+        let all = [
+            ("https://a.b/new", 0),
+            ("https://a.b/yesterday", 0),
+            ("https://home/", 1),
+            ("https://a.b/old", 0),
+        ];
+        assert_eq!(asked(), all.map(|(url, source)| (url.into(), source)));
+        let mut screen = shown_pictures::Screen::default();
+        let first = sent();
+        screen.take(&first);
+        assert!(screen.blank().is_empty());
+        let Some((FromPlugin::Ui { tree: first }, _)) = first.last() else {
+            panic!("{first:?}");
+        };
+        assert_eq!(shown_icons(first), [GLOBE; 4]);
+
+        // Two pages have one picture, which is sent once. The third takes the one of its site.
+        let icon = |bytes: &[u8]| Some(Icon::from(bytes));
+        let mut look = last.borrow_mut().take().unwrap();
+        // Not a word of this one yet.
+        look.pages.remove(1);
+        panel.pictured(look, vec![icon(b"one"), None, icon(b"one")]);
+        let next = sent();
+        let pictures = next.iter().filter(|(_, bytes)| !bytes.is_empty());
+        assert_eq!(
+            pictures.map(|(_, bytes)| &bytes[..]).collect::<Vec<_>>(),
+            [b"one"]
+        );
+        screen.take(&next);
+        assert!(screen.blank().is_empty());
+        panel.typed("a.b");
+        assert_eq!(shown_icons(&tree()), [1, 1, 1]);
+        panel.typed("");
+        assert_eq!(shown_icons(&tree()), [1, 1, GLOBE, 1]);
+        assert!(asked().is_empty());
+
+        // FinalTools lets go of them once no page is shown.
+        for (text, some) in [("nothing has this", false), ("", true)] {
+            panel.typed(text);
+            screen.take(&sent());
+            assert!(screen.blank().is_empty());
+            assert_eq!(screen.pictures().count() > 0, some);
+        }
+
+        // Read again, one that had none may have one.
+        panel.loaded(pages());
+        let again = ["https://a.b/yesterday", "https://home/"].map(String::from);
+        assert_eq!(
+            asked().into_iter().map(|(url, _)| url).collect::<Vec<_>>(),
+            again
+        );
         panel.close();
-        assert!(!panel.picture(chrome, b"png"));
+        sent();
+        let look = last.borrow_mut().take().unwrap();
+        panel.pictured(look, vec![None, icon(b"two")]);
+        assert!(!sent()
+            .iter()
+            .any(|(m, _)| matches!(m, FromPlugin::Ui { .. })));
+    }
+
+    #[test]
+    fn nothing_is_shown_before_the_panel_is_open() {
+        let ((ask, _asked), (look, looks)) = (channel(), channel());
+        let remote = Host::default().remote();
+        let mut panel = Panel::new(remote, Box::new(Fake::default()), ask, look);
+        sent();
+        assert!(panel.loaded(pages()));
+        let mut look = looks.try_recv().unwrap();
+        look.pages.retain(|page| page.url == "https://home/");
+        panel.pictured(look, vec![Some(Icon::from(&b"one"[..]))]);
+        assert!(sent().is_empty());
+        panel.opened();
+        assert_eq!(shown_icons(&tree()), [GLOBE, GLOBE, 1, GLOBE]);
+        assert_eq!(looks.try_iter().count(), 0, "once");
+    }
+
+    #[test]
+    fn two_browsers_may_have_two_pictures_of_one_address() {
+        let (mut panel, _asked, looks) = looking(&Fake::default());
+        let two = || {
+            Pages::new(vec![
+                (
+                    source("Chrome", ""),
+                    Some(vec![visit("https://a.b/one", "One", NOW)]),
+                ),
+                (
+                    source("Firefox", ""),
+                    Some(vec![visit("https://a.b/two", "Two", NOW - 60)]),
+                ),
+            ])
+        };
+        panel.loaded(two());
+        let look = looks.try_recv().unwrap();
+        assert_eq!(look.pages.len(), 2);
+        // Neither has one but for its site.
+        let icon = |bytes: &[u8]| Some(Icon::from(bytes));
+        sent();
+        panel.pictured(look.clone(), vec![icon(b"one"), None]);
+        assert_eq!(shown_icons(&tree()), [1, GLOBE]);
+        panel.pictured(look, vec![None, icon(b"two")]);
+        assert_eq!(shown_icons(&tree()), [1, 2]);
+        // Read again all of them are known, and who finds them hears of the reading all the same.
+        panel.loaded(two());
+        assert!(looks.try_recv().unwrap().pages.is_empty());
+        panel.typed("one");
+        assert!(looks.try_recv().is_err(), "once");
     }
 
     #[test]
@@ -835,9 +1602,15 @@ mod tests {
             .map(|n| visit(&format!("https://a/{n}?{long}"), &long, n))
             .collect();
         panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(many))]));
-        let tree = tree();
-        assert_eq!(rows(&tree).len(), MAX_ROWS);
-        assert_eq!(says(&tree, "state"), "1000 个网页，显示前 200 个");
+        let items = rows(&tree());
+        assert_eq!(items.len(), MAX_ROWS + 1);
+        assert_eq!(items[MAX_ROWS].title, "还有 800 个网页");
+        panel.event(acted("filter"));
+        assert_eq!(rows(&tree()), items);
+        assert_eq!(panel.rows().len(), MAX_ROWS);
+        let (list, row) = ("pages".into(), "more".into());
+        panel.event(Event::RowClicked { list, row });
+        assert!(sent().is_empty(), "it is no page");
     }
 
     #[test]
@@ -848,6 +1621,14 @@ mod tests {
         assert_eq!(says(&tree(), "state"), "没有找到浏览器的历史记录");
         panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(Vec::new()))]));
         assert_eq!(says(&tree(), "state"), "历史记录是空的");
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), None)]));
+        assert!(says(&tree(), "state").starts_with("没能读取"));
+        let profiles =
+            (0..25).map(|i| (source("Chrome", &format!("{}{i}", "名".repeat(200))), None));
+        panel.loaded(Pages::new(profiles.collect()));
+        let tree = tree();
+        assert!(says(&tree, "state").starts_with("没能读取"));
+        assert!(says(&tree, "failed").ends_with('…'));
     }
 
     /// The days of the store's pictures: the 100th day of [`Fake`] is one in December.
@@ -883,8 +1664,9 @@ mod tests {
         let Some(mut shots) = Shots::of("history") else {
             return;
         };
-        let (ask, _asked) = channel();
-        let mut panel = Panel::new(Host::default().remote(), Box::new(December), ask);
+        let ((ask, _asked), (look, looks)) = (channel(), channel());
+        let mut panel = Panel::new(Host::default().remote(), Box::new(December), ask, look);
+        panel.opened();
         let page = |address: &str, title: &str, minutes: i64| {
             visit(&format!("https://{address}"), title, NOW - minutes * 60)
         };
@@ -912,17 +1694,32 @@ mod tests {
             page("trains.example/timetable", "山线列车时刻表", 95),
             page("photos.example/ridge", "在山脊上拍日出", 2 * 1440 + 300),
         ];
-        let wanted = panel.loaded(Pages::new(vec![
+        panel.loaded(Pages::new(vec![
             (source("Chrome", ""), Some(first)),
             (source("Firefox", ""), Some(second)),
         ]));
-        for ((number, _), icon) in wanted.iter().zip(["app-web.png", "app-compass.png"]) {
-            panel.picture(*number, &sample(icon));
+        let samples = [
+            ("trails.example", "app-compass.png"),
+            ("weather.example", "app-web.png"),
+            ("trains.example", "app-game.png"),
+            ("notes.example", "app-talk.png"),
+        ];
+        let icon = |url: &str| {
+            let of = samples.iter().find(|(site, _)| url.contains(site))?;
+            Some(Icon::from(sample(of.1)))
+        };
+        for look in looks.try_iter() {
+            let found = look.pages.iter().map(|page| icon(&page.url)).collect();
+            panel.pictured(look, found);
         }
         shots.take(sent());
         shots.save("recent", "");
         panel.typed("徒步");
         shots.take(sent());
         shots.save("search", "徒步");
+        panel.typed("");
+        panel.event(acted("when"));
+        shots.take(sent());
+        shots.save("filter", "");
     }
 }

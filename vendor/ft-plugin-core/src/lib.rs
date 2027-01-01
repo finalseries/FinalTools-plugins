@@ -7,6 +7,11 @@
 //!   every manifest passes before the program is started.
 //! - [`protocol`]: the messages the host sends a plug-in and the messages a plug-in sends back.
 //! - [`process`]: how those follow each other on a pipe, and the few messages about the process itself.
+//! - [`blocks`]: layouts, local views and timed content.
+//! - [`moving`]: a picture that moves, of the plug-in's own.
+//! - [`settings`]: the page of a plug-in's own settings in 我的扩展.
+//! - [`strip`]: what a background plug-in shows over the input window.
+//! - [`theme`]: `theme.json`, a look for the windows (外观主题): data, with no program.
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
 //! - [`document`]: how the formatted text of a document component is read.
 //! - [`wire`]: how a message and the bytes that go with it are framed when they cross between the two.
@@ -18,10 +23,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blocks;
 pub mod document;
 pub mod manifest;
+pub mod moving;
+pub mod preview;
 pub mod process;
 pub mod protocol;
+pub mod script;
+pub mod settings;
+pub mod strip;
+pub mod theme;
 pub mod ui;
 pub mod url;
 pub mod version;

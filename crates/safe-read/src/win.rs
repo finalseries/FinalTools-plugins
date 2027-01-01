@@ -2,33 +2,52 @@
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use windows::core::{Error, HSTRING, PCWSTR};
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{
+    FileFullDirectoryInformation, NtCreateFile, NtQueryDirectoryFile, FILE_DIRECTORY_FILE,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_OPEN_REQUIRING_OPLOCK, FILE_SEQUENTIAL_ONLY, FILE_SYNCHRONOUS_IO_NONALERT,
+    NTCREATEFILE_CREATE_OPTIONS,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_OUTPUT_HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{
     SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::ErrorReporting::{
     WerSetFlags, WER_FAULT_REPORTING, WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI,
 };
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, ResetEvent, SetEvent, SetThreadPriority,
-    WaitForMultipleObjects, WaitForSingleObject, INFINITE, THREAD_PRIORITY_HIGHEST,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, ResetEvent,
+    SetEvent, SetProcessInformation, SetThreadPriority, WaitForMultipleObjects,
+    WaitForSingleObject, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
+};
+
+use crate::facts::{DriveKind, Space};
+use crate::shortcut::Words;
 
 /// Not in the bindings. Who opens like this asks for an oplock next, and is refused where that would take away another's.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
@@ -77,6 +96,19 @@ pub fn take_output() -> Option<std::fs::File> {
             return None;
         }
         Some(std::fs::File::from_raw_handle(output.0))
+    }
+}
+
+/// The two ends of a pipe, to read and to write. So much may be on its way before whoever writes has to wait.
+pub fn pipe(room: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut from, mut to) = (HANDLE::default(), HANDLE::default());
+    // SAFETY: both are owned from here on.
+    unsafe {
+        CreatePipe(&mut from, &mut to, None, room)?;
+        Ok((
+            OwnedHandle::from_raw_handle(from.0),
+            OwnedHandle::from_raw_handle(to.0),
+        ))
     }
 }
 
@@ -214,6 +246,259 @@ fn open(path: &OsStr, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<O
     }
 }
 
+/// The error for a name with a link in it, where none is gone through.
+pub const LINK_ON_THE_WAY: u32 = ERROR_REPARSE_POINT_ENCOUNTERED.0;
+const LISTED: u32 = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0;
+
+/// Opens what is called `name` in an open folder, or further down in it where that is several names. No link is gone
+/// through, of whatever kind: a name with one on the way is [`LINK_ON_THE_WAY`], and so is a link itself unless the options
+/// say that it is opened as one. Windows sees to that while it opens, so nobody can put a link there in between.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/ntdef/nf-ntdef-initializeobjectattributes>
+fn open_under(
+    folder: &OwnedHandle,
+    name: &OsStr,
+    access: u32,
+    options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<OwnedHandle, u32> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let name = counted(&mut name)?;
+    let what = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: raw(folder),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..OBJECT_ATTRIBUTES::default()
+    };
+    let (mut opened, mut status) = (HANDLE::default(), IO_STATUS_BLOCK::default());
+    // SAFETY: the folder is open, and the name and all structures outlive the call. The handle has one owner from here on.
+    unsafe {
+        let done = NtCreateFile(
+            &mut opened,
+            FILE_ACCESS_RIGHTS(access),
+            &what,
+            &mut status,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            EVERYTHING,
+            FILE_OPEN,
+            options,
+            None,
+            0,
+        );
+        nt(done)?;
+        Ok(OwnedHandle::from_raw_handle(opened.0))
+    }
+}
+
+/// `name` as the calls want it that go by its length. It is good as long as `name` stays.
+fn counted(name: &mut [u16]) -> Result<UNICODE_STRING, u32> {
+    let length = u16::try_from(size_of_val(name)).map_err(|_| ERROR_FILENAME_EXCED_RANGE.0)?;
+    Ok(UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(name.as_mut_ptr()),
+    })
+}
+
+/// The error that [`open`] would give.
+fn nt(status: NTSTATUS) -> Result<(), u32> {
+    match status {
+        status if status.is_ok() => Ok(()),
+        STATUS_DELETE_PENDING => Err(ERROR_FILE_NOT_FOUND.0),
+        STATUS_REPARSE_POINT_ENCOUNTERED => Err(LINK_ON_THE_WAY),
+        // SAFETY: only looks the number up.
+        status => Err(unsafe { RtlNtStatusToDosError(status) }),
+    }
+}
+
+/// Opens the root of a disk for [`entry_in`] and the like.
+pub fn open_root(path: &OsStr) -> Result<OwnedHandle, u32> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+    listed(|access| open(path, access, flags))
+}
+
+/// Opens the folder `name` in an open one for the same, a link as a link.
+pub fn open_folder_in(folder: &OwnedHandle, name: &OsStr) -> Result<OwnedHandle, u32> {
+    let options = ITSELF | FILE_DIRECTORY_FILE;
+    listed(|access| open_under(folder, name, access, options))
+}
+
+/// Opens `name` in an open folder for its attributes only, a link as a link.
+pub fn open_facts_in(folder: &OwnedHandle, name: &OsStr) -> Result<OwnedHandle, u32> {
+    let access = FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0;
+    open_under(folder, name, access, ITSELF)
+}
+
+const ITSELF: NTCREATEFILE_CREATE_OPTIONS = NTCREATEFILE_CREATE_OPTIONS(
+    FILE_OPEN_REPARSE_POINT.0 | FILE_OPEN_FOR_BACKUP_INTENT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
+);
+
+/// One may go through a folder that may not be listed.
+fn listed(open: impl Fn(u32) -> Result<OwnedHandle, u32>) -> Result<OwnedHandle, u32> {
+    match open(LISTED) {
+        Err(5) => open(FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0),
+        opened => opened,
+    }
+}
+
+/// As [`entry`], of a folder that is open. A handle answers for the first name it is asked for, and for no other.
+pub fn entry_in(folder: &OwnedHandle, name: &OsStr) -> Result<Entry, u32> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let name = counted(&mut name)?;
+    // Aligned as the structure is, and with room for the longest name.
+    let mut found = [0_u64; 128];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle was opened to wait for each answer, all that is written to outlives the call, and no more is
+    // written than there is room for. The name has no wildcard (`Location` lets none in). Any bytes are such a structure.
+    unsafe {
+        let done = NtQueryDirectoryFile(
+            raw(folder),
+            None,
+            None,
+            None,
+            &mut status,
+            found.as_mut_ptr().cast(),
+            size_of_val(&found) as u32,
+            FileFullDirectoryInformation,
+            1,
+            Some(&name),
+            1,
+        );
+        nt(done)?;
+        let found = &*found.as_ptr().cast::<FILE_FULL_DIR_INFO>();
+        let has_tag = found.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+        Ok(Entry {
+            attributes: found.FileAttributes,
+            tag: if has_tag { found.EaSize } else { 0 },
+            size: found.EndOfFile as u64,
+            created: found.CreationTime as u64,
+            modified: found.LastWriteTime as u64,
+        })
+    }
+}
+
+/// Opens the folder at `path` to be listed, a link as a link: nobody goes through one that took its place.
+pub fn open_list(path: &[u16]) -> Result<OwnedHandle, u32> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+    open(&OsString::from_wide(path), LISTED, flags)
+}
+
+/// The next piece of an open folder's list, as `FILE_FULL_DIR_INFO`, up to the end of `into`. None at the end of the list.
+pub fn list<'a>(folder: &OwnedHandle, into: &'a mut [u64]) -> Result<Option<&'a [u8]>, u32> {
+    let bytes = size_of_val(into);
+    // What Windows does not write is not to be taken for a list.
+    into[0] = 0;
+    // SAFETY: no more is written than there is room for, and any bytes are bytes.
+    unsafe {
+        let to = into.as_mut_ptr().cast::<c_void>();
+        match GetFileInformationByHandleEx(raw(folder), FileFullDirectoryInfo, to, bytes as u32) {
+            Ok(()) => Ok(Some(std::slice::from_raw_parts(to.cast::<u8>(), bytes))),
+            Err(error) if number(&error) == ERROR_NO_MORE_FILES.0 => Ok(None),
+            Err(error) => Err(number(&error)),
+        }
+    }
+}
+
+/// All drives, by their letters.
+pub fn drives() -> Vec<char> {
+    // SAFETY: only asks.
+    let there = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|n| there & 1 << n != 0)
+        .map(|n| char::from(b'A' + n as u8))
+        .collect()
+}
+
+/// What kind of drive `root` is, by what Windows has on record: whatever is in it is not asked for.
+pub fn drive_kind(root: &str) -> DriveKind {
+    // SAFETY: the path is NUL terminated.
+    match unsafe { GetDriveTypeW(&HSTRING::from(root)) } {
+        2 => DriveKind::Removable,
+        4 => DriveKind::Network,
+        5 => DriveKind::Disc,
+        6 => DriveKind::Memory,
+        _ => DriveKind::Fixed,
+    }
+}
+
+/// How the disk at `root` is called, and what room there is on it. An error if there is none, or it is locked.
+pub fn space(root: &str) -> Result<Space, u32> {
+    let (mut label, mut system) = ([0; 261], [0; 261]);
+    let path = HSTRING::from(root);
+    let (mut available, mut allowed, mut free) = (0, 0, 0);
+    // SAFETY: the path is NUL terminated, and all that is written to outlives the calls.
+    unsafe {
+        GetVolumeInformationW(&path, Some(&mut label), None, None, None, Some(&mut system))
+            .map_err(|e| number(&e))?;
+        GetDiskFreeSpaceExW(
+            &path,
+            Some(&mut available),
+            Some(&mut allowed),
+            Some(&mut free),
+        )
+        .map_err(|e| number(&e))?;
+    }
+    let text = |t: &[u16]| {
+        let end = t.iter().position(|&c| c == 0).unwrap_or(t.len());
+        String::from_utf16_lossy(&t[..end])
+    };
+    let names = (text(&label), text(&system));
+    // With a quota Windows says there how large this person's part is, and not how large the disk is.
+    let disk = whole_disk(&path);
+    let limited = disk.is_none() && available < free;
+    Ok(Space::new(names, disk, (allowed, available), limited))
+}
+
+/// How large the disk is and what is left of it, whatever this person may use. None before the Windows that says so.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-disk_space_information>
+fn whole_disk(root: &HSTRING) -> Option<(u64, u64)> {
+    type Ask = unsafe extern "system" fn(PCWSTR, *mut DISK_SPACE_INFORMATION) -> i32;
+    let mut about = DISK_SPACE_INFORMATION::default();
+    // SAFETY: the function is there as long as the process, is of this kind, and fills the one structure.
+    let failed = unsafe {
+        let library = GetModuleHandleW(windows::core::w!("kernel32.dll")).ok()?;
+        let ask = GetProcAddress(library, windows::core::s!("GetDiskSpaceInformationW"))?;
+        let ask: Ask = std::mem::transmute(ask);
+        ask(PCWSTR(root.as_ptr()), &mut about) < 0
+    };
+    let unit = u64::from(about.SectorsPerAllocationUnit) * u64::from(about.BytesPerSector);
+    let bytes = |units: u64| units.checked_mul(unit);
+    let total = bytes(about.ActualTotalAllocationUnits)?;
+    let free = bytes(about.ActualAvailableAllocationUnits)?;
+    (!failed && total > 0).then_some((total, free))
+}
+
+/// What [`crate::shortcut`] does not know by itself.
+pub struct Language;
+
+impl Words for Language {
+    fn old(&self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let how = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        // SAFETY: no more is written than there is room for.
+        let text = unsafe {
+            let length = MultiByteToWideChar(CP_ACP, how, bytes, None);
+            let mut text = vec![0; length.max(0) as usize];
+            MultiByteToWideChar(CP_ACP, how, bytes, Some(&mut text));
+            text
+        };
+        String::from_utf16_lossy(&text)
+    }
+
+    fn whole(&self, path: &str) -> String {
+        let path = HSTRING::from(path);
+        let mut whole = vec![0; 1 << 15];
+        // SAFETY: the text is NUL terminated, and no more is written than there is room for.
+        let length = unsafe { ExpandEnvironmentStringsW(&path, Some(&mut whole)) } as usize;
+        match whole.get(..length.saturating_sub(1)) {
+            Some(whole) if !whole.is_empty() => String::from_utf16_lossy(whole),
+            _ => path.to_string_lossy(),
+        }
+    }
+}
+
 /// What an open file says of itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
@@ -319,11 +604,19 @@ pub fn reparse_data(link: &OwnedHandle) -> Result<Vec<u8>, u32> {
 
 /// Where an open file is, with every link on the way to it followed.
 pub fn true_path(file: &OwnedHandle) -> Option<OsString> {
+    final_path(file, VOLUME_NAME_DOS)
+}
+
+/// The same from the root of its volume, by the volume's own name: that way there is no mount point on it either. None on
+/// another computer.
+pub fn volume_path(file: &OwnedHandle) -> Option<OsString> {
+    final_path(file, VOLUME_NAME_GUID)
+}
+
+fn final_path(file: &OwnedHandle, from: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<OsString> {
     let mut path = vec![0; 1 << 15];
     // SAFETY: the function writes no more than the buffer holds, and says how much.
-    let n = unsafe {
-        GetFinalPathNameByHandleW(raw(file), &mut path, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
-    };
+    let n = unsafe { GetFinalPathNameByHandleW(raw(file), &mut path, from) };
     let n = n as usize;
     (1..path.len())
         .contains(&n)
@@ -354,12 +647,33 @@ pub fn is_network_drive(letter: char) -> bool {
     })
 }
 
-fn stands_for(letter: char) -> Option<String> {
+/// What Windows has on record for drive `letter`: a device, or for one made with `subst` a folder, after `\??\`.
+pub fn stands_for(letter: char) -> Option<String> {
     let mut to = vec![0; 1 << 12];
     // SAFETY: the name is NUL terminated, and the function writes no more than the buffer holds.
     let n = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut to)) };
     let to = to.get(..n as usize).filter(|_| n > 0)?;
     String::from_utf16(to.split(|&c| c == 0).next()?).ok()
+}
+
+/// What has this number in `process`, for this one as well. It may be anything: whoever uses it finds out.
+pub fn take(process: &Child, number: u64) -> Option<OwnedHandle> {
+    let number = usize::try_from(number).ok()?;
+    let mut taken = HANDLE::default();
+    // SAFETY: the process is open as long as `process` is, and what is made has one owner.
+    unsafe {
+        DuplicateHandle(
+            HANDLE(process.as_raw_handle()),
+            HANDLE(std::ptr::with_exposed_provenance_mut(number)),
+            GetCurrentProcess(),
+            &mut taken,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+        Some(OwnedHandle::from_raw_handle(taken.0))
+    }
 }
 
 /// An event that stays set until it is reset.
@@ -397,6 +711,44 @@ impl Event {
 pub fn hurry() {
     // SAFETY: sets the priority of this thread.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+/// Writes over what nobody is to find in memory afterwards.
+pub fn wipe(bytes: &mut [u8]) {
+    write_over(bytes);
+}
+
+/// The same for text as Windows has it.
+pub fn wipe_wide(units: &mut [u16]) {
+    write_over(units);
+}
+
+fn write_over<T: Default>(all: &mut [T]) {
+    for one in all {
+        // SAFETY: a place that can be written to. What is written so is written, though nobody reads it any more.
+        unsafe { std::ptr::write_volatile(one, T::default()) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Has this process run as fast as it can. Without a window that has the focus Windows takes it for one that may be slow, and
+/// has it run where that saves energy: what is made for somebody who watches comes too late then.
+/// <https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service>
+pub fn full_speed() {
+    let how = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the structure is the one that is named, and outlives the call. Before Windows 10 1709 nothing comes of it.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&how).cast(),
+            size_of_val(&how) as u32,
+        )
+    };
 }
 
 /// A file open to read from.
@@ -437,11 +789,34 @@ pub fn open_to_read(
         FILE_FLAG_SEQUENTIAL_SCAN
     };
     let read = GENERIC_READ.0;
+    guard(guarded, |told| {
+        let more = if told {
+            FILE_FLAG_OPEN_REQUIRING_OPLOCK
+        } else {
+            FILE_FLAGS_AND_ATTRIBUTES(0)
+        };
+        open(path, read, flags | more)
+    })
+}
+
+/// The same for the file called `name` in an open folder or further down in it, with no link gone through ([`open_under`]).
+pub fn open_to_read_in(folder: &OwnedHandle, name: &OsStr, guarded: bool) -> Result<Opened, u32> {
+    guard(guarded, |told| {
+        let mut options = FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY;
+        if told {
+            options |= FILE_OPEN_REQUIRING_OPLOCK;
+        }
+        open_under(folder, name, FILE_GENERIC_READ.0, options)
+    })
+}
+
+/// Opens a file with `open`, which is told whether an oplock will be asked for.
+fn guard(guarded: bool, open: impl Fn(bool) -> Result<OwnedHandle, u32>) -> Result<Opened, u32> {
     if guarded {
         // Between the two calls the file is open and nobody waits for it: who would replace it just then is refused. There
         // is no way to have both at once, so nothing else is done in between, which leaves some millionths of a second.
         let oplock = Oplock::prepare()?;
-        match open(path, read, flags | FILE_FLAG_OPEN_REQUIRING_OPLOCK) {
+        match open(true) {
             Ok(file) => {
                 let oplock = oplock.ask(&file);
                 return Ok(Opened {
@@ -455,7 +830,7 @@ pub fn open_to_read(
             Err(e) => return Err(e),
         }
     }
-    let file = open(path, read, flags)?;
+    let file = open(false)?;
     Ok(Opened {
         file: Some(file),
         oplock: None,

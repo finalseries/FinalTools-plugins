@@ -1,6 +1,7 @@
 //! A Roon Server for the tests, on this computer: it says what a test tells it to, and shows what it was asked.
 #![allow(dead_code)] // Each of the two that use it uses a part.
 
+pub mod library;
 pub mod socket;
 
 use std::net::{SocketAddr, TcpListener};

@@ -23,6 +23,7 @@ extern "C" {
     fn sqlite3_step(statement: *mut c_void) -> c_int;
     fn sqlite3_finalize(statement: *mut c_void) -> c_int;
     fn sqlite3_column_text(statement: *mut c_void, column: c_int) -> *const u8;
+    fn sqlite3_column_blob(statement: *mut c_void, column: c_int) -> *const u8;
     fn sqlite3_column_bytes(statement: *mut c_void, column: c_int) -> c_int;
     fn sqlite3_column_int64(statement: *mut c_void, column: c_int) -> i64;
 }
@@ -58,6 +59,18 @@ impl Database {
 
     /// Each row of what `sql` asks for.
     pub fn each(&self, sql: &str, mut row: impl FnMut(&Row)) -> Result<(), Failed> {
+        self.try_each(sql, |found| {
+            row(found);
+            Ok(())
+        })
+    }
+
+    /// Stops at the first error from SQLite or the reader.
+    pub(crate) fn try_each(
+        &self,
+        sql: &str,
+        mut row: impl FnMut(&Row) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
         let sql = CString::new(sql).map_err(|_| Failed(-1))?;
         let mut statement = null_mut();
         // SAFETY: the database is open, and the text lives through the call.
@@ -70,7 +83,7 @@ impl Database {
         loop {
             // SAFETY: the statement was made above and lives until `found` goes.
             match unsafe { sqlite3_step(found.0) } {
-                ROW => row(&found),
+                ROW => row(&found)?,
                 DONE => return Ok(()),
                 other => return Err(Failed(other)),
             }
@@ -103,6 +116,19 @@ impl Row {
         }
     }
 
+    /// Empty for what has no bytes.
+    pub fn bytes(&self, column: i32) -> Vec<u8> {
+        // SAFETY: as for `text`.
+        unsafe {
+            let bytes = sqlite3_column_blob(self.0, column);
+            if bytes.is_null() {
+                return Vec::new();
+            }
+            let length = sqlite3_column_bytes(self.0, column).max(0) as usize;
+            std::slice::from_raw_parts(bytes, length).to_vec()
+        }
+    }
+
     pub fn number(&self, column: i32) -> i64 {
         // SAFETY: the statement is at a row.
         unsafe { sqlite3_column_int64(self.0, column) }
@@ -111,7 +137,7 @@ impl Row {
 
 impl Drop for Row {
     fn drop(&mut self) {
-        // SAFETY: from `each`, finished here alone. A null one is nothing to it.
+        // SAFETY: from `try_each`, finished here alone. A null one is nothing to it.
         unsafe { sqlite3_finalize(self.0) };
     }
 }

@@ -4,18 +4,19 @@
 //! What a picture gets is decided when it is added ([`Job`]): a picture added for this computer is never uploaded because
 //! the switch was flipped before its turn came.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::{
     HttpOutcome, Level as Loud, PictureId, RecordOutcome, RequestId, SaveOutcome,
 };
+use ft_plugin_guest::core::settings::Page;
 use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::Remote;
 use tinyimg_core::{size_text, Probe};
 
 use crate::files::Known;
-use crate::settings::{Job, Level, Settings};
+use crate::settings::{Job, Settings};
 use crate::tinify::{self, Month};
 use crate::typed::{self, Typed};
 use crate::work::Fail;
@@ -30,6 +31,12 @@ pub const MAX_ON_WAY: usize = 6;
 pub struct State {
     pub remote: Remote,
     pub open: bool,
+    /// The person looks at the settings in FinalTools, with the panel open or not.
+    pub settings_open: bool,
+    /// The settings have a page there, and none here.
+    pub apart: bool,
+    /// An import started in an earlier panel may still be waiting for Windows.
+    pub opening: u64,
     pub files: Vec<Entry>,
     next_file: u32,
     next_request: u32,
@@ -54,9 +61,14 @@ pub struct State {
     answers: VecDeque<(u32, Vec<u8>)>,
     /// The host keeps a record.
     pub keeps: bool,
+    /// The key in the last record read from or acknowledged by the host.
+    pub confirmed_key: String,
+    /// What the host has, or was handed last.
     saved: Vec<u8>,
-    saving: Option<(RequestId, Vec<u8>)>,
+    saving: Option<RequestId>,
     drawn: Option<Tree>,
+    /// The page of the settings that is shown.
+    pub page: Option<Page>,
     pub dirty: bool,
 }
 
@@ -170,6 +182,7 @@ pub enum Task {
 /// What is to be done with pictures, by the settings there were when the person handed them in.
 #[derive(Clone)]
 pub struct Order {
+    pub opening: u64,
     pub job: Job,
     pub replace: bool,
 }
@@ -198,6 +211,9 @@ impl State {
         State {
             remote,
             open: false,
+            settings_open: false,
+            apart: false,
+            opening: 0,
             files: Vec::new(),
             next_file: 1,
             next_request: 0,
@@ -214,9 +230,11 @@ impl State {
             asked: Vec::new(),
             answers: VecDeque::new(),
             keeps: false,
+            confirmed_key: String::new(),
             saved: Vec::new(),
             saving: None,
             drawn: None,
+            page: None,
             dirty: false,
         }
     }
@@ -224,25 +242,51 @@ impl State {
     pub fn opened(&mut self, record: Option<RecordOutcome>, bytes: &[u8]) {
         self.closed();
         self.open = true;
+        if !self.settings_open {
+            self.read(record, bytes);
+        }
+        self.key_editing = self.settings.key.is_empty();
+    }
+
+    /// The person opens the settings. With a panel open they are known, and newer than the record may be.
+    pub fn settings_opened(&mut self, record: Option<RecordOutcome>, bytes: &[u8]) {
+        if !self.open && !self.settings_open {
+            self.read(record, bytes);
+        }
+        self.settings_open = true;
+    }
+
+    pub fn settings_closed(&mut self) {
+        self.settings_open = false;
+        if !self.open {
+            self.closed();
+        }
+    }
+
+    fn read(&mut self, record: Option<RecordOutcome>, bytes: &[u8]) {
         self.keeps = !matches!(record, None | Some(RecordOutcome::Failed));
         if let Some(RecordOutcome::Data { .. }) = record {
             self.settings = Settings::decode(bytes);
+            self.confirmed_key.clone_from(&self.settings.key);
             self.saved = bytes.to_vec();
         }
-        self.key_editing = self.settings.key.is_empty();
     }
 
     /// Nothing is left for the next panel, and what is under way finds nothing to go on with. The numbers go on, so that
     /// a late answer is not taken for another's.
     pub fn closed(&mut self) {
-        *self = State {
-            next_file: self.next_file,
-            next_request: self.next_request,
-            looks: self.looks,
-            pixels: self.pixels,
-            writing: self.writing,
-            ..State::new(self.remote.clone())
-        };
+        let old = std::mem::replace(self, State::new(self.remote.clone()));
+        self.opening = old.opening + 1;
+        (self.next_file, self.next_request) = (old.next_file, old.next_request);
+        (self.looks, self.pixels, self.writing) = (old.looks, old.pixels, old.writing);
+        if old.settings_open {
+            // They are still looked at, and what was saved a moment ago is still to be heard of.
+            (self.settings_open, self.apart) = (true, true);
+            (self.settings, self.keeps) = (old.settings, old.keeps);
+            (self.saved, self.saving) = (old.saved, old.saving);
+            (self.confirmed_key, self.cloud_count) = (old.confirmed_key, old.cloud_count);
+            self.page = old.page;
+        }
     }
 
     pub fn draw(&mut self) {
@@ -286,10 +330,6 @@ impl State {
         self.typed = typed::parse(text);
     }
 
-    pub fn set_level(&mut self, level: Level) {
-        self.settings.level = level;
-    }
-
     /// Going on to anything else closes the key field over a usable key, so that the key is no longer on the panel.
     pub fn leave_key_field(&mut self) {
         if tinify::key_ok(&self.settings.key) {
@@ -318,25 +358,27 @@ impl State {
         self.key_editing = true;
     }
 
-    /// Hands the settings to the host when they changed, but not each letter of a key.
+    /// Hands the settings to the host when they changed, but not each letter of a key. At once, though the one before may not be
+    /// answered yet: the person can close them at any moment, and the host saves them in order.
     pub fn save(&mut self) {
-        let typing = self.key_editing && !self.settings.key.is_empty();
-        if !self.keeps || self.saving.is_some() || typing {
+        let typing = !self.apart && self.key_editing && !self.settings.key.is_empty();
+        if !self.keeps || typing {
             return;
         }
         let record = self.settings.encode();
         if record != self.saved {
             let request = self.request();
             self.remote.save(request, &record);
-            self.saving = Some((request, record));
+            (self.saving, self.saved) = (Some(request), record);
         }
     }
 
     pub fn on_saved(&mut self, request: RequestId, outcome: SaveOutcome) {
-        if let Some((_, record)) = self.saving.take_if(|(r, _)| *r == request) {
-            // Not tried again until something changes.
-            self.saved = record;
-            if outcome != SaveOutcome::Saved {
+        // What became of one before the last does not matter: the last has everything. It is not tried again until something changes.
+        if self.saving.take_if(|r| *r == request).is_some() {
+            if outcome == SaveOutcome::Saved {
+                self.confirmed_key = Settings::decode(&self.saved).key;
+            } else {
                 self.warn("设置没有保存下来，下次打开要重新选");
             }
         }
@@ -347,6 +389,7 @@ impl State {
     /// What pictures handed in now get.
     pub fn order(&self) -> Order {
         Order {
+            opening: self.opening,
             job: self.job(),
             replace: self.settings.replace,
         }
@@ -354,8 +397,8 @@ impl State {
 
     /// The file dialog is closed: what the pictures get, or `None` when none are to be added. The panel may have been told
     /// since to put them elsewhere, and then neither its word nor the one before is what the person surely wants.
-    pub fn dialog_closed(&mut self, nothing: bool) -> Option<Order> {
-        let asked = self.choosing.take()?;
+    pub fn dialog_closed(&mut self, opening: u64, nothing: bool) -> Option<Order> {
+        let asked = self.choosing.take_if(|o| o.opening == opening)?;
         if nothing {
             return None;
         }
@@ -368,12 +411,36 @@ impl State {
 
     /// Adds pictures. One that is in the list already is done again, unless it is under way.
     pub fn add(&mut self, found: Vec<Found>, order: Order) {
-        let Order { job, replace } = order;
+        let Order { job, replace, .. } = order;
         let mut left_out = 0usize;
-        for f in found {
+        let mut index = None;
+        let mut scanned = 0;
+        let batch = found.len();
+        for (n, f) in found.into_iter().enumerate() {
             let path = f.path.unwrap_or_default();
-            let known = |e: &&mut Entry| e.path == path && !path.as_os_str().is_empty();
-            if let Some(entry) = self.files.iter_mut().find(known) {
+            let len = self.files.len();
+            // Small batches and repeats near the front are cheaper to scan. Pay for a
+            // temporary index only after four lists' worth of comparisons, with work left.
+            if index.is_none() && len >= 16 && scanned >= 4 * len && batch - n >= 8 {
+                let mut paths = HashMap::with_capacity(MAX_FILES.min(len + (batch - n)));
+                for (i, entry) in self.files.iter().enumerate() {
+                    if !entry.path.as_os_str().is_empty() {
+                        paths.insert(entry.path.clone(), i);
+                    }
+                }
+                index = Some(paths);
+            }
+            let known = if path.as_os_str().is_empty() {
+                None
+            } else if let Some(paths) = &index {
+                paths.get(&path).copied()
+            } else {
+                let position = self.files.iter().position(|e| e.path == path);
+                scanned += position.map_or(len, |i| i + 1);
+                position
+            };
+            if let Some(i) = known {
+                let entry = &mut self.files[i];
                 if entry.phase.finished() {
                     entry.size = f.size;
                     entry.handed_in_again = true;
@@ -384,7 +451,7 @@ impl State {
                 }
                 continue;
             }
-            if self.files.len() >= MAX_FILES {
+            if len >= MAX_FILES {
                 left_out += 1;
                 continue;
             }
@@ -395,6 +462,11 @@ impl State {
             } else {
                 Phase::Queued
             };
+            if let Some(paths) = &mut index {
+                if !path.as_os_str().is_empty() {
+                    paths.insert(path.clone(), len);
+                }
+            }
             self.files.push(Entry {
                 id: self.next_file,
                 original: path.clone(),
@@ -485,13 +557,12 @@ impl State {
     }
 
     /// The files written that are in the list.
-    pub fn results(&self) -> Vec<&Path> {
+    pub fn results(&self) -> impl Iterator<Item = &Path> {
         let done = self
             .files
             .iter()
             .filter(|e| matches!(e.phase, Phase::Done { .. }));
         done.filter_map(|e| Some(e.written.as_ref()?.path.as_path()))
-            .collect()
     }
 
     // The work.

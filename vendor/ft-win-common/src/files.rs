@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Writes `text` to a new file beside `path` (the first of [`temps`] that is free), then renames it over `path`. One at a
 /// time in this process. When it fails, `path` is as it was and the new file is gone.
 pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
+    write_replace_bytes(path, text.as_bytes())
+}
+
+/// The same for what is no text.
+pub fn write_replace_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let make = |temp: PathBuf| match File::create_new(&temp) {
@@ -20,7 +25,7 @@ pub fn write_replace(path: &Path, text: &str) -> io::Result<()> {
         made => Some(made.map(|file| (temp, file))),
     };
     let (temp, mut file) = temps(path).find_map(make).unwrap_or_else(|| Err(io::ErrorKind::AlreadyExists.into()))?;
-    let written = file.write_all(text.as_bytes());
+    let written = file.write_all(bytes);
     drop(file);
     written.and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| drop(std::fs::remove_file(&temp)))
 }

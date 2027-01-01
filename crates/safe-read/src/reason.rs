@@ -21,12 +21,50 @@ pub enum Reason {
     DownloadFailed,
 }
 
+/// Why nothing plays of a file that is to be played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unplayable {
+    /// This Windows plays nothing at all.
+    NoPlayer,
+    /// It may lack something for this one, or the file is damaged: it does not say which.
+    Unknown,
+    /// It takes a licence.
+    Protected,
+    /// There is neither sound nor picture in it.
+    Nothing,
+    /// There is only sound in it, and this computer has nothing to be heard on.
+    Unheard,
+}
+
+impl Unplayable {
+    pub fn text(self) -> &'static str {
+        match self {
+            Unplayable::NoPlayer => "这台电脑的系统没有影音播放功能，无法播放",
+            Unplayable::Unknown => {
+                "这台电脑的系统无法播放这个文件：可能缺少对它的支持，也可能文件已损坏"
+            }
+            Unplayable::Protected => "文件受到版权保护，无法预览",
+            Unplayable::Nothing => "文件里没有可以播放的内容",
+            Unplayable::Unheard => "这台电脑没有可用的声音输出设备，无法播放",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Limit {
     /// Of the file itself.
     Bytes(u64),
     /// Of the memory that showing it takes.
     Memory(u64),
+    /// Of a picture that is so wide and high: of its bytes, and of the dots one stored like it may have.
+    Picture {
+        width: u32,
+        height: u32,
+        bytes: u64,
+        dots: u64,
+    },
+    /// Of the sides of a film that is so wide and high.
+    Film { width: u32, height: u32, side: u32 },
 }
 
 impl Reason {
@@ -43,6 +81,26 @@ impl Reason {
             Reason::DownloadFailed => "下载没有完成",
         }
         .into()
+    }
+
+    /// The same of a drive.
+    pub fn of_drive(self) -> &'static str {
+        match self {
+            Reason::NoPermission => "没有权限读取这个磁盘",
+            Reason::TimedOut => "等待超时，磁盘一直没有响应",
+            _ => "磁盘目前无法使用：可能没有放入媒体、已锁定，或已断开",
+        }
+    }
+
+    /// Said of a folder.
+    pub fn of_folder(self) -> &'static str {
+        match self {
+            Reason::NoPermission => "没有权限列出这个文件夹",
+            Reason::NotFound => "找不到这个文件夹",
+            Reason::Disconnected => "设备或网络已断开",
+            Reason::TimedOut => "等待超时，一直没有收到数据",
+            _ => "无法列出这个文件夹",
+        }
     }
 
     /// Its word in the problem log.
@@ -102,6 +160,23 @@ fn too_large(size: u64, limit: Limit) -> String {
             "文件太大：{size}，显示它需要的内存超过上限 {}",
             self::size(limit)
         ),
+        Limit::Film {
+            width,
+            height,
+            side,
+        } => {
+            format!("文件太大：{size}，{width} × {height} 像素；视频的宽和高各不能超过 {side} 像素")
+        }
+        Limit::Picture {
+            width,
+            height,
+            bytes,
+            dots,
+        } => format!(
+            "文件太大：{size}，{width} × {height} 像素；这种图片的上限是 {}、{} 万像素",
+            self::size(bytes),
+            dots / 10_000
+        ),
     }
 }
 
@@ -125,7 +200,7 @@ pub fn size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Reason; 10] = [
+    pub(crate) const ALL: [Reason; 11] = [
         Reason::InUse,
         Reason::NoPermission,
         Reason::NotFound,
@@ -139,6 +214,15 @@ mod tests {
             size: 5_000,
             limit: Limit::Memory(256 << 20),
         },
+        Reason::TooLarge {
+            size: 5_000,
+            limit: Limit::Picture {
+                width: 20_000,
+                height: 15_000,
+                bytes: 400_000_000,
+                dots: 256_000_000,
+            },
+        },
         Reason::Unreadable,
         Reason::TimedOut,
         Reason::DownloadFailed,
@@ -151,6 +235,8 @@ mod tests {
             assert!(!text.is_empty() && !text.contains("0x"), "{text}");
             let latin = text.replace("GB", "").replace("MB", "").replace("KB", "");
             assert!(!latin.contains(|c: char| c.is_ascii_alphabetic()), "{text}");
+            assert!(reason.of_drive().contains("磁盘"));
+            assert!(!reason.of_folder().contains("文件") || reason.of_folder().contains("文件夹"));
         }
         assert_eq!(ALL[5].text(), "文件太大：3 GB，上限 64 MB");
     }

@@ -1,0 +1,792 @@
+//! A person at a window that is not on the screen, with FinalTools played here.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ft_plugin_guest::core::ui::Event;
+use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use own_window::hosted::LARGE;
+
+use super::consoles::Next;
+use super::{Begin, Board, Page};
+use crate::find::EmuDeck;
+use crate::hands::{Button, Held, Keys};
+use crate::kept::tests::Temporary;
+use crate::kept::{Case, Face, Folder, Kept, SPOTS};
+use crate::library::News;
+use crate::picture::dusk;
+use crate::tiny;
+use crate::wall::{middle, NEAR};
+
+mod look;
+
+fn key(name: &str) -> Event {
+    Event::Key {
+        key: name.into(),
+        ctrl: false,
+        alt: false,
+        shift: false,
+        win: false,
+        held: false,
+    }
+}
+
+struct Person<'a> {
+    board: Entity<Board>,
+    cx: &'a mut VisualTestContext,
+}
+
+impl Person<'_> {
+    fn new<'a>(own: &Temporary, cx: &'a mut TestAppContext) -> Person<'a> {
+        Person::with(own, None, cx)
+    }
+
+    fn with<'a>(
+        own: &Temporary,
+        emudeck: Option<EmuDeck>,
+        cx: &'a mut TestAppContext,
+    ) -> Person<'a> {
+        let begin = Begin {
+            folder: own.0.join("own"),
+            remote: Default::default(),
+            emudeck,
+            test: true,
+        };
+        // Other threads wake this one.
+        cx.executor().allow_parking();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (board, cx) = cx.add_window_view(|_, cx| Board::new(begin, None, cx));
+        cx.simulate_resize(gpui::size(px(LARGE.0), px(LARGE.1)));
+        let mut person = Person { board, cx };
+        person.until(|b| b.all);
+        person
+    }
+
+    fn is<T>(&mut self, what: impl FnOnce(&Board) -> T) -> T {
+        self.board.read_with(self.cx, |b, _| what(b))
+    }
+
+    fn until(&mut self, what: impl Fn(&Board) -> bool) {
+        let began = Instant::now();
+        loop {
+            self.cx.run_until_parked();
+            self.board.update(self.cx, |b, cx| {
+                b.watch(cx);
+                cx.notify();
+            });
+            self.cx.run_until_parked();
+            if self.is(&what) {
+                return;
+            }
+            let page = self.is(|b| b.page);
+            assert!(began.elapsed() < Duration::from_secs(20), "{page:?}");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn press(&mut self, name: &str) {
+        self.board.update(self.cx, |b, cx| b.event(&key(name), cx));
+        self.cx.run_until_parked();
+    }
+
+    fn types(&mut self, text: &str) {
+        self.board.update(self.cx, |b, cx| b.typed(text, cx));
+        self.cx.run_until_parked();
+    }
+
+    fn does(&mut self, what: impl FnOnce(&mut Board, &mut gpui::Context<Board>)) {
+        self.board.update(self.cx, what);
+        self.cx.run_until_parked();
+    }
+
+    fn gives(&mut self, path: PathBuf) {
+        self.does(|b, cx| {
+            b.all = false;
+            b.add(vec![path], cx);
+        });
+        self.until(|b| b.all);
+    }
+
+    fn name(&mut self) -> String {
+        self.is(|b| b.games[b.game().unwrap()].found.name.clone())
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.cx
+            .simulate_click(point(px(x), px(y)), Modifiers::default());
+    }
+
+    /// Plays for a moment, and stands.
+    fn plays(&mut self) {
+        self.until(|b| {
+            b.session.as_ref().is_some_and(|s| {
+                let play = s.play.as_ref().unwrap();
+                b.page == Page::Play && play.now().number > 6
+            })
+        });
+        self.press("escape");
+        self.until(|b| b.page == Page::Pause);
+    }
+}
+
+fn games(own: &Temporary, count: u8) -> PathBuf {
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    for n in 0..count {
+        fs::write(place.join(format!("Game {n:02}.gb")), tiny::gb(n)).unwrap();
+    }
+    place
+}
+
+#[gpui::test]
+fn games_are_given_found_and_taken_away(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let mut person = Person::new(&own, cx);
+    assert!(person.is(|b| b.games.is_empty()));
+    person.gives(own.0.join("nothing"));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没有能玩的游戏")));
+
+    let place = games(&own, 3);
+    person.gives(place.clone());
+    assert_eq!(person.is(|b| b.games.len()), 3);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("3 个游戏")));
+    assert_eq!(person.name(), "Game 00");
+
+    person.types("02");
+    assert_eq!(person.is(|b| (b.page, b.matches.len())), (Page::Results, 1));
+    person.types("zz");
+    assert!(person.is(|b| b.matches.is_empty() && b.game().is_none()));
+    person.press("enter");
+    assert_eq!(person.is(|b| b.page), Page::Results);
+    person.types("02");
+    person.types("");
+    // The one that was looked for is in the middle.
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    assert_eq!(person.name(), "Game 02");
+
+    person.does(|b, cx| b.remove(cx));
+    assert_eq!(person.is(|b| b.games.len()), 2);
+    person.gives(place.join("Game 02.gb"));
+    assert_eq!(person.is(|b| b.games.len()), 3);
+    assert_eq!(person.name(), "Game 02");
+}
+
+#[gpui::test]
+fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 3);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.press("right");
+    let name = person.name();
+    person.press("enter");
+    person.plays();
+    assert!(person.is(|b| b.grown == 1. && b.was_left(b.game().unwrap())));
+
+    person.does(|b, cx| {
+        b.said = None;
+        b.keep_spot(cx);
+    });
+    person.until(|b| b.said.is_some());
+    assert!(person.is(|b| b.said.clone().unwrap().contains("已存下")));
+    person.does(|b, cx| b.set_cover(cx));
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    assert_eq!(person.name(), name);
+    let id = person.is(|b| b.games[b.game().unwrap()].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+    let kept = folder.read();
+    assert_eq!(kept.games[&id].spots.len(), 1);
+    assert!(kept.games[&id].played > 0);
+    assert!(folder.spot(&id, 1).is_some() && folder.left(&id).unwrap().is_some());
+
+    // From the beginning: where it was is a spot now.
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    assert_eq!(folder.read().games[&id].spots.len(), 2);
+    person.press("spots");
+    person.press("escape");
+    assert_eq!(person.is(|b| (b.page, b.spots)), (Page::Pause, false));
+    person.press("escape");
+
+    // Its spots are looked at before it begins, and one of them is gone on from.
+    person.press("spots");
+    assert!(person.is(|b| b.page == Page::Pause && b.spots));
+    person.does(|b, cx| b.forget_spot(2, cx));
+    person.press("enter");
+    person.plays();
+    // The panel is closed in the middle of it.
+    person.press("enter");
+    person.until(|b| b.page == Page::Play);
+    person.does(|b, _| b.close());
+    assert_eq!(folder.read().games[&id].spots.len(), 1);
+
+    // One that was wanted just before the panel was closed is there as well, with a number of its own.
+    let mut person = Person::new(&own, person.cx);
+    person.until(|b| b.games.len() == 3);
+    person.press("enter");
+    person.plays();
+    person.does(|b, cx| {
+        b.keep_spot(cx);
+        b.close();
+    });
+    let numbers =
+        |kept: Kept| -> Vec<u32> { kept.games[&id].spots.iter().map(|s| s.number).collect() };
+    assert_eq!(numbers(folder.read()), [1, 3]);
+    assert!(folder.spot(&id, 3).is_some());
+
+    // The next time it is the first.
+    let mut person = Person::new(&own, person.cx);
+    person.until(|b| b.games.len() == 3);
+    assert_eq!(person.name(), name);
+}
+
+#[gpui::test]
+fn the_handheld_lights_up_and_another_is_chosen(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.press("enter");
+    person.until(|b| {
+        let play = b.session.as_ref().and_then(|s| s.play.as_ref());
+        play.is_some_and(|p| p.now().number > 6)
+    });
+    let a = mgba_core::button::A;
+    person.is(|b| {
+        super::lock(&b.reach).test = Some(Held {
+            buttons: a,
+            ..Held::default()
+        });
+    });
+    person.until(|b| b.session.as_ref().unwrap().held == a);
+    person.press("escape");
+    person.until(|b| b.page == Page::Pause);
+    assert_eq!(person.is(|b| b.session.as_ref().unwrap().held), 0);
+
+    let folder = Folder::new(&own.0.join("own"));
+    assert_eq!(person.is(|b| b.cased), 1.);
+    assert_eq!(folder.read().case(), Case::Drawn);
+    person.does(|b, cx| b.open_cases(cx));
+    // The keys go from one to the next, and not beyond the last.
+    for case in [Case::Photo, Case::Bare, Case::Bare] {
+        person.press("right");
+        person.until(|b| b.shown == case && b.cased == 1. && b.photos.are_read());
+        assert_eq!(folder.read().case(), case);
+    }
+    person.press("escape");
+    assert_eq!(person.is(|b| (b.page, b.cases)), (Page::Pause, false));
+    // Without them the keys go through the last minute again.
+    person.press("left");
+    assert_eq!(folder.read().case(), Case::Bare);
+}
+
+#[gpui::test]
+fn one_handheld_comes_after_the_other(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.press("enter");
+    person.plays();
+    person.does(|b, cx| {
+        b.set_case(Case::Photo, cx);
+        b.step(false);
+        assert_eq!((b.was, b.shown, b.cased), (Case::Drawn, Case::Photo, 0.));
+        b.step(false);
+        let way = b.cased;
+        assert!(way > 0. && way < 1.);
+        // Another before it is there: nothing jumps.
+        b.set_case(Case::Drawn, cx);
+        b.step(false);
+        assert_eq!((b.was, b.shown), (Case::Drawn, Case::Photo));
+        assert!(b.cased >= way);
+        while b.shown != Case::Drawn {
+            assert!(b.step(false));
+        }
+        assert_eq!((b.was, b.cased), (Case::Photo, 0.));
+    });
+    person.until(|b| b.shown == Case::Drawn && b.cased == 1.);
+}
+
+#[gpui::test]
+fn the_oldest_spot_stays_until_the_new_one_is_written(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let id = person.is(|b| b.games[0].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+    person.press("enter");
+    person.plays();
+    for n in 1..=SPOTS {
+        person.does(|b, cx| b.keep_spot(cx));
+        person.until(|b| b.count_spots(0) == n);
+    }
+    let first = |b: &Board| b.kept.games[&*b.games[0].id].spots[0].number;
+    // Where the next one would be written there is something else.
+    let next = own.0.join("own/games").join(&id).join("spot-13.moment");
+    fs::create_dir_all(next.join("in the way")).unwrap();
+    person.does(|b, cx| {
+        b.said = None;
+        b.keep_spot(cx);
+    });
+    person.until(|b| b.said.is_some());
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没能存下")));
+    assert_eq!(person.is(|b| (b.count_spots(0), first(b))), (SPOTS, 1));
+    assert!(folder.spot(&id, 1).is_some());
+
+    person.does(|b, cx| b.keep_spot(cx));
+    person.until(|b| first(b) == 2);
+    assert_eq!(folder.read().games[&id].spots.len(), SPOTS);
+    assert!(folder.spot(&id, 1).is_none() && folder.spot(&id, 14).is_some());
+
+    // From the beginning it is the same: what is there is not given for what could not be written.
+    person.press("escape");
+    let next = own.0.join("own/games").join(&id).join("spot-15.moment");
+    fs::create_dir_all(next.join("in the way")).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没有从头开始")));
+    assert_eq!(person.is(|b| (b.page, first(b))), (Page::Wall, 2));
+    assert!(folder.spot(&id, 2).is_some());
+}
+
+#[gpui::test]
+fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let id = person.is(|b| b.games[0].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+    let game = own.0.join("own/games").join(&id);
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    // Its picture is not there: the moment is kept with another one.
+    fs::remove_file(game.join("left.png")).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    person.press("escape");
+    assert!(folder.spot(&id, 1).is_some() && folder.face(&id, Face::Spot(1)).is_some());
+
+    // A moment that is none does not stop the game for good.
+    fs::write(game.join("left.moment"), b"no moment").unwrap();
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("从头开始")));
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    let aside = |n| fs::read(game.join(format!("left-broken-{n}.moment"))).unwrap();
+    assert_eq!(aside(1), b"no moment");
+    person.press("escape");
+
+    // One that is whole, and that this game was never at. No spot goes for it.
+    for _ in person.is(|b| b.count_spots(0))..SPOTS {
+        person.press("enter");
+        person.plays();
+        person.press("escape");
+        person.does(|b, cx| b.start_over(cx));
+        person.plays();
+        person.press("escape");
+    }
+    let spots = person.is(|b| b.kept.games[&*b.games[0].id].spots.clone());
+    assert_eq!(spots.len(), SPOTS);
+    folder.put_left(&id, b"of no game", &dusk()).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    assert_eq!(folder.read().games[&id].spots, spots);
+    assert!(folder.spot(&id, spots[0].number).is_some());
+    assert_eq!(aside(1), b"no moment");
+    assert!(!aside(2).is_empty());
+    person.press("escape");
+
+    // Its file is gone: where it was left stays as it is.
+    let left = folder.left(&id).unwrap();
+    fs::remove_file(person.is(|b| b.games[0].found.path.clone())).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("打不开")));
+    assert_eq!(folder.left(&id).unwrap(), left);
+    assert_eq!(folder.read().games[&id].spots, spots);
+}
+
+#[gpui::test]
+fn games_that_are_given_are_found_wherever_they_are(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 2);
+    let mut person = Person::new(&own, cx);
+    person.gives(place.clone());
+    // Taken away, and given again under another name.
+    person.does(|b, cx| b.remove(cx));
+    assert_eq!(person.is(|b| b.games.len()), 1);
+    fs::create_dir_all(own.0.join("other")).unwrap();
+    let other = own.0.join("other/Another.gb");
+    fs::rename(place.join("Game 00.gb"), &other).unwrap();
+    person.gives(other);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("Another")));
+    assert_eq!(person.is(|b| b.games.len()), 2);
+
+    // While one is played, it is said when the wall is there again.
+    person.press("enter");
+    person.plays();
+    let new = own.0.join("other/New.gb");
+    fs::write(&new, tiny::gb(9)).unwrap();
+    person.does(|b, cx| b.add(vec![new], cx));
+    person.until(|b| b.done);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("回到游戏库")));
+    person.press("escape");
+    assert!(person.is(|b| b.said.clone().unwrap().contains("已加入「New」")));
+    assert_eq!(person.name(), "New");
+}
+
+#[gpui::test]
+fn all_covers_of_a_search_come_by_themselves(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 24);
+    let folder = Folder::new(&own.0.join("own"));
+    let cover = dusk();
+    for n in 0..24 {
+        let id = crate::find::id(&tiny::gb(n));
+        folder.put_face(&id, Face::Cover, &cover).unwrap();
+    }
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let all = |b: &Board| {
+        let shown = b.matches.iter().take(20);
+        let of = |n: &usize| (b.games[*n].id.clone(), Face::Cover);
+        shown.map(of).all(|of| b.faces.is_ready(&of))
+    };
+    person.types("game");
+    // Some at a time. While there are more, the window is told, and paints again.
+    for _ in 0..4 {
+        assert!(!person.is(|b| b.faces.owes()));
+        person.does(|_, cx| cx.notify());
+    }
+    assert!(person.is(all));
+}
+
+#[gpui::test]
+fn a_game_that_is_gone_says_so(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place.clone());
+    fs::remove_file(place.join("Game 00.gb")).unwrap();
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("移走")));
+}
+
+#[gpui::test]
+fn the_wall_is_dragged_zoomed_and_clicked(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 20);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let first = person.name();
+    // The one beside it comes to the middle.
+    let (x, y) = middle(LARGE);
+    person.click(x + 260., y);
+    assert_ne!(person.name(), first);
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+
+    let before = person.is(|b| b.at.unwrap());
+    let from = point(px(500.), px(300.));
+    person
+        .cx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    for n in 1..6 {
+        let to = point(px(500. - 60. * n as f32), px(300.));
+        person
+            .cx
+            .simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    }
+    std::thread::sleep(Duration::from_millis(90));
+    let to = point(px(200.), px(300.));
+    person
+        .cx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    let after = person.is(|b| b.at.unwrap());
+    assert!(after.x > before.x + 100., "{before:?} {after:?}");
+    assert_eq!(person.is(|b| (b.look.x, b.look.y)), (after.x, after.y));
+
+    let wheel = |person: &mut Person, lines: f32| {
+        let event = gpui::ScrollEvent {
+            position: from,
+            delta: gpui::ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        };
+        person.cx.simulate_event(event);
+    };
+    wheel(&mut person, -3.);
+    assert!(person.is(|b| b.look.zoom < 0.9));
+    person.press("escape");
+    assert_eq!(person.is(|b| b.look.zoom), 1.);
+    // Fingers go a little at a time, and get away from there all the same.
+    for _ in 0..12 {
+        person.does(|b, cx| b.zoom_by(1.01, cx));
+    }
+    assert!(person.is(|b| b.goal.zoom > 1.1));
+    person.press("escape");
+    // In one go it ends where it is nearest. Another turn goes in.
+    for _ in 0..6 {
+        wheel(&mut person, 3.);
+    }
+    assert_eq!(person.is(|b| (b.page, b.look.zoom)), (Page::Wall, NEAR));
+    std::thread::sleep(Duration::from_millis(280));
+    wheel(&mut person, 3.);
+    assert_eq!(person.is(|b| b.page), Page::Play);
+    person.plays();
+    person.press("escape");
+    // The middle one is played by a click.
+    person.click(x, y);
+    assert_eq!(person.is(|b| b.page), Page::Play);
+}
+
+#[gpui::test]
+fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.does(|b, cx| b.open_keys(cx));
+    person.does(|b, cx| {
+        b.asks.ask = Some(Button::A);
+        b.take_key(b'K'.into(), cx);
+    });
+    let kept = Folder::new(&own.0.join("own")).read();
+    assert_eq!(Keys::keyboard(&kept.keys).of(Button::A), 0x4b);
+    person.does(|b, _| b.asks.ask = Some(Button::B));
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Keys);
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    person.does(|b, cx| b.open_keys(cx));
+    // Done with it while a button still waits: it does not wait any more.
+    person.does(|b, cx| {
+        b.asks.ask = Some(Button::B);
+        b.close_keys(cx);
+    });
+    assert_eq!(person.is(|b| b.asks.ask), None);
+    person.does(|b, cx| b.open_keys(cx));
+    person.does(|b, cx| b.reset_keys(cx));
+    assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
+}
+
+/// Whoever has no EmuDeck, or not all of it, is told the one thing to do next; and what was done is seen without leaving.
+#[gpui::test]
+fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    let mut person = Person::with(&own, None, cx);
+    person.does(|b, cx| b.open_consoles(cx));
+    assert!(person.is(|b| b.page == Page::Consoles && b.next() == Some(Next::EmuDeck)));
+    let esde = deck.own.join("EmulationStation-DE");
+    let (aside, games) = (own.0.join("aside"), own.0.join("games aside"));
+    fs::rename(&esde, &aside).unwrap();
+    fs::rename(&deck.games, &games).unwrap();
+    let found = deck.clone();
+    person.does(|b, cx| {
+        b.emudeck = Some(found);
+        b.check(cx);
+    });
+    person.until(|b| b.done);
+    assert_eq!(person.is(Board::next), Some(Next::EsDe));
+    fs::rename(&aside, &esde).unwrap();
+    person.does(|b, cx| b.check(cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(Board::next), Some(Next::Games));
+    // What is to be done stays there while it is looked again.
+    person.does(|b, cx| b.check(cx));
+    assert!(person.is(|b| !b.done && b.looked));
+    fs::rename(&games, &deck.games).unwrap();
+    person.does(|b, cx| b.check(cx));
+    person.until(|b| b.done && b.next().is_none());
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+#[gpui::test]
+fn a_search_that_was_given_up_says_nothing_more(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 2);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    assert_eq!(person.is(|b| b.games.len()), 2);
+    // It was slower than the one after it, and had found nothing yet.
+    let late = |given_up: bool| News::Games {
+        games: Vec::new(),
+        known: Default::default(),
+        all: true,
+        old: Arc::new(AtomicBool::new(given_up)),
+    };
+    person.does(|b, cx| b.hear(late(true), cx));
+    assert_eq!(person.is(|b| b.games.len()), 2);
+    person.does(|b, cx| b.hear(late(false), cx));
+    assert_eq!(person.is(|b| b.games.len()), 0);
+}
+
+#[gpui::test]
+fn games_are_chosen_by_their_console(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    fs::write(deck.games.join("gba/Mine.gba"), tiny::gba()).unwrap();
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, cx| b.open_consoles(cx));
+    person.until(|b| b.done);
+    // The one with the most first, then by name. What an emulator plays and what is played here is of one console all the same.
+    let shelves = person.is(|b| {
+        let all = b.shelves().into_iter();
+        all.map(|s| (b.called(&s.name).to_owned(), s.games.len()))
+            .collect::<Vec<_>>()
+    });
+    let names = [
+        "Game Boy Advance",
+        "PlayStation",
+        "PlayStation 3",
+        "PlayStation Portable",
+    ];
+    assert_eq!(shelves, names.map(|n| (n.to_string(), 2)));
+    person.press("right");
+    person.press("right");
+    person.press("right");
+    person.press("right");
+    assert_eq!(person.is(|b| b.shelf), 3);
+    person.press("enter");
+    assert!(person.is(|b| b.page == Page::Results && b.matches.len() == 2));
+    assert!(person.is(|b| b
+        .matches
+        .iter()
+        .all(|n| b.games[*n].console() == "Sony PlayStation Portable")));
+    // Back, and what is typed looks among all of them.
+    person.press("escape");
+    assert_eq!(
+        person.is(|b| (b.page, b.only.clone(), b.shelf)),
+        (Page::Consoles, None, 3)
+    );
+    person.press("enter");
+    person.types("playstation");
+    assert_eq!(person.is(|b| (b.page, b.matches.len())), (Page::Results, 6));
+    person.types("");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+/// Of two that would be called the same each keeps its games, and all of its name.
+#[gpui::test]
+fn consoles_with_almost_one_name_stay_two(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, cx| b.open_consoles(cx));
+    // What it finds would take the place of the names here.
+    person.until(|b| b.done);
+    person.does(|b, _| {
+        let away = b.games.iter_mut().filter_map(|g| g.found.away.as_mut());
+        let of = away.filter(|a| a.system == "psx" || a.system == "psp");
+        for away in of {
+            away.console = match away.system.as_str() {
+                "psx" => "Arcade (MAME)".into(),
+                _ => "Arcade (FBNeo)".into(),
+            };
+        }
+    });
+    let shelves = person.is(|b| {
+        let all = b
+            .shelves()
+            .into_iter()
+            .filter(|s| s.name.starts_with("Arcade"));
+        all.map(|s| (b.called(&s.name).to_owned(), s.games.len()))
+            .collect::<Vec<_>>()
+    });
+    let names = ["Arcade (FBNeo)", "Arcade (MAME)"];
+    assert_eq!(shelves, names.map(|n| (n.to_string(), 2)));
+    person.does(|b, cx| b.open_shelf("Arcade (MAME)".into(), cx));
+    assert_eq!(person.is(|b| b.matches.len()), 2);
+}
+
+#[gpui::test]
+fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    // Of the three consoles that are played here, one more.
+    fs::write(deck.games.join("gba/Mine.gba"), tiny::gba()).unwrap();
+    let mut person = Person::with(&own, Some(deck.clone()), cx);
+    assert_eq!(person.is(|b| b.games.len()), 8);
+
+    // They are found by their console, and by their own name first.
+    person.types("playstation");
+    assert_eq!(person.is(|b| b.matches.len()), 6);
+    person.types("psp");
+    let names = |b: &Board| -> Vec<String> {
+        let names = b.matches.iter().map(|n| b.games[*n].found.name.clone());
+        names.collect()
+    };
+    assert_eq!(person.is(names), ["second", "Tower & Sea: 塔"]);
+    person.types("tower");
+    let sea = person.is(|b| b.game().unwrap());
+    // Its cover is as wide as its picture is, and comes by itself.
+    assert!(person.is(|b| (b.games[sea].ratio() - 0.6).abs() < 0.01));
+    let id = person.is(|b| b.games[sea].id.clone());
+    person.until(|b| b.faces.is_ready(&(id.clone(), Face::Cover)));
+
+    // One that could not be handed over was not opened. A test starts nothing, and says what it was asked for.
+    let folder = Folder::new(&own.0.join("own"));
+    let (file, aside) = (deck.games.join("psp/Tower & Sea.iso"), own.0.join("aside"));
+    fs::rename(&file, &aside).unwrap();
+    person.press("enter");
+    person.until(|b| b.said.as_ref().is_some_and(|s| s.starts_with("psp ")));
+    assert!(person.is(|b| b.said.clone().unwrap().ends_with("Tower & Sea.iso")));
+    assert!(person.is(|b| b.starts.is_empty() && b.games[sea].played == 0));
+    assert!(folder.read().games.get(&*id).is_none_or(|g| g.played == 0));
+    fs::rename(&aside, &file).unwrap();
+
+    // It is handed over once, however often is pressed.
+    person.press("enter");
+    let first = person.is(|b| b.starts[&id]);
+    person.press("enter");
+    assert!(person.is(|b| b.starts[&id] == first));
+    assert!(person.is(|b| b.session.is_none() && b.page == Page::Results));
+    person.until(|b| b.games[sea].played > 0);
+    assert!(folder.read().games[&*id].played > 0);
+    // Another one does not wait for that.
+    person.types("second");
+    person.press("enter");
+    let second = person.is(|b| b.games[b.game().unwrap()].id.clone());
+    person.until(|b| b.kept.games.get(&*second).is_some_and(|g| g.played > 0));
+    assert!(person.is(|b| b.starts.len() == 2 && b.starts[&id] == first));
+    person.types("tower");
+    person.types("");
+    assert!(person.is(|b| b.page == Page::Wall && b.game() == Some(sea)));
+    assert!(person.is(|b| !b.was_left(sea) && b.others(sea).is_empty()));
+    assert!(person.is(|b| b.about(sea).starts_with("PlayStation Portable · 上次打开 ")));
+
+    // As near as it gets, the wheel does not open another window.
+    person.does(|b, cx| b.zoom(NEAR, cx));
+    person.does(|b, _| b.starts.clear());
+    let (x, y) = middle(LARGE);
+    for _ in 0..3 {
+        person.cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(x), px(y)),
+            delta: gpui::ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        });
+    }
+    assert!(person.is(|b| b.starts.is_empty() && b.session.is_none()));
+
+    // Taken away, and given again.
+    person.does(|b, cx| b.remove(cx));
+    assert_eq!(person.is(|b| b.games.len()), 7);
+    person.gives(deck.games.join("psp/Tower & Sea.iso"));
+    assert_eq!(person.is(|b| b.games.len()), 8);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("已加入「Tower")));
+
+    // One of the three is played here as ever.
+    person.types("mine");
+    person.press("enter");
+    person.plays();
+}

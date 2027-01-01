@@ -11,7 +11,7 @@ mod native;
 
 use std::time::Duration;
 
-pub use action::{Action, Dropped, Record};
+pub use action::{Action, Dropped, GaugePictures, Record};
 #[cfg(windows)]
 pub use native::{End, Ender, Fault, Host, Launch, Step, MAX_PICTURES, MAX_REQUESTS, MAX_WRITTEN, QUIT_GRACE};
 

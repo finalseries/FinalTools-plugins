@@ -24,7 +24,7 @@ const GENERATIONS: &str = "https://api.openai.com/v1/images/generations";
 const EDITS: &str = "https://api.openai.com/v1/images/edits";
 const ACCOUNT_GENERATIONS: &str = "https://chatgpt.com/backend-api/codex/images/generations";
 const ACCOUNT_EDITS: &str = "https://chatgpt.com/backend-api/codex/images/edits";
-const INTERACTIONS: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
+pub const INTERACTIONS: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 /// The shape of Google's request and answer this module knows.
 const GOOGLE_REVISION: &str = "2026-05-20";
 
@@ -42,7 +42,15 @@ pub enum Lane {
 }
 
 impl Lane {
-    /// Who the pictures are asked of, as the panel says it.
+    /// Where a key is had.
+    pub fn keys(self) -> &'static str {
+        match self {
+            Lane::Gemini => "https://aistudio.google.com/apikey",
+            Lane::Account | Lane::Key => "https://platform.openai.com/api-keys",
+        }
+    }
+
+    /// Who the pictures are asked of, as it is said here.
     pub fn service(self) -> &'static str {
         match self {
             Lane::Account => "ChatGPT",
@@ -55,7 +63,6 @@ impl Lane {
 /// The one model the subscription draws with, whatever is asked for.
 pub const ACCOUNT_MODEL: &str = "gpt-image-2";
 
-/// What a request is sent with.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
     Key(String),
@@ -79,7 +86,7 @@ pub const MOVED: &str = "OpenAI 改了订阅生图的接口。等插件更新，
 /// Characters in a prompt, by OpenAI's reference.
 pub const MAX_PROMPT: usize = 32_000;
 
-/// The models a key draws with, by the service's name and by what the panel calls them. The first is the default.
+/// The models a key draws with, by the service's name and by what they are called here. The first is the default.
 pub const MODELS: [(&str, &str); 2] = [
     ("gpt-image-2.6-flare", "快速"),
     ("gpt-image-2.6-sunburst", "精细"),
@@ -97,7 +104,7 @@ pub const QUALITIES: [(&str, &str); 4] = [
 /// Gemini's quality is how many pixels it draws.
 pub const RESOLUTIONS: [(&str, &str); 3] = [("1K", "1K"), ("2K", "2K"), ("4K", "4K")];
 
-/// A picture's shape: Gemini's name for it, what the panel calls it, and the size OpenAI is asked for.
+/// A picture's shape: Gemini's name for it, what it is called here, and the size OpenAI is asked for.
 pub struct Shape {
     pub ratio: &'static str,
     pub label: &'static str,
@@ -129,19 +136,6 @@ pub fn shapes(lane: Lane) -> &'static [Shape] {
     match lane {
         Lane::Gemini => &SHAPES,
         Lane::Account | Lane::Key => &SHAPES[..6],
-    }
-}
-
-/// What the panel calls the model a picture was made with.
-pub fn model_name(model: &str) -> &str {
-    match model {
-        "gpt-image-2.6-flare" => "GPT 快速",
-        "gpt-image-2.6-sunburst" => "GPT 精细",
-        ACCOUNT_MODEL => "ChatGPT",
-        _ => GEMINI_MODELS
-            .iter()
-            .find(|(id, _)| *id == model)
-            .map_or(model, |(_, name)| name),
     }
 }
 
@@ -250,6 +244,13 @@ pub struct Params {
     pub quality: String,
 }
 
+impl Params {
+    /// Whether the model takes what is in [`More`].
+    pub fn can(&self) -> bool {
+        self.model != GEMINI_MODELS[1].0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Png,
@@ -287,6 +288,22 @@ impl Format {
     }
 }
 
+/// What a picture can be asked for with besides. Only what [`Params::can`] is taken.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct More<'a> {
+    /// Nothing behind it.
+    pub clear: bool,
+    /// As large as the first reference picture, with what is to be changed of that. See [`crate::canvas::paint::Sent`].
+    pub mask: Option<(Format, &'a [u8])>,
+}
+
+/// The subscription's side has no field for a mask, and says nothing when it gets one: Codex's own `ImageEditRequest` has none. So
+/// it is shown where the change goes. That picture is the last one, so that the person's own keep their numbers.
+const COVERED: &str = "\n\nThe last image is only a guide: it is the first image with one area covered in flat magenta. Make the \
+     change in that area of the first image and nowhere else. If only a thing is named above, it takes the place of what is in \
+     that area now and fits inside it. Everything outside the area stays exactly as it is in the first image. No magenta is left \
+     in the result.";
+
 /// The address and the JSON body for one picture. OpenAI's is `generations` without reference pictures and `edits` with
 /// them, each as a data URL; the first is the one edited.
 pub fn request(
@@ -294,8 +311,9 @@ pub fn request(
     prompt: &str,
     params: &Params,
     references: &[(Format, &[u8])],
+    more: More,
 ) -> (&'static str, Vec<u8>) {
-    let (fields, generations, edits) = match lane {
+    let (mut fields, generations, edits) = match lane {
         Lane::Key => (
             json!({
                 "model": params.model,
@@ -309,7 +327,9 @@ pub fn request(
         ),
         // Only what is known to be taken there; what is "auto" is left out.
         Lane::Account => {
-            let mut fields = json!({"model": ACCOUNT_MODEL, "prompt": sized(prompt, &params.size)});
+            let told = more.mask.map(|_| format!("{prompt}{COVERED}"));
+            let prompt = sized(told.as_deref().unwrap_or(prompt), &params.size);
+            let mut fields = json!({"model": ACCOUNT_MODEL, "prompt": prompt});
             for (name, value) in [("size", &params.size), ("quality", &params.quality)] {
                 if value != "auto" {
                     fields[name] = json!(value);
@@ -320,34 +340,56 @@ pub fn request(
             }
             (fields, ACCOUNT_GENERATIONS, ACCOUNT_EDITS)
         }
-        Lane::Gemini => return (INTERACTIONS, interaction(prompt, params, references)),
+        Lane::Gemini => return (INTERACTIONS, interaction(prompt, params, references, more)),
     };
+    if more.clear {
+        fields["background"] = json!("transparent");
+        fields["output_format"] = json!("png");
+    }
     let mut body = fields.to_string();
     if references.is_empty() {
         return (generations, body.into_bytes());
     }
     // The pictures are appended by hand, so each is encoded once, straight into the body.
-    body.reserve(references.iter().map(|(_, b)| b.len() / 3 * 4 + 64).sum());
+    let (mask, covered) = match lane {
+        Lane::Account => (None, more.mask),
+        _ => (more.mask, None),
+    };
+    let pictures = references.iter().copied().chain(covered);
+    let all = pictures.clone().chain(mask);
+    body.reserve(all.map(|(_, b)| b.len() / 3 * 4 + 64).sum());
     body.pop();
-    body.push_str(",\"images\":[");
-    for (i, (format, bytes)) in references.iter().enumerate() {
-        if i > 0 {
-            body.push(',');
-        }
+    let picture = |body: &mut String, (format, bytes): (Format, &[u8])| {
         body.push_str("{\"image_url\":\"data:");
         body.push_str(format.mime());
         body.push_str(";base64,");
-        base64::encode_into(bytes, &mut body);
+        base64::encode_into(bytes, body);
         body.push_str("\"}");
+    };
+    if let Some(mask) = mask {
+        body.push_str(",\"mask\":");
+        picture(&mut body, mask);
+    }
+    body.push_str(",\"images\":[");
+    for (i, reference) in pictures.enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        picture(&mut body, reference);
     }
     body.push_str("]}");
     (edits, body.into_bytes())
 }
 
 /// Google's body: the reference pictures, the first of which is the one edited, then the prompt.
-fn interaction(prompt: &str, params: &Params, references: &[(Format, &[u8])]) -> Vec<u8> {
+fn interaction(
+    prompt: &str,
+    params: &Params,
+    references: &[(Format, &[u8])],
+    more: More,
+) -> Vec<u8> {
     // A large picture as a PNG is some 30 MB. The others are PNGs, which lose nothing when they are gone on with.
-    let format = if params.quality == "4K" {
+    let format = if params.quality == "4K" && !more.clear {
         Format::Jpeg
     } else {
         Format::Png
@@ -358,18 +400,32 @@ fn interaction(prompt: &str, params: &Params, references: &[(Format, &[u8])]) ->
     if params.size != "auto" {
         wanted["aspect_ratio"] = json!(params.size);
     }
+    if more.clear {
+        wanted["background"] = json!("transparent");
+    }
     // Google keeps the exchange for weeks unless it is told not to.
     let fields = json!({"model": params.model, "response_format": wanted, "store": false});
     let mut body = fields.to_string();
-    body.reserve(references.iter().map(|(_, b)| b.len() / 3 * 4 + 80).sum());
+    let mask = more.mask;
+    let all = references.iter().copied().chain(mask);
+    body.reserve(all.map(|(_, b)| b.len() / 3 * 4 + 160).sum());
     body.pop();
     body.push_str(",\"input\":[");
-    for (format, bytes) in references {
+    // What is painted over comes after the picture it is of, and both say what they are.
+    let first = references.len().min(1);
+    let first = references[..first].iter().map(|r| (*r, "base_image"));
+    let others = references.iter().skip(1).map(|r| (*r, ""));
+    for ((format, bytes), is) in first.chain(mask.map(|m| (m, "mask"))).chain(others) {
         body.push_str("{\"type\":\"image\",\"mime_type\":\"");
         body.push_str(format.mime());
         body.push_str("\",\"data\":\"");
         base64::encode_into(bytes, &mut body);
-        body.push_str("\"},");
+        body.push('"');
+        if mask.is_some() && !is.is_empty() {
+            let note = json!([{"type": "image_metadata", "reference_type": is}]);
+            body.push_str(&format!(",\"annotations\":{note}"));
+        }
+        body.push_str("},");
     }
     body.push_str(&json!({"type": "text", "text": prompt}).to_string());
     body.push_str("]}");
@@ -391,7 +447,12 @@ fn sized(prompt: &str, size: &str) -> String {
         std::cmp::Ordering::Less => ("a tall vertical portrait", "square or landscape"),
         std::cmp::Ordering::Greater => ("a wide horizontal landscape", "square or portrait"),
     };
-    format!("{prompt}\n\nIMPORTANT: the output image MUST be {shape}, {w}x{h} pixels. Do not produce a {others} image.")
+    let sized = format!("{prompt}\n\nIMPORTANT: the output image MUST be {shape}, {w}x{h} pixels. Do not produce a {others} image.");
+    if sized.chars().count() > MAX_PROMPT {
+        prompt.into()
+    } else {
+        sized
+    }
 }
 
 pub fn headers(auth: &Auth) -> Vec<Header> {
@@ -529,7 +590,6 @@ fn first(body: &[u8]) -> Option<Made> {
     })
 }
 
-/// What a refused request comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// A per-minute limit: the same request, sent again after the wait OpenAI named (in milliseconds) or one of ours.
@@ -543,6 +603,7 @@ pub enum Refusal {
 struct Upstream {
     message: String,
     code: String,
+    status: String,
     kind: String,
     param: String,
     /// Seconds until a used up subscription is good again.
@@ -552,6 +613,7 @@ struct Upstream {
 /// The error in a body: under `error`, or on the subscription's side also under `detail`, there maybe as a text alone.
 fn upstream(body: &[u8]) -> Upstream {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let value = value.get(0).unwrap_or(&value);
     let error = [&value["error"], &value["detail"]]
         .into_iter()
         .find(|v| !v.is_null())
@@ -562,6 +624,7 @@ fn upstream(body: &[u8]) -> Upstream {
             .as_str()
             .map_or_else(|| field("message"), String::from),
         code: field("code"),
+        status: field("status"),
         kind: field("type"),
         param: field("param"),
         resets: error["resets_in_seconds"].as_u64(),
@@ -581,9 +644,12 @@ fn resets(seconds: u64) -> String {
 /// may come, with a number there and the word in `status`.
 fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     let e = upstream(body);
-    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let word = value["error"]["status"].as_str().unwrap_or_default();
-    let code = if e.code.is_empty() { word } else { &e.code }.to_ascii_lowercase();
+    let code = if e.code.is_empty() {
+        &e.status
+    } else {
+        &e.code
+    }
+    .to_ascii_lowercase();
     let text = e.message.to_ascii_lowercase();
     let failed = |why: &str, again: bool| Refusal::Failed {
         why: why.into(),
@@ -593,15 +659,13 @@ fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     if blocked(&code) {
         return failed(BLOCKED, false);
     }
+    if status == 401 || (status == 400 && text.contains("api key")) {
+        return failed(
+            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
+            true,
+        );
+    }
     match (status, code.as_str()) {
-        (401, _) => failed(
-            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
-            true,
-        ),
-        (400, _) if text.contains("api key") => failed(
-            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
-            true,
-        ),
         (400, "failed_precondition") => failed(UNPAID, true),
         (402, _) => failed(
             "Gemini 账户预付的余额用完了，到 aistudio.google.com 充值后再重试",
@@ -771,14 +835,13 @@ enum Limit {
 }
 
 /// Wording of the caps no short wait clears. Looked for first, so mixed wording is never tried again.
-const SPENT: [&str; 23] = [
+const SPENT: [&str; 22] = [
     "5 hour",
     "5-hour",
     "usage limit",
     "usage cap",
     "quota",
     "billing limit",
-    "billing hard limit",
     "hard limit",
     "spending",
     "spend limit",
@@ -865,7 +928,7 @@ fn retry_hint(message: &str) -> Named {
 /// The numbers with units `text` starts with, together in milliseconds; none when there is none or one is not known.
 fn span(text: &str) -> Option<u64> {
     let mut rest = text.trim_start();
-    let mut total = None;
+    let mut total = 0_u64;
     loop {
         let end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -884,12 +947,11 @@ fn span(text: &str) -> Option<u64> {
             "d" | "day" | "days" => 86_400_000.0,
             _ => return None,
         };
-        let sum = total.unwrap_or(0) + milliseconds(number, unit)?;
-        total = Some(sum);
+        total += milliseconds(number, unit)?;
         let next = after.trim_start_matches([' ', ',']);
         let next = next.strip_prefix("and ").unwrap_or(next).trim_start();
         if !next.starts_with(|c: char| c.is_ascii_digit()) {
-            return total;
+            return Some(total);
         }
         rest = next;
     }
@@ -934,7 +996,7 @@ mod tests {
     }
 
     fn request(prompt: &str, p: &Params, r: &[(Format, &[u8])]) -> (&'static str, Vec<u8>) {
-        super::request(Lane::Key, prompt, p, r)
+        super::request(Lane::Key, prompt, p, r, More::default())
     }
 
     fn gemini(size: &str, quality: &str) -> Params {
@@ -948,7 +1010,7 @@ mod tests {
     #[test]
     fn gemini_is_asked_for_one_picture_and_keeps_nothing() {
         let ask = |p: &Params, r: &[(Format, &[u8])]| {
-            let (url, body) = super::request(Lane::Gemini, "一只\"猫\"", p, r);
+            let (url, body) = super::request(Lane::Gemini, "一只\"猫\"", p, r, More::default());
             assert_eq!(url, INTERACTIONS);
             serde_json::from_slice::<Value>(&body).unwrap()
         };
@@ -980,6 +1042,47 @@ mod tests {
         let sent = headers(&Auth::Gemini("AIza-x".into()));
         assert_eq!(header(&sent, "x-goog-api-key"), Some("AIza-x"));
         assert_eq!(header(&sent, "authorization"), None);
+    }
+
+    #[test]
+    fn what_is_painted_and_a_clear_background_are_asked_for_in_each_service_s_way() {
+        let more = More {
+            clear: true,
+            mask: Some((Format::Png, b"abc")),
+        };
+        let two: [(Format, &[u8]); 2] = [(Format::Png, b"de"), (Format::Jpeg, b"de")];
+        let ask = |lane, p: &Params| {
+            let (_, body) = super::request(lane, "猫", p, &two, more);
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        for lane in [Lane::Key, Lane::Account] {
+            let body = ask(lane, &Settings::default().params(lane));
+            assert_eq!(body["background"], "transparent");
+            assert_eq!(body["output_format"], "png");
+            let mask = "data:image/png;base64,YWJj";
+            let pictures = body["images"].as_array().unwrap();
+            let told = body["prompt"].as_str().unwrap().contains("magenta");
+            if lane == Lane::Key {
+                assert_eq!(body["mask"]["image_url"], mask);
+                assert_eq!((pictures.len(), told), (2, false));
+            } else {
+                assert!(body["mask"].is_null(), "it is not looked at there");
+                assert_eq!((pictures.len(), told), (3, true));
+                assert_eq!(pictures[2]["image_url"], mask);
+            }
+        }
+        let p = gemini("auto", "4K");
+        assert!(p.can());
+        let body = ask(Lane::Gemini, &p);
+        let format = &body["response_format"];
+        assert_eq!(format["background"], "transparent");
+        assert_eq!(format["mime_type"], "image/png", "a JPEG has no background");
+        let is = |n: usize| body["input"][n]["annotations"][0]["reference_type"].as_str();
+        assert_eq!(
+            [is(0), is(1), is(2)],
+            [Some("base_image"), Some("mask"), None]
+        );
+        assert_eq!(body["input"][3]["type"], "text");
     }
 
     #[test]
@@ -1029,6 +1132,21 @@ mod tests {
 
     #[test]
     fn gemini_s_refusals_say_what_to_do() {
+        for (body, expected) in [
+            (
+                r#"[{"error":{"code":400,"message":"API key not valid."}}]"#,
+                "密钥无效",
+            ),
+            (
+                r#"[{"error":{"code":400,"status":"FAILED_PRECONDITION"}}]"#,
+                "开通付费",
+            ),
+        ] {
+            let result = super::refusal(Lane::Gemini, 400, &[], body.as_bytes());
+            assert!(
+                matches!(result, Refusal::Failed { why, again: true } if why.contains(expected))
+            );
+        }
         let ask = |status: u16, code: &str, message: &str| {
             let body = json!({"error": {"code": code, "message": message}}).to_string();
             super::refusal(Lane::Gemini, status, &[], body.as_bytes())
@@ -1154,7 +1272,7 @@ mod tests {
             quality: quality.into(),
         };
         let ask = |p: &Params, r: &[(Format, &[u8])]| {
-            let (url, body) = super::request(Lane::Account, "一只猫", p, r);
+            let (url, body) = super::request(Lane::Account, "一只猫", p, r, More::default());
             (url, serde_json::from_slice::<Value>(&body).unwrap())
         };
         assert_eq!(
@@ -1182,6 +1300,8 @@ mod tests {
         for (size, shape) in [("1024x1024", "square, "), ("1536x1024", "landscape, ")] {
             assert!(sized("x", size).contains(shape));
         }
+        let full = "长".repeat(MAX_PROMPT);
+        assert_eq!(sized(&full, "1024x1024"), full);
     }
 
     #[test]

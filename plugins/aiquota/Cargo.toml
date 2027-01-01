@@ -1,0 +1,58 @@
+[package]
+name = "aiquota"
+version = "0.7.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "AI 额度, the FinalTools plug-in: how much is left of the person's Claude, ChatGPT, Grok, Gemini, Antigravity and OpenCode plans, as rings in the input row."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `aiquota.exe`.
+[[bin]]
+name = "aiquota-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+shown-pictures = { path = "../../crates/shown-pictures", version = "0.1.0" }
+# What the services' own programs say, and what is kept, are JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# When a limit starts anew is told as RFC 3339.
+time = { version = "0.3", features = ["parsing"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+]
+
+# Gemini's own page: only it says what is left of that plan.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+
+# The version that one speaks with.
+[target.'cfg(windows)'.dependencies.windows062]
+package = "windows"
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

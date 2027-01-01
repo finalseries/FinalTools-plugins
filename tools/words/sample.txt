@@ -1,0 +1,232 @@
+# What somebody reading English might look up: written before the words were chosen, to measure how many are found.
+# ECDICT itself lacks 28 of these; `extra.txt` was written with them in view.
+# words
+ubiquitous
+idempotent
+serendipity
+ephemeral
+deprecated
+mitigate
+leverage
+resilient
+pragmatic
+ambiguous
+scrutinize
+scrutinise
+meticulous
+tedious
+redundant
+inevitable
+concise
+verbose
+arbitrary
+coherent
+notorious
+plausible
+reluctant
+obsolete
+robust
+nuance
+paradigm
+heuristic
+infrastructure
+throughput
+latency
+concurrency
+asynchronous
+middleware
+repository
+dependency
+boilerplate
+refactoring
+debugging
+refactor
+backend
+frontend
+namespace
+timestamp
+metadata
+whitespace
+payload
+endpoint
+webhook
+encryption
+decrypt
+authentication
+authorization
+mutex
+semaphore
+daemon
+kernel
+compiler
+runtime
+rollback
+changelog
+workflow
+workaround
+walkthrough
+onboarding
+stakeholder
+milestone
+freelance
+invoice
+reimbursement
+subscription
+refund
+itinerary
+procrastinate
+overwhelmed
+exhausted
+awkward
+hilarious
+gorgeous
+cozy
+quirky
+snappy
+sleek
+clunky
+bloated
+vibe
+hassle
+gimmick
+loophole
+backlash
+whistleblower
+gaslighting
+burnout
+podcast
+influencer
+cryptocurrency
+blockchain
+unprecedented
+quarantine
+vaccine
+pandemic
+sustainable
+renewable
+biodiversity
+algorithm
+chatbot
+hallucination
+inference
+quantization
+colour
+aluminium
+grey
+schedule
+herb
+croissant
+café
+naïve
+résumé
+# forms
+went
+children
+running
+thought
+taught
+mice
+criteria
+phenomena
+analyses
+better
+worst
+happier
+studied
+lying
+broken
+hidden
+overwritten
+committed
+queries
+indices
+vertices
+caches
+retries
+throws
+yields
+unresolved
+misconfigured
+unhandled
+# with marks
+well-known
+state-of-the-art
+don't
+wouldn't
+can't
+let's
+e.g.
+world's
+user-friendly
+up-to-date
+real-time
+open-source
+# phrases
+give up
+gave up
+look forward to
+looking forward to
+let it go
+permission denied
+access denied
+figure out
+figured out
+carry out
+set up
+break down
+come up with
+get rid of
+in terms of
+as well as
+take advantage of
+take into account
+on behalf of
+by the way
+rule of thumb
+piece of cake
+under the weather
+out of the blue
+once in a while
+for the time being
+in the long run
+at the end of the day
+call it a day
+make sense
+opt out
+sign up
+log in
+roll back
+fall back
+time out
+out of memory
+file not found
+connection refused
+connection timed out
+command not found
+syntax error
+pull request
+merge conflict
+stack overflow
+machine learning
+neural network
+large language model
+artificial intelligence
+operating system
+open source
+user interface
+unit test
+memory leak
+race condition
+dead end
+ice cream
+climate change
+due diligence
+supply chain
+bear in mind
+turn a blind eye
+last but not least
+so far
+as if
+rather than
+due to
+instead of

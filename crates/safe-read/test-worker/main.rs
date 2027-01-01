@@ -30,7 +30,16 @@ fn main() {
         }
         _ => {}
     }
-    safe_read::worker::run(&[&bytes::Bytes, &text::Text, &naughty::Naughty])
+    safe_read::worker::run(&[
+        &bytes::Bytes,
+        &text::Text,
+        &naughty::Naughty,
+        &film::Moving,
+        &play::Either,
+        &play::Player,
+        &book::Asked,
+        &beside::Naming,
+    ])
 }
 
 #[cfg(windows)]
@@ -103,12 +112,243 @@ mod text {
             &["txt", "log"]
         }
 
-        fn is_text(&self, head: &[u8]) -> bool {
+        fn is_text(&self, head: &[u8], _: Option<&str>) -> bool {
             !head.contains(&0) && std::str::from_utf8(head).is_ok()
         }
 
         fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
             super::bytes::all(input, out)
+        }
+    }
+}
+
+/// Pictures of eight bytes: how many were made before this one, and one of the file's own bytes a little further on each
+/// time. After the word `film` the file says what goes wrong, and with which one.
+#[cfg(windows)]
+mod film {
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem, Shown};
+
+    pub struct Moving;
+
+    impl Decoder for Moving {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["film"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let head = String::from_utf8_lossy(input.head()).into_owned();
+            let mut words = head.split_whitespace().skip(1);
+            let how = words.next().unwrap_or_default().to_owned();
+            let at: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            out.part(&0_u64.to_le_bytes(), 1, Some(1));
+            // Until it was written anew.
+            let mut byte = [0];
+            while how == "slow" && byte != [9] {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                input.read_at(8 << 20, &mut byte)?;
+            }
+            input.keep(64 << 20)?;
+            out.moves(input, 20_000)?;
+            let asks = out.asks();
+            for n in 1.. {
+                asks.take(|| input.rest());
+                match how.as_str() {
+                    "hang" if n == at => loop {
+                        std::hint::spin_loop();
+                    },
+                    "exit" if n == at => std::process::exit(3),
+                    "damaged" if n == at => return Err(Problem::Damaged),
+                    _ => {}
+                }
+                let mut byte = [0];
+                input.read_at((n << 20) % input.size().max(1), &mut byte)?;
+                let part = n | u64::from(byte[0]) << 32;
+                out.part(&part.to_le_bytes(), 1, Some(1));
+                out.frame(Shown {
+                    time: 20_000,
+                    ..Shown::default()
+                });
+            }
+            Ok(Extent::Whole)
+        }
+    }
+}
+
+/// Plays nothing, and does as it is told: a seek goes to the byte of the file it reads there. After the word `play` the file
+/// says what goes wrong with it.
+#[cfg(windows)]
+mod play {
+    use std::sync::mpsc::channel;
+
+    use safe_read::play::{Command, Going, Media, Now};
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+    use safe_read::Unplayable;
+
+    /// Of the same extension, for those that are none of the other's.
+    pub struct Either;
+
+    impl Decoder for Either {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["both"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            if !input.head().starts_with(b"text") {
+                return Err(Problem::Unsupported);
+            }
+            super::bytes::all(input, out)
+        }
+    }
+
+    pub struct Player;
+
+    impl Decoder for Player {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["both", "play"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let head = input.head().to_vec();
+            let text = String::from_utf8_lossy(&head);
+            let how = text.split_whitespace().nth(1).unwrap_or_default();
+            if how == "not" {
+                return Err(Problem::Unplayable(Unplayable::Unknown));
+            }
+            // What is shown to itself is seen by nobody else.
+            let ((), caught) = out.catch(|out| {
+                input.instead(b"cover".to_vec(), |input| {
+                    out.part(input.head(), input.size(), None);
+                });
+            });
+            assert!(!out.has_begun() && input.head() == head);
+            let (tell, told) = channel();
+            let media = Media {
+                length: Some(input.size()),
+                title: Some("a\u{202E}b".into()),
+                ..Media::default()
+            };
+            // The number of something it has no such thing of.
+            let picture = (how == "wrong").then_some(0xFFFF_FFF0);
+            out.plays(input, media, picture, &caught.concat(), move |command| {
+                let _ = tell.send(command);
+            })?;
+            let mut now = Now::default();
+            for command in told {
+                match (how, command) {
+                    ("hang", _) => continue,
+                    ("exit", _) => std::process::exit(3),
+                    (_, Command::Play) => now.going = Going::Plays,
+                    (_, Command::Pause) => now.going = Going::Paused,
+                    (_, Command::Seek(at)) => {
+                        let mut byte = [0];
+                        input.read_at(at, &mut byte)?;
+                        now.at = u64::from(byte[0]);
+                    }
+                    (_, Command::Speed(speed)) => now.speed = speed,
+                    _ => {}
+                }
+                out.now(now, 1);
+            }
+            Ok(Extent::Whole)
+        }
+    }
+}
+
+/// A file that is read as it is looked at. What is asked for is a word that says what it does, and what it does it to; the
+/// answer has the word, whether the key was given, and the byte of the file at that many times 64 KB.
+#[cfg(windows)]
+mod book {
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+
+    pub struct Asked;
+
+    impl Decoder for Asked {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["book"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let head = String::from_utf8_lossy(input.head()).into_owned();
+            input.remember(256 << 10);
+            if !head.starts_with("bare") {
+                out.part(b"cover", 1, Some(1));
+            }
+            out.opens(input)?;
+            if head.starts_with("lost") {
+                std::process::exit(3);
+            }
+            out.part(b"more", 1, Some(1));
+            out.answer(false);
+            let mut key = String::new();
+            loop {
+                let Some(ask) = out.next(input, true) else {
+                    continue;
+                };
+                let ask = String::from_utf8_lossy(ask.bytes()).into_owned();
+                let (word, what) = ask.split_once(' ').unwrap_or((&ask, ""));
+                let n: u64 = what.parse().unwrap_or(0);
+                match word {
+                    "key" => what.clone_into(&mut key),
+                    "slow" => std::thread::sleep(std::time::Duration::from_millis(n)),
+                    "hang" => loop {
+                        std::hint::spin_loop();
+                    },
+                    "exit" => std::process::exit(3),
+                    "damaged" => return Err(Problem::Damaged),
+                    "grow" => {
+                        let mut all = Vec::new();
+                        loop {
+                            all.push(vec![1_u8; 1 << 20]);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                    _ => {}
+                }
+                let mut byte = [0];
+                input.read_at(n << 16, &mut byte)?;
+                out.part(format!("{ask} [{key}] {}", byte[0]).as_bytes(), 1, Some(1));
+                out.answer(word == "key");
+            }
+        }
+    }
+}
+
+/// Each line has the names of a file beside this one, with `/` between them. Shown is what is in that, or why it is not.
+#[cfg(windows)]
+mod beside {
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+
+    pub struct Naming;
+
+    impl Decoder for Naming {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["names"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let lines = String::from_utf8_lossy(input.head()).into_owned();
+            for line in lines.lines() {
+                let names: Vec<&str> = line.split('/').collect();
+                let shown = input.beside(&names, |file| {
+                    let mut all = vec![0; file.size() as usize];
+                    let read = file.read_at(0, &mut all)?;
+                    all.truncate(read);
+                    // Nothing further is to be had from there.
+                    let more = file.beside(&["in.png"], |_| ());
+                    assert_eq!(more, Err(safe_read::beside::Refused::NotAllowed));
+                    let is_begun = all.starts_with(file.head());
+                    Ok::<_, Problem>((file.extension().map(str::to_owned), is_begun, all))
+                });
+                let shown = match shown {
+                    Ok(Ok((extension, true, all))) => {
+                        let sum: u64 = all.iter().map(|b| u64::from(*b)).sum();
+                        format!("{} {} {sum}", extension.unwrap_or_default(), all.len())
+                    }
+                    other => format!("{other:?}"),
+                };
+                out.part(format!("{line}: {shown}\n").as_bytes(), 1, None);
+            }
+            Ok(Extent::Whole)
         }
     }
 }

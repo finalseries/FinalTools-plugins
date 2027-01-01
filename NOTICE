@@ -1,3 +1,42 @@
 FinalTools plug-ins
 Copyright (c) 2026 yohaneowo and the FinalTools contributors
 https://github.com/finalseries/FinalTools-plugins
+
+The idea of the ring of plugins/convert and plugins/quick-ring, around the pointer, that
+files are dragged to, is from Filee (https://github.com/KnifeLemon/Filee), Copyright (c)
+KnifeLemon, MIT License. None of its code or pictures is used.
+
+What plugins/convert has in File Explorer's right-click menu, and for which files, follows
+Flect (https://github.com/Ko7ayuki/Flect), Apache License 2.0. None of its code is used.
+
+FFmpeg (https://ffmpeg.org) converts films and sounds for plugins/convert, and makes
+WebP and AVIF pictures. It is not in
+this repository or in any package: after the user agrees, the plug-in fetches the build of
+gyan.dev from https://github.com/GyanD/codexffmpeg, under the GNU General Public License
+version 3, puts its license next to it, and runs it as a program of its own.
+
+The words that come with plugins/dictionary are made from ECDICT
+(https://github.com/skywind3000/ECDICT), Copyright (c) 2025 Linwei, MIT License;
+see plugins/dictionary/LICENSE-ECDICT.
+
+Its Japanese words, plugins/dictionary/data/japanese.bin, are made from the Chinese
+Wiktionary (https://zh.wiktionary.org), by its editors, as Wiktextract reads it
+(https://kaikki.org), and from JMdict (https://www.edrdg.org/jmdict/j_jmdict.html), the
+property of the Electronic Dictionary Research and Development Group and used under its
+licence. That file is under the Creative Commons Attribution-ShareAlike 4.0 licence and
+not under this repository's; see plugins/dictionary/LICENSE-Japanese-words.
+
+The idea of plugins/dictionary is from Saladict
+(https://github.com/crimx/ext-saladict), Copyright (c) 2015 CRIMX, MIT License.
+None of its code or pictures is used.
+
+The games of plugins/retro run on mGBA (https://mgba.io), Copyright (c) 2013-2026
+Jeffrey Pfau and contributors, under the Mozilla Public License 2.0; its files are in
+crates/mgba-core/upstream, unchanged, and crates/mgba-core/UPSTREAM.md says from where.
+No game and no console's BIOS is in this repository or in any package.
+
+Two of the handhelds that plugins/retro can show around a game,
+plugins/retro/src/view/shells/gba.png and gb.png, are by mezzb, from
+https://github.com/libretro/common-overlays, under the Creative Commons Attribution 4.0
+licence (https://creativecommons.org/licenses/by/4.0/) and not under this repository's;
+the plug-in shows them cropped, smaller and with the held keys coloured.

@@ -113,19 +113,19 @@ pub fn sniff(bytes: &[u8]) -> Option<Format> {
     }
 }
 
-fn check_size(width: u32, height: u32) -> Result<(), Error> {
+fn check_size(width: u32, height: u32, pixels: u64) -> Result<(), Error> {
     if width == 0 || height == 0 {
         return Err(Error::Decode("empty picture".into()));
     }
-    if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
+    if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > pixels {
         return Err(Error::TooLarge { width, height });
     }
     Ok(())
 }
 
-fn limits() -> png::Limits {
+fn limits(pixels: u64) -> png::Limits {
     png::Limits {
-        bytes: (MAX_PIXELS * 4 + (1 << 20)) as usize,
+        bytes: (pixels * 4 + (1 << 20)) as usize,
     }
 }
 
@@ -191,7 +191,7 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
     }
     let (width, height) = match format {
         Format::Png => {
-            let reader = png::Decoder::new_with_limits(Cursor::new(bytes), limits())
+            let reader = png::Decoder::new_with_limits(Cursor::new(bytes), limits(MAX_PIXELS))
                 .read_info()
                 .map_err(|e| Error::Decode(e.to_string()))?;
             (reader.info().width, reader.info().height)
@@ -203,7 +203,7 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
             .map_err(|e| Error::Decode(e.to_string()))?
             .dimensions(),
     };
-    check_size(width, height)?;
+    check_size(width, height, MAX_PIXELS)?;
     Ok(Probe {
         format,
         width,
@@ -212,26 +212,31 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
+    decode_up_to(bytes, MAX_PIXELS)
+}
+
+/// The same for a picture of so many pixels at most, for who has the memory: see [`MAX_PIXELS`].
+pub fn decode_up_to(bytes: &[u8], pixels: u64) -> Result<Decoded, Error> {
     let format = sniff(bytes).ok_or(Error::Unrecognised)?;
     if is_animated(bytes) {
         return Err(Error::Unsupported(Unsupported::Animated));
     }
     match format {
-        Format::Png => decode_png(bytes),
-        Format::Jpeg => decode_jpeg(bytes),
-        Format::WebP => decode_webp(bytes),
+        Format::Png => decode_png(bytes, pixels),
+        Format::Jpeg => decode_jpeg(bytes, pixels),
+        Format::WebP => decode_webp(bytes, pixels),
     }
 }
 
-fn decode_png(bytes: &[u8]) -> Result<Decoded, Error> {
-    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits());
+fn decode_png(bytes: &[u8], pixels: u64) -> Result<Decoded, Error> {
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits(pixels));
     decoder.set_ignore_text_chunk(true);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|e| Error::Decode(e.to_string()))?;
     let info = reader.info();
-    check_size(info.width, info.height)?;
+    check_size(info.width, info.height, pixels)?;
     if info.animation_control.is_some() {
         return Err(Error::Unsupported(Unsupported::Animated));
     }
@@ -284,11 +289,11 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, Error> {
     })
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<Decoded, Error> {
+fn decode_jpeg(bytes: &[u8], pixels: u64) -> Result<Decoded, Error> {
     let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
         .map_err(|e| Error::Decode(e.to_string()))?;
     let (width, height) = decoder.dimensions();
-    check_size(width, height)?;
+    check_size(width, height, pixels)?;
     // The pixels stay as stored and the EXIF goes out as it came in, orientation included, so the output is turned
     // by a viewer exactly as the input was. (Turning the pixels and keeping the tag would turn it twice.)
     let meta = Metadata {
@@ -315,11 +320,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Decoded, Error> {
     })
 }
 
-fn decode_webp(bytes: &[u8]) -> Result<Decoded, Error> {
+fn decode_webp(bytes: &[u8], pixels: u64) -> Result<Decoded, Error> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|e| Error::Decode(e.to_string()))?;
     let (width, height) = decoder.dimensions();
-    check_size(width, height)?;
+    check_size(width, height, pixels)?;
     if decoder.is_animated() {
         return Err(Error::Unsupported(Unsupported::Animated));
     }
@@ -544,6 +549,15 @@ mod tests {
     use super::fixtures::*;
     use super::*;
     use crate::testing::*;
+
+    #[test]
+    fn who_calls_says_how_many_pixels_are_taken() {
+        let file = png_of(&gradient(10, 5, false));
+        assert!(decode_up_to(&file, 50).is_ok());
+        let (width, height) = (10, 5);
+        let large = Err(Error::TooLarge { width, height });
+        assert_eq!(decode_up_to(&file, 49).map(|_| ()), large);
+    }
 
     #[test]
     fn the_signature_decides_not_the_name() {

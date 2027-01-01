@@ -1,0 +1,12 @@
+[package]
+name = "mgba-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+# Ours, and mGBA's own files in `upstream` (UPSTREAM.md).
+license = "Apache-2.0 AND MPL-2.0"
+publish = false
+description = "mGBA, unchanged, as a library: runs a game for the GBA, the GB or the GBC a frame at a time."
+
+[build-dependencies]
+cc = { version = "1.15", features = ["parallel"] }

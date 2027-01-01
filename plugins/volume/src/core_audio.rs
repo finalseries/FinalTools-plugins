@@ -5,6 +5,7 @@
 //! wait and nothing may be let go, so all it does there is leave a mark. A new session is handed over by [`Bell`]: Windows
 //! may leave it out of the list it gives.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::ErrorKind;
@@ -20,10 +21,11 @@ use windows::Win32::Devices::FunctionDiscovery::{
 use windows::Win32::Foundation::{
     CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
-    ERROR_SUCCESS, E_FAIL, HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
+    ERROR_SUCCESS, E_FAIL, HANDLE, HMODULE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
@@ -42,16 +44,20 @@ use windows::Win32::Storage::Packaging::Appx::{
     GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, K32GetModuleBaseNameW, LIST_MODULES_ALL,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows_core::{
     implement, Interface, Ref, Result, BOOL, GUID, HRESULT, HSTRING, PCWSTR, PWSTR,
 };
 
+use crate::com::Com;
 use crate::icons::expanded;
 use crate::mixer::{
     self, Device, Done, Icon, Key, Listing, Marks, Mixer, Order, Output, Owner, Session,
@@ -62,29 +68,12 @@ pub fn work(
     orders: &Receiver<Order>,
     to: Sender<Order>,
     tell: impl FnMut(Option<Vec<Device>>, &Done) -> u64,
+    sound: impl FnMut(Vec<(u32, u8)>),
 ) {
-    let _com = Com::enter();
+    let _com = Com::enter(COINIT_MULTITHREADED);
     let marks = Arc::new(Marks::new(to));
     let mut audio = CoreAudio::new(marks.clone());
-    mixer::work(&mut audio, &marks, orders, tell);
-}
-
-struct Com(bool);
-
-impl Com {
-    fn enter() -> Com {
-        // SAFETY: on this thread, undone once by the drop when it succeeded.
-        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: the other half of `enter`. Every object of the thread is gone: this was made before them.
-            unsafe { CoUninitialize() };
-        }
-    }
+    mixer::work(&mut audio, &marks, orders, tell, sound);
 }
 
 /// What Windows calls when something changed.
@@ -360,10 +349,6 @@ impl Kept {
             self.instance = self.control.as_ref().and_then(instance);
         }
     }
-
-    fn is_over(&self) -> bool {
-        is_over(&self.session)
-    }
 }
 
 fn is_over(session: &IAudioSessionControl) -> bool {
@@ -397,6 +382,8 @@ struct Listened {
     icon: Icon,
     default: bool,
     volume: IAudioEndpointVolume,
+    /// None when Windows did not give it.
+    meter: Option<IAudioMeterInformation>,
     sessions: Vec<Heard>,
     /// No session is left out because it gave no answer.
     whole: bool,
@@ -409,6 +396,9 @@ struct Heard {
     control: IAudioSessionControl2,
     /// None when Windows did not give it.
     volume: Option<ISimpleAudioVolume>,
+    meter: Option<IAudioMeterInformation>,
+    /// As it was read last: Windows tells when it is another.
+    playing: Cell<bool>,
     owner: Owner,
     name: String,
     icon: Icon,
@@ -428,6 +418,7 @@ impl Listened {
                 default: default == Some(id.as_str()),
                 id,
                 volume: device.Activate(CLSCTX_ALL, None)?,
+                meter: device.Activate(CLSCTX_ALL, None).ok(),
                 sessions: Vec::new(),
                 whole: true,
                 heard: true,
@@ -486,6 +477,8 @@ impl Listened {
                 icon: whose.icon,
                 owner: whose.owner,
                 volume: control.cast().ok(),
+                meter: control.cast().ok(),
+                playing: Cell::new(false),
                 control,
                 ear: hears.then_some(ear),
             });
@@ -548,9 +541,11 @@ impl Drop for Listened {
 impl Heard {
     /// None once it is over.
     fn read(&self) -> Result<Option<Session>> {
+        self.playing.set(false);
         // SAFETY: calls on live objects of this thread.
         unsafe {
             let state = self.control.GetState()?;
+            self.playing.set(state == AudioSessionStateActive);
             if state == AudioSessionStateExpired {
                 return Ok(None);
             }
@@ -567,6 +562,27 @@ impl Heard {
         }
     }
 
+    /// The highest it went a moment ago, before its volume; None while it does not play or is muted.
+    fn peak(&self) -> Option<f32> {
+        let (meter, volume) = (self.meter.as_ref()?, self.volume.as_ref()?);
+        if !self.playing.get() {
+            return None;
+        }
+        // SAFETY: calls on live objects of this thread.
+        unsafe {
+            let peak = meter.GetPeakValue().ok().filter(|p| *p > 0.0)?;
+            if volume.GetMute().ok()?.as_bool() {
+                return None;
+            }
+            Some(peak)
+        }
+    }
+
+    fn set_to(&self) -> Option<f32> {
+        // SAFETY: a call on a live object of this thread.
+        unsafe { self.volume.as_ref()?.GetMasterVolume().ok() }
+    }
+
     /// In place of what could not be read.
     fn lost(&self) -> Session {
         Session {
@@ -579,6 +595,29 @@ impl Heard {
             known: false,
         }
     }
+}
+
+/// How loud each program with a peak is, from 0 to 1 of what the loudest of its sessions is set to: that is where its slider
+/// is. `sessions` have an owner and their peak, and `set` says a session's volume. It is asked once for each, so that one that
+/// is changed meanwhile is the same above and below the line.
+fn parts<O: PartialEq + Copy>(
+    sessions: &[(O, Option<f32>)],
+    mut set: impl FnMut(usize) -> Option<f32>,
+) -> Vec<(O, f32)> {
+    let mut parts: Vec<(O, f32)> = Vec::new();
+    for (owner, _) in sessions.iter().filter(|(_, peak)| peak.is_some()) {
+        if parts.iter().any(|(o, _)| o == owner) {
+            continue;
+        }
+        let (mut most, mut loud) = (0.0_f32, 0.0_f32);
+        for (n, (_, peak)) in sessions.iter().enumerate().filter(|(_, s)| s.0 == *owner) {
+            let Some(at) = set(n) else { continue };
+            most = most.max(at);
+            loud = loud.max(peak.unwrap_or(0.0) * at);
+        }
+        parts.push((*owner, if most > 0.0 { loud / most } else { 0.0 }));
+    }
+    parts
 }
 
 impl Drop for Heard {
@@ -623,7 +662,7 @@ impl CoreAudio {
         self.gather();
         self.came.retain_mut(|k| {
             k.ask();
-            !k.is_over()
+            !is_over(&k.session)
         });
         let devices = match &mut self.devices {
             Some(devices) => devices,
@@ -726,6 +765,32 @@ impl Mixer for CoreAudio {
             whole: true,
             again: answered.contains(&false),
         })
+    }
+
+    fn peaks(&self) -> Vec<(Key, f32)> {
+        let mut peaks = Vec::new();
+        for output in &self.outputs {
+            if !output.sessions.iter().any(|s| s.playing.get()) {
+                continue;
+            }
+            let key = |owner| Key {
+                output: output.id.clone(),
+                owner,
+            };
+            // SAFETY: a call on a live object of this thread.
+            let all = output.meter.as_ref();
+            let all = all.and_then(|m| unsafe { m.GetPeakValue() }.ok());
+            peaks.extend(all.map(|peak| (key(None), peak)));
+            let sessions = output.sessions.iter().map(|s| (&s.owner, s.peak()));
+            let sessions: Vec<_> = sessions.collect();
+            let parts = parts(&sessions, |n| output.sessions[n].set_to());
+            peaks.extend(
+                parts
+                    .into_iter()
+                    .map(|(o, part)| (key(Some(o.clone())), part)),
+            );
+        }
+        peaks
     }
 
     fn set(&mut self, key: &Key, volume: f32) -> bool {
@@ -851,7 +916,8 @@ impl Whose {
                 return nameless(Owner::System, Icon::system());
             }
             system.ok().ok()?;
-            let Some(Running { path, app }) = maker(session).and_then(program_of).ok()? else {
+            let program = maker(session).and_then(|(process, sure)| program_of(process, sure));
+            let Some(Running { path, app }) = program.ok()? else {
                 let id = text(session.GetSessionIdentifier().ok()?);
                 let id = if id.is_empty() { instance.into() } else { id };
                 return nameless(Owner::Unknown(id), Icon::none());
@@ -895,9 +961,9 @@ impl Whose {
     }
 }
 
-/// The process that a session is of. 0 when it is of several: Windows gives the number of the one that made it then, which
-/// may have ended long ago and its number may be another's.
-fn maker(session: &IAudioSessionControl2) -> Result<u32> {
+/// The process that made a session, and whether it is that for sure. It is not when the session may be of several, as every
+/// one of Media Foundation's is: the one that made it may have ended long ago and its number may be another's.
+fn maker(session: &IAudioSessionControl2) -> Result<(u32, bool)> {
     let mut process = 0;
     // The method by its table: the wrapper does not tell one success from the other.
     // SAFETY: a call on a live object of this thread, with room for what it writes.
@@ -906,11 +972,7 @@ fn maker(session: &IAudioSessionControl2) -> Result<u32> {
         get(session.as_raw(), &mut process)
     };
     told.ok()?;
-    Ok(if told == NO_SINGLE_PROCESS {
-        0
-    } else {
-        process
-    })
+    Ok((process, told != NO_SINGLE_PROCESS))
 }
 
 /// What tells a file from any other. Not its path: that is spelled as the program was started, and folders may tell capital
@@ -969,16 +1031,24 @@ struct Running {
     app: Option<String>,
 }
 
-/// A running program. None for one that this may not ask, and for one that is no more.
-fn program_of(process: u32) -> Result<Option<Running>> {
+/// A running program. None for one that this may not ask, and for one that is no more. When it is not `sure` that the number
+/// is still that of who made a session, none either for one that cannot have made any. One that can and was given the number
+/// after the maker ended is taken for it: Windows tells nothing more of the maker, and keeps neither it nor its number. That
+/// takes a session that a third program still plays in; Media Foundation's have a name of their own each, and end with it.
+fn program_of(process: u32, sure: bool) -> Result<Option<Running>> {
     if process == 0 {
         return Ok(None);
     }
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
+    let rights = if sure {
+        PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    };
     // SAFETY: the buffer is as long as said and lives through the call; the handle is closed here, once.
-    let app = unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) {
+    let (app, plays) = unsafe {
+        let handle = match OpenProcess(rights, false, process) {
             Ok(handle) => handle,
             Err(e) => {
                 let never = [ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER];
@@ -993,17 +1063,58 @@ fn program_of(process: u32) -> Result<Option<Running>> {
             &mut length,
         );
         let app = app_of(handle);
+        let plays = if sure { Ok(true) } else { has_audio(handle) };
         let _ = CloseHandle(handle);
         match named {
             // It is over, or it is the system's own.
             Err(e) if e.code() == ERROR_GEN_FAILURE.to_hresult() => return Ok(None),
             named => named?,
         }
-        app
+        (app, plays?)
     };
+    if !plays {
+        return Ok(None);
+    }
     let path = path.get(..length as usize).unwrap_or_default();
     let path = String::from_utf16_lossy(path);
     Ok(Some(Running { path, app }))
+}
+
+/// Whether the library that every program makes its sessions with is in a process. An error while its list of libraries
+/// changes, and when it ends.
+///
+/// # Safety
+///
+/// `process` is the handle of a process that may be asked for its information and read.
+unsafe fn has_audio(process: HANDLE) -> Result<bool> {
+    let mut modules = vec![HMODULE::default(); 256];
+    loop {
+        let room = size_of_val(&modules[..]) as u32;
+        let mut needed = 0;
+        // SAFETY: by the condition above; the buffer is as long as said and lives through the call.
+        unsafe {
+            EnumProcessModulesEx(
+                process,
+                modules.as_mut_ptr(),
+                room,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )?;
+        }
+        let count = needed as usize / size_of::<HMODULE>();
+        if count <= modules.len() {
+            modules.truncate(count);
+            break;
+        }
+        modules.resize(count + 32, HMODULE::default());
+    }
+    Ok(modules.into_iter().any(|module| {
+        let mut name = [0u16; 32];
+        // SAFETY: as above. A module that is gone by now has no name.
+        let length = unsafe { K32GetModuleBaseNameW(process, Some(module), &mut name) };
+        let name = name.get(..length as usize).unwrap_or_default();
+        String::from_utf16_lossy(name).eq_ignore_ascii_case("audioses.dll")
+    }))
 }
 
 /// None for a program that came in no package.
@@ -1143,17 +1254,46 @@ unsafe fn text(from: PWSTR) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/audio.rs"]
+mod probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
     use std::time::Duration;
     use windows::Win32::Media::Audio::{
         IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_CROSSPROCESS,
     };
 
     /// A file of Windows' own: these are on a drive of this computer wherever the tests are run from.
     fn system(name: &str) -> String {
         format!(r"{}\{name}", std::env::var("SystemRoot").unwrap())
+    }
+
+    #[test]
+    fn each_volume_is_asked_once_and_a_part_is_never_over_one() {
+        let sessions = [
+            ("music", Some(0.5)),
+            ("game", None),
+            ("music", Some(0.4)),
+            ("music", None),
+            ("call", Some(0.8)),
+        ];
+        let mut asked = [0; 5];
+        let set = [Some(0.25), Some(1.0), Some(0.5), Some(0.5), Some(0.0)];
+        let parts = parts(&sessions, |n| {
+            asked[n] += 1;
+            set[n]
+        });
+        // The quieter of the two is louder where it comes out.
+        assert_eq!(parts, [("music", 0.4), ("call", 0.0)]);
+        assert_eq!(asked, [1, 0, 1, 1, 1], "nothing of what is not heard");
+        // One whose volume falls from 1 between two looks is as loud as it is, whatever it was before.
+        let mut falls = [1.0, 0.25].into_iter();
+        let one = super::parts(&[((), Some(0.5))], |_| falls.next());
+        assert_eq!(one, [((), 0.5)]);
     }
 
     #[test]
@@ -1264,17 +1404,17 @@ mod tests {
 
     #[test]
     fn a_program_has_a_path_and_a_name() {
-        let path = program_of(std::process::id()).unwrap().unwrap().path;
+        let path = program_of(std::process::id(), true).unwrap().unwrap().path;
         assert!(path.ends_with(".exe"), "{path}");
         // The test program came in no package.
-        assert!(program_of(std::process::id())
+        assert!(program_of(std::process::id(), true)
             .unwrap()
             .unwrap()
             .app
             .is_none());
         // None, the system's own, and one that is not: numbers are multiples of four.
         for process in [0, 4, 7] {
-            let told = program_of(process).unwrap();
+            let told = program_of(process, true).unwrap();
             assert!(told.is_none_or(|p| process == 4 && !p.path.is_empty()));
         }
         // One that is over and still known to Windows, for as long as someone holds it.
@@ -1284,7 +1424,7 @@ mod tests {
             .spawn()
             .unwrap();
         over.wait().unwrap();
-        assert!(program_of(over.id()).unwrap().is_none());
+        assert!(program_of(over.id(), true).unwrap().is_none());
         assert!(description(&system("explorer.exe")).is_some_and(|n| !n.is_empty()));
         // A test program has no version information.
         assert_eq!(
@@ -1296,12 +1436,17 @@ mod tests {
     #[test]
     fn listing_and_letting_go_twice_is_fine_with_or_without_a_device() {
         let (to, orders) = channel();
-        let _com = Com::enter();
+        let _com = Com::enter(COINIT_MULTITHREADED);
         let marks = Arc::new(Marks::new(to));
         for _ in 0..2 {
             let mut audio = CoreAudio::new(marks.clone());
             // Devices may come and go meanwhile.
-            for listing in [audio.list(), audio.list()].into_iter().flatten() {
+            let listings = [audio.list(), audio.list()];
+            assert!(
+                listings.iter().any(Option::is_some) || !probe::available(),
+                "Windows answered, but both listings failed"
+            );
+            for listing in listings.into_iter().flatten() {
                 let outputs = &listing.outputs;
                 assert!(outputs.iter().filter(|o| o.default).count() <= 1);
                 assert!(outputs
@@ -1314,6 +1459,10 @@ mod tests {
 
     /// A session of this program's own that plays silence for as long as this lives.
     fn play() -> (IAudioClient, IAudioRenderClient) {
+        play_as(0, None)
+    }
+
+    fn play_as(how: u32, session: Option<*const GUID>) -> (IAudioClient, IAudioRenderClient) {
         // SAFETY: as Windows documents them; the format is freed with the process.
         unsafe {
             let all: IMMDeviceEnumerator =
@@ -1322,7 +1471,14 @@ mod tests {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
             let format = client.GetMixFormat().unwrap();
             client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 20_000_000, 0, format, None)
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    how,
+                    20_000_000,
+                    0,
+                    format,
+                    session,
+                )
                 .unwrap();
             let render: IAudioRenderClient = client.GetService().unwrap();
             let frames = client.GetBufferSize().unwrap();
@@ -1335,6 +1491,96 @@ mod tests {
         }
     }
 
+    /// What another program may play in too, as every session of Media Foundation's is. Plays silence. For the end of the
+    /// test below, which counts the sessions of this program.
+    fn a_session_that_may_be_of_several_is_of_who_made_it() {
+        let own = GUID::from_u128(0x2d0c_57b1_6f0e_4c39_9c1b_58d3_1f7a_e642);
+        let (client, _render) = play_as(AUDCLNT_STREAMFLAGS_CROSSPROCESS, Some(&own));
+        // SAFETY: a call on a live object of this thread.
+        let session: IAudioSessionControl = unsafe { client.GetService() }.unwrap();
+        let session: IAudioSessionControl2 = session.cast().unwrap();
+        assert_eq!(maker(&session).unwrap(), (std::process::id(), false));
+        let path = program_of(std::process::id(), true).unwrap().unwrap().path;
+        let whose = Whose::of(&session, "").unwrap();
+        assert_eq!(whose.owner, Owner::Program(file_of(&path).unwrap()));
+        assert!(!whose.name(&session).0.is_empty());
+    }
+
+    /// Its number may have been given to it after the one that made the session ended.
+    #[test]
+    fn a_program_without_sound_made_no_session() {
+        let mut other = std::process::Command::new(system(r"System32\cmd.exe"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Once it says something its libraries are there.
+        let mut one = [0];
+        let out = other.stdout.as_mut().unwrap();
+        std::io::Read::read_exact(out, &mut one).unwrap();
+        assert!(program_of(other.id(), true).unwrap().is_some());
+        assert!(program_of(other.id(), false).unwrap().is_none());
+        drop(other.stdin.take());
+        let _ = other.wait_with_output();
+    }
+
+    /// Plays a tone of its own, soft and at a volume that makes it far too soft to be heard, for a second.
+    #[test]
+    #[ignore = "needs a playback device"]
+    fn a_meter_is_before_the_volume_of_its_session() {
+        use windows::Win32::Media::Audio::WAVEFORMATEX;
+        let _com = Com::enter(COINIT_MULTITHREADED);
+        // SAFETY: as Windows documents them; the format is freed with the process.
+        unsafe {
+            let all: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = all.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
+            let format: *mut WAVEFORMATEX = client.GetMixFormat().unwrap();
+            // A session of its own, whose volume is not the one Windows remembers for others.
+            let own = GUID::from_u128(0x6b1f_9d1e_9d0c_4a55_8f13_0a51_77d2_10c4);
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    10_000_000,
+                    0,
+                    format,
+                    Some(&own),
+                )
+                .unwrap();
+            let volume: ISimpleAudioVolume = client.GetService().unwrap();
+            volume.SetMasterVolume(0.01, std::ptr::null()).unwrap();
+            assert!(volume.GetMasterVolume().unwrap() < 0.011);
+            let (channels, bits) = ((*format).nChannels, (*format).wBitsPerSample);
+            assert_eq!(bits, 32, "the mixer works with floats");
+            let render: IAudioRenderClient = client.GetService().unwrap();
+            let frames = client.GetBufferSize().unwrap();
+            let into = render.GetBuffer(frames).unwrap().cast::<f32>();
+            for k in 0..frames as usize * usize::from(channels) {
+                let turn = (k / usize::from(channels)) as f32 * 0.05;
+                into.add(k).write_unaligned(turn.sin() * 0.02);
+            }
+            render.ReleaseBuffer(frames, 0).unwrap();
+            client.Start().unwrap();
+            let control: IAudioSessionControl = client.GetService().unwrap();
+            let meter: IAudioMeterInformation = control.cast().unwrap();
+            let end: IAudioMeterInformation = device.Activate(CLSCTX_ALL, None).unwrap();
+            let master: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).unwrap();
+            let (mut most, mut out) = (0.0_f32, 0.0_f32);
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(100));
+                most = most.max(meter.GetPeakValue().unwrap());
+                out = out.max(end.GetPeakValue().unwrap());
+            }
+            let _ = client.Stop();
+            volume.SetMasterVolume(1.0, std::ptr::null()).unwrap();
+            let master = master.GetMasterVolumeLevelScalar().unwrap();
+            println!("session {most}, device {out}, whose volume is {master}");
+            assert!((most - 0.02).abs() < 0.005, "{most}");
+        }
+    }
+
     const OTHER: &str = "FT_VOLUME_TEST_PLAYS";
 
     /// Not a test but for the one below, which starts it: it plays until its input ends.
@@ -1342,7 +1588,7 @@ mod tests {
     #[ignore = "does nothing by itself"]
     fn another_program_that_plays() {
         if std::env::var_os(OTHER).is_some() {
-            let _com = Com::enter();
+            let _com = Com::enter(COINIT_MULTITHREADED);
             let _playing = play();
             let _ = std::io::stdin().read_line(&mut String::new());
         }
@@ -1352,9 +1598,9 @@ mod tests {
     #[test]
     #[ignore = "needs a playback device"]
     fn what_is_set_is_heard_and_read_back() {
-        let _com = Com::enter();
+        let _com = Com::enter(COINIT_MULTITHREADED);
         let playing = play();
-        let path = program_of(std::process::id()).unwrap().unwrap().path;
+        let path = program_of(std::process::id(), true).unwrap().unwrap().path;
         let me = Owner::Program(file_of(&path).unwrap());
         let (to, orders) = channel();
         let marks = Arc::new(Marks::new(to));
@@ -1484,7 +1730,7 @@ mod tests {
         // Only that one is left among those listed. Once it is over there is nothing to set.
         let over = (0..30).any(|_| {
             std::thread::sleep(Duration::from_millis(100));
-            audio.came[others].is_over()
+            is_over(&audio.came[others].session)
         });
         assert!(over);
         assert!(!audio.set(&key, 0.5));
@@ -1507,5 +1753,6 @@ mod tests {
         orders.try_iter().for_each(drop);
         std::thread::sleep(Duration::from_secs(2));
         println!("told of in two idle seconds: {}", orders.try_iter().count());
+        a_session_that_may_be_of_several_is_of_who_made_it();
     }
 }

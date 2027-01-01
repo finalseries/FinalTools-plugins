@@ -1,0 +1,764 @@
+//! A person with a keyboard at a window that is not on the screen.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::between::ToResident;
+use crate::disk::tests::Temp;
+use crate::disk::{Folder, Step};
+use crate::history::talk::Ask;
+use crate::running::Process;
+use crate::settings::keeper::Keeper;
+use crate::settings::store::{Store, FILE, KEPT};
+use crate::settings::{Changes, INTERVAL};
+
+pub struct Stage {
+    temp: Temp,
+    is_full: Arc<AtomicBool>,
+    /// What the window said to the other process.
+    said: Arc<Mutex<Vec<ToResident>>>,
+}
+
+const OWN: Process = Process { id: 7, began: 7 };
+
+impl Stage {
+    pub(super) fn new() -> Stage {
+        Stage {
+            temp: Temp::new(),
+            is_full: Arc::default(),
+            said: Arc::default(),
+        }
+    }
+
+    pub fn folder(&self) -> Folder {
+        let is_full = self.is_full.clone();
+        Folder::with_fault(&self.temp.0, move |step, name| {
+            (step == Step::Write && name == FILE && is_full.load(Ordering::Relaxed))
+                .then(|| std::io::Error::from_raw_os_error(112))
+        })
+    }
+
+    pub fn is_full(&self, is: bool) {
+        self.is_full.store(is, Ordering::Relaxed);
+    }
+
+    /// What it said to the other process since this was last asked, but for what it says of the history.
+    pub fn said(&self) -> Vec<ToResident> {
+        let is_other = |what: &mut ToResident| !matches!(what, ToResident::History(_));
+        self.said.lock().unwrap().extract_if(.., is_other).collect()
+    }
+
+    /// The same of the history.
+    pub fn said_of_history(&self) -> Vec<Ask> {
+        let mut all = self.said.lock().unwrap();
+        let of = |what| match what {
+            ToResident::History(ask) => Some(ask),
+            _ => None,
+        };
+        let is_it = |what: &mut ToResident| matches!(what, ToResident::History(_));
+        all.extract_if(.., is_it).filter_map(of).collect()
+    }
+
+    /// The settings as the next start has them.
+    pub fn saved(&self) -> Vec<usize> {
+        match Store::open(self.folder(), &ITEMS, false).state() {
+            // The others are of the page of processes, and are the usual ones here.
+            State::Ready(ready) => ready.values[..2].to_vec(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    pub fn start<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Shell>, &'a mut VisualTestContext) {
+        self.start_with(cx, |_| ())
+    }
+
+    pub fn start_with<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+        other: impl FnOnce(&mut Start),
+    ) -> (Entity<Shell>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::app::bind);
+        let mail: Mail<Letter> = Mail::default();
+        let (to, of) = (mail.clone(), self.folder());
+        let state = Store::open(self.folder(), &ITEMS, false).state();
+        let keeper = Keeper::start(
+            move || Store::open(of, &ITEMS, false),
+            move |a| to.send(Letter::Keeper(a)),
+        );
+        let ending = Arc::new(Ending::new(self.folder(), keeper, OWN, None));
+        ending.mark();
+        let said = self.said.clone();
+        let mut start = Start {
+            settings: Settings::new(&ITEMS, state),
+            ending,
+            mail,
+            before: Before::Well,
+            look: Look {
+                dark: false,
+                contrast: None,
+                text: 1.,
+            },
+            elevated: false,
+            build: 26100,
+            shown_as: "data".into(),
+            private: true,
+            ours: Arc::new(Ours::new(None, None, None)),
+            frame: Some(Frame {
+                area: Place::default(),
+                maximized: false,
+                page: Page::Settings.key().into(),
+                columns: Default::default(),
+            }),
+            way: Way::new(move |what| said.lock().unwrap().push(what)),
+            hello: Hello::default(),
+        };
+        other(&mut start);
+        let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(start, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (shell, cx)
+    }
+}
+
+/// Answers come from another thread.
+pub fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, is: impl Fn(&Shell) -> bool) {
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if shell.update(cx, |s, _| is(s)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("it did not come");
+}
+
+pub fn at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    let at = cx.update(|window, cx| shell.read(cx).controls.borrow().focused(window));
+    at.map(|a| a.to_string()).unwrap_or_default()
+}
+
+/// Goes there with the keyboard alone.
+pub fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    for _ in 0..160 {
+        if at(shell, cx) == name {
+            return;
+        }
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+    }
+    panic!("the keyboard does not come to {name}");
+}
+
+/// Down and up: a button counts when the key is let go.
+pub fn key(cx: &mut VisualTestContext, name: &'static str) {
+    cx.simulate_keystrokes(name);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(name).unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+pub fn press(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    tab_to(shell, cx, name);
+    key(cx, "enter");
+}
+
+/// A window that is not on the screen has none by itself.
+pub fn next_frame(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update_in(cx, |s, window, cx| s.reveal(window, cx));
+    cx.run_until_parked();
+}
+
+pub(super) fn asks(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Question> {
+    shell.update(cx, |s, _| s.asking.as_ref().map(|a| a.question.clone()))
+}
+
+pub fn wait(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    drawn(shell, cx);
+    std::thread::sleep(READY + Duration::from_millis(20));
+}
+
+/// There are no frames here: the windows of `tests` have them.
+pub fn drawn(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update(cx, |s, _| s.is_drawn(s.asked));
+}
+
+#[gpui::test]
+fn the_keyboard_comes_to_everything_and_back(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    for page in PAGES {
+        press(&shell, cx, page.key());
+        assert_eq!(shell.update(cx, |s, _| s.page), *page);
+        let first = at(&shell, cx);
+        let mut seen = vec![first.clone()];
+        loop {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let now = at(&shell, cx);
+            if now == first {
+                break;
+            }
+            assert!(!seen.contains(&now), "{now} twice in {seen:?}");
+            seen.push(now);
+        }
+        let all: Vec<_> = shell.update(cx, |s, _| s.controls.borrow().names());
+        assert_eq!(seen.len(), all.len(), "{seen:?} of {all:?}");
+        for name in seen.iter().rev() {
+            cx.simulate_keystrokes("shift-tab");
+            cx.run_until_parked();
+            assert_eq!(at(&shell, cx), *name);
+        }
+    }
+}
+
+#[gpui::test]
+fn enter_and_escape_change_nothing_and_go_back(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    Store::open(stage.folder(), &ITEMS, false)
+        .save(&Changes::from([(INTERVAL, 2)]), 0)
+        .unwrap();
+    std::fs::create_dir(stage.temp.0.join(KEPT)).unwrap();
+    std::fs::write(stage.temp.0.join(KEPT).join("settings-000001.json"), "x").unwrap();
+    let (shell, cx) = stage.start(cx);
+    for button in ["reset", "log-clear", "kept-clear"] {
+        for with in ["enter", "escape"] {
+            press(&shell, cx, button);
+            assert!(asks(&shell, cx).is_some(), "{button}");
+            assert_eq!(at(&shell, cx), controls::CANCEL);
+            wait(&shell, cx);
+            key(cx, with);
+            assert_eq!(asks(&shell, cx), None);
+            assert_eq!(at(&shell, cx), button);
+        }
+    }
+    assert_eq!(stage.saved(), [0, 2]);
+    assert!(stage
+        .temp
+        .0
+        .join(KEPT)
+        .join("settings-000001.json")
+        .exists());
+}
+
+#[gpui::test]
+fn the_keyboard_stays_in_the_question_and_an_early_yes_does_not_count(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    Store::open(stage.folder(), &ITEMS, false)
+        .save(&Changes::from([(INTERVAL, 2)]), 0)
+        .unwrap();
+    let (shell, cx) = stage.start(cx);
+    press(&shell, cx, "reset");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(at(&shell, cx), controls::CONFIRM);
+    drawn(&shell, cx);
+    key(cx, "enter");
+    assert_eq!(asks(&shell, cx), Some(Question::Reset), "too early");
+    wait(&shell, cx);
+    // Brought to the front again it is as if it had just come up.
+    shell.update_in(cx, |s, window, _| s.comes_forward(window));
+    key(cx, "enter");
+    assert_eq!(
+        asks(&shell, cx),
+        Some(Question::Reset),
+        "too early after it came back"
+    );
+    for expected in [controls::CANCEL, controls::CONFIRM] {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(at(&shell, cx), expected);
+    }
+    wait(&shell, cx);
+    key(cx, "enter");
+    until(&shell, cx, |s| s.settings.value(INTERVAL) == 0);
+    assert_eq!(asks(&shell, cx), None);
+    assert_eq!(stage.saved(), [0, 0]);
+}
+
+#[gpui::test]
+fn a_question_longer_than_the_window_shows_its_beginning(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start_with(cx, |start| start.look.text = 2.);
+    cx.simulate_resize(gpui::size(px(640.), px(240.)));
+    let page = shell.update(cx, |s, _| s.page_scroll.clone());
+    tab_to(&shell, cx, "log-clear");
+    next_frame(&shell, cx);
+    assert!(page.offset().y < px(0.), "the page follows the keyboard");
+    press(&shell, cx, "log-clear");
+    next_frame(&shell, cx);
+    let text = shell.update(cx, |s, _| s.question_scroll.clone());
+    assert!(text.max_offset().y > px(0.), "it is longer");
+    assert_eq!(text.offset().y, px(0.));
+    key(cx, "pagedown");
+    assert!(
+        text.offset().y < px(0.),
+        "the keyboard gets to the rest of it"
+    );
+}
+
+#[gpui::test]
+fn what_cannot_be_kept_is_told_and_asked_about(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    stage.is_full.store(true, Ordering::Relaxed);
+    press(&shell, cx, "appearance-2");
+    assert_eq!(
+        shell.update(cx, |s, _| s.settings.value(APPEARANCE)),
+        2,
+        "at once"
+    );
+    until(&shell, cx, |s| s.settings.failure.is_some());
+    assert!(shell.update(cx, |s, _| s.notices().iter().any(|n| n.key == "unsaved")));
+    assert_eq!(stage.saved(), [0, 0]);
+
+    let close =
+        |cx: &mut VisualTestContext| shell.update_in(cx, |s, window, cx| s.may_close(window, cx));
+    assert!(!close(cx));
+    until(&shell, cx, |s| s.asking.is_some());
+    assert_eq!(asks(&shell, cx), Some(Question::Leave(Failure::Full)));
+    key(cx, "enter");
+    assert_eq!(asks(&shell, cx), None);
+    assert_eq!(
+        shell.update(cx, |s, _| s.settings.value(APPEARANCE)),
+        2,
+        "back, and it is still there"
+    );
+
+    // The button goes with the notice, and the keyboard to the nearest.
+    stage.is_full.store(false, Ordering::Relaxed);
+    press(&shell, cx, "unsaved-retry");
+    until(&shell, cx, |s| s.settings.failure.is_none());
+    cx.run_until_parked();
+    assert_ne!(at(&shell, cx), "");
+    assert_ne!(at(&shell, cx), "unsaved-retry");
+    assert_eq!(stage.saved(), [2, 0]);
+}
+
+#[gpui::test]
+fn given_up_changes_are_gone_and_the_window_with_them(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    stage.is_full.store(true, Ordering::Relaxed);
+    press(&shell, cx, "appearance-2");
+    until(&shell, cx, |s| s.settings.failure.is_some());
+    shell.update_in(cx, |s, window, cx| s.may_close(window, cx));
+    until(&shell, cx, |s| s.asking.is_some());
+    wait(&shell, cx);
+    stage.is_full.store(false, Ordering::Relaxed);
+    key(cx, "tab");
+    key(cx, "enter");
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(stage.saved(), [0, 0]);
+    assert!(Frame::read(&stage.folder()).is_some());
+    let marks = stage.folder().names().unwrap();
+    assert!(
+        !marks.iter().any(|n| n.starts_with(crate::running::PREFIX)),
+        "{marks:?}"
+    );
+}
+
+#[gpui::test]
+fn a_change_just_made_is_kept_without_a_question(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.change(APPEARANCE, 1, window, cx);
+        assert!(!s.may_close(window, cx));
+    });
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.cx.windows().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(stage.saved(), [1, 0]);
+}
+
+/// A disk that holds the new content back until it is let go of.
+fn late_disk(stage: &Stage) -> (std::sync::mpsc::Sender<()>, Folder) {
+    let (go, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let folder = Folder::with_fault(&stage.temp.0, move |step, name| {
+        if step == Step::Write && name == FILE {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        }
+        None
+    });
+    (go, folder)
+}
+
+fn start_late<'a>(
+    stage: &Stage,
+    cx: &'a mut TestAppContext,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Entity<Shell>,
+    &'a mut VisualTestContext,
+) {
+    let (go, folder) = late_disk(stage);
+    let (shell, cx) = stage.start_with(cx, |start| {
+        let (to, of) = (start.mail.clone(), folder.clone());
+        let keeper = Keeper::start(
+            move || Store::open(of, &ITEMS, false),
+            move |a| to.send(Letter::Keeper(a)),
+        );
+        start.ending = Arc::new(Ending::new(folder, keeper, OWN, None));
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.change(APPEARANCE, 2, window, cx);
+        assert!(!s.may_close(window, cx));
+        // Nothing would say whether this one was kept.
+        s.change(INTERVAL, 1, window, cx);
+        assert_eq!(s.settings.value(INTERVAL), 0);
+    });
+    until(&shell, cx, |s| s.asking.is_some());
+    assert_eq!(asks(&shell, cx), Some(Question::Leave(Failure::Late)));
+    (go, shell, cx)
+}
+
+#[gpui::test]
+fn what_is_given_up_while_the_disk_is_late_is_not_kept_after_all(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (go, shell, cx) = start_late(&stage, cx);
+    wait(&shell, cx);
+    key(cx, "tab");
+    assert_eq!(at(&shell, cx), controls::CONFIRM);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(go);
+    });
+    key(cx, "enter");
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(stage.saved(), [0, 0]);
+}
+
+#[gpui::test]
+fn what_a_late_disk_keeps_after_all_needs_no_answer(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (go, _shell, cx) = start_late(&stage, cx);
+    drop(go);
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.cx.windows().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(stage.saved(), [2, 0]);
+}
+
+#[gpui::test]
+fn settings_that_cannot_be_read_lock_until_there_is_a_choice(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    for choice in [1, 2] {
+        let mut store = Store::open(stage.folder(), &ITEMS, false);
+        store
+            .save(&Changes::from([(APPEARANCE, choice)]), 0)
+            .unwrap();
+    }
+    std::fs::write(stage.temp.0.join(FILE), "{").unwrap();
+    let (shell, cx) = stage.start(cx);
+    let names = shell.update(cx, |s, _| s.controls.borrow().names());
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("appearance") || n == "reset"),
+        "{names:?}"
+    );
+    press(&shell, cx, "broken-previous");
+    until(&shell, cx, |s| !s.settings.is_locked());
+    assert_eq!(shell.update(cx, |s, _| s.settings.value(APPEARANCE)), 1);
+    assert!(stage
+        .temp
+        .0
+        .join(KEPT)
+        .join("settings-000001.json")
+        .exists());
+    let done = shell.update(cx, |s, _| s.done.clone()).unwrap();
+    assert!(done.contains(r"data\kept\settings-000001.json"), "{done}");
+}
+
+#[gpui::test]
+fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start_with(cx, |s| s.before = Before::Badly);
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let said = shell.update(cx, |s, _| s.aloud.said().clone());
+    assert_eq!(said, words::ENDED_BADLY.text());
+    press(&shell, cx, "ended-dismiss");
+    assert!(shell.update(cx, |s, _| s.notices().is_empty()));
+
+    let tell = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.done = None;
+            s.read_out(cx);
+            s.done = Some("twice".into());
+            s.read_out(cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().clone())
+    };
+    let (one, two) = (tell(cx), tell(cx));
+    assert!(one != two && one.trim() == two.trim());
+}
+
+#[gpui::test]
+fn an_administrator_opens_no_folder(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start_with(cx, |s| s.elevated = true);
+    press(&shell, cx, "log-open");
+    let done = shell.update(cx, |s, _| s.done.clone());
+    let told = words::OPEN_FOLDER_ADMINISTRATOR.with(&[r"data\log"]);
+    assert_eq!(done.as_ref(), Some(&told));
+
+    // Read away and done again, it is read out again.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let first = shell.update(cx, |s, _| s.aloud.said().clone());
+    assert_eq!(first, told);
+    press(&shell, cx, "done-dismiss");
+    press(&shell, cx, "log-open");
+    let second = shell.update(cx, |s, _| s.aloud.said().clone());
+    assert!(second != first && told == second.trim(), "{second:?}");
+}
+
+/// Two notices without a button, in a window that is too small for them.
+#[gpui::test]
+fn the_keyboard_gets_to_all_that_is_told(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let odd = r#"{"format":1,"items":{"appearance":"odd","interval":"odd"}}"#;
+    std::fs::write(stage.temp.0.join(FILE), odd).unwrap();
+    let (shell, cx) = stage.start_with(cx, |start| start.look.text = 2.);
+    cx.simulate_resize(gpui::size(px(640.), px(240.)));
+    next_frame(&shell, cx);
+    next_frame(&shell, cx);
+    let (notices, page) =
+        shell.update(cx, |s, _| (s.notices_scroll.clone(), s.page_scroll.clone()));
+    assert!(notices.max_offset().y > px(0.), "they do not fit");
+    tab_to(&shell, cx, controls::NOTICES);
+    key(cx, "end");
+    assert_eq!(notices.offset().y, -notices.max_offset().y);
+    assert_eq!(page.offset().y, px(0.));
+    key(cx, "home");
+    assert_eq!(notices.offset().y, px(0.));
+    tab_to(&shell, cx, Page::Settings.key());
+    key(cx, "end");
+    assert_eq!(notices.offset().y, px(0.));
+    assert!(page.offset().y < px(0.));
+}
+
+#[gpui::test]
+fn what_is_not_known_is_not_said_to_be_nothing(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    until(&shell, cx, |s| s.log == Shown::Unavailable(Lack::Unknown));
+    press(&shell, cx, "log-clear");
+    wait(&shell, cx);
+    key(cx, "tab");
+    key(cx, "enter");
+    until(&shell, cx, |s| s.done.is_some());
+    let done = shell.update(cx, |s, _| s.done.clone()).unwrap();
+    let late = words::LOG_NOT_CLEARED.with(&[&words::WHY_LATE.text()]);
+    assert_eq!(done, late, "it is not said to be cleared");
+}
+
+#[cfg(feature = "trial")]
+#[gpui::test]
+fn a_page_that_breaks_down_leaves_the_others(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    shell.update(cx, |s, cx| {
+        s.trial.fails = true;
+        cx.notify();
+    });
+    press(&shell, cx, "page-trial");
+    let is_broken =
+        |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.broken.contains(&Page::Trial));
+    assert!(is_broken(cx));
+    press(&shell, cx, "page-retry");
+    assert!(is_broken(cx), "it breaks down again, and no more is tried");
+    press(&shell, cx, "page-settings");
+    press(&shell, cx, "interval-1");
+    assert_eq!(shell.update(cx, |s, _| s.settings.value(INTERVAL)), 1);
+    press(&shell, cx, "page-trial");
+    shell.update(cx, |s, _| s.trial.fails = false);
+    press(&shell, cx, "page-retry");
+    assert!(!is_broken(cx));
+    for _ in 0..3 {
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+    }
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
+}
+
+/// SM-REQ-114, 529: what became of a big group and that nothing is chosen any more come at the same time.
+#[gpui::test]
+fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    let say = |all: &[&str], cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            for word in all {
+                s.say(word.to_string().into(), cx);
+            }
+        });
+        let said = shell.update(cx, |s, _| s.aloud.said().to_string());
+        cx.run_until_parked();
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+        said
+    };
+    assert_eq!(say(&["one", "two", "two"], cx), "one two");
+    // They were drawn, and are not read out again; the same once more is new.
+    assert_eq!(say(&["three"], cx), "three");
+    assert_eq!(say(&["three"], cx), "three ");
+    // So are two of them.
+    assert_eq!(say(&["one", "two"], cx), "one two");
+    assert_eq!(say(&["one", "two"], cx), "one two ");
+    assert_eq!(say(&["one", "two"], cx), "one two");
+}
+
+/// SM-REQ-114: what became of something is there for its time, although the page that broke down with it is tried again at once.
+#[gpui::test]
+fn trying_a_page_again_takes_no_other_news_away(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.say("done".into(), cx);
+        s.broke(Page::About);
+    });
+    cx.run_until_parked();
+    let said = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.aloud.said().to_string());
+    let both = said(cx);
+    let broken = words::PAGE_FAILED.with(&[&Page::About.name().text()]);
+    assert!(
+        both.starts_with("done ") && both.contains(&*broken),
+        "{both}"
+    );
+    shell.update(cx, |s, cx| s.retry_page(Page::About, cx));
+    cx.run_until_parked();
+    assert_eq!(said(cx), both);
+    cx.executor()
+        .advance_clock(NEWS_STAY - Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(said(cx), both);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(said(cx), "");
+}
+
+/// SM-REQ-114, 529: a screen reader is told that there is something new, and asks for it a little later.
+#[gpui::test]
+fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    let say = |word: &str, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| s.say(word.to_owned().into(), cx));
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    let after = |time: Duration, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    let least = Duration::from_millis(1);
+    assert_eq!(say("one", cx), "one");
+    assert_eq!(say("two", cx), "one");
+    assert_eq!(say("three", cx), "one");
+    assert_eq!(say("three", cx), "one");
+    assert_eq!(after(NEWS_STAY - least, cx), "one");
+    assert_eq!(after(least, cx), "two three");
+    // Those are news as well, and the same once more is new.
+    assert_eq!(say("two three", cx), "two three");
+    assert_eq!(after(NEWS_STAY, cx), "two three ");
+    assert_eq!(after(NEWS_STAY, cx), "two three ");
+    // Of where the person is only the last is read out after them, and then nothing holds it up.
+    let moves = |value: &str, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.read_aloud(value);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    assert_eq!(say("done", cx), "done");
+    for value in ["1", "2", "3"] {
+        assert_eq!(moves(value, cx), "done");
+    }
+    assert_eq!(after(NEWS_STAY, cx), "3");
+    for value in ["4", "5"] {
+        assert_eq!(moves(value, cx), value);
+    }
+}
+
+#[test]
+fn a_press_counts_by_when_it_began_itself() {
+    let key = |name: &'static str| gpui::Keystroke::parse(name).unwrap();
+    let down = |name: &'static str| gpui::KeyDownEvent {
+        keystroke: key(name),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let up = |name: &'static str| gpui::KeyUpEvent {
+        keystroke: key(name),
+    };
+    let pointer_down = |button| gpui::MouseDownEvent {
+        button,
+        ..Default::default()
+    };
+    let pointer_up = |button| gpui::MouseUpEvent {
+        button,
+        ..Default::default()
+    };
+    let (left, right) = (gpui::MouseButton::Left, gpui::MouseButton::Right);
+    let mut armed = Armed::default();
+    // Held since before, and all else goes down once it counts.
+    armed.pointer_down(&pointer_down(left), false);
+    armed.pointer_down(&pointer_down(right), true);
+    armed.key_down(&down("a"), true);
+    armed.key_down(&down("enter"), true);
+    armed.pointer_up(&pointer_up(left));
+    assert!(!armed.take());
+    armed.key_up(&up("a"));
+    assert!(!armed.take());
+    armed.key_up(&up("enter"));
+    assert!(armed.take() && !armed.take(), "it counts once");
+    armed.key_down(
+        &gpui::KeyDownEvent {
+            is_held: true,
+            ..down("space")
+        },
+        true,
+    );
+    armed.key_up(&up("space"));
+    assert!(!armed.take());
+    // Both keys at once: the early one goes up first.
+    armed.key_down(&down("enter"), false);
+    armed.key_down(&down("space"), true);
+    armed.key_up(&up("enter"));
+    assert!(!armed.take());
+    armed.key_up(&up("space"));
+    assert!(armed.take());
+    armed.pointer_down(&pointer_down(left), true);
+    armed.pointer_up(&pointer_up(left));
+    assert!(armed.take());
+}

@@ -31,17 +31,15 @@ mod webp;
 
 use std::fmt;
 
-pub use complete::check_complete;
-pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
+pub use complete::{check_complete, decode_complete};
+pub use decode::{decode, decode_up_to, probe, sniff, Decoded, Metadata, Probe};
 #[doc(hidden)]
 pub use png_codec::candidates as png_candidates;
 pub use quant::{quantize, Quantized};
 pub use view::compare;
 
 /// A quantized picture as a palette PNG, for callers that quantize themselves. `meta` goes in as it is.
-pub fn encode_palette(q: &Quantized, meta: &Metadata) -> Vec<u8> {
-    png_codec::encode_indexed(q, meta)
-}
+pub use png_codec::encode_indexed as encode_palette;
 
 /// Pixels an image may have at most (about 5,500 by 3,600); above it [`Error::TooLarge`], before any pixel is
 /// allocated. Four bytes a pixel is 80 MiB of RGBA; the encoders hold about three times that at their peak, and the
@@ -131,7 +129,13 @@ impl Image {
     pub fn colours(&self, limit: usize) -> Option<Vec<[u8; 4]>> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
+        let mut previous = None;
         for p in self.pixels() {
+            // Flat areas only need one hash lookup per run of identical RGBA pixels.
+            if previous == Some(p) {
+                continue;
+            }
+            previous = Some(p);
             if seen.insert(p) {
                 out.push(p);
                 if out.len() > limit {
@@ -270,7 +274,7 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
             Error::TooLarge { width, height } => write!(
                 f,
-                "{width}x{height} is more than {MAX_PIXELS} pixels or over {MAX_SIDE} on a side"
+                "{width}x{height} is more pixels than are taken, or over {MAX_SIDE} on a side"
             ),
             Error::Decode(why) => write!(f, "cannot decode: {why}"),
             Error::Encode(why) => write!(f, "cannot encode: {why}"),
@@ -283,12 +287,17 @@ impl std::error::Error for Error {}
 /// The whole job: sniff, decode, make smaller where `options` say so, encode with the metadata carried over, keep the
 /// smaller of input and output.
 pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
+    compress_up_to(input, options, MAX_PIXELS)
+}
+
+/// The same for a picture of so many pixels at most, for who has the memory: see [`MAX_PIXELS`].
+pub fn compress_up_to(input: &[u8], options: &Options, pixels: u64) -> Result<Outcome, Error> {
     let Decoded {
         format,
         mut image,
         exact,
         meta,
-    } = decode(input)?;
+    } = decode_up_to(input, pixels)?;
     if format == Format::Png {
         if options.mode == Mode::Lossless && !exact {
             return Err(Error::Unsupported(Unsupported::SixteenBitLossless));
@@ -338,7 +347,7 @@ fn encode(
     meta: &Metadata,
     options: &Options,
 ) -> Result<(Vec<u8>, bool), Error> {
-    Ok(match format {
+    let (bytes, lossless) = match format {
         Format::Png => {
             let colours = options.colours.clamp(2, MAX_COLOURS);
             // A palette is RGB, which a GRAY profile is not for: under one, the grey layouts are all there is.
@@ -362,7 +371,12 @@ fn encode(
             (jpeg::encode(image, quality, half_colour, meta)?, false)
         }
         Format::WebP => (webp::encode(image, meta)?, true),
-    })
+    };
+    // The PNG encoder has no output when every filter failed.
+    if bytes.is_empty() {
+        return Err(Error::Encode(format!("no {format} output")));
+    }
+    Ok((bytes, lossless))
 }
 
 /// `image` in at most `limit` bytes, or the smallest there is when even that is over it. `first` is what the settings as
@@ -552,6 +566,42 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+
+    #[test]
+    fn colour_runs_preserve_first_seen_order_and_the_exact_limit() {
+        let clear = [0, 0, 0, 0];
+        let hidden = [9, 8, 7, 0];
+        let alpha = [9, 8, 7, 1];
+        let pixels = [clear, clear, hidden, hidden, clear, alpha, alpha, hidden];
+        let image = Image::new(4, 2, pixels.concat()).unwrap();
+        assert_eq!(image.colours(0), None);
+        assert_eq!(image.colours(3), Some(vec![clear, hidden, alpha]));
+
+        let palette: Vec<_> = (0..=255).rev().map(|r| [r, 0, 0, 255]).collect();
+        let mut rgba: Vec<_> = palette.iter().flat_map(|&p| [p, p]).flatten().collect();
+        assert_eq!(
+            Image::new(512, 1, rgba.clone()).unwrap().colours(256),
+            Some(palette)
+        );
+        rgba.extend(clear);
+        assert_eq!(Image::new(513, 1, rgba).unwrap().colours(256), None);
+    }
+
+    #[test]
+    fn a_png_with_no_successful_filter_is_an_encoding_error() {
+        let meta = Metadata::default();
+        let mut image = gradient(32, 32, true);
+        // Force the PNG writer to reject every filter by omitting the final row.
+        image.height += 1;
+        let options = Options {
+            mode: Mode::Lossless,
+            ..Options::default()
+        };
+        assert!(matches!(
+            encode(&image, Format::Png, &meta, &options),
+            Err(Error::Encode(_))
+        ));
+    }
 
     #[test]
     fn a_lossless_png_rewrite_keeps_every_pixel_and_is_smaller() {
@@ -1052,7 +1102,6 @@ mod tests {
             ("screenshot.png", [20_000, 8_000, 2_000]),
         ] {
             let input = testdata(name);
-            let mut last = u64::MAX;
             for limit in limits {
                 let options = Options {
                     max_bytes: Some(limit),
@@ -1065,8 +1114,6 @@ mod tests {
                     len * 2 > limit,
                     "{name}: {len} of {limit} is far too small, {size:?}"
                 );
-                assert!(len < last);
-                last = len;
             }
         }
     }

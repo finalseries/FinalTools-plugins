@@ -1,0 +1,175 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "无处不在",
+    "trans": [
+     {
+      "value": "Everywhere",
+      "support": 1378
+     },
+     {
+      "value": "Ubiquitous",
+      "support": 1091
+     },
+     {
+      "value": "Pervasiveness",
+      "support": 233
+     }
+    ]
+   },
+   {
+    "key": "电视无处不在",
+    "trans": [
+     {
+      "value": "TV Everywhere"
+     },
+     {
+      "value": "TV Anywhere"
+     },
+     {
+      "value": "TVE"
+     }
+    ]
+   },
+   {
+    "key": "爱无处不在",
+    "trans": [
+     {
+      "value": "Love Is All Around"
+     },
+     {
+      "value": "Love is everywhere"
+     }
+    ]
+   },
+   {
+    "key": "无处不在的",
+    "trans": [
+     {
+      "value": "Ubiquitous"
+     },
+     {
+      "value": "ubiquitous a. appearing or existing everywhere"
+     },
+     {
+      "value": "omnipresent"
+     },
+     {
+      "value": "pervasive"
+     }
+    ]
+   }
+  ]
+ },
+ "blng_sents_part": {
+  "sentence-count": 30,
+  "sentence-pair": [
+   {
+    "sentence": "事实上，塑料在我们身边无处不在。",
+    "sentence-eng": "事实上，塑料在我们身边<b>无处</b><b>不在</b>。",
+    "sentence-translation": "In fact, plastic is everywhere around us."
+   },
+   {
+    "sentence": "你总是在那里，你无处不在。",
+    "sentence-eng": "你总是在那里，你<b>无处</b><b>不在</b>。",
+    "sentence-translation": "You're always there. You're everywhere."
+   },
+   {
+    "sentence": "在我们的日常生活中，化学无处不在。",
+    "sentence-eng": "在我们的日常生活中，化学<b>无处</b><b>不在</b>。",
+    "sentence-translation": "Chemistry is everywhere in our daily life."
+   }
+  ],
+  "more": "blng_sents"
+ },
+ "input": "无处不在",
+ "ce": {
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "adv.",
+         "i": [
+          "",
+          {
+           "#text": "everywhere",
+           "@action": "link",
+           "@href": "app:ds:everywhere"
+          }
+         ],
+         "#tran": "到处，处处；每个地方，所有地方；"
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "n.",
+         "i": [
+          "",
+          {
+           "#text": "ubiquity",
+           "@action": "link",
+           "@href": "app:ds:ubiquity"
+          }
+         ],
+         "#tran": "普遍存在，无处不在，到处存在；"
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "adv.",
+         "i": [
+          "",
+          {
+           "#text": "anywhere",
+           "@action": "link",
+           "@href": "app:ds:anywhere"
+          }
+         ],
+         "#tran": "在任何地方；无论何处；任何地方；"
+        }
+       }
+      ]
+     }
+    ],
+    "return-phrase": {
+     "l": {
+      "i": "无处不在"
+     }
+    }
+   }
+  ]
+ },
+ "meta": {
+  "input": "无处不在",
+  "guessLanguage": "zh",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "blng_sents_part",
+   "ce",
+   "meta",
+   "simple"
+  ]
+ },
+ "le": "en",
+ "lang": "eng"
+}

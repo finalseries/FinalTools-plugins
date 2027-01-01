@@ -1,10 +1,12 @@
 //! The same part of a picture before and after, pixel for pixel, for the person to judge the loss by. A whole picture made
 //! small enough for a panel would hide what the compression did.
 
+mod region;
+
 use image::metadata::Orientation;
 use image::{DynamicImage, RgbaImage};
 
-use crate::{decode, resize, Error, Image, Metadata};
+use crate::{decode, resize, Error, Image};
 
 /// The transparent line between the two, in pixels.
 const BETWEEN: u32 = 4;
@@ -13,29 +15,31 @@ const BETWEEN: u32 = 4;
 /// left the same part of `before`, brought to the same size when `after` has fewer pixels. Both the way round a viewer
 /// shows them, each by its own EXIF.
 pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    let (old, new) = (shown(before)?, shown(after)?);
-    // The whole of it, as the result was made: a part cut out first would start and end between two pixels.
-    let old = if (old.width, old.height) == (new.width, new.height) {
-        old
-    } else {
-        resize::to(&old, new.width, new.height)
-    };
+    // Keep only the result's crop while decoding the original. Two full inputs can exceed the panel's pixel budget.
+    let new = shown(after)?;
+    let target = (new.width, new.height);
     let (w, h) = (width.clamp(1, new.width), height.clamp(1, new.height));
     let (x, y) = busiest(&new, w, h);
-    let part = |image: &Image| pixels(crop(image, x, y, w, h));
-    let (left, right) = (part(&old)?, part(&new)?);
+    let right = pixels(crop(&new, x, y, w, h))?;
+    drop(new);
+    let left = pixels(region::original(shown(before)?, target, x, y, w, h))?;
     let mut both = RgbaImage::new(2 * w + BETWEEN, h);
     image::imageops::replace(&mut both, &left, 0, 0);
     image::imageops::replace(&mut both, &right, i64::from(w + BETWEEN), 0);
-    let both = Image {
-        width: both.width(),
-        height: h,
-        rgba: both.into_raw(),
-    };
-    Ok(crate::png_codec::encode_lossless(
-        &both,
-        &Metadata::default(),
-    ))
+    preview_png(&both).map_err(|e| Error::Encode(e.to_string()))
+}
+
+/// The panel needs the pixels right away. Only saved files need the search for the smallest PNG.
+fn preview_png(image: &RgbaImage) -> Result<Vec<u8>, png::EncodingError> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, image.width(), image.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(image.as_raw())?;
+    writer.finish()?;
+    Ok(bytes)
 }
 
 /// The picture the way round a viewer shows it.
@@ -119,10 +123,20 @@ mod tests {
     use super::*;
     use crate::decode::fixtures::*;
     use crate::testing::*;
-    use crate::{compress, Options, Outcome};
+    use crate::{compress, Metadata, Options, Outcome};
 
     fn png(image: &Image) -> Vec<u8> {
         crate::png_codec::encode_lossless(image, &Metadata::default())
+    }
+
+    #[test]
+    fn preview_keeps_hidden_colour_partial_alpha_and_the_transparent_gap() {
+        let left = flat(2, 1, &[[17, 33, 99, 0]]);
+        let right = flat(2, 1, &[[31, 95, 3, 128]]);
+        let view = compare(&png(&left), &png(&right), 300, 160).unwrap();
+        let both = decode(&view).unwrap().image;
+        assert_eq!((both.width, both.height), (8, 1));
+        assert_eq!(both.rgba, [left.rgba, vec![0; 16], right.rgba].concat());
     }
 
     /// The two halves of a view.

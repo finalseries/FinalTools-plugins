@@ -1,4 +1,4 @@
-//! The currencies: their codes, what they are called and how many decimals their amounts are written with.
+//! The currencies and the coins: their codes, what they are called and how many decimals their amounts are written with.
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Currency {
@@ -9,15 +9,28 @@ pub struct Currency {
     pub decimals: usize,
     /// What else it is called, apart by spaces, as [`crate::typed::plain`] has it.
     pub also: &'static str,
+    /// What CoinGecko calls a coin. Empty for what a state gives out.
+    pub coin: &'static str,
+}
+
+impl Currency {
+    pub fn is_coin(&self) -> bool {
+        !self.coin.is_empty()
+    }
 }
 
 /// What a person who has chosen nothing sees, after the currency of their own region.
 pub const COMMON: [&str; 7] = ["CNY", "USD", "EUR", "JPY", "HKD", "GBP", "TWD"];
+/// The coins that follow them.
+pub const COMMON_COINS: [&str; 5] = ["BTC", "ETH", "SOL", "BNB", "XRP"];
+
+/// The currencies first: an unfinished word is one of theirs before it is a coin's.
+pub fn all() -> impl Iterator<Item = &'static Currency> {
+    CURRENCIES.iter().chain(&COINS)
+}
 
 pub fn by_code(code: &str) -> Option<&'static Currency> {
-    CURRENCIES
-        .iter()
-        .find(|c| c.code.eq_ignore_ascii_case(code))
+    all().find(|c| c.code.eq_ignore_ascii_case(code))
 }
 
 const fn c(
@@ -31,8 +44,55 @@ const fn c(
         name,
         decimals,
         also,
+        coin: "",
     }
 }
+
+const fn x(
+    code: &'static str,
+    name: &'static str,
+    decimals: usize,
+    coin: &'static str,
+    also: &'static str,
+) -> Currency {
+    Currency {
+        code,
+        name,
+        decimals,
+        also,
+        coin,
+    }
+}
+
+/// The ones with the most in them, but for those that stand for something else. Those that are a dollar are there under the
+/// names people pay with.
+#[rustfmt::skip]
+pub static COINS: [Currency; 24] = [
+    x("BTC", "比特币", 6, "bitcoin", "₿ 大饼 bitcoin"),
+    x("ETH", "以太坊", 4, "ethereum", "以太币 以太 ethereum ether"),
+    x("USDT", "泰达币", 2, "tether", "₮ 泰达 tether"),
+    x("BNB", "币安币", 4, "binancecoin", "币安"),
+    x("SOL", "Solana", 4, "solana", "索拉纳"),
+    x("XRP", "瑞波币", 2, "ripple", "瑞波 ripple"),
+    x("USDC", "USDC", 2, "usd-coin", ""),
+    x("DOGE", "狗狗币", 2, "dogecoin", "狗币 dogecoin"),
+    x("TRX", "波场币", 2, "tron", "波场 tron"),
+    x("ADA", "艾达币", 2, "cardano", "cardano"),
+    x("LINK", "Chainlink", 4, "chainlink", ""),
+    x("XLM", "恒星币", 2, "stellar", "stellar"),
+    x("BCH", "比特币现金", 4, "bitcoin-cash", ""),
+    x("LTC", "莱特币", 4, "litecoin", "litecoin"),
+    x("AVAX", "雪崩币", 4, "avalanche-2", "avalanche"),
+    x("DOT", "波卡", 4, "polkadot", "波卡币 polkadot"),
+    x("UNI", "Uniswap", 4, "uniswap", ""),
+    x("ETC", "以太经典", 4, "ethereum-classic", ""),
+    x("FIL", "Filecoin", 4, "filecoin", "文件币"),
+    x("ATOM", "Cosmos", 4, "cosmos", ""),
+    x("AAVE", "Aave", 4, "aave", ""),
+    x("XMR", "门罗币", 4, "monero", "门罗 monero"),
+    x("ZEC", "大零币", 4, "zcash", "zcash"),
+    x("DAI", "Dai", 2, "dai", ""),
+];
 
 /// The ones asked for most come first: that is the order in which an unfinished word is completed.
 #[rustfmt::skip]
@@ -206,15 +266,21 @@ mod tests {
     #[test]
     fn every_name_is_one_currencys_and_as_it_is_looked_for() {
         let mut seen = Vec::new();
-        for c in &CURRENCIES {
-            assert!(c.code.len() == 3 && c.code.bytes().all(|b| b.is_ascii_uppercase()));
+        for c in all() {
+            let length = if c.is_coin() { 3..=4 } else { 3..=3 };
+            assert!(length.contains(&c.code.len()));
+            assert!(c.code.bytes().all(|b| b.is_ascii_uppercase()));
             let code = c.code.to_lowercase();
-            for word in c.also.split_whitespace().chain([c.name, &code]) {
+            let name = plain(c.name);
+            // A coin may be called by its code.
+            let name = Some(name.as_str()).filter(|n| *n != code);
+            for word in c.also.split_whitespace().chain(name).chain([&*code]) {
                 assert_eq!(plain(word), word, "{}", c.code);
                 assert!(!seen.contains(&word.to_string()), "{word} is there twice");
                 seen.push(word.to_string());
             }
         }
-        assert!(COMMON.iter().all(|c| by_code(c).is_some()));
+        assert!(COMMON.iter().all(|c| !by_code(c).unwrap().is_coin()));
+        assert!(COMMON_COINS.iter().all(|c| by_code(c).unwrap().is_coin()));
     }
 }

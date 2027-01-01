@@ -1,0 +1,29 @@
+[package]
+name = "convert"
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "格式转换, the FinalTools plug-in: pictures and PDFs, films and sounds into each other, by dragging them with Ctrl held onto a ring at the pointer, or onto the panel."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `convert.exe`.
+[[bin]]
+name = "convert-plugin"
+path = "src/main.rs"
+
+[dependencies]
+convert-core = { path = "../../crates/convert-core", version = "0.1.0" }
+drag-ring = { path = "../../crates/drag-ring", version = "0.1.0" }
+file-menu = { path = "../../crates/file-menu", version = "0.1.0" }
+ring-link = { path = "../../crates/ring-link", version = "0.1.0" }
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

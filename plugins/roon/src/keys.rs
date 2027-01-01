@@ -1,4 +1,4 @@
-//! The hotkeys that work while no panel is open: what each does, and which keys the person gave it.
+//! The hotkeys that work while no window is open: what each does, and which keys the person gave it.
 
 use std::fmt;
 
@@ -41,6 +41,19 @@ impl Keys {
             Press::Previous => &mut self.previous,
             Press::Next => &mut self.next,
         } = keys;
+    }
+
+    /// With one that is easily pressed wherever there was none. What the person chose stays, also when it is one of these.
+    pub fn filled(&self) -> Keys {
+        let mut all = self.clone();
+        let good = ["Ctrl+Alt+P", "Ctrl+Alt+Left", "Ctrl+Alt+Right"];
+        for (press, good) in Press::ALL.into_iter().zip(good) {
+            let used = Press::ALL.into_iter().any(|p| all.of(p) == good);
+            if all.of(press).is_empty() && !used {
+                all.set(press, good.into());
+            }
+        }
+        all
     }
 
     /// Those that are to be heard.
@@ -154,6 +167,19 @@ mod tests {
         }
         let (mods, key) = (3, 0x50);
         assert_eq!(Combo::read("Ctrl+Alt+P"), Some(Combo { mods, key }));
+    }
+
+    #[test]
+    fn only_where_there_is_none_one_is_filled_in() {
+        let all = Keys::default().filled();
+        assert_eq!(all.combos().len(), 3);
+        assert_eq!(all.filled(), all);
+        let mut own = Keys::default();
+        own.set(Press::Play, "Ctrl+Alt+Right".into());
+        let filled = own.filled();
+        assert_eq!(filled.play, "Ctrl+Alt+Right");
+        assert_eq!(filled.previous, "Ctrl+Alt+Left");
+        assert_eq!(filled.next, "", "one is for one");
     }
 
     #[test]

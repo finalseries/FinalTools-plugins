@@ -1,5 +1,5 @@
-//! The monitors through Windows' monitor configuration functions (`Dxva2`), which speak DDC/CI over the picture's cable;
-//! and which window is in front.
+//! The monitors through Windows' monitor configuration functions (`Dxva2`), which speak DDC/CI over the picture's cable,
+//! a laptop's own screen through [`Own`]; and which window is in front.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFOEXW, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{self, until_nul, Target};
 use crate::desk::{Desk, Screen};
 use crate::maker;
+use crate::own::Own;
 use crate::place::{self, Area};
 
 /// How often a monitor is asked before it counts as one that does not answer, and how long it is left alone in between.
@@ -36,6 +37,7 @@ const LOOKS: usize = 10;
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
 pub struct Monitors {
+    pub off_ready: Box<dyn Fn(bool)>,
     /// FinalTools, which started this program.
     host: Option<u32>,
     /// The input window: the first one of FinalTools' that was seen in front, as the person may have gone to another
@@ -51,6 +53,9 @@ pub struct Monitors {
     missed: bool,
     /// The numbers the panel knows the monitors by: a monitor's is one more than its place here.
     keys: Vec<Key>,
+    own: Own,
+    /// There is one built-in screen and no other.
+    only: bool,
 }
 
 /// What makes a monitor the same one: the part of the desktop, which of those behind it, and Windows' path of it, since
@@ -98,6 +103,8 @@ struct Open {
     handle: Handle,
     /// The monitor's own numbers for the darkest and the brightest, as it said last: they may change with its mode.
     range: Cell<Option<(u32, u32)>>,
+    /// Windows' path of it, for a built-in one, which is not asked over the cable. Empty when Windows does not say.
+    own: Option<String>,
 }
 
 /// A monitor's, let go with this.
@@ -178,6 +185,7 @@ fn raw(min: u32, percent: i32, max: u32) -> u32 {
 impl Monitors {
     pub fn new() -> Monitors {
         Monitors {
+            off_ready: Box::new(|_| ()),
             host: parent(),
             window: None,
             places: Vec::new(),
@@ -187,6 +195,8 @@ impl Monitors {
             told: None,
             missed: false,
             keys: Vec::new(),
+            own: Own::default(),
+            only: false,
         }
     }
 
@@ -221,12 +231,12 @@ impl Monitors {
         Some((front.0 as isize, self.window?))
     }
 
-    /// The monitor the input window is on, or the main one.
+    /// The monitor the input window is on, or zero when it is unknown.
     fn here(&mut self) -> isize {
         self.windows();
-        let window = HWND(self.window.unwrap_or(0) as *mut _);
-        // SAFETY: a window that is gone, or none, gives the main monitor.
-        unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY) }.0 as isize
+        let Some(window) = self.window else { return 0 };
+        // SAFETY: a window that is gone gives no monitor.
+        unsafe { MonitorFromWindow(HWND(window as *mut _), MONITOR_DEFAULTTONULL) }.0 as isize
     }
 }
 
@@ -246,6 +256,7 @@ impl Desk for Monitors {
         if self.told.is_some() && !anew && same {
             return None;
         }
+        self.only = targets.iter().filter(|t| t.built_in).count() == 1;
         let mut old = std::mem::take(&mut self.open);
         let mut about = Vec::new();
         let mut areas = Vec::new();
@@ -263,7 +274,13 @@ impl Desk for Monitors {
                         let (device, path) = (place.device.clone(), path.clone());
                         let id = self.id(Key { device, nth, path });
                         let range = Cell::new(None);
-                        Open { id, handle, range }
+                        let own = None;
+                        Open {
+                            id,
+                            handle,
+                            range,
+                            own,
+                        }
                     };
                     handles.into_iter().enumerate().map(open).collect()
                 }
@@ -279,18 +296,25 @@ impl Desk for Monitors {
                 first = Some(areas.len());
             }
             let alone = behind.len() == 1;
-            for open in behind {
+            for mut open in behind {
                 // One from before it was known which monitor it is, is none of these yet.
                 let path = &self.keys[open.id as usize - 1].path;
-                about.push(there.filter(|t| alone && t.path == *path));
+                let its = there.filter(|t| alone && t.path == *path);
+                open.own = its
+                    .filter(|t| t.built_in)
+                    .map(|t| t.path.clone().unwrap_or_default());
+                about.push(its);
                 self.open.push(open);
                 areas.push(place.area);
             }
         }
         // With nothing known behind the one the person looks at, the others are still where they are from there.
-        let from = places.iter().find(|p| p.monitor == here);
-        let from = from.or(places.first()).map(|p| p.area);
-        let from = from.unwrap_or_default();
+        let names = match places.iter().find(|p| p.monitor == here) {
+            Some(from) => place::named(&areas, first, &from.area),
+            None => (0..areas.len())
+                .map(|i| (i, format!("屏幕 {}", i + 1)))
+                .collect(),
+        };
         let screen = |(at, place): (usize, String)| {
             let (id, plain) = (self.open[at].id, Screen::default());
             let Some(t): Option<&Target> = about[at] else {
@@ -313,10 +337,7 @@ impl Desk for Monitors {
                 hdr: t.hdr,
             }
         };
-        let screens: Vec<Screen> = place::named(&areas, first, &from)
-            .into_iter()
-            .map(screen)
-            .collect();
+        let screens: Vec<Screen> = names.into_iter().map(screen).collect();
         (self.places, self.targets, self.here) = (places, targets, here);
         let other = self.told.as_ref() != Some(&screens);
         other.then(|| self.told.insert(screens).clone())
@@ -324,12 +345,19 @@ impl Desk for Monitors {
 
     fn read(&mut self, id: u32, once: bool) -> Option<i32> {
         let tries = if once { 1 } else { TRIES };
-        self.open.iter().find(|o| o.id == id)?.read(tries)
+        let one = self.open.iter().find(|o| o.id == id)?;
+        match &one.own {
+            Some(path) => self.own.read(path, self.only),
+            None => one.read(tries),
+        }
     }
 
     fn set(&mut self, id: u32, percent: i32) -> bool {
         let one = self.open.iter().find(|o| o.id == id);
-        one.is_some_and(|o| o.set(percent))
+        one.is_some_and(|one| match &one.own {
+            Some(path) => self.own.set(path, self.only, percent),
+            None => one.set(percent),
+        })
     }
 
     fn rate(&mut self, id: u32, rate: u32, keep: bool) -> bool {
@@ -345,7 +373,7 @@ impl Desk for Monitors {
     }
 
     fn off(&mut self) {
-        config::screens_off();
+        config::screens_off(&self.off_ready);
     }
 
     fn shown(&self) -> bool {
@@ -450,6 +478,7 @@ mod tests {
             id: 1,
             handle: Handle(HANDLE::default()),
             range: Cell::new(None),
+            own: None,
         };
         assert_eq!(one.says(0, 50, 100), Some(50));
         assert_eq!(one.says(0, 25, 50), Some(50));
@@ -499,6 +528,13 @@ mod tests {
             (left == 0).then_some("yes")
         });
         assert_eq!((answer, left), (Some("yes"), 0));
+    }
+
+    #[test]
+    fn no_input_window_means_no_implicit_monitor() {
+        let mut desk = Monitors::new();
+        desk.host = None;
+        assert_eq!(desk.here(), 0);
     }
 
     /// Reads the monitors there are, if any, and changes nothing.

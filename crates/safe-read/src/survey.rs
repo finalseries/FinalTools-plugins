@@ -5,12 +5,13 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStringExt;
 
+use crate::beside;
 use crate::location::{Location, Root};
 use crate::reason::Reason;
 use crate::win::{self, Entry, Facts};
 
 /// Links Windows follows one after another before it takes them for a circle.
-const MAX_LINKS: usize = 63;
+pub(crate) const MAX_LINKS: usize = 63;
 /// What Explorer calls a shortcut: a file that names another, and stays one here.
 const SHORTCUTS: [&str; 3] = ["lnk", "url", "website"];
 
@@ -24,6 +25,18 @@ pub struct Surveyed {
     pub network: bool,
     /// It has a reparse point that is no link: a file of the cloud, or one Windows keeps in another form.
     pub reparse: bool,
+    /// The folder it really is in. None on another computer, and where nobody could tell.
+    pub home: Option<Home>,
+    /// There is no link on the way to it, and it is read only while that is so.
+    pub straight: bool,
+}
+
+/// A folder a file was seen in, behind every link on the way there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home {
+    pub at: Location,
+    /// Another folder may have its place later on, and that is not this one.
+    pub(crate) id: (u64, u128),
 }
 
 /// Why a file is not read.
@@ -33,10 +46,24 @@ pub enum Stop {
     Online(Box<Surveyed>),
     /// It is a link, and this is on another computer.
     Elsewhere(String),
-    Shortcut,
-    Folder,
-    Empty,
+    /// It names something else, and may be read for that.
+    Shortcut(Box<Surveyed>),
+    Folder(Place),
+    /// A disk as a whole.
+    Drive(Location),
+    Empty(Box<Surveyed>),
     Failed(Reason),
+}
+
+/// A folder, behind the link if a link was chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub at: Location,
+    pub modified: Option<u64>,
+    /// On another computer.
+    pub network: bool,
+    /// Its list is online only.
+    pub online: bool,
 }
 
 impl From<u32> for Stop {
@@ -60,21 +87,23 @@ pub(crate) fn why(at: &Location, error: u32) -> Reason {
 /// Looks at the file at `path`. With `fetch` one that is online only is as good as another.
 pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
     let chosen = Location::parse(path).ok_or(Stop::Failed(Reason::Unreadable))?;
+    if chosen.names().is_empty() {
+        // No folder has it in its list.
+        return Err(if chosen.is_share() {
+            Stop::Folder(place(chosen, Entry::of(win::DIRECTORY, 0)))
+        } else {
+            Stop::Drive(chosen)
+        });
+    }
     let mut entry = Windows
         .entry(&chosen)
         .map_err(|e| Stop::Failed(why(&chosen, e)))?;
-    if entry.is_folder() {
-        return Err(Stop::Folder);
-    }
     let mut at = chosen;
     if entry.is_link() {
         (at, entry) = behind(&at)?;
     }
     if entry.is_folder() {
-        return Err(Stop::Folder);
-    }
-    if at.extension().is_some_and(|e| SHORTCUTS.contains(&&*e)) {
-        return Err(Stop::Shortcut);
+        return Err(Stop::Folder(place(at, entry)));
     }
     // Before it is opened: some are fetched by that alone.
     if entry.attributes & win::RECALL_ON_OPEN != 0 && !fetch {
@@ -91,6 +120,8 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
             facts,
             network,
             reparse: entry.is_reparse(),
+            home: None,
+            straight: false,
         })));
     }
     let file = win::open_facts(&at.path()).map_err(|e| Stop::Failed(why(&at, e)))?;
@@ -110,17 +141,45 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
         facts,
         network,
         reparse: entry.is_reparse(),
+        home: if network { None } else { home(&file, &facts) },
+        straight: false,
     };
     if !fetch && (entry.is_online() || win::is_online(facts.attributes)) {
         return Err(Stop::Online(Box::new(here)));
     }
     if facts.size == 0 {
-        return Err(Stop::Empty);
+        return Err(Stop::Empty(Box::new(here)));
+    }
+    if here
+        .at
+        .extension()
+        .is_some_and(|e| SHORTCUTS.contains(&&*e))
+    {
+        return Err(Stop::Shortcut(Box::new(here)));
     }
     Ok(here)
 }
 
-fn is_network(at: &Location) -> bool {
+/// What is known of the folder at `at` without its list. One whose list is online is not opened.
+fn place(at: Location, entry: Entry) -> Place {
+    let opened = (!entry.is_online())
+        .then(|| win::open_facts(&at.path()).ok())
+        .flatten();
+    let network = is_network(&at)
+        || opened.as_ref().is_some_and(|folder| {
+            win::is_remote(folder) || true_location(folder).is_some_and(|at| at.is_share())
+        });
+    let facts = opened.and_then(|folder| win::facts(&folder, network).ok());
+    let modified = facts.map_or(entry.modified, |f| f.modified);
+    Place {
+        at,
+        modified: Some(modified).filter(|&m| m != 0),
+        network,
+        online: entry.is_online() || facts.is_some_and(|f| win::is_online(f.attributes)),
+    }
+}
+
+pub(crate) fn is_network(at: &Location) -> bool {
     match at.root {
         Root::Share { .. } => true,
         Root::Drive(letter) => win::is_network_drive(letter),
@@ -130,6 +189,27 @@ fn is_network(at: &Location) -> bool {
 
 fn true_location(file: &std::os::windows::io::OwnedHandle) -> Option<Location> {
     Location::parse(&win::true_path(file)?)
+}
+
+/// The folder an open file is in: the one at that place that has this very file in it.
+fn home(file: &std::os::windows::io::OwnedHandle, facts: &Facts) -> Option<Home> {
+    let real = real_location(file)?;
+    let at = real.folder();
+    let folder = beside::open_folder(&at).ok()?;
+    let same = win::open_facts_in(&folder, real.name()?).ok()?;
+    let same = win::facts(&same, false).ok()?;
+    if same.id.is_none() || same.id != facts.id {
+        return None;
+    }
+    let id = win::facts(&folder, false).ok()?.id?;
+    Some(Home { at, id })
+}
+
+/// Where a file of this computer is, from the root of its volume. By a drive's letter where the volume has no other name.
+fn real_location(file: &std::os::windows::io::OwnedHandle) -> Option<Location> {
+    let path = win::volume_path(file);
+    let real = path.and_then(|path| Location::parse(&path));
+    real.or_else(|| true_location(file).filter(|at| !is_network(at)))
 }
 
 /// The file behind the link at `link`.
@@ -230,7 +310,7 @@ fn first_link(disk: &impl Disk, to: &Location) -> Result<Result<Entry, usize>, S
     Ok(Ok(entry))
 }
 
-fn lead(link: &Location, target: &Target) -> Result<Location, Stop> {
+pub(crate) fn lead(link: &Location, target: &Target) -> Result<Location, Stop> {
     let text = |t: &[u16]| std::ffi::OsString::from_wide(t);
     match target {
         Target::Whole(t) => Location::parse(&text(t)),
@@ -242,7 +322,7 @@ fn lead(link: &Location, target: &Target) -> Result<Location, Stop> {
 
 /// Reads a reparse point's data as a symbolic link's or a mount point's.
 /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_reparse_data_buffer>
-fn read_link(data: &[u8]) -> Option<Target> {
+pub(crate) fn read_link(data: &[u8]) -> Option<Target> {
     const MOUNT_POINT: u32 = 0xA000_0003;
     const SYMLINK: u32 = 0xA000_000C;
     const RELATIVE: u32 = 1;

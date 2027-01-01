@@ -2,10 +2,13 @@
   "api": 2,
   "id": "preview",
   "name": "文件预览",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "FinalTools",
-  "description": "开发中，还不能显示内容：只安全地读取选中的文件，报告读到了多少。不联网，不保存看过的文件。",
-  "keywords": ["预览", "preview", "yulan"],
+  "description": "在文件资源管理器里按空白键打开预览窗口，查看图片、文本、代码、Markdown、PDF、影片、声音、压缩文件里有什么，以及文件、文件夹、磁盘与快捷方式的信息。在 FinalTools 里搜索文件时，也在结果旁边显示选中的文件：只读取选中的那一个，内容不离开这台电脑。不联网，不保存看过的文件。",
+  "keywords": ["预览", "preview", "yulan", "图片", "文本", "压缩", "视频", "音频"],
   "entry": "preview.exe",
-  "background": true
+  "icon": "icon.png",
+  "background": true,
+  "settings": true,
+  "previews": true
 }

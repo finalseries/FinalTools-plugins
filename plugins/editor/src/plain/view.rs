@@ -7,7 +7,7 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, font, point, px, size, App, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, Font,
-    FontFallbacks, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    FontFallbacks, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
     ScrollDelta, ScrollEvent, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
     WrappedLine,
 };
@@ -22,14 +22,14 @@ const TAB: usize = 4;
 /// A line as it was laid out, with spaces for its tabs.
 struct Laid {
     line: WrappedLine,
-    /// Where each tab is in the text, and how many spaces it got.
+    /// Each tab's source byte offset and the total extra bytes through that tab.
     tabs: Vec<(usize, usize)>,
 }
 
 /// Where a byte of the text is when every tab before it is spaces.
 fn shown(tabs: &[(usize, usize)], at: usize) -> usize {
-    let before = tabs.iter().take_while(|t| t.0 < at);
-    at + before.map(|t| t.1 - 1).sum::<usize>()
+    let before = tabs.partition_point(|&(offset, _)| offset < at);
+    at + tabs[..before].last().map_or(0, |&(_, extra)| extra)
 }
 
 impl Laid {
@@ -39,16 +39,17 @@ impl Laid {
 
     fn real(&self, shown: usize) -> usize {
         let mut more = 0;
-        for &(at, wide) in &self.tabs {
+        for &(at, extra) in &self.tabs {
             let start = at + more;
             if shown <= start {
                 break;
             }
+            let wide = extra - more + 1;
             if shown < start + wide {
                 // Nearer to its beginning or to its end.
                 return at + usize::from(shown - start > wide / 2);
             }
-            more += wide - 1;
+            more = extra;
         }
         shown - more
     }
@@ -57,6 +58,11 @@ impl Laid {
     fn spot(&self, at: usize, row: f32) -> (f32, f32) {
         let spot = self.line.position_for_index(self.shown(at), px(row));
         spot.map_or((0., 0.), |p| (f32::from(p.x), f32::from(p.y)))
+    }
+
+    fn wrap(&self, n: usize) -> usize {
+        let end = self.line.wrap_boundaries()[n];
+        self.line.runs()[end.run_ix].glyphs[end.glyph_ix].index
     }
 
     /// The boxes of a part: left, right and row. `on` is a selection that goes on in the next line.
@@ -70,15 +76,129 @@ impl Laid {
             let b = if n == last {
                 to + if on { 6. } else { 0. }
             } else {
-                let end = &self.line.wrap_boundaries()[n];
-                let end = self.line.runs()[end.run_ix].glyphs[end.glyph_ix].index;
-                let end = self.line.position_for_index(end, px(row));
+                let end = self.line.position_for_index(self.wrap(n), px(row));
                 end.map_or(0., |p| f32::from(p.x))
             };
             (a, b, n)
         });
         boxes.filter(|(a, b, _)| b > a).collect()
     }
+
+    // Like GPUI's x_for_index, take the first matching glyph in paint order. Only
+    // the queries increase. Even with RTL runs, a skipped glyph cannot match later.
+    fn across(&self) -> impl FnMut(usize) -> f32 + '_ {
+        let mut glyphs = self
+            .line
+            .runs()
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .peekable();
+        move |at| {
+            while let Some(glyph) = glyphs.peek() {
+                if glyph.index >= at {
+                    return glyph.position.x.into();
+                }
+                glyphs.next();
+            }
+            self.line.unwrapped_layout.width.into()
+        }
+    }
+
+    // A failed layout may be empty. Unordered wraps and rows that don't round-trip
+    // through spot's pixel coordinates also need the original GPUI lookups.
+    fn can_scan(&self, last: usize, row: f32) -> bool {
+        if last > self.line.len() {
+            return false;
+        }
+        let mut start = 0;
+        for n in 0..self.line.wrap_boundaries().len() {
+            let end = self.wrap(n);
+            if last <= end {
+                break;
+            }
+            let next = n + 1;
+            if end <= start || ((next as f32 * row) / row).round() as usize != next {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
+    /// Walk the line once for the hits, then paint the selection over them.
+    fn highlights(
+        &self,
+        hits: Vec<Range<usize>>,
+        selection: Option<(Range<usize>, bool)>,
+        row: f32,
+        mut paint: impl FnMut(f32, f32, usize, Hsla),
+    ) {
+        let last = hits
+            .last()
+            .map(|r| r.end)
+            .max(selection.as_ref().map(|(r, _)| r.end));
+        let Some(last) = last else { return };
+        let wraps = self.line.wrap_boundaries().len();
+        let single = hits.len() + usize::from(selection.is_some()) == 1;
+        let hits = hits.into_iter().map(|r| (r, theme::found(), false));
+        let marks = hits.chain(selection.map(|(r, on)| (r, theme::selection(), on)));
+        // A single unwrapped mark has no other boxes to share the scan with.
+        if (single && wraps == 0) || !self.can_scan(self.shown(last), row) {
+            for (range, color, on) in marks {
+                for (a, b, n) in self.rows(range, row, on) {
+                    paint(a, b, n, color);
+                }
+            }
+            return;
+        }
+
+        let mut x = self.across();
+        let mut left = x(0);
+        let (mut n, mut at) = (0, 0);
+        for (range, color, on) in marks {
+            let (from, to) = (self.shown(range.start), self.shown(range.end));
+            if from < at {
+                // The selection can start before the last hit.
+                x = self.across();
+                left = x(0);
+                n = 0;
+            }
+            at = to;
+            // position_for_index puts the wrap byte itself on the preceding row.
+            while n < wraps && from > self.wrap(n) {
+                left = x(self.wrap(n));
+                n += 1;
+            }
+            let mut a = x(from) - left;
+            while n < wraps && to > self.wrap(n) {
+                let right = x(self.wrap(n));
+                if right - left > a {
+                    paint(a, right - left, n, color);
+                }
+                left = right;
+                n += 1;
+                a = 0.;
+            }
+            let b = x(to) - left + if on { 6. } else { 0. };
+            if b > a {
+                paint(a, b, n, color);
+            }
+        }
+    }
+}
+
+/// How text looks that is typed right on a page of something else, which then is all there is to see of its box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub family: &'static str,
+    pub bold: bool,
+    pub slanted: bool,
+    /// The height of the font and of a line.
+    pub size: f32,
+    pub row: f32,
+    pub color: Hsla,
+    /// Where lines end.
+    pub wide: Option<f32>,
 }
 
 pub struct PlainView {
@@ -89,6 +209,7 @@ pub struct PlainView {
     pub locked: bool,
     /// One line, as in a box to type a name in.
     single: bool,
+    look: Option<Look>,
     /// How much of that line is left of the box.
     shift: f32,
     zoom: f32,
@@ -119,6 +240,7 @@ impl PlainView {
             mono,
             locked: false,
             single: false,
+            look: None,
             shift: 0.,
             zoom: 1.,
             top: (0, 0.),
@@ -140,11 +262,38 @@ impl PlainView {
         view
     }
 
+    /// A box on a page. `single` is one for a single line.
+    pub fn over(text: &str, look: Look, single: bool, cx: &mut Context<Self>) -> PlainView {
+        let mut view = PlainView::new(text, false, cx);
+        view.look = Some(look);
+        view.single = single;
+        let end = view.buffer.end();
+        view.buffer.select(end, false);
+        view
+    }
+
+    pub fn set_look(&mut self, look: Look, cx: &mut Context<Self>) {
+        if self.look.as_ref() != Some(&look) {
+            self.look = Some(look);
+            self.redraw(cx);
+        }
+    }
+
+    /// How wide and how high its text is.
+    pub fn extent(&mut self, window: &Window) -> (f32, f32) {
+        let mut size = (0f32, 0.);
+        for line in 0..self.buffer.lines().len() {
+            size.1 += self.height(line, window);
+            let laid = &self.lay(line, window).line;
+            size.0 = size.0.max(f32::from(laid.size(px(1.)).width));
+        }
+        size
+    }
+
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.top.1 *= zoom / self.zoom;
         self.zoom = zoom;
-        self.laid.clear();
-        cx.notify();
+        self.redraw(cx);
     }
 
     pub fn redraw(&mut self, cx: &mut Context<Self>) {
@@ -157,11 +306,15 @@ impl PlainView {
     }
 
     fn font(&self) -> Font {
-        let mut one = font(if self.mono {
-            "Consolas"
-        } else {
-            "Microsoft YaHei UI"
+        let mut one = font(match &self.look {
+            Some(look) => look.family,
+            None if self.mono => "Consolas",
+            None => "Microsoft YaHei UI",
         });
+        if let Some(look) = &self.look {
+            one = if look.bold { one.bold() } else { one };
+            one = if look.slanted { one.italic() } else { one };
+        }
         let others = [
             "Microsoft YaHei UI",
             "Microsoft JhengHei UI",
@@ -173,14 +326,23 @@ impl PlainView {
 
     /// Left of the text.
     fn pad(&self) -> f32 {
-        if self.single {
+        if self.look.is_some() {
+            -self.shift
+        } else if self.single {
             8. - self.shift
         } else {
             PAD
         }
     }
 
+    fn ink(&self) -> Hsla {
+        self.look.as_ref().map_or_else(theme::text, |l| l.color)
+    }
+
     fn size(&self) -> f32 {
+        if let Some(look) = &self.look {
+            return look.size;
+        }
         if self.single {
             return 13.;
         }
@@ -188,10 +350,16 @@ impl PlainView {
     }
 
     fn row(&self) -> f32 {
+        if let Some(look) = &self.look {
+            return look.row;
+        }
         (self.size() * 1.6).round()
     }
 
     fn width(&self) -> f32 {
+        if let Some(look) = &self.look {
+            return look.wide.unwrap_or(1e5);
+        }
         if self.single {
             return 1e5;
         }
@@ -214,8 +382,8 @@ impl PlainView {
                 for (at, c) in text.char_indices() {
                     if c == '\t' {
                         let n = TAB - column % TAB;
-                        tabs.push((at, n));
                         wide.extend(std::iter::repeat_n(' ', n));
+                        tabs.push((at, wide.len() - (at + 1)));
                         column += n;
                     } else {
                         wide.push(c);
@@ -228,14 +396,14 @@ impl PlainView {
             let run = |len, underline| TextRun {
                 len,
                 font: self.font(),
-                color: theme::text(),
+                color: self.ink(),
                 background_color: None,
                 underline,
                 strikethrough: None,
             };
             let under = UnderlineStyle {
                 thickness: px(1.),
-                color: Some(theme::text()),
+                color: Some(self.ink()),
                 wavy: false,
             };
             let runs = [
@@ -306,6 +474,9 @@ impl PlainView {
     }
 
     fn scroll(&mut self, by: f32, window: &Window) {
+        if self.look.is_some() {
+            return;
+        }
         self.top.1 += by;
         while self.top.1 < 0. && self.top.0 > 0 {
             self.top.0 -= 1;
@@ -320,9 +491,19 @@ impl PlainView {
             self.top.1 -= height;
             self.top.0 += 1;
         }
-        // The last line does not go above the bottom.
-        let mut below = f32::from(self.bounds.size.height) - 16.;
         let mut line = self.buffer.lines().len();
+        // Every line after the partial first line takes at least one row, even
+        // when empty. Here row() is rounded, so subtracting whole rows below
+        // is exact while the viewport fits in f32's consecutive integer range.
+        let screen = f32::from(self.bounds.size.height);
+        let after = line.saturating_sub(self.top.0 + 1);
+        if (0.0..=(1 << f32::MANTISSA_DIGITS) as f32).contains(&screen)
+            && after as f32 * self.row() > screen
+        {
+            return;
+        }
+        // The last line does not go above the bottom.
+        let mut below = screen - 16.;
         while line > 0 {
             line -= 1;
             let height = self.height(line, window);
@@ -377,49 +558,79 @@ impl PlainView {
         self.go(to, false, cx);
     }
 
-    /// Runs a change of the text.
-    pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+    fn change<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        line: Option<usize>,
+        change: impl FnOnce(&mut Buffer) -> R,
+    ) {
         if self.locked {
             return;
         }
         let before = (self.buffer.revision(), self.buffer.lines().len());
-        let first = self.buffer.selection().start.line.saturating_sub(1);
         change(&mut self.buffer);
         if self.buffer.revision() != before.0 {
-            // A change inside one line leaves the others as they are.
-            let one = before.1 == self.buffer.lines().len();
-            let line = self.buffer.caret.line;
-            if one && line >= first && line <= first + 2 {
-                (first..=first + 2).for_each(|l| drop(self.laid.remove(&l)));
-            } else {
-                self.laid.clear();
+            match line {
+                Some(n) if self.buffer.lines().len() == before.1 && self.buffer.caret.line == n => {
+                    self.laid.remove(&n);
+                }
+                _ => self.laid.clear(),
             }
             cx.emit(Changed);
         }
         self.moved(cx);
     }
 
+    /// Only typing and deletion are confined to the selection and leave the caret at the edit.
+    fn edit_selection(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+        self.change(cx, Some(self.buffer.selection().start.line), change);
+    }
+
+    pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+        self.change(cx, None, change);
+    }
+
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        self.laid.clear();
-        self.edit(cx, |b| {
-            b.undo();
-        });
+        self.change(cx, None, Buffer::undo);
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.laid.clear();
-        self.edit(cx, |b| {
-            b.redo();
-        });
+        self.change(cx, None, Buffer::redo);
     }
 
-    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        let Some(hit) = self.buffer.find(&self.finding, forward) else {
-            return false;
-        };
-        (self.buffer.anchor, self.buffer.caret) = (hit.start, hit.end);
+    /// Selects the next place that is looked for: which one, from 1, and how many there are.
+    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let position = self.buffer.find_and_select(&self.finding, forward)?;
         self.moved(cx);
-        true
+        Some(position)
+    }
+
+    /// Puts another text in all places that say `what`. Gives how many there were.
+    pub fn replace_all(&mut self, what: &str, with: &str, cx: &mut Context<Self>) -> usize {
+        let mut count = 0;
+        let lines = self.buffer.lines().iter().map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut from = 0;
+            for hit in found(line, what) {
+                out.push_str(&line[from..hit.start]);
+                out.push_str(with);
+                from = hit.end;
+                count += 1;
+            }
+            out.push_str(&line[from..]);
+            out
+        });
+        let text = lines.collect::<Vec<_>>().join("\n");
+        if count > 0 {
+            let caret = self.buffer.caret;
+            let all = Place::default()..self.buffer.end();
+            self.edit(cx, |b| {
+                b.replace(all, &text);
+                let line = caret.line.min(b.lines().len() - 1);
+                b.select(Place { line, at: 0 }, false);
+            });
+        }
+        count
     }
 
     fn up_down(&mut self, by: f32, extend: bool, window: &Window, cx: &mut Context<Self>) {
@@ -496,9 +707,9 @@ impl PlainView {
             (false, "end") => self.row_end(true, shift, window, cx),
             (true, "home") => self.go(Place::default(), shift, cx),
             (true, "end") => self.go(self.buffer.end(), shift, cx),
-            (_, "backspace") => self.edit(cx, |b| b.delete(false, ctrl)),
-            (_, "delete") => self.edit(cx, |b| b.delete(true, ctrl)),
-            (false, "enter") => self.edit(cx, |b| {
+            (_, "backspace") => self.edit_selection(cx, |b| b.delete(false, ctrl)),
+            (_, "delete") => self.edit_selection(cx, |b| b.delete(true, ctrl)),
+            (false, "enter") => self.edit_selection(cx, |b| {
                 // The next line begins as far in as this one.
                 let start = b.selection().start;
                 let line = &b.lines()[start.line][..start.at];
@@ -506,7 +717,7 @@ impl PlainView {
                 let indent = line[..line.len() - rest.len()].to_owned();
                 b.insert(&format!("\n{indent}"));
             }),
-            (false, "tab") if !shift => self.edit(cx, |b| b.insert("\t")),
+            (false, "tab") if !shift => self.edit_selection(cx, |b| b.insert("\t")),
             (true, "a") => {
                 self.buffer.select_all();
                 cx.notify();
@@ -514,7 +725,7 @@ impl PlainView {
             (true, "c") => drop(self.copy(cx)),
             (true, "x") => {
                 if !self.locked && self.copy(cx) {
-                    self.edit(cx, |b| b.insert(""));
+                    self.edit_selection(cx, |b| b.insert(""));
                 }
             }
             (true, "v") => {
@@ -522,7 +733,7 @@ impl PlainView {
                     if self.single {
                         text = text.trim().replace(['\r', '\n'], " ");
                     }
-                    self.edit(cx, |b| b.insert(&text));
+                    self.edit_selection(cx, |b| b.insert(&text));
                 }
             }
             (true, "z") if shift => self.redo(cx),
@@ -587,7 +798,11 @@ impl PlainView {
         }
         self.bounds = bounds;
         self.top.0 = self.top.0.min(self.buffer.lines().len() - 1);
-        if self.single {
+        if self.look.is_some() {
+            // Its box is as large as it is.
+            self.follow = false;
+            self.top = (0, 0.);
+        } else if self.single {
             // The one line is half way down the box.
             self.follow = false;
             self.top = (0, (self.row() - f32::from(bounds.size.height)) / 2.);
@@ -597,7 +812,7 @@ impl PlainView {
             self.scroll(0., window);
         }
         let row = self.row();
-        if self.single {
+        if self.single && self.look.is_none() {
             let (x, _) = self.spot(self.buffer.caret, window);
             let room = f32::from(bounds.size.width) - 16.;
             self.shift = self.shift.clamp((x - room).max(0.), x);
@@ -612,10 +827,8 @@ impl PlainView {
         while y < height && line < self.buffer.lines().len() {
             let top = bounds.top() + px(y);
             let tall = self.height(line, window);
-            let mut marks = Vec::new();
-            for hit in found(&self.buffer.lines()[line], &finding) {
-                marks.push((hit, theme::found(), false));
-            }
+            let hits = found(&self.buffer.lines()[line], &finding);
+            let mut selected = None;
             if !selection.is_empty() && (selection.start.line..=selection.end.line).contains(&line)
             {
                 let from = if line == selection.start.line {
@@ -629,15 +842,13 @@ impl PlainView {
                 } else {
                     selection.end.at
                 };
-                marks.push((from..to, theme::selection(), whole));
+                selected = Some((from..to, whole));
             }
             let laid = self.lay(line, window);
-            for (range, color, on) in marks {
-                for (a, b, n) in laid.rows(range, row, on) {
-                    let at = point(left + px(a), top + px(n as f32 * row));
-                    window.paint_quad(fill(Bounds::new(at, size(px(b - a), px(row))), color));
-                }
-            }
+            laid.highlights(hits, selected, row, |a, b, n, color| {
+                let at = point(left + px(a), top + px(n as f32 * row));
+                window.paint_quad(fill(Bounds::new(at, size(px(b - a), px(row))), color));
+            });
             let at = point(left, top);
             let _ = laid
                 .line
@@ -648,7 +859,11 @@ impl PlainView {
                 let at = point(left + px(x - 0.5), top + px(dy + (row - tall) / 2.));
                 window.paint_quad(fill(
                     Bounds::new(at, size(px(1.5), px(tall))),
-                    theme::caret(),
+                    if self.look.is_some() {
+                        gpui::rgb(0x111111).into()
+                    } else {
+                        theme::caret()
+                    },
                 ));
             }
             y += tall;
@@ -661,7 +876,7 @@ impl PlainView {
         }
         let all = self.buffer.lines().len();
         let shown = line - self.top.0;
-        if shown < all && !self.single {
+        if shown < all && !self.single && self.look.is_none() {
             let len = (height * shown as f32 / all as f32).max(30.);
             let y = (height - len) * self.top.0 as f32 / (all - shown).max(1) as f32;
             let at = point(
@@ -732,7 +947,7 @@ impl EntityInputHandler for PlainView {
         self.compose("", cx);
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if !text.is_empty() {
-            self.edit(cx, |b| b.insert(&text));
+            self.edit_selection(cx, |b| b.insert(&text));
         }
     }
 
@@ -791,7 +1006,7 @@ impl Render for PlainView {
         );
         div()
             .size_full()
-            .bg(theme::paper())
+            .when(self.look.is_none(), |d| d.bg(theme::paper()))
             .track_focus(&self.focus)
             .key_context("plainText")
             .cursor(CursorStyle::IBeam)
@@ -812,6 +1027,150 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    fn check_highlights(
+        laid: &Laid,
+        row: f32,
+        hits: Vec<Range<usize>>,
+        selection: Range<usize>,
+        on: bool,
+    ) {
+        let mut expected = Vec::new();
+        for hit in &hits {
+            for (a, b, n) in laid.rows(hit.clone(), row, false) {
+                expected.push((a, b, n, theme::found()));
+            }
+        }
+        for (a, b, n) in laid.rows(selection.clone(), row, on) {
+            expected.push((a, b, n, theme::selection()));
+        }
+        let mut actual = Vec::new();
+        laid.highlights(hits, Some((selection, on)), row, |a, b, n, color| {
+            actual.push((a, b, n, color))
+        });
+        assert_eq!(actual, expected);
+    }
+
+    #[gpui::test]
+    fn highlights_match_gpui_at_wraps_and_when_the_selection_goes_back(cx: &mut TestAppContext) {
+        let text = "abc 123 xyz ".repeat(20);
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(&text, false, cx));
+        view.update_in(cx, |v, window, _| {
+            v.bounds.size.width = px(180.);
+            v.laid.clear();
+            let row = v.row();
+            let laid = v.lay(0, window);
+            assert!(laid.can_scan(text.len(), row));
+            let end = laid.wrap(0);
+            check_highlights(laid, row, vec![0..end, end..text.len()], 1..end, false);
+            check_highlights(laid, row, found(&text, "abc"), 0..text.len(), true);
+        });
+    }
+
+    #[test]
+    fn highlights_when_shaping_failed() {
+        let laid = Laid {
+            line: WrappedLine::default(),
+            tabs: vec![(0, 3)],
+        };
+        check_highlights(&laid, 24., vec![0..1, 1..2], 0..2, true);
+    }
+
+    #[gpui::test]
+    fn one_highlight_in_an_unwrapped_field(cx: &mut TestAppContext) {
+        let text = "a\t界".repeat(128);
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::field(&text, cx));
+        view.update_in(cx, |v, window, _| {
+            let row = v.row();
+            let laid = v.lay(0, window);
+            assert!(laid.line.wrap_boundaries().is_empty());
+            let mut boxes = Vec::new();
+            laid.highlights(
+                Vec::new(),
+                Some((0..text.len(), false)),
+                row,
+                |a, b, n, color| boxes.push((a, b, n, color)),
+            );
+            assert_eq!(
+                boxes,
+                [(0., f32::from(laid.line.width()), 0, theme::selection())]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "uses the Windows fonts on this computer"]
+    fn highlights_with_directwrite() {
+        use gpui::Platform;
+        let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
+        let mut app = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            platform.text_system(),
+        );
+        let text = "a\t中文 👩🏽‍💻 אבג مرحبا e\u{301} ".repeat(20);
+        let (view, cx) = app.add_window_view(|_, cx| PlainView::new(&text, false, cx));
+        view.update_in(cx, |v, window, cx| {
+            v.go_to(Place { line: 0, at: 2 }, cx);
+            v.replace_and_mark_text_in_range(None, "輸入", None, window, cx);
+            for zoom in [0.75, 1., 1.5] {
+                v.zoom = zoom;
+                v.bounds.size.width = px(300.);
+                v.laid.clear();
+                let row = v.row();
+                let laid = v.lay(0, window);
+                assert!(laid.line.runs().len() > 1);
+                assert!(!laid.line.wrap_boundaries().is_empty());
+                let hits = text
+                    .char_indices()
+                    .map(|(i, c)| i..i + c.len_utf8())
+                    .collect();
+                check_highlights(laid, row, hits, 1..text.len(), true);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn tab_offsets_and_clicks(cx: &mut TestAppContext) {
+        // Consecutive tabs, all four widths, and byte offsets that differ from columns.
+        let text = "\t\tx\t界\tabc\té";
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(text, false, cx));
+        view.update_in(cx, |v, window, _| {
+            let laid = v.lay(0, window);
+            assert_eq!(laid.line.text.as_ref(), "        x   界  abc é");
+            let offsets = [0, 4, 8, 9, 12, 15, 17, 18, 19, 20, 21, 23];
+            for (at, shown) in text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .zip(offsets)
+            {
+                assert_eq!(laid.shown(at), shown);
+                assert_eq!(laid.real(shown), at);
+            }
+            // A click halfway through a tab stays at its start.
+            assert_eq!(laid.real(6), 1);
+            assert_eq!(laid.real(7), 2);
+            assert_eq!(laid.real(10), 3);
+            assert_eq!(laid.real(11), 4);
+            assert_eq!(laid.real(16), 7);
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_all_redraws_lines_far_from_the_caret(cx: &mut TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, cx| PlainView::new("old\n\n\n\nold\n\n\n", false, cx));
+        view.update_in(cx, |v, window, cx| {
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "old");
+            assert_eq!(v.replace_all("old", "new", cx), 2);
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "new");
+            v.undo(cx);
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "old");
+            v.redo(cx);
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "new");
+        });
+    }
+
     #[gpui::test]
     fn composing_after_a_tab(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("\tx", false, cx));
@@ -821,14 +1180,49 @@ mod tests {
             v.replace_and_mark_text_in_range(None, "abcd", None, window, cx);
             // The input method may ask before the line is drawn again.
             let bounds = v.bounds;
-            assert!(v.bounds_for_range(0..0, bounds, window, cx).is_some());
+            let caret = v.bounds_for_range(0..0, bounds, window, cx).unwrap();
+            assert!(caret.left() > bounds.left() + px(v.pad()));
+            assert_eq!(caret.size.height, px(2. * v.row()));
             assert_eq!(v.laid[&0].line.text.as_ref(), "    abcdx");
-            assert_eq!(v.laid[&0].tabs, [(0, 4)]);
+            assert_eq!(v.laid[&0].tabs, [(0, 3)]);
         });
         cx.run_until_parked();
         view.update_in(cx, |v, window, cx| {
             v.replace_text_in_range(None, "字", window, cx);
             assert_eq!(v.buffer.text(), "\t字x");
+        });
+    }
+
+    #[gpui::test]
+    fn zoom_skips_layout_of_distant_lines(cx: &mut TestAppContext) {
+        let text = "first\n\n\n\nlast";
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(text, false, cx));
+        view.update_in(cx, |v, window, cx| {
+            v.top = (0, 3.);
+            v.set_zoom(1.5, cx);
+            let row = v.row();
+            v.bounds.size.height = px(3. * row + 0.5);
+            v.scroll(0., window);
+            assert_eq!(v.top, (0, 4.5));
+            assert!(!v.laid.contains_key(&4));
+
+            v.scroll(10. * row, window);
+            assert_eq!(v.top, (2, 15.5));
+            assert!(v.laid.contains_key(&4));
+            v.scroll(-10. * row, window);
+            assert_eq!(v.top, (0, 0.));
+        });
+    }
+
+    #[gpui::test]
+    fn a_single_line_still_clamps_at_zero_height(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("", false, cx));
+        view.update_in(cx, |v, window, _| {
+            for screen in [0., -1.] {
+                v.bounds.size.height = px(screen);
+                v.scroll(80., window);
+                assert_eq!(v.top, (0, v.row() + 16. - screen));
+            }
         });
     }
 

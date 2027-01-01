@@ -2,8 +2,14 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
+use crate::book::Book;
+use crate::facts::{About, Fact, Picture};
+use crate::film::Film;
 use crate::kind::Format;
-use crate::reason::Reason;
+use crate::play::{clock, Play, Track};
+use crate::reason::{self, Reason, Unplayable};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -37,13 +43,31 @@ pub struct Content {
     pub coming: bool,
     /// It ended, and this is not all.
     pub partial: Option<Partial>,
+    /// By what the file begins with. None for what no format can be told by, such as text.
+    pub format: Option<Format>,
+    /// What comes after that, one picture in place of the other, if it moves.
+    pub film: Option<Film>,
+    /// What plays. The parts are the picture that goes with it, if it has one: in the way of `preview-image`.
+    pub play: Option<Play>,
+    /// What there is to be had of it when it is asked for, if it is read as it is looked at.
+    pub book: Option<Book>,
+}
+
+/// What a format counts to say how much of a file is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    /// Whatever it has: pages, pictures.
+    Things,
+    Bytes,
+    /// Microseconds of what plays.
+    Time,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partial {
-    /// In what the format counts.
     pub shown: u64,
     pub total: Option<u64>,
+    pub unit: Unit,
     /// None when that is all the format shows of a file.
     pub why: Option<Reason>,
 }
@@ -51,10 +75,30 @@ pub struct Partial {
 /// Shown in place of the content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
-    pub why: Why,
-    pub size: Option<u64>,
+    /// Why there is no content. None for what has none to show.
+    pub why: Option<Why>,
+    pub about: About,
+    /// What Windows calls things of this kind.
+    pub kind: Fact<String>,
+    /// How it shows them: never what a file brings along.
+    pub icon: Option<Picture>,
+    pub size: Fact<u64>,
     /// In units of 100 ns since 1601.
-    pub modified: Option<u64>,
+    pub modified: Fact<u64>,
+}
+
+impl Card {
+    /// One of which nothing more is known, and nothing more comes.
+    pub fn of(why: Option<Why>, about: About) -> Card {
+        Card {
+            why,
+            about,
+            kind: Fact::Unknown,
+            icon: None,
+            size: Fact::Unknown,
+            modified: Fact::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,14 +108,38 @@ pub enum Why {
     Online,
     /// A link to this place on another computer.
     Elsewhere(String),
+    /// It is a shortcut, and nobody follows it.
     Shortcut,
-    Folder,
+    /// The drive cannot be used now.
+    Drive(Reason),
     Empty,
     /// No file of a disk: in a phone, an archive, the recycle bin.
     NoFile,
+    /// A kind of file the person does not want to see.
+    Skipped,
     Unsupported(Option<Format>),
+    /// It is text, in an encoding that is not shown.
+    Encoding,
+    /// There is only the mark of its encoding in it.
+    NoText,
+    /// It takes more than a password to open it.
+    Protected,
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
+    /// Nothing of it can be played.
+    Unplayable(Unplayable),
+    Closed(Closed),
+}
+
+/// Why an archive does not say what is in it, though nothing is wrong with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Closed {
+    /// The list itself is encrypted.
+    Locked,
+    /// It is in another part of the archive.
+    Parts,
+    /// It has the name of such a part, and no more is known of it.
+    Part,
 }
 
 /// What the person can do about it.
@@ -88,16 +156,24 @@ impl Why {
         match self {
             Why::Failed(reason) => reason.text(),
             Why::Online => "内容只在线上，没有下载到本机".into(),
-            Why::Elsewhere(target) => format!("这个链接指向别处，没有打开：{target}"),
-            Why::Shortcut => "这是快捷方式".into(),
-            Why::Folder => "这是文件夹".into(),
+            Why::Elsewhere(_) => "这个链接指向其他位置，没有打开，也没有检查目标是否存在".into(),
+            Why::Shortcut => "这是快捷方式，没有检查目标是否存在".into(),
+            Why::Drive(reason) => reason.of_drive().into(),
             Why::Empty => "文件是空的".into(),
             Why::NoFile => "这里的项目不能直接预览".into(),
+            Why::Skipped => "此类型已设定为略过预览".into(),
             Why::Unsupported(Some(format)) => format!("暂不支持预览 {} 文件", format.name()),
             Why::Unsupported(None) => "不支持预览这种类型的文件".into(),
+            Why::Encoding => "这是文本文件，但不支持它的编码（UTF-32）".into(),
+            Why::NoText => "文件里没有文字，只有编码标记".into(),
+            Why::Protected => "不支持这种保护方式，没有联网，也没有使用证书".into(),
             Why::NoSupport(format) => {
                 format!("这是 {} 图片，系统缺少对它的支持", format.name())
             }
+            Why::Unplayable(why) => why.text().into(),
+            Why::Closed(Closed::Locked) => "压缩文件的清单已加密，因此无法列出".into(),
+            Why::Closed(Closed::Parts) => "这是分卷压缩文件的其中一个，需要其他分卷才能列出".into(),
+            Why::Closed(Closed::Part) => "这可能是分卷压缩文件的其中一个，不能单独预览".into(),
         }
     }
 }
@@ -107,16 +183,20 @@ impl View {
     pub fn action(&self) -> Option<(Action, &'static str)> {
         const RETRY: &str = "重试";
         match &self.state {
-            State::Card(card) => match card.why {
+            State::Card(card) => match card.why.as_ref()? {
                 Why::Online => Some((Action::Fetch, "下载并预览")),
                 // To look at it again would only find it online, as before.
                 Why::Failed(Reason::DownloadFailed) => Some((Action::Fetch, RETRY)),
-                Why::Failed(_) => Some((Action::Reload, RETRY)),
+                Why::Failed(_) | Why::Drive(_) | Why::Unplayable(Unplayable::Unheard) => {
+                    Some((Action::Reload, RETRY))
+                }
                 _ => None,
             },
             State::Content(content) => {
                 let failed = content.partial.is_some_and(|p| p.why.is_some());
-                failed
+                let play = content.play.as_ref();
+                let unheard = play.is_some_and(|play| play.media().sound == Track::Unheard);
+                (failed || unheard)
                     .then_some((Action::Reload, RETRY))
                     .or(self.changed.then_some((Action::Reload, "重新加载")))
             }
@@ -133,7 +213,7 @@ impl View {
         match &self.state {
             State::Loading => notes.push("正在读取…".into()),
             State::Fetching => notes.push("正在下载…".into()),
-            State::Card(card) => notes.push(card.why.text()),
+            State::Card(card) => notes.extend(card.why.as_ref().map(Why::text)),
             State::Content(content) => {
                 if let Some(partial) = content.partial {
                     notes.push(partial.text());
@@ -151,9 +231,24 @@ impl View {
 
 impl Partial {
     fn text(self) -> String {
+        let of = |n: u64| match self.unit {
+            Unit::Things => n.to_string(),
+            Unit::Bytes => reason::size(n),
+            Unit::Time => clock(n),
+        };
         let part = match self.total {
-            Some(total) => format!("只显示了一部分：{} / {total}", self.shown),
-            None => format!("只显示了一部分：{}，总量未知", self.shown),
+            _ if self.unit == Unit::Time => {
+                let total = self.total.map(|t| format!(" / {}", of(t)));
+                format!("已停在 {}{}", of(self.shown), total.unwrap_or_default())
+            }
+            // There is some of each, and not all of that.
+            Some(total) if total == self.shown => "内容不完整".into(),
+            // Rounded they are the same.
+            Some(total) if of(total) == of(self.shown) => {
+                format!("只显示了一部分：{} / {total} 字节", self.shown)
+            }
+            Some(total) => format!("只显示了一部分：{} / {}", of(self.shown), of(total)),
+            None => format!("只显示了一部分：{}，总量未知", of(self.shown)),
         };
         match self.why {
             Some(why) => format!("{part}。{}", why.text()),
@@ -178,11 +273,7 @@ mod tests {
     }
 
     fn card(why: Why) -> View {
-        view(State::Card(Card {
-            why,
-            size: None,
-            modified: None,
-        }))
+        view(State::Card(Card::of(Some(why), About::File)))
     }
 
     #[test]
@@ -194,7 +285,13 @@ mod tests {
             (Why::Unsupported(None), None),
             (Why::NoSupport(Format::Heic), None),
             (Why::Empty, None),
+            (Why::Encoding, None),
+            (Why::NoText, None),
+            (Why::Unplayable(Unplayable::Unknown), None),
+            (Why::Protected, None),
+            (Why::Closed(Closed::Locked), None),
             (Why::Shortcut, None),
+            (Why::Drive(Reason::Disconnected), Some(Action::Reload)),
             (Why::Elsewhere(r"\\a\b\c".into()), None),
         ] {
             assert_eq!(card(why.clone()).action().map(|a| a.0), action, "{why:?}");
@@ -206,11 +303,51 @@ mod tests {
         let of = |total, why| Partial {
             shown: 5,
             total,
+            unit: Unit::Things,
             why,
         };
         assert_eq!(of(Some(9), None).text(), "只显示了一部分：5 / 9");
+        assert_eq!(of(Some(5), None).text(), "内容不完整");
+        let bytes = |total| Partial {
+            shown: 8 << 20,
+            unit: Unit::Bytes,
+            ..of(total, None)
+        };
+        let text = |total| bytes(total).text();
+        assert_eq!(text(Some(20 << 30)), "只显示了一部分：8 MB / 20 GB");
+        assert_eq!(
+            text(Some((8 << 20) + 1)),
+            "只显示了一部分：8388608 / 8388609 字节"
+        );
+        assert_eq!(text(None), "只显示了一部分：8 MB，总量未知");
         assert!(of(None, None).text().ends_with("总量未知"));
         assert!(of(Some(9), Some(Reason::TimedOut)).text().contains("超时"));
+        let time = |total| Partial {
+            shown: 62_500_000,
+            unit: Unit::Time,
+            ..of(total, None)
+        };
+        assert_eq!(time(Some(3_600_000_000)).text(), "已停在 1:02 / 1:00:00");
+        assert_eq!(time(None).text(), "已停在 1:02");
+    }
+
+    #[test]
+    fn once_there_is_something_to_be_heard_on_it_can_be_tried_again() {
+        let retry = Some((Action::Reload, "重试"));
+        assert_eq!(card(Why::Unplayable(Unplayable::Unheard)).action(), retry);
+        assert_eq!(card(Why::Unplayable(Unplayable::Unknown)).action(), None);
+        // The same of a film that is only seen for now.
+        for (sound, action) in [(Track::Unheard, retry), (Track::Cannot, None)] {
+            let media = crate::play::Media {
+                sound,
+                ..Default::default()
+            };
+            let content = Content {
+                play: Some(Play::by_hand(media, |_| {})),
+                ..Content::default()
+            };
+            assert_eq!(view(State::Content(content)).action(), action);
+        }
     }
 
     #[test]

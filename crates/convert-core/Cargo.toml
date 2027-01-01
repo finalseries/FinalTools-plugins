@@ -1,0 +1,50 @@
+[package]
+name = "convert-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Makes a file into another kind: pictures and PDFs into each other, many into one, a PDF into its pages, Word, Markdown and text into each other, and, with FFmpeg, sound and moving pictures. The original is never changed."
+
+[lib]
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+documents = { path = "../documents", version = "0.1.0" }
+# FFmpeg comes packed. The one lopdf has.
+flate2 = "1"
+gif = "0.14"
+image-webp = "0.2"
+tinyimg-core = { path = "../tinyimg-core", version = "0.1.0" }
+# The one the editor has, with the same features.
+lopdf = { version = "0.48", default-features = false }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+]
+
+[target.'cfg(windows)'.dev-dependencies]
+# Reads the results, so that nothing here is checked by itself.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png"] }
+# For the test pictures of preview-image.
+jpeg-encoder = "0.7"
+png = "0.18"
