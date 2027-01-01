@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -241,7 +242,8 @@ impl<'a> Visit<'a> for Seen {
 
     fn visit_expr(&mut self, node: &'a Expr) {
         let before = self.tests;
-        if attributes(node).iter().any(of_tests) {
+        // Else all around it is, and was looked at.
+        if !before && attributes(node).iter().any(of_tests) {
             self.hidden.push(place(node.span()));
             self.tests = true;
         }
@@ -500,10 +502,14 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
         if seen.get(&file).is_some_and(|(before, _)| !before || tests) {
             continue;
         }
-        let source = files.get(&file).cloned();
-        // One that is not there is of a module that is not compiled.
-        let Some(source) = source.or_else(|| std::fs::read_to_string(&file).ok()) else {
-            continue;
+        let source = match files.get(&file) {
+            Some(source) => source.clone(),
+            None => match std::fs::read_to_string(&file) {
+                Ok(source) => source,
+                // Of a module that is not compiled.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => panic!("{}: {e}", file.display()),
+            },
         };
         let mut read = read(&source).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         let own = folder_of_its_own || is_root(&file) || file.ends_with("mod.rs");
