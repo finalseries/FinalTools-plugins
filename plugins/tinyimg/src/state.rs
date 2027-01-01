@@ -8,10 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::{
-    HttpOutcome, Level as Loud, PictureId, RecordOutcome, RequestId, SaveOutcome,
+    FromPlugin, HttpOutcome, Level as Loud, PictureId, RecordOutcome, RequestId, SaveOutcome,
 };
 use ft_plugin_guest::core::settings::Page;
-use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::Remote;
 use tinyimg_core::{size_text, Probe};
 
@@ -66,7 +65,8 @@ pub struct State {
     /// What the host has, or was handed last.
     saved: Vec<u8>,
     saving: Option<RequestId>,
-    drawn: Option<Tree>,
+    /// Keep the last UI message so sending it and comparing the next one share a single tree.
+    drawn: Option<FromPlugin>,
     /// The page of the settings that is shown.
     pub page: Option<Page>,
     pub dirty: bool,
@@ -294,10 +294,10 @@ impl State {
         if !self.open {
             return;
         }
-        let tree = self.tree();
-        if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
-            self.drawn = Some(tree);
+        let message = FromPlugin::Ui { tree: self.tree() };
+        if self.drawn.as_ref() != Some(&message) {
+            self.remote.send(&message, &[]);
+            self.drawn = Some(message);
         }
     }
 
