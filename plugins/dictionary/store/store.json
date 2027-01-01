@@ -1,6 +1,6 @@
 {
-  "version": "0.3.0",
-  "released": "2026-12-31",
+  "version": "0.4.0",
+  "released": "2027-01-01",
   "summary": "复制英文或日语词，呼出就看到意思",
   "category": "ask",
   "online": true,
@@ -15,9 +15,7 @@
     "按 Ctrl+S 收藏，可以导出成表格，用 Excel 或 Anki 打开"
   ],
   "changes": [
-    "FinalTools 用英文界面时，查词也变成英文，可以反过来查中文：看拼音、英文意思，听发音",
-    "英文界面打英文词，列出中文怎么说，每个都有拼音；日语词的意思也是英文的",
-    "本机多带 12 万条中文词，断网也能查；中文界面和以前一样"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -46,5 +44,33 @@
     { "file": "japanese.png", "title": "日语词的假名、声调和意思" },
     { "file": "code.png", "title": "代码里的名字拆开查" },
     { "file": "saved.png", "title": "最近查过的和收藏的" }
-  ]
+  ],
+  "en": {
+    "summary": "Copy a Chinese or Japanese word, open FinalTools, and see what it means",
+    "features": [
+      "Copy a Chinese word, then open FinalTools: the first line shows its pinyin and what it means. You can also just type the word",
+      "Japanese works too: 食べました is traced back to 食べる, with its kana, pitch accent, and meaning",
+      "Type “fy” and a Chinese or Japanese word for its meanings and examples. Press Enter to hear it",
+      "Type “fy” and an English word to list the Chinese for it, with pinyin. Press Enter to paste your choice into the window you came from",
+      "Names in code are taken apart: user_quota_exceeded looks up quota and exceed",
+      "Works offline with 180,000 English words and phrases, 30,000 Japanese words, and a Chinese–English dictionary",
+      "Show the full entry of an English word for its phonetics, its meanings in Chinese, and examples. Hear it in British or American English",
+      "Press Ctrl+S to star a word. Export your starred words as a table for Excel or Anki"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "The first line and pasting back need FinalTools 0.19.0 or later. Typing Chinese or Japanese directly and the English interface need a version newer than 0.20.0. In earlier versions, “fy” still works",
+    "network": "For examples, audio, and words that aren’t on this PC, the word you look up is sent to Youdao Dictionary. Turn off “Look up words online” in settings to send nothing",
+    "running": "Stops when you close the panel. It doesn’t run in the background",
+    "cost": "Free, with no account",
+    "note": "Not a Youdao product. It uses the Youdao website’s interface. If that ever stops working, the words on this PC still do",
+    "shots": [
+      { "file": "word-en.png", "title": "Find the Chinese, then paste it back" },
+      { "file": "chinese-en.png", "title": "Pinyin and meaning in Chinese" },
+      { "file": "japanese-en.png", "title": "Kana, pitch accent, and meaning in Japanese" },
+      { "file": "code-en.png", "title": "Names in code are taken apart" },
+      { "file": "saved-en.png", "title": "Words you looked up and starred" }
+    ]
+  }
 }

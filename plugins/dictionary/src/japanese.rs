@@ -4,6 +4,8 @@
 //! `\x1d`: its kana (`=` where that is how it is written), the mora its voice goes down after, what its forms are made by
 //! ([`Kind`]), and its senses in Chinese and after `\x1c` in English; or, after `>`, another word it is one more way to write. After `~` it is that too, but itself what
 //! people mostly write. A `!` before all of them says that no Chinese is written so.
+//!
+//! One language: the data of Japanese words and their forms.
 
 use crate::kinds::{Entry, Lang, Sense, Tongue};
 use crate::terms;
@@ -27,6 +29,22 @@ pub fn kana(c: char) -> bool {
 /// mean is in `lang`, or in Chinese where it is only known so.
 pub fn look(text: &str, lang: Lang) -> Vec<Entry> {
     Book::new(lang).look(text)
+}
+
+/// The same word as it is explained in `lang`. One that is not from here stays as it is.
+pub fn again(entry: Entry, lang: Lang) -> Entry {
+    if entry.tongue != Tongue::Japanese {
+        return entry;
+    }
+    // 角 is three words.
+    let same = |e: &Entry| (&e.word, &e.kana, &e.tone) == (&entry.word, &entry.kana, &entry.tone);
+    match look(&entry.word, lang).into_iter().find(same) {
+        Some(again) => Entry {
+            form: entry.form,
+            ..again
+        },
+        None => entry,
+    }
 }
 
 struct Book {

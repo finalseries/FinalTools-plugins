@@ -7,6 +7,7 @@ use gpui::{
     RenderImage,
 };
 use image::GrayImage;
+use lang::{tr, Text};
 
 use super::parts::{colored, filled, floating, panel, round, tip};
 use super::shown::{self, Look, Shown};
@@ -284,10 +285,22 @@ impl Desk {
         let Some(large) = &self.large else { return };
         let Some(p) = &large.painting else { return };
         if p.strokes.is_empty() {
-            return self.say("先在图上涂出要改的地方", cx);
+            return self.say(
+                Text::new(
+                    "先在图上涂出要改的地方",
+                    "First paint over what you want to change",
+                ),
+                cx,
+            );
         }
         if text.is_empty() {
-            return self.say("再写一句涂过的地方要变成什么", cx);
+            return self.say(
+                Text::new(
+                    "再写一句涂过的地方要变成什么",
+                    "Now describe what the painted area should become",
+                ),
+                cx,
+            );
         }
         let Of::Node(from) = large.of else { return };
         let (strokes, to) = (p.strokes.clone(), p.to);
@@ -420,7 +433,7 @@ impl Desk {
                     .items_center()
                     .justify_center()
                     .text_color(theme::faint())
-                    .child("这张图读不了")
+                    .child(tr!("这张图读不了", "This image can’t be read"))
                     .into_any_element(),
             ),
             Shown::Reading => None,
@@ -599,9 +612,13 @@ impl Desk {
         if let Some(file) = file.clone() {
             let liked = self.likes(&file);
             let (data, says, color) = if liked {
-                (icons::LIKED, "取消收藏", theme::accent())
+                (
+                    icons::LIKED,
+                    tr!("取消收藏", "Remove from favorites"),
+                    theme::accent(),
+                )
             } else {
-                (icons::HEART, "收藏", theme::text())
+                (icons::HEART, tr!("收藏", "Add to favorites"), theme::text())
             };
             let files = [file];
             all.push(
@@ -611,33 +628,57 @@ impl Desk {
         }
         match (node, file.clone()) {
             (Some(_), _) => all.push(
-                round("large_paint", icons::BRUSH, 36., "涂出一处，只改那里")
-                    .on_click(cx.listener(|d, _, _, cx| d.begin_paint(cx))),
+                round(
+                    "large_paint",
+                    icons::BRUSH,
+                    36.,
+                    tr!("涂出一处，只改那里", "Paint an area to change only that"),
+                )
+                .on_click(cx.listener(|d, _, _, cx| d.begin_paint(cx))),
             ),
             (None, Some(file)) => all.push(
-                round("large_add", icons::ADD, 36., "放到画布上，接着改").on_click(cx.listener(
-                    move |d, _, _, cx| {
-                        d.large = None;
-                        d.add_files(vec![file.clone()], None, None, cx);
-                    },
-                )),
+                round(
+                    "large_add",
+                    icons::ADD,
+                    36.,
+                    tr!("放到画布上，接着改", "Add to canvas to change it"),
+                )
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.large = None;
+                    d.add_files(vec![file.clone()], None, None, cx);
+                })),
             ),
             _ => {}
         }
         let copied = path.to_path_buf();
         all.push(
-            round("large_copy", icons::COPY, 36., "复制图片")
-                .on_click(cx.listener(move |d, _, _, cx| d.copy_picture(Some(copied.clone()), cx))),
+            round(
+                "large_copy",
+                icons::COPY,
+                36.,
+                tr!("复制图片", "Copy image"),
+            )
+            .on_click(cx.listener(move |d, _, _, cx| d.copy_picture(Some(copied.clone()), cx))),
         );
         if let Some(file) = file {
             all.push(
-                round("large_file", icons::FOLDER, 36., "在文件夹里看")
-                    .on_click(cx.listener(move |d, _, _, cx| d.show_file(Some(file.clone()), cx))),
+                round(
+                    "large_file",
+                    icons::FOLDER,
+                    36.,
+                    tr!("在文件夹里看", "Show in folder"),
+                )
+                .on_click(cx.listener(move |d, _, _, cx| d.show_file(Some(file.clone()), cx))),
             );
         }
         all.push(
-            round("large_close", icons::CLOSE, 36., "关上（Esc）")
-                .on_click(cx.listener(|d, _, _, cx| d.leave_large(cx))),
+            round(
+                "large_close",
+                icons::CLOSE,
+                36.,
+                tr!("关上（Esc）", "Close (Esc)"),
+            )
+            .on_click(cx.listener(|d, _, _, cx| d.leave_large(cx))),
         );
         bottom(20., panel(24.).h(px(48.)).children(all))
     }
@@ -661,7 +702,11 @@ impl Desk {
                 .when(now, |s| s.bg(theme::fill()))
                 .hover(|s| s.bg(theme::fill()))
                 .cursor(CursorStyle::PointingHand)
-                .tooltip(tip(["细", "中", "粗"][n]))
+                .tooltip(tip([
+                    tr!("细", "Thin"),
+                    tr!("中", "Medium"),
+                    tr!("粗", "Thick"),
+                ][n]))
                 .on_click(cx.listener(move |d, _, _, cx| {
                     let painting = d.large.as_mut().and_then(|l| l.painting.as_mut());
                     if let Some(p) = painting {
@@ -677,15 +722,20 @@ impl Desk {
         });
         let any = !p.strokes.is_empty();
         let back = any.then(|| {
-            round("paint_back", icons::BACK, 36., "退回一笔（Ctrl+Z）")
-                .on_click(cx.listener(|d, _, _, cx| d.paint_back(cx)))
+            round(
+                "paint_back",
+                icons::BACK,
+                36.,
+                tr!("退回一笔（Ctrl+Z）", "Undo stroke (Ctrl+Z)"),
+            )
+            .on_click(cx.listener(|d, _, _, cx| d.paint_back(cx)))
         });
         let said = (!any).then(|| {
             div()
                 .pl(px(8.))
                 .pr(px(6.))
                 .text_color(theme::faint())
-                .child("涂出要改的地方")
+                .child(tr!("涂出要改的地方", "Paint over what to change"))
         });
         let bar = panel(24.)
             .h(px(48.))
@@ -693,12 +743,16 @@ impl Desk {
             .children(said)
             .children(back)
             .child(
-                round("paint_close", icons::CLOSE, 36., "不涂了（Esc）").on_click(cx.listener(
-                    |d, _, _, cx| {
-                        d.drop_paint(cx);
-                        cx.notify();
-                    },
-                )),
+                round(
+                    "paint_close",
+                    icons::CLOSE,
+                    36.,
+                    tr!("不涂了（Esc）", "Cancel painting (Esc)"),
+                )
+                .on_click(cx.listener(|d, _, _, cx| {
+                    d.drop_paint(cx);
+                    cx.notify();
+                })),
             );
         div()
             .absolute()
@@ -728,7 +782,7 @@ impl Desk {
                 points: points.collect(),
             };
             large.painting = Some(Painting::new(large.size, vec![stroke], None));
-            large.text = "换成一道蓝色刻度".into();
+            large.text = tr!("换成一道蓝色刻度", "Make the mark blue").into();
         }
         cx.notify();
     }

@@ -1,6 +1,7 @@
 //! Whom a question can go to. What differs between them and is no more than a word, a number or an address is here; how
 //! each is asked is in `api` and `app.rs`.
 
+use lang::{tr, trf, Text};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,9 +19,9 @@ pub struct Model {
     pub id: &'static str,
     pub name: &'static str,
     /// What sets it apart from the others, if anything.
-    pub note: &'static str,
+    pub note: Text,
     /// Of the price lists of December 2026.
-    pub price: &'static str,
+    pub price: Text,
 }
 
 impl Model {
@@ -28,7 +29,7 @@ impl Model {
         if self.note.is_empty() {
             self.name.into()
         } else {
-            format!("{}（{}）", self.name, self.note)
+            trf!("{}（{}）", "{} ({})", self.name, self.note)
         }
     }
 }
@@ -37,20 +38,29 @@ const GEMINI: &[Model] = &[
     Model {
         id: "gemini-helium",
         name: "Gemini Helium",
-        note: "",
-        price: "有免费额度；付费时每百万 token 输入 US$1.50、输出 US$7.50",
+        note: Text::same(""),
+        price: Text::new(
+            "有免费额度；付费时每百万 token 输入 US$1.50、输出 US$7.50",
+            "Free within limits, then US$1.50 in and US$7.50 out per million tokens"
+        ),
     },
     Model {
         id: "gemini-3.5-flash-lite",
         name: "Gemini 3.5 Flash-Lite",
-        note: "快、便宜",
-        price: "有免费额度；付费时每百万 token 输入 US$0.30、输出 US$2.50",
+        note: Text::new("快、便宜", "fast, low cost"),
+        price: Text::new(
+            "有免费额度；付费时每百万 token 输入 US$0.30、输出 US$2.50",
+            "Free within limits, then US$0.30 in and US$2.50 out per million tokens"
+        ),
     },
     Model {
         id: "gemini-4-neon",
         name: "Gemini Neon",
-        note: "更强，只能付费",
-        price: "没有免费额度，密钥的项目要先开通付费；每百万 token 输入 US$3、输出 US$15",
+        note: Text::new("更强，只能付费", "more capable, paid only"),
+        price: Text::new(
+            "没有免费额度，密钥的项目要先开通付费；每百万 token 输入 US$3、输出 US$15",
+            "Not free, and your key’s project needs billing set up. US$3 in and US$15 out per million tokens"
+        ),
     },
 ];
 
@@ -58,20 +68,29 @@ const CLAUDE: &[Model] = &[
     Model {
         id: "claude-opus-5-6",
         name: "Claude Opus 5.6",
-        note: "",
-        price: "每百万 token 输入 US$4、输出 US$20",
+        note: Text::same(""),
+        price: Text::new(
+            "每百万 token 输入 US$4、输出 US$20",
+            "US$4 in and US$20 out per million tokens",
+        ),
     },
     Model {
         id: "claude-sonnet-5-6",
         name: "Claude Sonnet 5.6",
-        note: "便宜一半",
-        price: "每百万 token 输入 US$2、输出 US$10",
+        note: Text::new("便宜一半", "half the price"),
+        price: Text::new(
+            "每百万 token 输入 US$2、输出 US$10",
+            "US$2 in and US$10 out per million tokens",
+        ),
     },
     Model {
         id: "claude-haiku-5-5",
         name: "Claude Haiku 5.5",
-        note: "快、最便宜",
-        price: "每百万 token 输入 US$0.10、输出 US$0.50",
+        note: Text::new("快、最便宜", "fast, lowest cost"),
+        price: Text::new(
+            "每百万 token 输入 US$0.10、输出 US$0.50",
+            "US$0.10 in and US$0.50 out per million tokens",
+        ),
     },
 ];
 
@@ -79,20 +98,29 @@ const CHATGPT: &[Model] = &[
     Model {
         id: "gpt-6.2-sol",
         name: "GPT-6.2 Sol",
-        note: "",
-        price: "每百万 token 输入 US$2、输出 US$10",
+        note: Text::same(""),
+        price: Text::new(
+            "每百万 token 输入 US$2、输出 US$10",
+            "US$2 in and US$10 out per million tokens",
+        ),
     },
     Model {
         id: "gpt-6.3-astra",
         name: "GPT-6.3 Astra",
-        note: "最强、最贵",
-        price: "每百万 token 输入 US$8、输出 US$40",
+        note: Text::new("最强、最贵", "most capable, highest cost"),
+        price: Text::new(
+            "每百万 token 输入 US$8、输出 US$40",
+            "US$8 in and US$40 out per million tokens",
+        ),
     },
     Model {
         id: "gpt-6-luna",
         name: "GPT-6 Luna",
-        note: "快、最便宜",
-        price: "每百万 token 输入 US$0.10、输出 US$0.50",
+        note: Text::new("快、最便宜", "fast, lowest cost"),
+        price: Text::new(
+            "每百万 token 输入 US$0.10、输出 US$0.50",
+            "US$0.10 in and US$0.50 out per million tokens",
+        ),
     },
 ];
 
@@ -100,14 +128,20 @@ const GROK: &[Model] = &[
     Model {
         id: "grok-4.7",
         name: "Grok 4.7",
-        note: "",
-        price: "每百万 token 输入 US$2、输出 US$6",
+        note: Text::same(""),
+        price: Text::new(
+            "每百万 token 输入 US$2、输出 US$6",
+            "US$2 in and US$6 out per million tokens",
+        ),
     },
     Model {
         id: "grok-4.3",
         name: "Grok 4.3",
-        note: "便宜",
-        price: "每百万 token 输入 US$1.25、输出 US$2.50",
+        note: Text::new("便宜", "lower cost"),
+        price: Text::new(
+            "每百万 token 输入 US$1.25、输出 US$2.50",
+            "US$1.25 in and US$2.50 out per million tokens",
+        ),
     },
 ];
 
@@ -149,10 +183,10 @@ impl Who {
     /// Whose key it takes, as its maker calls it where keys are made.
     pub fn key_name(self) -> &'static str {
         match self {
-            Who::Gemini => "Gemini API 密钥",
-            Who::Claude => "Claude API 密钥",
-            Who::ChatGpt => "OpenAI API 密钥",
-            Who::Grok => "xAI API 密钥",
+            Who::Gemini => tr!("Gemini API 密钥", "Gemini API key"),
+            Who::Claude => tr!("Claude API 密钥", "Claude API key"),
+            Who::ChatGpt => tr!("OpenAI API 密钥", "OpenAI API key"),
+            Who::Grok => tr!("xAI API 密钥", "xAI API key"),
         }
     }
 
@@ -169,10 +203,22 @@ impl Who {
     /// What comes of a question that was sent with a key, beyond its answer.
     pub fn data_use(self) -> &'static str {
         match self {
-            Who::Gemini => "问题会发给 Google；用免费额度时，Google 会用问题和回答改进它的产品。",
-            Who::Claude => "问题会发给 Anthropic。API 单独计费，不包含在 Claude 的订阅里。",
-            Who::ChatGpt => "问题会发给 OpenAI。API 单独计费，不包含在 ChatGPT 的订阅里。",
-            Who::Grok => "问题会发给 xAI。API 单独计费，不包含在 Grok 的订阅里。",
+            Who::Gemini => tr!(
+                "问题会发给 Google；用免费额度时，Google 会用问题和回答改进它的产品。",
+                "Your questions are sent to Google. On the free tier, Google uses your questions and its answers to improve its products."
+            ),
+            Who::Claude => tr!(
+                "问题会发给 Anthropic。API 单独计费，不包含在 Claude 的订阅里。",
+                "Your questions are sent to Anthropic. The API is billed separately and isn’t included in a Claude subscription."
+            ),
+            Who::ChatGpt => tr!(
+                "问题会发给 OpenAI。API 单独计费，不包含在 ChatGPT 的订阅里。",
+                "Your questions are sent to OpenAI. The API is billed separately and isn’t included in a ChatGPT subscription."
+            ),
+            Who::Grok => tr!(
+                "问题会发给 xAI。API 单独计费，不包含在 Grok 的订阅里。",
+                "Your questions are sent to xAI. The API is billed separately and isn’t included in a Grok subscription."
+            ),
         }
     }
 

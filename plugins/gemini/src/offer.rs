@@ -1,41 +1,204 @@
-//! What the result list offers for a text that was copied: a passage in another language can be put into Chinese. Nothing is
-//! sent for it before the person presses Enter on that row.
+//! What the result list offers for a text that was copied: a passage in another language can be put into that of the
+//! interface, Chinese or English. Nothing is sent for it before the person presses Enter on that row.
 
 use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::Answer;
+use lang::{tr, trf, Lang};
 
-/// What is asked for `text`.
+/// What is asked for `text`. The translation is to be in the language of the interface.
 pub fn question(text: &str) -> String {
-    format!("把下面的文字翻译成中文，只写译文：\n\n{text}")
+    trf!(
+        "把下面的文字翻译成中文，只写译文：\n\n{text}",
+        "Translate the text below into English. Write only the translation:\n\n{text}"
+    )
 }
 
 pub fn offer(text: &str, from: AskFrom) -> Option<Answer> {
     (from == AskFrom::Attached && foreign(text)).then(|| Answer {
-        title: "用 问 AI 翻译".into(),
+        title: tr!("用 问 AI 翻译", "Translate with Ask AI").into(),
         text: text.into(),
-        enter: "翻译".into(),
+        enter: tr!("翻译", "Translate").into(),
         offer: true,
         ..Answer::default()
     })
 }
 
-/// Two words or more, or a run of kana or hangul, which have no spaces to count. A line of code or of data is neither, and
-/// addresses in it do not count.
+/// Whether the person is not taken to read `text` in the language of the interface.
 fn foreign(text: &str) -> bool {
+    match lang::current() {
+        Lang::Zh => not_chinese(text),
+        Lang::En => not_english(text),
+    }
+}
+
+/// A line of code ends like this. A sentence that does is taken for one as well, also when its last word is an address: whether
+/// `git clone https://a.b/c.git;` is a command nobody can tell by its looks.
+fn code(text: &str) -> bool {
     let code = |line: &str| line.trim_end().ends_with([';', '{', '}']);
-    if text.lines().any(code) {
+    text.lines().any(code)
+}
+
+/// Where in `word` the address begins, if there is one.
+fn address(word: &str) -> Option<usize> {
+    let small = word.to_ascii_lowercase();
+    ["://", "www."].iter().filter_map(|a| small.find(a)).min()
+}
+
+/// The words, without the addresses among them. What is written right at an address, as in Chinese, goes with it: where one
+/// begins and ends cannot be told for certain, as it may have any character in it. Then only the rest counts, and where that
+/// is too little nothing is offered, which takes nothing from anybody: the text can still be asked about.
+fn words(text: &str) -> Vec<&str> {
+    let words = text.split_whitespace();
+    words.filter(|w| address(w).is_none()).collect()
+}
+
+/// Something is given a value or a name, or there is a text in quotes among what is in brackets, as in any language of code. In
+/// a sentence these signs are hardly ever there, and where they are, nothing is offered, which takes nothing from anybody.
+fn gives(text: &str) -> bool {
+    // An address has none of `"` in it, but may have the others.
+    let before = |word| address(word).map_or(word, |at| &word[..at]);
+    let outside: Vec<&str> = text.split_whitespace().map(before).collect();
+    let outside = outside.join(" ");
+    let name = |after: &str| after.trim_start().starts_with(':');
+    let named = |text: &str, sign: char| text.split(sign).skip(1).any(name);
+    let given = text.lines().any(given);
+    outside.contains('=')
+        || named(text, '"')
+        || named(&outside, '\'')
+        || given
+        || quotes(text, &['"'])
+        || quotes(&outside, &['\'', '`'])
+}
+
+/// A word of a command, and then a text in quotes that has another script in it, as in `echo "早"` and `title: "To do: 早"`.
+fn given(line: &str) -> bool {
+    // The signs of an address are not among them, but for `"`, which it cannot have in it: that one ends it.
+    let bare = |word: &str| match address(word) {
+        Some(at) => {
+            word[..at].to_owned() + word[at..].find('"').map_or("", |end| &word[at + end..])
+        }
+        None => word.to_owned(),
+    };
+    let line: Vec<String> = line.split_whitespace().map(bare).collect();
+    let line = line.join(" ");
+    let Some(other) = line.find(|c| c >= '\u{250}') else {
+        return false;
+    };
+    let mut open = None;
+    for (at, c) in line[..other].char_indices() {
+        match open {
+            Some((sign, _)) if sign == c => open = None,
+            None if c == '"' || c == '`' || c == '\'' && begins(&line[..at]) => {
+                open = Some((c, at))
+            }
+            _ => {}
+        }
+    }
+    open.is_some_and(|(_, at)| line[..at].contains(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// One of `signs` is within brackets, however deep and after whatever else. A `'` may be an apostrophe, as in `(l'autre)`:
+/// that comes right after a letter, and what is before it is no kind of text that Python has, as in `f'`.
+fn quotes(text: &str, signs: &[char]) -> bool {
+    let mut open = 0;
+    text.char_indices().any(|(at, c)| {
+        match c {
+            '(' | '[' => open += 1,
+            ')' | ']' if open > 0 => open -= 1,
+            _ => {}
+        }
+        open > 0 && signs.contains(&c) && (c != '\'' || begins(&text[..at]))
+    })
+}
+
+/// Whether a text in `'` may begin after `before`.
+fn begins(before: &str) -> bool {
+    let word = before.rsplit(|c: char| !c.is_alphanumeric()).next();
+    let kinds = [
+        "", "f", "r", "b", "u", "t", "fr", "rf", "br", "rb", "tr", "rt",
+    ];
+    word.is_some_and(|w| kinds.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+fn mark(c: char) -> bool {
+    matches!(
+        c,
+        '{' | '}' | '<' | '>' | '=' | '\\' | '|' | '_' | '$' | '@' | '#' | '`' | '0'..='9'
+    )
+}
+
+/// Words that an English passage has at least one of, some that are as common in others, and some of both: with those it
+/// depends on how many others there are.
+const ENGLISH: &[&str] = &[
+    "the", "and", "to", "are", "were", "be", "it", "its", "that", "this", "with", "you", "your",
+    "they", "he", "she", "his", "my", "not", "have", "from", "by", "or", "if", "can", "when",
+    "what", "how", "please", "but", "our", "their", "there", "which", "would",
+];
+const SHARED: &[&str] = &[
+    "i", "was", "is", "of", "for", "at", "we", "will", "her", "has", "had", "all",
+];
+const OTHERS: &[&str] = &[
+    "le", "les", "des", "est", "et", "une", "pour", "que", "qui", "dans", "pas", "el", "los",
+    "las", "es", "una", "para", "con", "por", "del", "como", "der", "das", "und", "ist", "ein",
+    "eine", "nicht", "den", "mit", "auf", "il", "che", "di", "non", "sono", "della", "um", "uma",
+    "não", "com", "het", "een", "van", "niet", "att", "och", "som",
+];
+
+/// A passage in another script, or in Latin letters that no English word is among: then a letter English does not have, or
+/// words common elsewhere, show that it is no name or title.
+fn not_english(text: &str) -> bool {
+    if code(text) || gives(text) {
         return false;
     }
-    let address = |word: &&str| word.contains("://") || word.starts_with("www.");
-    let words: Vec<&str> = text.split_whitespace().filter(|w| !address(w)).collect();
+    let words = words(text);
+    let (mut latin, mut beyond, mut close, mut apart, mut marks) = (0, 0, 0, 0, 0);
+    for c in words.iter().flat_map(|w| w.chars()) {
+        match c {
+            _ if c.is_ascii_alphabetic() => latin += 1,
+            // `×` and `÷` are among them.
+            '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' if c.is_alphabetic() => beyond += 1,
+            _ if mark(c) => marks += 1,
+            // Chinese, Japanese and Korean say as much in fewer, and the first two have no spaces.
+            '\u{3041}'..='\u{30fa}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' => {
+                close += 1
+            }
+            _ if c.is_alphabetic() => apart += 1,
+            _ => {}
+        }
+    }
+    let spoken = words.iter().filter(|w| w.contains(char::is_alphabetic));
+    if close >= 4 || apart >= 4 && spoken.count() >= 2 {
+        let others = close * 3 + apart;
+        // A date is among them, and with a sign of code it is none.
+        let mut all = words.iter().flat_map(|w| w.chars());
+        let signs = all.any(|c| mark(c) && !c.is_ascii_digit());
+        return others >= latin + beyond && (!signs || others > marks * 6);
+    }
+    let plain = |w: &&str| w.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+    let words: Vec<String> = words.iter().map(plain).filter(|w| !w.is_empty()).collect();
+    let common = |of: &[&str]| words.iter().filter(|w| of.contains(&w.as_str())).count();
+    let (others, shared) = (common(OTHERS), common(SHARED));
+    // `café` and `Zoë` are in English as well, and a name may have any letter: one word like that shows nothing by itself.
+    let loan = |c: char| c.is_ascii() || !c.is_alphabetic() || "àâçèéêëîïñóôöûü".contains(c);
+    let strange = words.iter().filter(|w| !w.chars().all(loan)).count();
+    let marked = beyond > 0 && shared == 0 && (others >= 1 || strange >= 2);
+    let shown = others >= 2 && others > shared || marked;
+    words.len() >= 3 && common(ENGLISH) == 0 && shown && latin + beyond > marks * 6
+}
+
+/// Two words or more, or a run of kana or hangul, which have no spaces to count. A line of code or of data is neither, and
+/// addresses in it do not count.
+fn not_chinese(text: &str) -> bool {
+    if code(text) {
+        return false;
+    }
+    let words = words(text);
     let (mut letters, mut han, mut asian, mut marks) = (0, 0, 0, 0);
     for c in words.iter().flat_map(|w| w.chars()) {
         match c {
             '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => han += 1,
             '\u{3041}'..='\u{30fa}' | '\u{ac00}'..='\u{d7a3}' => asian += 1,
-            '{' | '}' | '<' | '>' | '=' | '\\' | '|' | '_' | '$' | '@' | '#' | '`' | '0'..='9' => {
-                marks += 1
-            }
+            _ if mark(c) => marks += 1,
             _ if c.is_alphabetic() => letters += 1,
             _ => {}
         }
@@ -59,6 +222,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sign_between_numbers_is_no_letter() {
+        assert!(!not_english("Length × Width × Height"));
+        assert!(!not_english("Length ÷ Width ÷ Height"));
+        assert!(!not_english("const 使用者名称 = 123456"));
+        assert!(not_english("2026年12月31日去北京"));
+        let asks = "明天下午三点开会 https://example.com/?q=':test'";
+        assert!(not_english(asks));
+        assert!(not_english("Tom's 明天下午三点开会"));
+        let first = "https://example.com/Products('123') 明天下午三点开会";
+        assert!(not_english(first));
+        assert!(not_english("See \"https://example.com\" 明天下午三点开会"));
+        assert!(not_english("他说:\"明天下午三点开会\""));
+        assert!(not_english("请先运行 `git pull`，然后再重新启动电脑"));
+        assert!(not_english(
+            "Elle m'a dit \"à demain\" et puis les autres sont partis."
+        ));
+        assert!(not_english("他说“明天(星期五)下午三点开会”"));
+        assert!(not_english(
+            "Les élèves sont dans la salle (l'autre est fermée)."
+        ));
+        // What is in an address is no sign of code.
+        assert!(not_english("2026年12月31日去北京 https://example.com/?a=1"));
+        assert!(not_english("明天下午三点开会 <https://example.com/docs>"));
+        assert!(not_english(
+            "明天下午三点开会 https://example.com/Products('123')"
+        ));
+        // With nothing else there is nothing to translate, whatever is written right at it.
+        for only in [
+            "https://example.com/首页：中文使用指南",
+            "<https://example.com/首页（中文使用指南）>",
+            "WWW.example.com/中文使用指南",
+            "（www.example.com/中文使用指南）",
+            "git+https://example.com/中文使用指南 git+ssh://example.org/b.git",
+            "Пушкин https://example.com",
+        ] {
+            assert!(!not_english(only) && !not_chinese(only), "{only}");
+        }
+        // Words that English has as well.
+        assert!(not_english("I documenti non sono disponibili."));
+        assert!(not_english("Das ist nicht was ich wollte."));
+        assert!(not_english("Dit is een test van het systeem"));
+        assert!(!not_english("The café was closed for all of us"));
+        assert!(!not_english("Café Zoë is open for all"));
+        assert!(!not_english("Café opens tomorrow."));
+        assert!(!not_english("Škoda opens tomorrow."));
+        assert!(!not_english("const 网页地址 = \"https://example.com\""));
+        assert!(not_english("Żółta łódź płynie powoli"));
+        assert!(not_english("Dosya başka bir yerde açık"));
+        for code in [
+            "let address = \"https://example.com/a\";",
+            "const 网页地址 = \"https://a.b\";",
+            "const msg = \"明天下午三点开会 https://example.com/docs\";",
+            "const msg = '明天下午三点开会 https://example.com/docs';",
+            "const msg = \"明天下午三点开会 https://example.com/docs\".trim();",
+            "background: url(https://example.com/bg.png);",
+            "print('明天下午三点开会 https://example.com/docs');",
+            "git remote add origin https://example.com/repo.git;",
+            "print('明天下午三点开会 https://example.com/docs')",
+            "print('https://example.com/docs 明天下午三点开会')",
+            "msg=\"https://example.com/docs 明天下午三点开会\"",
+            "print( \"明天下午三点开会\" )",
+            "print(\n  '明天下午三点开会'\n)",
+            "labels[\"https://example.com/docs\"]=\"明天 下午三点开会\"",
+            "print(f\"明天有{n}場會議\")",
+            "print(f'明天有{n}場會議')",
+            "print(rb'明天下午三点开会')",
+            "Console.WriteLine($@\"明天有{n}場會議\")",
+            "println!(r#\"明天下午三点开会\"#)",
+            "[f\"明天有{n}場會議\"]",
+            "print(n, \"明天下午三点开会\")",
+            "print(len(items), \"明天下午三点开会\")",
+            "print(items[at(0)], '明天下午三点开会')",
+            "print (42, \"明天下午三点开会\")",
+            "[1, \"明天下午三点开会\"]",
+            "[1, '明天下午三点开会']",
+            "\"title\": \"明天下午三点开会\",",
+            "'title': '明天下午三点开会',",
+            "title: '明天下午三点开会'",
+            "console.log(String.raw`明天下午三点开会`)",
+            "echo \"明天下午三点开会\"",
+            "git commit -m \"明天下午三点开会\"",
+            "echo \"Reminder: 明天下午三点开会\"",
+            "echo 'first' '明天下午三点开会'",
+            "echo \"Café: 明天下午三点开会\"",
+            "echo 'Reminder: 明天下午三点开会'",
+        ] {
+            assert!(!not_chinese(code) && !not_english(code), "{code}");
+        }
+    }
+
+    #[test]
     fn a_passage_in_another_language_is_offered() {
         for text in [
             "It is safe to retry failed requests.",
@@ -74,6 +328,41 @@ mod tests {
             let offer = offer(text, AskFrom::Attached).expect(text);
             assert!(offer.offer && offer.text == text && offer.enter == "翻译");
         }
+    }
+
+    #[test]
+    fn in_english_what_is_not_english_is_offered_to_be_put_into_it() {
+        lang::with(Lang::En, || {
+            for text in [
+                "明天下午三点开会",
+                "失敗したリクエストは再試行できます",
+                "실패한 요청은 다시 시도할 수 있습니다",
+                "Повторите попытку позже",
+                "Les requêtes échouées peuvent être relancées.",
+                "Das ist nicht mein Hund",
+                "No se puede abrir el archivo para editar los datos",
+            ] {
+                let offer = offer(text, AskFrom::Attached).expect(text);
+                assert_eq!(
+                    (&*offer.title, &*offer.enter),
+                    ("Translate with Ask AI", "Translate")
+                );
+            }
+            for text in [
+                "It is safe to retry failed requests.",
+                "The café on the corner is open",
+                "The song 後来 by René is on the list",
+                "Export Backup Now",
+                "blorp zzyzx",
+                "明天",
+                "https://example.com/한국어문서",
+                "let größe = zahl(eins, zwei);",
+                "12,50 € 2026-12-31 08:00",
+            ] {
+                assert_eq!(offer(text, AskFrom::Attached), None, "{text}");
+            }
+            assert!(question("你好").starts_with("Translate the text below into English."));
+        });
     }
 
     #[test]

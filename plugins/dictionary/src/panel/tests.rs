@@ -1621,8 +1621,10 @@ fn store_shots() {
         shots.save(name, typed);
     };
     // Its own words, and nothing asked of the net.
+    let lang = Lang::of(lang::tag());
     let words = |kept: &Kept| {
         let mut desk = Desk::away(kept);
+        desk.rig.panel.set_lang(lang);
         desk.rig.panel.books = Books {
             found: shown,
             url: |term| {
@@ -1646,7 +1648,10 @@ fn store_shots() {
     ] {
         desk.text(typed);
         desk.wait(300);
-        desk.answer(asked, asked);
+        // In English the Chinese for a word is here.
+        if !desk.urls().is_empty() {
+            desk.answer(asked, asked);
+        }
         shoot(&desk, name, typed);
     }
     desk.text("user_quota_exceeded");
@@ -1655,11 +1660,15 @@ fn store_shots() {
     let mut kept = Kept::default();
     let now = Fake(Arc::default()).now();
     for (at, word) in ["serendipity", "resilient", "nuance"].iter().enumerate() {
-        let meaning = words_own(word);
+        let meaning = words_own(word, lang);
         assert!(kept.star(&en(word), &meaning, now - 86_400 * (3 - at as u64)));
     }
     for (at, word) in ["throttle", "idempotent", "ubiquitous"].iter().enumerate() {
-        kept.saw(&en(word), &words_own(word), now - 600 * (3 - at as u64));
+        kept.saw(
+            &en(word),
+            &words_own(word, lang),
+            now - 600 * (3 - at as u64),
+        );
     }
     let mut desk = words(&kept);
     desk.text("");
@@ -1673,9 +1682,12 @@ fn store_shots() {
     }
 }
 
-fn words_own(word: &str) -> String {
-    let entry = (Books::default().look)(&en(word), Lang::Chinese).expect(word);
-    entry.senses[0].text.clone()
+fn words_own(word: &str, lang: Lang) -> String {
+    let entry = (Books::default().look)(&en(word), lang).expect(word);
+    match &chinese::given(&entry)[..] {
+        [first, ..] if lang == Lang::English => format!("{} {}", first.word, first.pinyin),
+        _ => entry.senses[0].text.clone(),
+    }
 }
 
 /// With the words that come with the plug-in, for one who has FinalTools in English.
@@ -1834,6 +1846,164 @@ fn what_is_open_goes_over_to_another_language() {
         let all = serde_json::to_string(&page).unwrap();
         assert!(!all.contains(crate::terms::han), "{all}");
     }
+}
+
+/// The page that was opened from another one, what Youdao said and why it said nothing are still there.
+#[test]
+fn another_language_takes_nothing_away() {
+    let turn = |desk: &mut Desk, lang| {
+        desk.rig.panel.set_lang(lang);
+        desk.take();
+    };
+    let mut desk = in_english();
+    desk.text("love");
+    let first = desk.titles("chinese")[0].to_owned();
+    desk.act("whole");
+    turn(&mut desk, Lang::Chinese);
+    assert_eq!(desk.reads("word"), "love");
+    assert_eq!(desk.label("back"), "", "it is what was typed");
+    desk.text("");
+    turn(&mut desk, Lang::English);
+    desk.text("love");
+    desk.act("details");
+    turn(&mut desk, Lang::Chinese);
+    assert!(desk.reads("under").contains(&format!("「{first}」")));
+    turn(&mut desk, Lang::English);
+    assert_eq!(desk.reads("word"), first);
+    desk.act("back");
+    assert_eq!(desk.reads("under"), "love in Chinese");
+
+    // A word out of a list, and all that is said of it, are one page in Chinese: the list is under it.
+    desk.text("quota_love");
+    desk.click("parts", "love");
+    desk.act("whole");
+    turn(&mut desk, Lang::Chinese);
+    assert_eq!(desk.reads("word"), "love");
+    desk.act("back");
+    assert_eq!(desk.titles("parts"), ["quota", "love"]);
+    turn(&mut desk, Lang::English);
+
+    // The Japanese word of the two, and what it means in the other language.
+    desk.text("学校");
+    desk.act("other");
+    assert!(desk.reads("senses").contains("school"));
+    turn(&mut desk, Lang::Chinese);
+    assert!(desk.reads("under").starts_with("がっこう"));
+    assert!(!desk.reads("senses").contains("school"));
+    desk.act("back");
+    assert!(desk.reads("under").contains("「学校」的英文"));
+
+    // A phrase is sent once, when the person says so.
+    let mut desk = Desk::new();
+    desk.text("deep fake");
+    desk.act("again");
+    desk.fail("?q=deep+fake");
+    let asked = desk.urls().len();
+    turn(&mut desk, Lang::English);
+    let says = "Not in the dictionary on this PC, and there’s no internet connection";
+    assert_eq!(desk.reads("under"), says);
+    desk.act("again");
+    desk.answer("?q=deep+fake", "deepfake");
+    turn(&mut desk, Lang::Chinese);
+    assert!(desk.reads("senses").contains("深度伪造"));
+    desk.wait(5000);
+    assert_eq!((asked, desk.urls().len()), (1, 1));
+}
+
+/// The Japanese word that came by itself is what is there in English. It is not waited for in the next panel.
+#[test]
+fn a_word_that_came_by_itself_is_gone_with_its_panel() {
+    for again in [false, true] {
+        let mut desk = Desk::away(&Kept::default());
+        desk.rig.panel.books = in_english().rig.panel.books;
+        desk.open_from(desk.data(), Some(1));
+        desk.text("手紙");
+        assert_eq!(desk.label("back"), "当中文查");
+        if again {
+            desk.tell(ToPlugin::Close);
+            desk.open();
+        }
+        desk.rig.panel.set_lang(Lang::English);
+        desk.take();
+        desk.text("手紙");
+        assert!(desk.reads("under").starts_with("てがみ"));
+        assert_eq!(desk.label("back"), "");
+    }
+}
+
+/// What a Japanese word for a Chinese one means is said in the language in use, whenever Youdao gave the word.
+#[test]
+fn what_was_heard_is_explained_in_the_language_in_use() {
+    let mut panel = Rig::default().panel;
+    panel.books = Books::default();
+    let query = Term::new("猫", Tongue::Japanese);
+    let word = Word {
+        word: "猫".into(),
+        ..Word::default()
+    };
+    let mut found = Found {
+        words: vec![word],
+        ..Found::default()
+    };
+    panel.explain(&query, &mut found);
+    panel.found.push_back((query, found));
+    let means = |panel: &Panel| panel.found[0].1.words[0].meaning.clone();
+    let chinese = means(&panel);
+    panel.set_lang(Lang::English);
+    assert!(means(&panel).contains("cat"), "{}", means(&panel));
+    panel.set_lang(Lang::Chinese);
+    assert!(means(&panel) == chinese && !chinese.is_empty());
+}
+
+/// What the store and the panel of extensions say of it in English is what it does there.
+#[test]
+fn what_is_told_of_it_in_english_is_so() {
+    let mut desk = in_english();
+    desk.text("无处不在");
+    assert_eq!(
+        desk.reads("under"),
+        "wú chù bù zài  ·  Traditional 無處不在"
+    );
+    assert!(!desk.reads("senses").contains(crate::terms::han));
+    let first = |desk: &Desk| desk.actions()[0].id.clone();
+    assert_eq!(first(&desk), "say");
+    desk.text("食べました");
+    assert!(desk.reads("under").starts_with("たべる ②"));
+    assert_eq!(first(&desk), "say");
+    desk.text("ubiquitous");
+    assert!(!desk.rows("chinese").is_empty());
+    assert!(desk.label("first").starts_with("Paste "));
+    assert_eq!(first(&desk), "first");
+    for (manifest, text) in [
+        ("plugin.json", include_str!("../../plugin.json")),
+        ("store.json", include_str!("../../store/store.json")),
+    ] {
+        let said: serde_json::Value = serde_json::from_str(text).unwrap();
+        // That is only offered to one who has FinalTools in Chinese.
+        assert!(!said["en"].to_string().contains("Ctrl+J"), "{manifest}");
+    }
+}
+
+/// What is said of a word that is not here, in each way it may end.
+#[test]
+fn what_is_not_here_is_said_in_english() {
+    let mut desk = in_english();
+    desk.text("苹果苹果");
+    desk.wait(300);
+    let says = "Looking up “苹果苹果” online…";
+    assert_eq!(desk.reads("under"), says);
+    all_english(&desk, &["苹果苹果"]);
+    desk.text("");
+    let says = "Type a Chinese or Japanese word to see what it means, or an English word to see it in Chinese";
+    assert_eq!(desk.reads("said"), says);
+    desk.text("爱");
+    desk.act("star");
+    // As it was called in 0.3.0.
+    assert!(view::is_export("Export starred words"));
+    desk.text(view::export_label(Lang::English));
+    let says = "1 starred word. Export to a CSV file to open in Excel or Anki";
+    assert_eq!(desk.reads("said"), says);
+    all_english(&desk, &[]);
 }
 
 #[test]

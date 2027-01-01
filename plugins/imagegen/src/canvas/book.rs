@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use image::ImageDecoder;
+use lang::{tr, Text};
 use serde::{Deserialize, Serialize};
 
 use super::graph::{Draw, Graph, Id, Kind};
@@ -203,9 +204,14 @@ impl Book {
         self.recent_paths()
             .map(|path| {
                 let title = match read(&path) {
-                    Ok(board) => board.graph.title().unwrap_or_else(|| "空画布".into()),
-                    Err(Closed::Newer) => "要更新插件才能打开".into(),
-                    Err(Closed::Unreadable) => "打不开的画布".into(),
+                    Ok(board) => board
+                        .graph
+                        .title()
+                        .unwrap_or_else(|| tr!("空画布", "Empty Canvas").into()),
+                    Err(Closed::Newer) => {
+                        tr!("要更新插件才能打开", "Update the extension to open this").into()
+                    }
+                    Err(Closed::Unreadable) => tr!("打不开的画布", "Can’t be opened").into(),
                 };
                 Listed { path, title }
             })
@@ -303,9 +309,12 @@ fn unique() -> String {
 }
 
 /// The size of a picture of the person's as it is seen, or why it cannot be used.
-pub fn usable(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
+pub fn usable(bytes: &[u8]) -> Result<(u32, u32), Text> {
     let Some(format) = Format::of(bytes) else {
-        return Err("只能用 PNG、JPG 或 WebP");
+        return Err(Text::new(
+            "只能用 PNG、JPG 或 WebP",
+            "Only PNG, JPG, and WebP images can be used",
+        ));
     };
     if bytes.len() as u64 > crate::MAX_REFERENCE_BYTES {
         return Err(crate::TOO_LARGE);
@@ -324,7 +333,10 @@ pub fn usable(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
             let how = orientation(bytes).map_or(1, |o| o.to_exif());
             Ok(if how >= 5 { (h, w) } else { (w, h) })
         }
-        _ => Err("图片不完整或读不了"),
+        _ => Err(Text::new(
+            "图片不完整或读不了",
+            "This image is incomplete or can’t be read",
+        )),
     }
 }
 

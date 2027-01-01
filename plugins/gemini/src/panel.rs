@@ -25,6 +25,7 @@ use ft_plugin_guest::core::protocol::{
 use ft_plugin_guest::core::settings::Page;
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 use std::time::{Duration, Instant};
 
 use crate::api::{self, Turn};
@@ -34,13 +35,23 @@ use crate::offer::question;
 use crate::route::{route, web, Route};
 use crate::who::Who;
 use kept::{Kept, Open, Past, Way};
+use lang::Spoken;
 
 /// How long another that is chosen has to stay so before its program is started.
 const STAY: Duration = Duration::from_millis(250);
 /// How often an answer is kept while it is written. What came since is [`Left`] when the panel closes.
 const KEEP: Duration = Duration::from_secs(1);
 /// What is said of a question that was still being answered then.
-const LEFT: &str = "面板关掉时还没有回答。";
+const LEFT: Text = Text::new(
+    "面板关掉时还没有回答。",
+    "The panel was closed before there was an answer.",
+);
+/// And of one the person stopped.
+const STOPPED: Text = Text::new("已停止。", "Stopped.");
+const IN_USE: Text = Text::new(
+    "没复制成：剪贴板被别的程序占用，再试一次",
+    "Couldn’t copy. Another app is using the clipboard. Try again.",
+);
 /// Seconds after which a plan is asked for again.
 const PLAN: u64 = 24 * 60 * 60;
 /// Models side by side.
@@ -55,7 +66,10 @@ const PARKED: usize = 3;
 const CARRIED: usize = 40_000;
 
 /// Said where nothing that is set would be there the next time.
-const UNKEPT: &str = "现在读不到或存不了设置，改了也留不住。请重新打开 FinalTools 再试";
+const UNKEPT: Text = Text::new(
+    "现在读不到或存不了设置，改了也留不住。请重新打开 FinalTools 再试",
+    "Settings can’t be read or saved right now, so changes won’t last. Reopen FinalTools, then try again.",
+);
 
 /// Where it is.
 pub struct Place {
@@ -164,10 +178,10 @@ struct Talk {
     /// So many of them, with the one that is being asked, are from before the person had talks kept again.
     unkept: usize,
     /// Why what the person did last came to nothing.
-    trouble: String,
+    trouble: Spoken,
     /// Why the last question that was asked here has no answer. It can come while another thing is looked at, and stays
     /// until it was seen.
-    lost: String,
+    lost: Spoken,
     /// The last question, where nothing at all came of it.
     failed: Option<String>,
     /// Another model was chosen since the last question.
@@ -181,10 +195,10 @@ struct Talk {
 impl Talk {
     /// The person goes on: what they have read of what went wrong is over.
     fn go_on(&mut self) {
-        self.trouble.clear();
+        self.trouble = Spoken::default();
         // Under a question it says why that has no answer, until another is asked.
         if !self.news && self.failed.is_none() && self.turns.is_empty() {
-            self.lost.clear();
+            self.lost = Spoken::default();
         }
     }
 
@@ -283,10 +297,19 @@ impl Panel {
         if !seen {
             // The page says so.
         } else if !keeps {
-            let text = "读不到之前的设置，这次填的密钥和选择不会保存";
+            let text = tr!(
+                "读不到之前的设置，这次填的密钥和选择不会保存",
+                "Couldn’t read your earlier settings. Keys and choices you enter now won’t be saved."
+            );
             remote.notify(text, Level::Warning);
         } else if record == Some(RecordOutcome::Unreadable) {
-            remote.notify("之前的设置已损坏，密钥要重新填", Level::Warning);
+            remote.notify(
+                tr!(
+                    "之前的设置已损坏，密钥要重新填",
+                    "Your earlier settings were damaged. Enter your keys again."
+                ),
+                Level::Warning,
+            );
         }
         let apps = Who::ALL.map(|who| desktop.installed(who));
         let programs = Who::ALL.map(|who| desktop.program(who));
@@ -390,6 +413,11 @@ impl Panel {
             saving: self.saving.clone(),
         });
         (before, self.next)
+    }
+
+    /// The language is another now.
+    pub fn say_again(&mut self) {
+        self.draw();
     }
 
     fn number(&mut self) -> u32 {
@@ -517,7 +545,7 @@ impl Panel {
         };
         match self.way(who) {
             Way::App if who == Who::Gemini && self.apps[who as usize] => known(&[
-                (AS_IS, "沿用上次的"),
+                (AS_IS, tr!("沿用上次的", "Same as last time")),
                 ("Helium", "Helium"),
                 ("Neon", "Neon"),
                 ("Carbon", "Carbon"),
@@ -831,9 +859,15 @@ impl Panel {
                 let last = self.talk().turns.last();
                 let copied = last.is_some_and(|t| self.desktop.copy(&t.answer));
                 let (text, level) = if copied {
-                    ("已复制回答", Level::Info)
+                    (tr!("已复制回答", "Answer copied"), Level::Info)
                 } else {
-                    ("没复制成：剪贴板被别的程序占用，再按一次", Level::Warning)
+                    (
+                        tr!(
+                            "没复制成：剪贴板被别的程序占用，再按一次",
+                            "Couldn’t copy. Another app is using the clipboard. Press again."
+                        ),
+                        Level::Warning,
+                    )
                 };
                 self.remote.notify(text, level);
             }
@@ -894,7 +928,8 @@ impl Panel {
             next.id = Some(past.id);
             next.turns = past.turns;
             if let Some(open) = past.open {
-                (next.failed, next.lost) = (Some(open.question), open.why);
+                let (question, why) = open.read();
+                (next.failed, next.lost) = (Some(question), why);
             }
         }
         let before = std::mem::replace(talk, next);
@@ -964,7 +999,7 @@ impl Panel {
         if let Some(part) = asking.part() {
             talk.turns.push(part);
         } else {
-            talk.lost = "已停止。".into();
+            talk.lost = STOPPED.into();
             talk.failed = Some(asking.question);
         }
         self.remember(who);
@@ -997,13 +1032,10 @@ impl Panel {
         let open = match &talk.asking {
             _ if talk.turns.len() < talk.unkept => None,
             Some(_) if part.is_some() => None,
-            Some(asking) => Some((&asking.question, LEFT)),
-            None => talk.failed.as_ref().map(|q| (q, talk.lost.as_str())),
+            Some(asking) => Some((&asking.question, LEFT.into())),
+            None => talk.failed.as_ref().map(|q| (q, talk.lost.clone())),
         };
-        let open = open.map(|(question, why)| Open {
-            question: question.clone(),
-            why: why.into(),
-        });
+        let open = open.map(|(question, why)| Open::new(question.clone(), why));
         let turns = talk.turns.iter().cloned().chain(part);
         let turns: Vec<_> = turns.skip(talk.unkept).collect();
         if turns.is_empty() && open.is_none() {
@@ -1116,7 +1148,10 @@ impl Panel {
         // What became of one before the last does not matter to the person: the last has everything.
         if at == self.saving.len() {
             self.keeps = false;
-            let text = "没有保存成功：下次打开时要重新填密钥和选择";
+            let text = tr!(
+                "没有保存成功：下次打开时要重新填密钥和选择",
+                "Couldn’t save. You’ll need to enter your keys and choices again next time."
+            );
             self.remote.notify(text, Level::Warning);
         }
     }
@@ -1128,7 +1163,11 @@ impl Panel {
         }
         // Pasted here instead of the field for it, it would be told to somebody.
         if self.is_key(&text) {
-            self.talk_mut().trouble = "输入框里像是一个密钥，没有发送：先把它删掉".into();
+            self.talk_mut().trouble = Text::new(
+                "输入框里像是一个密钥，没有发送：先把它删掉",
+                "This looks like an API key, so it wasn’t sent. Delete it first.",
+            )
+            .into();
             return None;
         }
         let text = self.meant(text);
@@ -1187,7 +1226,7 @@ impl Panel {
                 if self.desktop.copy(&text) {
                     self.browse(page, true);
                 } else {
-                    self.talk_mut().trouble = "没复制成：剪贴板被别的程序占用，再试一次".into();
+                    self.talk_mut().trouble = IN_USE.into();
                 }
             }
         }
@@ -1202,7 +1241,11 @@ impl Panel {
 
     fn browse(&mut self, page: &str, close: bool) {
         if !self.desktop.browse(page) {
-            self.talk_mut().trouble = "没能打开应用或网页，请再试一次".into();
+            self.talk_mut().trouble = Text::new(
+                "没能打开应用或网页，请再试一次",
+                "Couldn’t open the app or website. Try again.",
+            )
+            .into();
         } else if close {
             self.remote.close();
         }
@@ -1217,7 +1260,7 @@ impl Panel {
         if self.desktop.copy(&self.meant(text.into())) {
             self.browse(page, true);
         } else {
-            self.talk_mut().trouble = "没复制成：剪贴板被别的程序占用，再试一次".into();
+            self.talk_mut().trouble = IN_USE.into();
         }
     }
 
@@ -1270,13 +1313,15 @@ impl Panel {
         let last = last.filter(|t| t.question == question);
         let again = last.is_some();
         if last.is_some_and(|t| !t.cut && t.model == model) {
-            self.talk_mut().trouble =
-                "输入框里还是刚才的问题：改成要追问的话再按 Enter，或换一个模型重新问".into();
+            self.talk_mut().trouble = Text::new(
+                    "输入框里还是刚才的问题：改成要追问的话再按 Enter，或换一个模型重新问",
+                    "This is the question you just asked. Type a follow-up and press Enter, or choose another model to ask it again."
+                ).into();
             return;
         }
         let talk = self.talk_mut();
-        talk.trouble.clear();
-        talk.lost.clear();
+        talk.trouble = Spoken::default();
+        talk.lost = Spoken::default();
         talk.failed = None;
         talk.another = false;
         let by = if way == Way::Here {
@@ -1353,11 +1398,16 @@ impl Panel {
             HttpOutcome::Response { status, .. } => {
                 api::answer(who, &asked.model, &asked.question, status, body)
             }
-            HttpOutcome::TooLarge => Err("回答太大了，收不下".into()),
-            _ => Err(format!(
+            HttpOutcome::TooLarge => {
+                Err(Text::new("回答太大了，收不下", "The answer was too large to receive.").into())
+            }
+            _ => Err(Spoken::of(|| {
+                trf!(
                 "连不上 {}，或等了五分钟还没有回答：检查网络后再问",
+                "Couldn’t connect to {}, or it didn’t answer within five minutes. Check your internet connection, then ask again.",
                 who.name()
-            )),
+            )
+            })),
         };
         let own = &self.kept.of(who).key;
         let key_changed = !matches!(&asked.by, By::Key { key, .. } if key == own);
@@ -1371,7 +1421,7 @@ impl Panel {
     }
 
     /// What came of the question `who` was asked; `asked` is that where there is nothing else of it.
-    fn settle(&mut self, who: Who, turn: Result<Turn, String>, asked: Option<String>) {
+    fn settle(&mut self, who: Who, turn: Result<Turn, Spoken>, asked: Option<String>) {
         let news = !self.sees(who);
         let talk = &mut self.talks[who as usize];
         talk.news = news;
@@ -1443,7 +1493,15 @@ impl Panel {
                         turn.cut = told == Told::Cut;
                         turn
                     });
-                    let none = || format!("{} 没有写出回答：换个说法再问", who.name());
+                    let none = || {
+                        Spoken::of(|| {
+                            trf!(
+                                "{} 没有写出回答：换个说法再问",
+                                "{} didn’t write an answer. Ask again in different words.",
+                                who.name()
+                            )
+                        })
+                    };
                     self.settle(who, turn.ok_or_else(none), Some(asking.question));
                 }
             }
@@ -1477,7 +1535,7 @@ impl Panel {
             talk.turns.push(part);
             self.remember(who);
         }
-        self.settle(who, Err(lost(who, why)), nothing);
+        self.settle(who, Err(Spoken::of(|| lost(who, &why))), nothing);
     }
 }
 
@@ -1491,33 +1549,55 @@ fn way_of(option: &str) -> Way {
 }
 
 /// Why `key` cannot be one for `who`.
-fn key_fault(who: Who, key: &str) -> Option<String> {
+fn key_fault(who: Who, key: &str) -> Option<Spoken> {
     match Who::of_key(key) {
-        Some(other) if other != who => Some(format!(
+        Some(other) if other != who => Some(Spoken::of(|| trf!(
             "这是 {}；这里要填 {}",
+            "This looks like your {}. Enter your {} here instead.",
             other.key_name(),
             who.key_name()
-        )),
+        ))),
         _ if api::key_ok(key) => None,
-        _ => Some("这不像一个密钥：不能有空格和中文，至少 8 个字符".into()),
+        _ => Some(Text::new(
+            "这不像一个密钥：不能有空格和中文，至少 8 个字符",
+            "This doesn’t look like an API key. A key has at least 8 characters, no spaces, and only English letters, numbers, and symbols."
+        ).into()),
     }
 }
 
 /// Why the program of `who` gave no answer, and what to do about it.
-fn lost(who: Who, why: Lost) -> String {
+fn lost(who: Who, why: &Lost) -> String {
     let program = cli::name(who);
     match why {
-        Lost::SignedOut => format!(
+        Lost::SignedOut => trf!(
             "{program} 还没有登录：在终端运行 {} 登录一次，再回来问",
+            "You’re not signed in to {program}. Run {} in Terminal to sign in, then ask again.",
             cli::command(who).unwrap_or_default()
         ),
-        Lost::Spent => format!("{} 的额度暂时用完了：等它恢复，或按 ← → 换一家", who.name()),
-        Lost::Ended => format!("{program} 没能启动，或中途退出了：把它更新到最新版再问"),
-        Lost::Silent => format!("等了很久，{program} 都没有反应：检查网络后再问"),
+        Lost::Spent => trf!(
+            "{} 的额度暂时用完了：等它恢复，或按 ← → 换一家",
+            "You’ve reached your {} usage limit for now. Wait until it resets, or press ← → to ask another AI.",
+            who.name()
+        ),
+        Lost::Ended => trf!(
+            "{program} 没能启动，或中途退出了：把它更新到最新版再问",
+            "{program} couldn’t start or quit unexpectedly. Update it to the latest version, then ask again."
+        ),
+        Lost::Silent => trf!(
+            "等了很久，{program} 都没有反应：检查网络后再问",
+            "{program} isn’t responding. Check your internet connection, then ask again."
+        ),
+        Lost::Tools => trf!(
+            "{program}：它想用你接的其他工具，已经停止；换个说法再问",
+            "{program} tried to use another tool you’ve connected, so it was stopped. Ask again in different words."
+        ),
         Lost::Said(words) if words.is_empty() => {
-            format!("{program} 出错了，没有说明原因：再问一次")
+            trf!(
+                "{program} 出错了，没有说明原因：再问一次",
+                "{program} had a problem and didn’t say why. Ask again."
+            )
         }
-        Lost::Said(words) => format!("{program}：{words}"),
+        Lost::Said(words) => trf!("{program}：{words}", "{program}: {words}"),
     }
 }
 

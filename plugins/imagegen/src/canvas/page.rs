@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ft_plugin_guest::core::settings::{Group, Kind, Page, Trouble, Value};
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 
 use super::app::Ask;
 use super::sign_in::SignIn;
@@ -16,9 +17,15 @@ use crate::chatgpt;
 use crate::wallet::{wrong_key, Wallet};
 
 /// Where it is, for the window.
-pub const AT: &str = "管理中心 › 我的扩展 › AI 生图";
+pub const AT: Text = Text::new(
+    "管理中心 › 我的扩展 › AI 生图",
+    "Management Center › My Extensions › AI Images",
+);
 
-const UNKEPT: &str = "没存下来：看看磁盘是不是满了";
+pub const UNKEPT: Text = Text::new(
+    "没存下来：看看磁盘是不是满了",
+    "Couldn’t save this. Check whether your disk is full.",
+);
 const CODEX: &str = "codex";
 const OWN: &str = "own";
 
@@ -89,8 +96,8 @@ impl Settings {
         page
     }
 
-    /// Sends it where something else changed it.
-    fn show(&self) {
+    /// Sends it where something else changed it, or the language.
+    pub fn show(&self) {
         let mut state = self.state();
         let Some(remote) = state.remote.clone() else {
             return;
@@ -204,58 +211,92 @@ fn page(wallet: &Wallet, sign_in: &SignIn) -> Page {
 }
 
 fn account(wallet: &Wallet, sign_in: &SignIn) -> Group {
-    let mut group = Group::titled("ChatGPT 订阅");
+    let mut group = Group::titled(super::graph::SUBSCRIPTION.s());
     if let Some(session) = wallet.account() {
         let whose = if wallet.by_codex() {
-            "Codex 的登录"
+            tr!("Codex 的登录", "With Codex")
         } else {
-            "登录码登录"
+            tr!("登录码登录", "With a code")
         };
         let plan = session.plan_name().map(|p| format!(" · {p}"));
         let value = format!("{whose}{}", plan.unwrap_or_default());
         group = group
-            .info("account", "已登录", &value)
-            .detail("画图用订阅额度，不另收费");
+            .info("account", tr!("已登录", "Signed in"), &value)
+            .detail(tr!(
+                "画图用订阅额度，不另收费",
+                "Images count toward your plan’s usage, at no extra cost"
+            ));
     }
     if let SignIn::Goes { code, .. } = sign_in {
         return match code {
             None => group
-                .row("sign-in", "登录 ChatGPT", button("登录", true))
-                .detail("正在向 OpenAI 要登录码…")
-                .button("stop", "取消登录"),
+                .row(
+                    "sign-in",
+                    tr!("登录 ChatGPT", "Sign in to ChatGPT"),
+                    button(tr!("登录", "Sign In"), true),
+                )
+                .detail(tr!(
+                    "正在向 OpenAI 要登录码…",
+                    "Getting a sign-in code from OpenAI…"
+                ))
+                .button("stop", tr!("取消登录", "Cancel Sign-In")),
             Some(code) => group
-                .info("code", "登录码", code)
-                .detail("15 分钟内有效，别给别人")
+                .info("code", tr!("登录码", "Sign-in code"), code)
+                .detail(tr!(
+                    "15 分钟内有效，别给别人",
+                    "Good for 15 minutes. Don’t share it with anyone."
+                ))
                 .row(
                     "browser",
-                    "在网页里登录，贴上这个码",
-                    button("复制并打开网页", false),
+                    tr!(
+                        "在网页里登录，贴上这个码",
+                        "Sign in on the website, then paste this code"
+                    ),
+                    button(tr!("复制并打开网页", "Copy and Open Website"), false),
                 )
-                .detail("登好了这里会自动接上；在那之前别离开这一页")
-                .button("stop", "取消登录"),
+                .detail(tr!(
+                    "登好了这里会自动接上；在那之前别离开这一页",
+                    "This page updates once you’re signed in. Don’t leave it until then."
+                ))
+                .button("stop", tr!("取消登录", "Cancel Sign-In")),
         };
     }
     let codex = wallet.codex.is_some();
     match (&wallet.session, codex) {
         (None, false) => group
-            .row("sign-in", "登录 ChatGPT", button("登录", false))
-            .detail("用订阅额度画，不另收费")
-            .note("这台电脑上的 Codex 用 ChatGPT 登录过，就会直接用它的登录，不用在这里再登一次。"),
+            .row("sign-in", tr!("登录 ChatGPT", "Sign in to ChatGPT"), button(tr!("登录", "Sign In"), false))
+            .detail(tr!("用订阅额度画，不另收费", "Uses your plan, at no extra cost"))
+            .note(tr!(
+                "这台电脑上的 Codex 用 ChatGPT 登录过，就会直接用它的登录，不用在这里再登一次。",
+                "If you’re signed in to Codex on this PC with ChatGPT, that sign-in is used and you don’t need to sign in again here."
+            )),
         (None, true) => group
-            .row("sign-in", "换一个 ChatGPT 账号", button("登录", false))
-            .detail("只在这个扩展里用，不动 Codex 的登录"),
+            .row("sign-in", tr!(
+                "换一个 ChatGPT 账号",
+                "Use another ChatGPT account"
+            ), button(tr!("登录", "Sign In"), false))
+            .detail(tr!(
+                "只在这个扩展里用，不动 Codex 的登录",
+                "Used only in this extension. Your Codex sign-in isn’t changed."
+            )),
         (Some(_), _) => {
             if codex {
-                let whose = [(CODEX, "Codex 的"), (OWN, "登录码登录的")];
+                let whose = [(CODEX, tr!("Codex 的", "Codex")), (OWN, tr!("登录码登录的", "Sign-in code"))];
                 let now = if wallet.by_codex() { CODEX } else { OWN };
-                group = group.segments("use", "用哪个登录", &whose, now);
+                group = group.segments("use", tr!("用哪个登录", "Sign-in to use"), &whose, now);
             }
             let then = if codex {
-                "会删掉用登录码登录的那个账号，之后用 Codex 的登录。画布和图片都留着。"
+                tr!(
+                    "会删掉用登录码登录的那个账号，之后用 Codex 的登录。画布和图片都留着。",
+                    "The account you signed in to with a code will be removed, and the Codex sign-in will be used. Your canvases and images are kept."
+                )
             } else {
-                "会删掉这台电脑上的登录。画布和图片都留着。"
+                tr!(
+                    "会删掉这台电脑上的登录。画布和图片都留着。",
+                    "The sign-in will be removed from this PC. Your canvases and images are kept."
+                )
             };
-            group.danger("sign-out", "退出登录…", then, "退出登录")
+            group.danger("sign-out", tr!("退出登录…", "Sign Out…"), then, tr!("退出登录", "Sign Out"))
         }
     }
 }
@@ -264,35 +305,52 @@ fn keys(wallet: &Wallet) -> Group {
     let all = [
         (
             Lane::Key,
-            "OpenAI 密钥",
+            tr!("OpenAI 密钥", "OpenAI API key"),
             &wallet.key,
-            "按张收费，从这个密钥扣",
+            tr!("按张收费，从这个密钥扣", "Each image is charged to this key"),
         ),
         (
             Lane::Gemini,
-            "Gemini 密钥",
+            tr!("Gemini 密钥", "Gemini API key"),
             &wallet.gemini_key,
-            "用 Nano Banana 画，按张收费；密钥所在的项目要先开通付费",
+            tr!(
+                "用 Nano Banana 画，按张收费；密钥所在的项目要先开通付费",
+                "Creates with Nano Banana and charges for each image. Your key’s project needs billing set up first."
+            ),
         ),
     ];
-    let group = Group::titled("API 密钥");
+    let group = Group::titled(tr!("API 密钥", "API keys"));
     let group = all
         .into_iter()
         .fold(group, |group, (lane, name, key, about)| {
             let [row, get] = rows(lane);
             let filled = !key.is_empty();
             // One from an older version may be none.
-            let about = wrong_key(lane, key).filter(|_| filled).unwrap_or(about);
+            let about = wrong_key(lane, key)
+                .filter(|_| filled)
+                .map_or(about, Text::s);
             let group = group
-                .secret(row, name, filled, "贴上后按 Enter")
+                .secret(
+                    row,
+                    name,
+                    filled,
+                    tr!("贴上后按 Enter", "Paste it, then press Enter"),
+                )
                 .detail(about);
             match filled {
                 true => group,
-                false => group.row(get, &format!("还没有 {name}？"), button("打开网页", false)),
+                false => group.row(
+                    get,
+                    &trf!("还没有 {name}？", "No {name} yet?"),
+                    button(tr!("打开网页", "Open Website"), false),
+                ),
             }
         });
     group.note(
-        "加密存在这台电脑里，只发给它自己那一家。订阅和密钥有一个就能画，用哪个画在窗口的输入框里选。",
+        tr!(
+            "加密存在这台电脑里，只发给它自己那一家。订阅和密钥有一个就能画，用哪个画在窗口的输入框里选。",
+            "Encrypted on this PC and sent only to the company each belongs to. A subscription or one key is enough to create images. Choose which to use in the text box of the window."
+        ),
     )
 }
 
@@ -424,7 +482,7 @@ mod tests {
                             SignIn::Idle,
                             goes(None),
                             goes(Some("ABCD-1234")),
-                            SignIn::Failed("不行"),
+                            SignIn::Failed(Text::new("不行", "No")),
                         ];
                         for sign_in in ins {
                             let page = page(&wallet, &sign_in);
@@ -434,6 +492,12 @@ mod tests {
                             {
                                 assert!(!all.contains(secret), "{secret}");
                             }
+                            lang::with(lang::Lang::En, || {
+                                let page = super::page(&wallet, &sign_in);
+                                assert_eq!(page.check(0), Ok(()));
+                                let all = format!("{page:?}");
+                                assert!(!lang::has_chinese(&all), "{all}");
+                            });
                         }
                     }
                 }

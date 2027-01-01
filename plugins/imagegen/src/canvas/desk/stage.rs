@@ -5,6 +5,8 @@ use gpui::{
     Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Transformation,
 };
 
+use lang::{tr, trf};
+
 use super::parts::{filled, icon, lifted, panel, resting, tip};
 use super::shown::{Look, Shown};
 use super::*;
@@ -162,7 +164,7 @@ impl Desk {
                             .w_full()
                             .line_clamp(layout::MOST_LINES)
                             .child(if empty {
-                                "写一句共用的描述".to_string()
+                                tr!("写一句共用的描述", "Write a shared description").to_string()
                             } else {
                                 text.clone()
                             }),
@@ -275,7 +277,7 @@ impl Desk {
         let failed = failed.filter(|_| !busy);
         let old = !busy && self.made(id).is_some() && !self.board.right(id);
         let (text, color, lines) = match failed {
-            Some(why) => (why.clone(), theme::danger(), 4),
+            Some(why) => (why.to_string(), theme::danger(), 4),
             None if picked => (draw.text.clone(), theme::text(), 2),
             None => (draw.text.clone(), theme::faint(), 2),
         };
@@ -284,8 +286,11 @@ impl Desk {
                 .id(("old", id))
                 .flex_none()
                 .text_color(theme::accent())
-                .tooltip(tip("它用到的东西改过了，这张还是旧的"))
-                .child("待重画")
+                .tooltip(tip(tr!(
+                    "它用到的东西改过了，这张还是旧的",
+                    "Something this image uses has changed since it was created"
+                )))
+                .child(tr!("待重画", "Outdated"))
         });
         let row = div()
             .absolute()
@@ -331,15 +336,21 @@ impl Desk {
         let since = self.since.get(&(self.path.clone(), id));
         let more = busy.asked + busy.words + busy.queued;
         let several = if more > 1 {
-            format!(" {more} 张")
+            trf!(" {more} 张", " {more}")
         } else {
             String::new()
         };
         let said = match busy {
-            Busy { asked, .. } if asked > 0 => format!("正在画{several} · {}", clock(since)),
-            Busy { words, .. } if words > 0 => format!("正在改写 · {}", clock(since)),
-            Busy { waits: Some(n), .. } => format!("{n} 秒后再试"),
-            _ => "排队中".into(),
+            Busy { asked, .. } if asked > 0 => trf!(
+                "正在画{several} · {}",
+                "Creating{several} · {}",
+                clock(since)
+            ),
+            Busy { words, .. } if words > 0 => {
+                trf!("正在改写 · {}", "Improving prompt · {}", clock(since))
+            }
+            Busy { waits: Some(n), .. } => trf!("{n} 秒后再试", "Trying again in {n} s"),
+            _ => tr!("排队中", "Waiting").into(),
         };
         let t = self.moves.now.duration_since(self.began).as_secs_f32();
         let breath = match cx.reduce_motion() {
@@ -452,9 +463,15 @@ impl Desk {
             let x = area.x + area.w + layout::OFF * self.eye.k - side / 2. - 14. * (1. - comes);
             let y = area.y + area.h / 2. - side / 2.;
             let says = if words {
-                "用这句画一张；拖出去可以连到别的图"
+                tr!(
+                    "用这句画一张；拖出去可以连到别的图",
+                    "Create an image from this, or drag to connect it to another"
+                )
             } else {
-                "接着改，另画一张；拖出去可以连到别的图"
+                tr!(
+                    "接着改，另画一张；拖出去可以连到别的图",
+                    "Change this into a new image, or drag to connect it to another"
+                )
             };
             all.push(
                 panel(side / 2.)

@@ -27,6 +27,7 @@ use gpui::{
     ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions,
     Pixels, Point, SharedString, Task, Window,
 };
+use lang::{tr, trf, Text};
 
 use super::app;
 use super::book::{self, Board, Book, Closed, Kept, Listed, Results, View};
@@ -41,11 +42,12 @@ use super::work::{self, News, Ways, SIGNED_OUT, STOPPED};
 use crate::api::Lane;
 use crate::wallet::Wallet;
 use account::Sheet;
+use lang::Spoken;
 use large::Large;
 use motion::Moves;
 use shelf::Shelf;
 use shown::Pictures;
-use talk::Edits;
+use talk::{Edits, WHAT};
 use words::{Field, Said};
 
 /// How long after a change it is saved.
@@ -175,7 +177,7 @@ pub struct Desk {
     queue: Queue,
     mail: Mail<News>,
     /// Why there is no picture, and since when one is asked for.
-    failed: HashMap<(PathBuf, Id), String>,
+    failed: HashMap<(PathBuf, Id), Spoken>,
     since: HashMap<(PathBuf, Id), Instant>,
     tick: Option<Task<()>>,
 
@@ -212,7 +214,7 @@ pub struct Desk {
     /// A picture that is shown large.
     large: Option<Large>,
     shelf: Shelf,
-    said: SharedString,
+    said: Spoken,
     then: Option<After>,
     hush: Option<Task<()>>,
     /// Pictures are on their way and the window was to be closed: it asks, or waits for them.
@@ -226,8 +228,8 @@ impl Focusable for Desk {
     }
 }
 
-/// The name of a picture, where in the library it is from, and what is in it or why that cannot be read.
-type Read = (String, Option<PathBuf>, Result<Vec<u8>, String>);
+/// The name of a picture, none for one that was pasted, where in the library it is from, and what is in it or why that cannot be read.
+type Read = (String, Option<PathBuf>, Result<Vec<u8>, Spoken>);
 
 impl Desk {
     pub fn new(ways: Ways, apart: bool, window: &mut Window, cx: &mut Context<Self>) -> Desk {
@@ -266,7 +268,7 @@ impl Desk {
         let wallet = ways.safe.load();
         // What no canvas has any more goes before one is open: nothing can be taken back into it then.
         ways.book.sweep();
-        let field = cx.new(|cx| Field::new("想画什么？", 15., Some(22.5), cx).sends());
+        let field = cx.new(|cx| Field::new(WHAT.s(), 15., Some(22.5), cx).sends());
         cx.subscribe_in(&field, window, |desk, _, said, window, cx| {
             desk.typed(said, window, cx);
         })
@@ -322,7 +324,7 @@ impl Desk {
             menu: None,
             large: None,
             shelf,
-            said: SharedString::default(),
+            said: Spoken::default(),
             then: None,
             hush: None,
             asks: false,
@@ -366,6 +368,21 @@ impl Desk {
         cx.notify();
     }
 
+    /// The language is another now. What is drawn is said anew by itself; the rest was handed to somebody.
+    pub fn say_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(app::title());
+        let hint = self.hint();
+        self.field.update(cx, |f, _| f.hint(hint));
+        self.shelf.find.update(cx, |f, _| f.hint(shelf::FIND.s()));
+        if let Some(sheet) = &self.sheet {
+            sheet.hint(cx);
+        }
+        if let Some(Menu::Boards { all, .. }) = &mut self.menu {
+            *all = self.ways.book.list();
+        }
+        cx.notify();
+    }
+
     /// What was typed before the window was there is of a new drawing. What stands there already stays.
     pub fn write(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
@@ -389,16 +406,11 @@ impl Desk {
         self.save(cx)
     }
 
-    fn say(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
+    fn say(&mut self, what: impl Into<Spoken>, cx: &mut Context<Self>) {
         self.say_with(what, None, cx);
     }
 
-    fn say_with(
-        &mut self,
-        what: impl Into<SharedString>,
-        then: Option<After>,
-        cx: &mut Context<Self>,
-    ) {
+    fn say_with(&mut self, what: impl Into<Spoken>, then: Option<After>, cx: &mut Context<Self>) {
         (self.said, self.then) = (what.into(), then);
         self.hush = Some(cx.spawn(async move |desk, cx| {
             cx.background_executor().timer(Duration::from_secs(6)).await;
@@ -410,7 +422,7 @@ impl Desk {
     }
 
     fn hush(&mut self, cx: &mut Context<Self>) {
-        self.said = SharedString::default();
+        self.said = Spoken::default();
         self.then = None;
         cx.notify();
     }
@@ -450,8 +462,24 @@ impl Desk {
         }
         match book::read(path) {
             Ok(board) => self.put(path.into(), board),
-            Err(Closed::Newer) => return self.say("这张画布是新版插件存的，更新后才能打开", cx),
-            Err(Closed::Unreadable) => return self.say("这张画布读不了，文件留着没动", cx),
+            Err(Closed::Newer) => {
+                return self.say(
+                    Text::new(
+                        "这张画布是新版插件存的，更新后才能打开",
+                        "A newer version of this extension saved this canvas. Update to open it.",
+                    ),
+                    cx,
+                )
+            }
+            Err(Closed::Unreadable) => {
+                return self.say(
+                    Text::new(
+                        "这张画布读不了，文件留着没动",
+                        "This canvas can’t be read. Its file wasn’t changed.",
+                    ),
+                    cx,
+                )
+            }
         }
         cx.notify();
     }
@@ -469,10 +497,16 @@ impl Desk {
     fn delete_board(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         if self.queue.has(&self.path) {
-            return self.say("这张画布还有图在画，画完或停止后再删", cx);
+            return self.say(Text::new(
+                "这张画布还有图在画，画完或停止后再删",
+                "Images are still being created on this canvas. Delete it once they finish or you stop them."
+            ), cx);
         }
         if self.path.exists() && std::fs::remove_file(&self.path).is_err() {
-            return self.say("没删掉，稍后再试", cx);
+            return self.say(
+                Text::new("没删掉，稍后再试", "Couldn’t delete this. Try again later."),
+                cx,
+            );
         }
         self.dirty = false;
         match self.book().latest() {
@@ -503,7 +537,13 @@ impl Desk {
         let kept = self.book().save(&self.path, &self.board).is_ok();
         if !kept && !self.warned {
             self.warned = true;
-            self.say("画布没存下来：看看磁盘是不是满了", cx);
+            self.say(
+                Text::new(
+                    "画布没存下来：看看磁盘是不是满了",
+                    "Couldn’t save the canvas. Check whether your disk is full.",
+                ),
+                cx,
+            );
         }
         self.dirty = !kept;
         self.warned &= !kept;
@@ -701,7 +741,11 @@ impl Desk {
         self.large = None;
         self.changed(cx);
         if !picked.is_empty() {
-            self.say_with("已从画布拿掉", Some(After::Undo), cx);
+            self.say_with(
+                Text::new("已从画布拿掉", "Removed from the canvas"),
+                Some(After::Undo),
+                cx,
+            );
         }
     }
 
@@ -792,9 +836,10 @@ impl Desk {
                     .into();
                 let large = |m: std::fs::Metadata| m.len() > crate::MAX_REFERENCE_BYTES;
                 if std::fs::metadata(&path).is_ok_and(large) {
-                    return (name, from, Err(crate::TOO_LARGE.to_string()));
+                    return (name, from, Err(crate::TOO_LARGE.into()));
                 }
-                let bytes = std::fs::read(&path).map_err(|_| "读不了这个文件".to_string());
+                let bytes = std::fs::read(&path)
+                    .map_err(|_| Text::new("读不了这个文件", "This file can’t be read").into());
                 (name, from, bytes)
             };
             paths.into_iter().map(one).collect()
@@ -814,7 +859,9 @@ impl Desk {
             let keep = |(name, path, bytes): Read| {
                 let given = bytes.and_then(|bytes| {
                     let size = book::usable(&bytes)?;
-                    let file = book.put(&bytes).map_err(|_| "图片存不下来")?;
+                    let file = book
+                        .put(&bytes)
+                        .map_err(|_| Text::new("图片存不下来", "Couldn’t save this image"))?;
                     let name = name.clone();
                     Ok(Given {
                         file: Some(file),
@@ -823,7 +870,15 @@ impl Desk {
                         path,
                     })
                 });
-                given.map_err(|why| format!("{name}：{why}"))
+                given.map_err(|why| {
+                    Spoken::of(|| {
+                        let name = match name.is_empty() {
+                            true => tr!("粘贴的图片", "Pasted image"),
+                            false => &name,
+                        };
+                        trf!("{name}：{why}", "{name}: {why}")
+                    })
+                })
             };
             read().into_iter().map(keep).collect::<Vec<_>>()
         });
@@ -841,7 +896,7 @@ impl Desk {
 
     fn take_pictures(
         &mut self,
-        all: Vec<Result<Given, String>>,
+        all: Vec<Result<Given, Spoken>>,
         to: Option<Id>,
         at: Option<(f32, f32)>,
         cx: &mut Context<Self>,
@@ -899,7 +954,7 @@ impl Desk {
             }
             self.changed(cx);
             if changed {
-                self.say_with("换好了", Some(After::Undo), cx);
+                self.say_with(Text::new("换好了", "Replaced"), Some(After::Undo), cx);
             }
         }
         if let Some(why) = why {
@@ -952,8 +1007,9 @@ impl Desk {
                         } else {
                             book::as_png(&bytes)
                         };
-                        let bytes = bytes.ok_or_else(|| "读不了".to_string());
-                        vec![("粘贴的图片".to_string(), None, bytes)]
+                        let bytes =
+                            bytes.ok_or_else(|| Text::new("读不了", "Can’t be read").into());
+                        vec![(String::new(), None, bytes)]
                     };
                     return self.add_pictures(read, to, None, cx);
                 }
@@ -1010,7 +1066,13 @@ impl Desk {
     fn draw_all(&mut self, cx: &mut Context<Self>) {
         let plan = self.plan_all();
         if plan.is_empty() {
-            return self.say("没有要画的：都画好了，或还没写提示词", cx);
+            return self.say(
+                Text::new(
+                    "没有要画的：都画好了，或还没写提示词",
+                    "Nothing to create. Everything is done, or has no prompt yet.",
+                ),
+                cx,
+            );
         }
         self.start(&plan, cx);
     }
@@ -1100,11 +1162,20 @@ impl Desk {
             Some((path, id)) => self.queue.busy(path, id).map_or(0, |b| b.asked),
             None => self.queue.len(),
         };
-        let rest = match left {
-            0 => String::new(),
-            n => format!("；{n} 张已经送出，画好仍会存下"),
-        };
-        self.say(format!("停了 {gone} 张{rest}"), cx);
+        let said = Spoken::of(|| {
+            let rest = match left {
+                0 => String::new(),
+                n => trf!(
+                    zh: ("；{n} 张已经送出，画好仍会存下"),
+                    en: (" {} already sent will still be saved.", lang::count(n, "image", "images"))
+                ),
+            };
+            trf!(
+                zh: ("停了 {gone} 张{rest}"),
+                en: ("Stopped {}.{rest}", lang::count(gone, "image", "images"))
+            )
+        });
+        self.say(said, cx);
         self.leave_if_done(cx);
     }
 
@@ -1119,15 +1190,21 @@ impl Desk {
                 let done = *done;
                 // The sign-in may have been renewed for it, or found to be over.
                 self.wallet_changed(cx);
-                if done.as_ref().is_err_and(|why| why == SIGNED_OUT) {
+                if done
+                    .as_ref()
+                    .is_err_and(|why| *why == Spoken::from(SIGNED_OUT))
+                {
                     self.signed_out(cx);
                 }
                 let file = done.as_ref().ok().map(|d| d.0.file.clone());
                 if let Some(over) = self.queue.over(job, file.as_deref()) {
                     let key = |id| (over.board.clone(), id);
                     for id in &over.lost {
-                        let why = "前面的图没画成，这张没有画".to_string();
-                        self.failed.insert(key(*id), why);
+                        let why = Text::new(
+                            "前面的图没画成，这张没有画",
+                            "An image this one needs wasn’t created, so this one wasn’t either.",
+                        );
+                        self.failed.insert(key(*id), why.into());
                     }
                     match done {
                         Ok((made, said)) => {
@@ -1141,7 +1218,7 @@ impl Desk {
                             }
                         }
                         // The button for that was pressed.
-                        Err(why) if why == STOPPED => {}
+                        Err(why) if why == Spoken::from(STOPPED) => {}
                         Err(why) => {
                             self.failed.insert(key(over.node), why);
                         }
@@ -1165,7 +1242,13 @@ impl Desk {
         if let Ok(mut board) = book::read(path) {
             how(&mut board);
             if self.book().save(path, &board).is_err() {
-                self.say("画布没存下来：看看磁盘是不是满了", cx);
+                self.say(
+                    Text::new(
+                        "画布没存下来：看看磁盘是不是满了",
+                        "Couldn’t save the canvas. Check whether your disk is full.",
+                    ),
+                    cx,
+                );
             }
         }
     }
@@ -1189,7 +1272,13 @@ impl Desk {
         self.menu = None;
         match path.filter(|p| p.is_file()) {
             Some(path) => cx.reveal_path(&path),
-            None => self.say("文件已经不在那里了；「存到下载」可以再存一份", cx),
+            None => self.say(
+                Text::new(
+                    "文件已经不在那里了；「存到下载」可以再存一份",
+                    "The file isn’t there anymore. Save to Downloads makes another copy.",
+                ),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -1209,7 +1298,13 @@ impl Desk {
         let path = folder.zip(bytes.ok());
         let path = path.and_then(|(folder, bytes)| book::give(&folder, &name, &bytes).ok());
         let Some(path) = path else {
-            return self.say("没存成：看看磁盘是不是满了", cx);
+            return self.say(
+                Text::new(
+                    "没存成：看看磁盘是不是满了",
+                    "Couldn’t save. Check whether your disk is full.",
+                ),
+                cx,
+            );
         };
         if let Some(r) = self.board.results.get_mut(&id) {
             if let Some(m) = r.all.iter_mut().find(|m| m.file == made.file) {
@@ -1218,7 +1313,7 @@ impl Desk {
         }
         self.changed(cx);
         self.read_shelf(cx);
-        self.say("已存到「下载」", cx);
+        self.say(Text::new("已存到「下载」", "Saved to Downloads"), cx);
     }
 
     /// A picture as it is on the canvas.
@@ -1229,7 +1324,13 @@ impl Desk {
     fn copy_picture(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.menu = None;
         let Some(bytes) = path.and_then(|p| std::fs::read(p).ok()) else {
-            return self.say("没复制成：图片读不了", cx);
+            return self.say(
+                Text::new(
+                    "没复制成：图片读不了",
+                    "Couldn’t copy. The image can’t be read.",
+                ),
+                cx,
+            );
         };
         let format = match crate::api::Format::of(&bytes) {
             Some(crate::api::Format::Jpeg) => gpui::ImageFormat::Jpeg,
@@ -1238,7 +1339,7 @@ impl Desk {
         };
         let picture = gpui::Image::from_bytes(format, bytes);
         cx.write_to_clipboard(ClipboardItem::new_image(&picture));
-        self.say("已复制图片", cx);
+        self.say(Text::new("已复制图片", "Image copied"), cx);
     }
 
     // Leaving.

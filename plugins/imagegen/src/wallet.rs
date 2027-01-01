@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lang::Text;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
@@ -50,10 +51,13 @@ impl Wallet {
     }
 
     /// What a picture paid with `lane` is sent with, or why there is nothing.
-    pub fn auth(&self, lane: Lane) -> Result<Auth, &'static str> {
+    pub fn auth(&self, lane: Lane) -> Result<Auth, Text> {
         match lane {
             Lane::Account => {
-                let s = self.account().ok_or("还没登录 ChatGPT")?;
+                let s = self.account().ok_or(Text::new(
+                    "还没登录 ChatGPT",
+                    "You’re not signed in to ChatGPT",
+                ))?;
                 Ok(Auth::Account {
                     access: s.access.clone(),
                     account: s.account.clone(),
@@ -63,8 +67,8 @@ impl Wallet {
             Lane::Gemini if key_for(lane, &self.gemini_key) => {
                 Ok(Auth::Gemini(self.gemini_key.clone()))
             }
-            Lane::Key => Err("还没填 OpenAI 密钥"),
-            Lane::Gemini => Err("还没填 Gemini 密钥"),
+            Lane::Key => Err(Text::new("还没填 OpenAI 密钥", "No OpenAI API key yet")),
+            Lane::Gemini => Err(Text::new("还没填 Gemini 密钥", "No Gemini API key yet")),
         }
     }
 
@@ -96,14 +100,23 @@ fn key_for(lane: Lane, key: &str) -> bool {
 }
 
 /// Why what was typed is no key for `lane`.
-pub fn wrong_key(lane: Lane, key: &str) -> Option<&'static str> {
+pub fn wrong_key(lane: Lane, key: &str) -> Option<Text> {
     if other_service(lane, key) {
         Some(match lane {
-            Lane::Gemini => "这像是 OpenAI 的密钥，这里要填 Gemini 的",
-            Lane::Account | Lane::Key => "这像是 Google 的密钥，这里要填 OpenAI 的",
+            Lane::Gemini => Text::new(
+                "这像是 OpenAI 的密钥，这里要填 Gemini 的",
+                "This looks like an OpenAI key. Enter your Gemini key here.",
+            ),
+            Lane::Account | Lane::Key => Text::new(
+                "这像是 Google 的密钥，这里要填 OpenAI 的",
+                "This looks like a Google key. Enter your OpenAI key here.",
+            ),
         })
     } else if !key_ok(key) {
-        Some("这不像密钥：只有英文字母、数字和符号，中间没有空格")
+        Some(Text::new(
+            "这不像密钥：只有英文字母、数字和符号，中间没有空格",
+            "This doesn’t look like an API key. A key has only English letters, numbers, and symbols, with no spaces."
+        ))
     } else {
         None
     }

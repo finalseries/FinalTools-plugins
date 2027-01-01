@@ -1025,3 +1025,136 @@ fn what_waits_for_codex_goes_on_when_they_come_back(cx: &mut TestAppContext) {
     answer.send(Some(drawn(&png(8, 8, [3; 3])))).unwrap();
     until(&desk, cx, |d| d.queue.is_empty());
 }
+
+#[gpui::test]
+fn all_of_it_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let folder = Folder::new();
+        let (ways, asked) = service(&folder);
+        let (desk, cx) = begin(&ways, cx);
+        let said = |desk: &Entity<Desk>, cx: Cx| {
+            let said = see(desk, cx, |d| d.said.to_string());
+            assert!(!lang::has_chinese(&said), "{said}");
+            said
+        };
+        let hint = |desk: &Entity<Desk>, edits: Edits, cx: Cx| {
+            let hint = see(desk, cx, |d| {
+                d.edits = edits;
+                d.hint()
+            });
+            assert!(!lang::has_chinese(hint), "{hint}");
+        };
+        for edits in [
+            Edits::First,
+            Edits::New,
+            Edits::Several,
+            Edits::Change(2),
+            Edits::Own(1),
+            Edits::Own(2),
+            Edits::Own(3),
+            Edits::Paint,
+        ] {
+            hint(&desk, edits, cx);
+        }
+        let fee = |lane: Lane, model: &str, count: u32| {
+            let mut draw = Draw {
+                count,
+                ..Draw::default()
+            };
+            draw.take_model(lane, model);
+            talk::fee(&draw)
+        };
+        assert_eq!(fee(Lane::Account, "", 1), "Plan · 1 image");
+        let paid = fee(Lane::Gemini, crate::api::GEMINI_MODELS[0].0, 2);
+        assert!(paid.starts_with("2 images · ~$"), "{paid}");
+
+        // One that is refused, and the one that needed it.
+        cx.simulate_keystrokes("ctrl-shift-enter");
+        let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+        answer.send(Some(say(500, json!({})))).unwrap();
+        until(&desk, cx, |d| d.queue.is_empty());
+        see(&desk, cx, |d| {
+            let why = |id| d.failed.get(&(d.path.clone(), id)).unwrap().clone();
+            assert_eq!(&*why(2), "OpenAI is having a problem. Try again later.");
+            assert_eq!(
+                &*why(3),
+                "An image this one needs wasn’t created, so this one wasn’t either."
+            );
+        });
+
+        // Stopped while one is on its way.
+        cx.simulate_keystrokes("ctrl-shift-enter");
+        let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+        desk.update(cx, |d, cx| d.stop(None, cx));
+        assert_eq!(
+            said(&desk, cx),
+            "Stopped 1 image. 1 image already sent will still be saved."
+        );
+        answer.send(Some(drawn(&png(30, 20, [9; 3])))).unwrap();
+        until(&desk, cx, |d| d.queue.is_empty());
+
+        // What opens over the canvas is drawn, and said anew once the language is another.
+        for menu in [Menu::Add, Menu::More, Menu::Set, Menu::Model, Menu::Better] {
+            desk.update(cx, |d, cx| {
+                (d.picked, d.menu) = (vec![2], Some(menu));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        desk.update(cx, |d, cx| {
+            d.open_shelf(true, false, cx);
+            d.open_sheet(cx);
+        });
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            let all = d.book().list();
+            d.menu = Some(Menu::Boards { all, sure: false });
+        });
+        let empty = crate::canvas::graph::Graph::default();
+        assert_eq!(empty.title(), None);
+        lang::with(lang::Lang::Zh, || {
+            cx.update(|window, cx| desk.update(cx, |d, cx| d.say_again(window, cx)));
+            cx.run_until_parked();
+        });
+    });
+}
+
+#[gpui::test]
+fn what_was_said_before_the_language_changed_is_read_in_the_new_one(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, asked) = service(&folder);
+    let (desk, cx) = begin(&ways, cx);
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+    answer.send(None).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+    desk.update(cx, |d, cx| {
+        d.pick_none();
+        d.edits = Edits::New;
+        cx.notify();
+    });
+    cx.simulate_input("猫");
+    let bad = vec![
+        (String::new(), None, Ok(b"GIF89a".to_vec())),
+        ("a.png".to_string(), None, Err(crate::TOO_LARGE.into())),
+    ];
+    lang::with(lang::Lang::Zh, || {
+        desk.update(cx, |d, cx| d.add_pictures(|| bad, None, None, cx));
+        until(&desk, cx, |d| !d.said.is_empty());
+        assert!(see(&desk, cx, |d| d.said.contains("粘贴的图片：只能用")));
+    });
+    lang::with(lang::Lang::En, || {
+        cx.update(|window, cx| desk.update(cx, |d, cx| d.say_again(window, cx)));
+        cx.run_until_parked();
+        see(&desk, cx, |d| {
+            let why = d.failed[&(d.path.clone(), 2)].to_string();
+            assert!(!lang::has_chinese(&why), "{why}");
+            assert!(why.contains("This image may still "), "{why}");
+            assert_eq!(
+                &*d.said,
+                "Pasted image: Only PNG, JPG, and WebP images can be used"
+            );
+            assert_eq!(d.draft, "猫", "what is typed stays");
+        });
+    });
+}

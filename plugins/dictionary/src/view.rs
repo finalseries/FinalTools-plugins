@@ -9,6 +9,8 @@ use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::settings::{self, Group};
 use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyle, Tree};
 
+use lang::Text;
+
 use crate::answer::{base_of, taken_from};
 use crate::kept::{self, Kept, Note};
 use crate::kinds::{Accent, Entry, Found, Lang, Term, Tongue, Word};
@@ -16,15 +18,22 @@ use crate::panel::{brief, Keeps, Page, Trouble};
 use crate::youdao::encoded;
 
 /// What the settings open the panel with to write the file: a program may only do that with its panel open.
-const EXPORT: [&str; 2] = ["导出收藏", "Export starred words"];
+const EXPORT: Text = Text::new("导出收藏", "Export Starred Words");
 
-/// Whether the panel was opened to write the file. The settings that opened it may have been in the other language.
+/// Whether the panel was opened to write the file. The settings that opened it may have been in the other language, and somebody
+/// may have it as `Export starred words`, as it was called before.
 pub(crate) fn is_export(text: &str) -> bool {
-    EXPORT.contains(&text)
+    EXPORT.both().iter().any(|e| e.eq_ignore_ascii_case(text))
 }
 
-fn export_label(lang: Lang) -> &'static str {
-    lang.say(EXPORT[0], EXPORT[1])
+/// The panel has its language from its caller, and not from the process.
+fn said(text: Text, lang: Lang) -> &'static str {
+    let [chinese, english] = text.both();
+    lang.say(chinese, english)
+}
+
+pub(crate) fn export_label(lang: Lang) -> &'static str {
+    said(EXPORT, lang)
 }
 
 pub(crate) const UK: &str = "uk";
@@ -50,8 +59,7 @@ const MOST_STARRED: usize = 200;
 /// A dictionary that is opened in the browser.
 pub(crate) struct Site {
     pub id: &'static str,
-    label: &'static str,
-    english: &'static str,
+    label: Text,
     /// What the word is put after.
     before: &'static str,
 }
@@ -60,20 +68,17 @@ pub(crate) struct Site {
 pub(crate) const SITES: [Site; 3] = [
     Site {
         id: "cambridge",
-        label: "在剑桥词典打开",
-        english: "Open in Cambridge Dictionary",
+        label: Text::new("在剑桥词典打开", "Open in Cambridge Dictionary"),
         before: "https://dictionary.cambridge.org/search/direct/?datasetsearch=english-chinese-simplified&q=",
     },
     Site {
         id: "webster",
-        label: "在韦氏词典打开",
-        english: "Open in Merriam-Webster",
+        label: Text::new("在韦氏词典打开", "Open in Merriam-Webster"),
         before: "https://www.merriam-webster.com/dictionary/",
     },
     Site {
         id: "etymonline",
-        label: "在 Etymonline 看词源",
-        english: "See its origin on Etymonline",
+        label: Text::new("在 Etymonline 看词源", "See Word Origin on Etymonline"),
         before: "https://www.etymonline.com/search?q=",
     },
 ];
@@ -81,14 +86,12 @@ pub(crate) const SITES: [Site; 3] = [
 const JAPANESE_SITES: [Site; 2] = [
     Site {
         id: "weblio",
-        label: "在 Weblio 日中词典打开",
-        english: "Open in Weblio Japanese-Chinese",
+        label: Text::new("在 Weblio 日中词典打开", "Open in Weblio Japanese–Chinese"),
         before: "https://cjjc.weblio.jp/content/",
     },
     Site {
         id: "kokugo",
-        label: "在 Weblio 国语词典打开",
-        english: "Open in Weblio Japanese",
+        label: Text::new("在 Weblio 国语词典打开", "Open in Weblio Japanese"),
         before: "https://www.weblio.jp/content/",
     },
 ];
@@ -97,14 +100,12 @@ const JAPANESE_SITES: [Site; 2] = [
 const FROM_ENGLISH: [Site; 2] = [
     Site {
         id: "jisho",
-        label: "在 Jisho 打开",
-        english: "Open in Jisho",
+        label: Text::new("在 Jisho 打开", "Open in Jisho"),
         before: "https://jisho.org/search/",
     },
     Site {
         id: "wiktionary",
-        label: "在 Wiktionary 打开",
-        english: "Open in Wiktionary",
+        label: Text::new("在 Wiktionary 打开", "Open in Wiktionary"),
         before: "https://en.wiktionary.org/wiki/",
     },
 ];
@@ -112,14 +113,12 @@ const FROM_ENGLISH: [Site; 2] = [
 const CHINESE_SITES: [Site; 2] = [
     Site {
         id: "mdbg",
-        label: "在 MDBG 打开",
-        english: "Open in MDBG",
+        label: Text::new("在 MDBG 打开", "Open in MDBG"),
         before: "https://www.mdbg.net/chinese/dictionary?page=worddict&wdqb=",
     },
     Site {
         id: "wiktionary",
-        label: "在 Wiktionary 打开",
-        english: "Open in Wiktionary",
+        label: Text::new("在 Wiktionary 打开", "Open in Wiktionary"),
         before: "https://en.wiktionary.org/wiki/",
     },
 ];
@@ -189,7 +188,7 @@ pub(crate) fn tree(scene: &Scene) -> Tree {
         actions.push(action("export", export_label(lang), ""));
     }
     if scene.wrote {
-        let label = lang.say("打开导出文件的文件夹", "Show the exported file");
+        let label = lang.say("打开导出文件的文件夹", "Show Exported File");
         actions.push(action("folder", label, ""));
     }
     if !actions.is_empty() {
@@ -228,7 +227,7 @@ fn word_page(scene: &Scene, term: &Term, inside: Option<&str>, other: Option<&En
             under.push(
                 lang.say(
                     "本机没有这个短语。按 Enter 联网查，会把它发给有道词典",
-                    "Not among the words on this PC. Press Enter to look it up online: it is sent to Youdao Dictionary",
+                    "This phrase isn’t in the dictionary on this PC. Press Enter to look it up online, which sends it to Youdao Dictionary",
                 )
                 .into(),
             );
@@ -245,11 +244,11 @@ fn word_page(scene: &Scene, term: &Term, inside: Option<&str>, other: Option<&En
         let trouble = scene.trouble.map(|trouble| match trouble {
             Trouble::Net => lang.say(
                 "没连上网，这里只有本机的释义",
-                "No connection: this is what there is on this PC",
+                "No internet connection. Showing only what’s on this PC",
             ),
             Trouble::Service => lang.say(
                 "有道这次没有给出结果，这里只有本机的释义",
-                "Youdao gave no answer this time: this is what there is on this PC",
+                "Youdao didn’t return a result this time. Showing only what’s on this PC",
             ),
         });
         lines.extend(trouble.map(|trouble| hint("trouble", trouble)));
@@ -259,13 +258,13 @@ fn word_page(scene: &Scene, term: &Term, inside: Option<&str>, other: Option<&En
         lines.push(node("examples", examples(found, term.tongue)));
     }
 
-    let again = again(scene, lang.say("联网查", "Look it up online"));
+    let again = again(scene, lang.say("联网查", "Look Up Online"));
     let mut actions = Vec::new();
     // With nothing to read this is what Enter is for.
     if (scene.trouble.is_some() || scene.held) && entry.is_none() {
         actions.push(again.clone());
     }
-    actions.push(action("say", lang.say("发音", "Say it"), ""));
+    actions.push(action("say", lang.say("发音", "Play Pronunciation"), ""));
     actions.extend(other.map(|other| {
         let (to, word) = (other.tongue, line(&other.word, MOST_SAID));
         let label = if to == Tongue::Chinese {
@@ -279,12 +278,12 @@ fn word_page(scene: &Scene, term: &Term, inside: Option<&str>, other: Option<&En
         enabled: entry.is_some(),
         ..star(starred, lang)
     });
-    actions.push(action("copy", lang.say("复制单词", "Copy the word"), ""));
+    actions.push(action("copy", lang.say("复制单词", "Copy Word"), ""));
     let kana = entry.is_some_and(|e| !e.kana.is_empty() && e.kana != e.word);
-    actions.extend(kana.then(|| action("kana", lang.say("复制假名", "Copy the kana"), "")));
+    actions.extend(kana.then(|| action("kana", lang.say("复制假名", "Copy Kana"), "")));
     let turn = match accent {
-        Accent::Us => lang.say("换成英音", "British sound"),
-        Accent::Uk => lang.say("换成美音", "American sound"),
+        Accent::Us => lang.say("换成英音", "Use British Pronunciation"),
+        Accent::Uk => lang.say("换成美音", "Use American Pronunciation"),
     };
     let english = term.tongue == Tongue::English;
     actions.extend(english.then(|| action("accent", turn, "")));
@@ -294,7 +293,7 @@ fn word_page(scene: &Scene, term: &Term, inside: Option<&str>, other: Option<&En
     actions.extend(
         sites(term.tongue, lang)
             .iter()
-            .map(|site| action(site.id, lang.say(site.label, site.english), "")),
+            .map(|site| action(site.id, said(site.label, lang), "")),
     );
     (lines, actions)
 }
@@ -330,11 +329,11 @@ fn given_page(scene: &Scene, entry: &Entry, words: &[Entry]) -> Part {
     let mut actions = Vec::new();
     if let Some(first) = words.first() {
         actions.push(action("first", &give(scene, &first.word), ""));
-        let details = format!("Details of {}", line(&first.word, MOST_SAID));
+        let details = format!("Show Details for {}", line(&first.word, MOST_SAID));
         actions.push(action("details", &details, ""));
     }
     actions.push(star(starred, lang));
-    actions.push(action("whole", &format!("All about {word}"), ""));
+    actions.push(action("whole", &format!("Show Full Entry for {word}"), ""));
     (lines, actions)
 }
 
@@ -349,7 +348,7 @@ fn give(scene: &Scene, word: &str) -> String {
 
 /// Asks Youdao, for the first time or once more.
 fn again(scene: &Scene, first: &str) -> Action {
-    let again = scene.lang.say("再查一次", "Try again");
+    let again = scene.lang.say("再查一次", "Try Again");
     let label = if scene.held { first } else { again };
     action("again", label, "")
 }
@@ -360,17 +359,17 @@ fn missing(scene: &Scene) -> &'static str {
     match scene.trouble {
         Some(Trouble::Net) => lang.say(
             "本机没有这个词，也没连上网",
-            "Not among the words on this PC, and there is no connection",
+            "Not in the dictionary on this PC, and there’s no internet connection",
         ),
         Some(Trouble::Service) => lang.say(
             "本机没有这个词，有道这次也没有给出结果",
-            "Not among the words on this PC, and Youdao gave no answer this time",
+            "Not in the dictionary on this PC, and Youdao didn’t return a result this time",
         ),
         None if !scene.kept.online => lang.say(
             "本机没有这个词，「联网查词」现在关着",
-            "Not among the words on this PC, and looking words up online is turned off",
+            "Not in the dictionary on this PC, and looking up words online is turned off",
         ),
-        None => lang.say("没有查到这个词", "Nothing was found on this word"),
+        None => lang.say("没有查到这个词", "No results for this word"),
     }
 }
 
@@ -468,9 +467,9 @@ fn parts(entries: &[Entry], lang: Lang) -> Part {
         hint(
             "under",
             if alike {
-                lang.say("读作这个音的几个词", "Words that are read so")
+                lang.say("读作这个音的几个词", "Words with this pronunciation")
             } else {
-                lang.say("名字里的这几个词", "The words in this name")
+                lang.say("名字里的这几个词", "Words in this name")
             },
         ),
         node("parts", Kind::List { rows }),
@@ -487,15 +486,20 @@ pub(crate) fn given(found: &Found) -> impl Iterator<Item = &Word> {
 fn chinese(scene: &Scene, text: &str) -> Part {
     let words: Vec<&Word> = scene.found.into_iter().flat_map(given).collect();
     let (to, lang) = (scene.to, scene.lang);
+    // One language: in English neither is named, for Chinese is explained there.
     let (name, other) = match to {
         Tongue::Japanese => ("日语", "英文"),
         _ => ("英文", "日语"),
     };
-    // Off the net there is neither.
+    // One language: it is offered only to one who reads Chinese. Off the net there is neither.
     let turn = action("to", &format!("换成{other}说法"), "ctrl+j");
     let turn = (scene.kept.online && lang == Lang::Chinese).then_some(turn);
     let also = scene.also.map(|e| {
-        let about = format!("日语 · {}", brief(e, lang));
+        let about = brief(e, lang);
+        let about = match lang {
+            Lang::Chinese => format!("日语 · {about}"),
+            Lang::English => about,
+        };
         row(&e.term(), &about, "", None)
     });
     let Some(first) = words.first() else {
@@ -503,26 +507,32 @@ fn chinese(scene: &Scene, text: &str) -> Part {
         let state = match scene.trouble {
             _ if scene.waits => lang.say(
                 format!("正在找「{said}」的{name}…"),
-                format!("Looking {said} up online…"),
+                format!("Looking up “{said}” online…"),
             ),
             _ if scene.held => lang.say(
                 format!("按 Enter 联网找「{said}」的{name}，会把它发给有道词典"),
-                format!("Press Enter to look {said} up online: it is sent to Youdao Dictionary"),
+                format!(
+                    "Press Enter to look up “{said}” online, which sends it to Youdao Dictionary"
+                ),
             ),
             Some(Trouble::Net) => lang.say(
                 format!("没连上网，找不了{name}说法"),
-                "Not among the words on this PC, and there is no connection".into(),
+                "Not in the dictionary on this PC, and there’s no internet connection".into(),
             ),
             Some(Trouble::Service) => lang
-                .say("有道这次没有给出结果", "Youdao gave no answer this time")
+                .say(
+                    "有道这次没有给出结果",
+                    "Youdao didn’t return a result this time",
+                )
                 .into(),
             None if !scene.kept.online => lang.say(
                 format!("找{name}说法要联网，「联网查词」现在关着"),
-                "Not among the words on this PC, and looking words up online is turned off".into(),
+                "Not in the dictionary on this PC, and looking up words online is turned off"
+                    .into(),
             ),
             None => lang.say(
                 format!("没有找到「{said}」的{name}说法"),
-                format!("Nothing was found on {said}"),
+                format!("No results for “{said}”"),
             ),
         };
         let asks = scene.trouble.is_some() || scene.held;
@@ -530,11 +540,11 @@ fn chinese(scene: &Scene, text: &str) -> Part {
         if scene.waits {
             // Enter is for what comes, and not for what stands first until then.
             let enabled = false;
-            let wait = action("wait", lang.say("正在找…", "Looking…"), "");
+            let wait = action("wait", lang.say("正在找…", "Looking Up…"), "");
             actions.push(Action { enabled, ..wait });
         }
         actions.extend(asks.then(|| {
-            let label = lang.say(format!("联网找{name}"), "Look it up online".into());
+            let label = lang.say(format!("联网找{name}"), "Look Up Online".into());
             again(scene, &label)
         }));
         actions.extend(scene.also.map(|e| Action {
@@ -559,7 +569,7 @@ fn chinese(scene: &Scene, text: &str) -> Part {
     let details = line(&first.word, MOST_SAID);
     let details = lang.say(
         format!("看 {details} 的释义"),
-        format!("Details of {details}"),
+        format!("Show Details for {details}"),
     );
     (
         vec![node("english", Kind::List { rows })],
@@ -576,20 +586,20 @@ fn other(text: &str, lang: Lang) -> Part {
     let lines = if one {
         vec![text_line(lang.say(
             "这不是词典里的词，也不会发送出去",
-            "This is no word for a dictionary. It is not sent anywhere",
+            "This isn’t a word for a dictionary. It isn’t sent anywhere",
         ))]
     } else {
         // FinalTools empties the input box when the panel goes.
         vec![
             text_line(lang.say(
                 "词典帮不上这段文字，也不会发送出去",
-                "A dictionary cannot help with this text. It is not sent anywhere",
+                "A dictionary can’t help with this text. It isn’t sent anywhere",
             )),
             hint(
                 "ask",
                 lang.say(
                     "想翻译：按 Enter 复制，按 Esc 退出查词，贴到输入框，再按 Ctrl+Enter 交给「问 AI」插件",
-                    "To translate it: press Enter to copy it and Esc to leave, paste it into the box, and press Ctrl+Enter to ask the Ask AI extension",
+                    "To translate it, press Enter to copy it, then press Esc to leave Dictionary. Paste it into the launcher and press Ctrl+Enter to send it to the Ask AI extension",
                 ),
             ),
         ]
@@ -607,7 +617,7 @@ fn export(scene: &Scene) -> Part {
         0 => (
             lang.say(
                 "还没有收藏。查到一个词，按 Ctrl+S 就收藏了",
-                "Nothing is starred yet. Look a word up and press Ctrl+S to star it",
+                "No starred words yet. Look up a word, then press Ctrl+S to star it",
             )
             .into(),
             Vec::new(),
@@ -616,7 +626,8 @@ fn export(scene: &Scene) -> Part {
             lang.say(
                 format!("收藏了 {count} 个词，可以存成 CSV 文件，用 Excel 或 Anki 打开"),
                 format!(
-                    "Starred words: {count}. They can be saved as a CSV file for Excel or Anki"
+                    "{}. Export to a CSV file to open in Excel or Anki",
+                    lang::count(count, "starred word", "starred words")
                 ),
             ),
             vec![action("export", lang.say("导出", "Export"), "")],
@@ -650,7 +661,7 @@ fn empty(scene: &Scene) -> Part {
     if let Some(first) = notes(kept).next() {
         lines.push(hint(
             "under",
-            lang.say("最近查过的和收藏的", "Looked up lately, and starred"),
+            lang.say("最近查过的和收藏的", "Recent and starred words"),
         ));
         lines.push(node("words", Kind::List { rows }));
         actions.push(look_at(&first.word, lang));
@@ -658,14 +669,17 @@ fn empty(scene: &Scene) -> Part {
         if more > 0 {
             let more = lang.say(
                 format!("还有 {more} 个收藏，导出后可以看到全部"),
-                format!("{more} more are starred. Export them to see all"),
+                format!(
+                    "{}. Export to see them all",
+                    lang::count(more, "more starred word", "more starred words")
+                ),
             );
             lines.push(hint("more", &more));
         }
     } else {
         lines.push(text_line(lang.say(
             "打英文或日语看意思，打中文找英文或日语说法",
-            "Type a Chinese or Japanese word to see what it means, or an English one for the Chinese",
+            "Type a Chinese or Japanese word to see what it means, or an English word to see it in Chinese",
         )));
     }
     let danger = |id, label| Action {
@@ -675,7 +689,7 @@ fn empty(scene: &Scene) -> Part {
     if !kept.seen().is_empty() {
         actions.push(danger(
             "forget",
-            lang.say("清除最近查过的", "Clear the words looked up lately"),
+            lang.say("清除最近查过的", "Clear Recent Words"),
         ));
     }
     if let Keeps::Odd(_) = scene.keeps {
@@ -683,20 +697,20 @@ fn empty(scene: &Scene) -> Part {
             "restart",
             lang.say(
                 "重新设置，收藏和最近查过的会清空",
-                "Start over: starred words and those looked up lately are lost",
+                "Start Over and Delete Starred and Recent Words",
             ),
         ));
     }
     if scene.all {
         let online = if kept.online {
-            lang.say("关掉联网查词", "Stop looking words up online")
+            lang.say("关掉联网查词", "Stop Looking Up Words Online")
         } else {
-            lang.say("打开联网查词", "Look words up online")
+            lang.say("打开联网查词", "Look Up Words Online")
         };
         let remember = if kept.remember {
-            lang.say("不再记住最近查过的", "Stop remembering what is looked up")
+            lang.say("不再记住最近查过的", "Stop Remembering Recent Words")
         } else {
-            lang.say("记住最近查过的", "Remember what is looked up")
+            lang.say("记住最近查过的", "Remember Recent Words")
         };
         actions.push(action("online", online, ""));
         actions.push(action("remember", remember, ""));
@@ -722,12 +736,13 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::
     };
     let mut look = Group::new().toggle(
         "online",
-        lang.say("联网查词", "Look words up online"),
+        lang.say("联网查词", "Look up words online"),
         kept.online,
     );
     if lang == Lang::Chinese {
         look = look.segments(
             "to",
+            // One language: only one who reads Chinese is asked.
             "中文查成",
             &[(ENGLISH, "英文"), (JAPANESE, "日语")],
             to,
@@ -736,33 +751,32 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::
     let look = look
         .segments(
             "accent",
-            lang.say("英语发音", "English sound"),
+            lang.say("英语发音", "English pronunciation"),
             &[uk, us],
             accent,
         )
         .note(lang.say(
             "例句、新词、中文找外文和发音来自有道词典，会发送你查的那个词。看起来像整句的不发送；词库没有的短语和超过四个字的中文、日语，按 Enter 才发送。关掉后只查本机的词库，发音也不能用。",
-            "Examples, new words and sounds come from Youdao Dictionary, which is sent the word you look up. What looks like a sentence is not sent. A phrase that is not on this PC, and Chinese or Japanese of more than four characters that is not, is sent when you press Enter. Turned off, only the words on this PC are used, and there is no sound.",
+            "Examples, new words, and pronunciations come from Youdao Dictionary, which receives the word you look up. Text that looks like a sentence isn’t sent. If the dictionary on this PC doesn’t have a phrase, or Chinese or Japanese text longer than four characters, it’s sent only when you press Enter. When this is off, only the dictionary on this PC is used, and pronunciations aren’t available.",
         ));
     let (seen, starred) = (kept.seen().len(), kept.starred().len());
     let many = |count: usize| match count {
         0 => lang.say("还没有", "None yet").to_string(),
-        1 => lang.say("1 个词", "1 word").to_string(),
-        count => lang.say(format!("{count} 个词"), format!("{count} words")),
+        count => lang.say(format!("{count} 个词"), lang::count(count, "word", "words")),
     };
     let gone = lang.say(
         "最近查过的词会从这台电脑上删除，收藏的词还在。",
-        "The words looked up lately are deleted from this PC. Starred words stay.",
+        "Recent words are deleted from this PC. Starred words are kept.",
     );
     let list = Group::titled(lang.say("记录", "History"))
         .toggle(
             "remember",
-            lang.say("记住最近查过的", "Remember what is looked up"),
+            lang.say("记住最近查过的", "Remember recent words"),
             kept.remember,
         )
         .danger(
             "forget",
-            lang.say("清除最近查过的…", "Clear the words looked up lately…"),
+            lang.say("清除最近查过的…", "Clear Recent Words…"),
             gone,
             lang.say("清除", "Clear"),
         )
@@ -773,7 +787,7 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::
         .enabled(starred > 0)
         .note(lang.say(
             "记录加密保存在这台电脑上。导出的是 CSV 文件，可以用 Excel 或 Anki 打开。",
-            "It is kept encrypted on this PC. Starred words are exported as a CSV file for Excel or Anki.",
+            "Your history is encrypted and stays on this PC. Starred words are exported as a CSV file that opens in Excel or Anki.",
         ));
     settings::Page::new().group(look).group(list)
 }
@@ -782,15 +796,15 @@ fn unread(keeps: Keeps, lang: Lang) -> Group {
     let detail = match keeps {
         Keeps::Odd(kept::Odd::Newer) => lang.say(
             "它来自更新版的查词。更新插件后就能用",
-            "They are from a newer version. Update the extension to use them",
+            "They’re from a newer version of Dictionary. Update the extension to use them",
         ),
         Keeps::Odd(kept::Odd::Broken) => lang.say(
             "它已经损坏。现在只查本机的词库",
-            "They are damaged. Only the words on this PC are used",
+            "They’re damaged. For now, only the dictionary on this PC is used",
         ),
         _ => lang.say(
             "现在只查本机的词库。请重新打开 FinalTools 再试",
-            "Only the words on this PC are used. Restart FinalTools and try again",
+            "For now, only the dictionary on this PC is used. Quit FinalTools, open it again, and try again",
         ),
     };
     let value = String::new();
@@ -799,20 +813,20 @@ fn unread(keeps: Keeps, lang: Lang) -> Group {
     let group = Group::new()
         .row(
             "unread",
-            lang.say("读不了保存的设置", "Your settings cannot be read"),
+            lang.say("读不了保存的设置", "Couldn’t read your saved settings"),
             info,
         )
         .detail(detail);
     if let Keeps::Odd(_) = keeps {
         let gone = lang.say(
             "收藏和最近查过的词会清空，不能恢复。",
-            "Starred words and those looked up lately are lost for good.",
+            "Your starred and recent words are deleted. This can’t be undone.",
         );
         return group.danger(
             "restart",
-            lang.say("重新设置…", "Start over…"),
+            lang.say("重新设置…", "Start Over…"),
             gone,
-            lang.say("重新设置", "Start over"),
+            lang.say("重新设置", "Start Over"),
         );
     }
     group
@@ -837,7 +851,7 @@ fn row(term: &Term, meaning: &str, right: &str, button: Option<RowButton>) -> Li
 }
 
 fn look_at(word: &str, lang: Lang) -> Action {
-    let look = lang.say("看", "See");
+    let look = lang.say("看", "Look Up");
     action("first", &format!("{look} {}", line(word, MOST_SAID)), "")
 }
 

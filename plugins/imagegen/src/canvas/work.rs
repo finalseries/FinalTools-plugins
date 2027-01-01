@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::Header;
+use lang::{trf, Text};
 
 use super::book::{self, Book, Made};
 use super::net::{Answer, Lost};
@@ -19,14 +20,18 @@ use crate::chatgpt::{self, Session};
 use crate::picture::{self, Origin};
 use crate::wallet::Safe;
 use crate::{name, MAX_AT_ONCE, MAX_GEMINI_BYTES, MAX_REFERENCES_BYTES};
+use lang::Spoken;
 
 /// How long an answer may take that is no picture.
 const PATIENCE: Duration = Duration::from_secs(25);
 
 /// What is said of one that was not asked for again.
-pub const STOPPED: &str = "已停止，没有画";
+pub const STOPPED: Text = Text::new("已停止，没有画", "Stopped. No image was created.");
 /// What is said of one that found the sign-in over.
-pub const SIGNED_OUT: &str = "ChatGPT 登录已失效，重新登录后再试";
+pub const SIGNED_OUT: Text = Text::new(
+    "ChatGPT 登录已失效，重新登录后再试",
+    "You’re no longer signed in to ChatGPT. Sign in again, then try again.",
+);
 
 type Post = dyn Fn(&str, &[Header], &[u8]) -> Result<Answer, Lost> + Send + Sync;
 
@@ -78,9 +83,9 @@ pub enum News {
     /// To be typed on OpenAI's page, for the sign-in with this number.
     Code(u64, String),
     /// That sign-in is over, and kept if there is one.
-    Signed(u64, Result<(), &'static str>),
+    Signed(u64, Result<(), Text>),
     /// The picture, or why there is none. It may be made, and not be where the person looks for it.
-    Done(u64, Box<Result<(Made, Option<String>), String>>),
+    Done(u64, Box<Result<(Made, Option<Spoken>), Spoken>>),
 }
 
 /// Makes the picture and tells of it.
@@ -89,33 +94,57 @@ pub fn run(ways: &Ways, order: &Order, tell: &dyn Fn(News)) {
     tell(News::Done(order.job, Box::new(done)));
 }
 
-fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option<String>), String> {
+fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option<Spoken>), Spoken> {
     let lane = order.lane;
     let mut auth = ways.safe.load().auth(lane)?;
     let mut references = Vec::new();
     for name in &order.references {
-        let bytes = fs::read(ways.book.picture(name)).map_err(|_| "有一张参考图不见了，换一张")?;
-        let format = Format::of(&bytes).ok_or("有一张参考图读不了，换一张")?;
+        let bytes = fs::read(ways.book.picture(name)).map_err(|_| {
+            Text::new(
+                "有一张参考图不见了，换一张",
+                "A reference image is missing. Use another one.",
+            )
+        })?;
+        let format = Format::of(&bytes).ok_or(Text::new(
+            "有一张参考图读不了，换一张",
+            "A reference image can’t be read. Use another one.",
+        ))?;
         references.push((format, bytes));
     }
     let together: usize = references.iter().map(|r| r.1.len()).sum();
     if lane == Lane::Gemini && together > MAX_GEMINI_BYTES {
-        return Err("Gemini 一次最多收 14 MB 的参考图，少接一张或换个模型".into());
+        return Err(Text::new(
+            "Gemini 一次最多收 14 MB 的参考图，少接一张或换个模型",
+            "Gemini takes up to 14 MB of reference images at a time. Use fewer, or choose another model."
+        ).into());
     }
     if together > MAX_REFERENCES_BYTES {
-        return Err("参考图合计不能超过 20 MB，少接一张".into());
+        return Err(Text::new(
+            "参考图合计不能超过 20 MB，少接一张",
+            "Reference images can be up to 20 MB in total. Use fewer.",
+        )
+        .into());
     }
     let mut params = order.params.clone();
     let (mut painted, mut mask) = (None, None);
     if let Some(paint) = &order.paint {
         if order.references.first() != Some(&paint.of) {
-            return Err("涂的是另一张图：打开现在这张重新涂，或去掉涂抹".into());
+            return Err(Text::new(
+                "涂的是另一张图：打开现在这张重新涂，或去掉涂抹",
+                "The paint is on a different image. Open the current one and paint again, or remove the paint."
+            ).into());
         }
-        const LOST: &str = "涂抹的地方用不了，重新涂一次";
+        const LOST: Text = Text::new(
+            "涂抹的地方用不了，重新涂一次",
+            "The painted area can’t be used. Paint it again.",
+        );
         let on = Painted::new(&references[0].1, &paint.strokes).ok_or(LOST)?;
         let sent = on
             .send(lane)
-            .ok_or("这张图太细长，没法只改一处：裁短一点，或去掉涂抹")?;
+            .ok_or(Text::new(
+                "这张图太细长，没法只改一处：裁短一点，或去掉涂抹",
+                "This image is too long and narrow to change just one area. Crop it, or remove the paint."
+            ))?;
         params.size = sent.size.unwrap_or_else(|| "auto".into());
         if lane == Lane::Gemini {
             params.size = "auto".into();
@@ -158,21 +187,40 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
 
     let (mut retries, mut waited) = (0, 0);
     let paid = if lane == Lane::Account {
-        "算进用量"
+        Text::new("算进用量", "count toward your usage")
     } else {
-        "计费"
+        Text::new("计费", "be charged")
     };
     loop {
         let answer = match (ways.post)(url, &api::headers(&auth), &body) {
             Ok(answer) => answer,
-            Err(Lost::Unsent) => return Err(format!("连不上 {}，检查网络后再试", lane.service())),
-            Err(Lost::Silent) => {
-                return Err(format!(
-                    "{} 断开了，或等了 5 分钟没有回应；这一张可能已经{paid}",
-                    lane.service()
-                ))
+            Err(Lost::Unsent) => {
+                return Err(Spoken::of(|| {
+                    trf!(
+                        "连不上 {}，检查网络后再试",
+                        "Couldn’t connect to {}. Check your internet connection, then try again.",
+                        lane.service()
+                    )
+                }))
             }
-            Err(Lost::TooLarge) => return Err(format!("{} 的回应太大", lane.service())),
+            Err(Lost::Silent) => {
+                return Err(Spoken::of(|| {
+                    trf!(
+                "{} 断开了，或等了 5 分钟没有回应；这一张可能已经{paid}",
+                "{} disconnected, or didn’t respond within 5 minutes. This image may still {paid}.",
+                lane.service()
+            )
+                }))
+            }
+            Err(Lost::TooLarge) => {
+                return Err(Spoken::of(|| {
+                    trf!(
+                        "{} 的回应太大",
+                        "The reply from {} was too large",
+                        lane.service()
+                    )
+                }))
+            }
         };
         if answer.status == 200 {
             let made = api::made(lane, &answer.body, chatgpt::sent_at(&answer.headers));
@@ -183,16 +231,22 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
                     Some(bytes) => made.bytes = bytes,
                     // It is paid for, so it is shown for what it is.
                     None => {
-                        note = Some("画回来的比例和原图不同，没法只换涂过的地方，这张整张都变了")
+                        note = Some(Text::new(
+                            "画回来的比例和原图不同，没法只换涂过的地方，这张整张都变了",
+                            "The new image has a different shape, so the whole image changed, not just the painted area."
+                        ))
                     }
                 }
             }
             let plain = order.words.is_some() && said.is_none() && rewrite::worth(&order.prompt);
             if note.is_none() && plain {
-                note = Some("这次没改写成，是照你的原话画的");
+                note = Some(Text::new(
+                    "这次没改写成，是照你的原话画的",
+                    "The prompt couldn’t be improved this time, so your own words were used.",
+                ));
             }
             let (made, trouble) = keep(ways, order, made, said)?;
-            return Ok((made, trouble.or(note.map(String::from))));
+            return Ok((made, trouble.or(note.map(Spoken::from))));
         }
         if answer.status == 401 && fresh(ways, &mut auth, &mut renewed)? {
             continue;
@@ -203,10 +257,13 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
             Refusal::Busy { hint } => {
                 let wait = api::delay(retries + 1, waited, hint, order.place, MAX_AT_ONCE);
                 let Some(wait) = wait else {
-                    return Err(format!(
+                    return Err(Spoken::of(|| {
+                        trf!(
                         "{} 的每分钟上限满了，自动等也等不到；过几分钟再试，或一次少画几张",
+                        "You’ve reached the per-minute limit of {}, and waiting didn’t help. Try again in a few minutes, or create fewer images at once.",
                         lane.service()
-                    ));
+                    )
+                    }));
                 };
                 (retries, waited) = (retries + 1, waited + wait);
                 tell(News::Waits(order.job, wait));
@@ -224,7 +281,7 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
 }
 
 /// After a 401: whether there is another sign-in to try with. There is one once at most.
-fn fresh(ways: &Ways, auth: &mut Auth, renewed: &mut bool) -> Result<bool, String> {
+fn fresh(ways: &Ways, auth: &mut Auth, renewed: &mut bool) -> Result<bool, Spoken> {
     let Auth::Account { access, account } = &*auth else {
         return Ok(false);
     };
@@ -247,7 +304,7 @@ fn better(
     renewed: &mut bool,
     prompt: &str,
     wish: Wish,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Spoken> {
     if !rewrite::worth(prompt) {
         return Ok(None);
     }
@@ -283,9 +340,15 @@ pub fn patiently(
 }
 
 /// The sign-in ran out: the one there is now, which another picture may have renewed already, or a new one.
-fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
-    const CHANGED: &str = "ChatGPT 登录已经换过或退出，再试一次";
-    const LATER: &str = "ChatGPT 登录过期了，续期没有成功；检查网络后再试";
+fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, Spoken> {
+    const CHANGED: Text = Text::new(
+        "ChatGPT 登录已经换过或退出，再试一次",
+        "The ChatGPT sign-in was changed or removed. Try again.",
+    );
+    const LATER: Text = Text::new(
+        "ChatGPT 登录过期了，续期没有成功；检查网络后再试",
+        "Your ChatGPT sign-in expired and couldn’t be renewed. Check your internet connection, then try again."
+    );
     let _one = ways.safe.renew();
     let wallet = ways.safe.load();
     let by_codex = wallet.by_codex();
@@ -301,7 +364,10 @@ fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
         let new = ways.safe.codex().read();
         let new = new.filter(|new| new.account == account && new.access != access);
         return new.ok_or_else(|| {
-            "Codex 的登录过期了，没能续上：打开 Codex 看看要不要重新登录，或改用登录码、密钥".into()
+            Text::new(
+                "Codex 的登录过期了，没能续上：打开 Codex 看看要不要重新登录，或改用登录码、密钥",
+                "The Codex sign-in expired and couldn’t be renewed. Open Codex to see if you need to sign in again, or use a sign-in code or an API key."
+            ).into()
         });
     }
     let body = chatgpt::ask_renewal(&old);
@@ -334,10 +400,15 @@ fn keep(
     order: &Order,
     made: api::Made,
     better: Option<String>,
-) -> Result<(Made, Option<String>), String> {
+) -> Result<(Made, Option<Spoken>), Spoken> {
     let Some(format) = Format::of(&made.bytes) else {
         let who = order.lane.service();
-        return Err(format!("{who} 送来的不是图片，这一张可能已经计费"));
+        return Err(Spoken::of(|| {
+            trf!(
+                "{who} 送来的不是图片，这一张可能已经计费",
+                "{who} sent something that isn’t an image. You may still be charged for it."
+            )
+        }));
     };
     let origin = Origin {
         prompt: order.prompt.clone(),
@@ -362,7 +433,10 @@ fn keep(
         (Ok(file), path) => {
             let said = path.is_none();
             let said =
-                said.then(|| "图画好了，但没存进「下载」文件夹；在画布上右键可以另存".into());
+                said.then(|| Text::new(
+                    "图画好了，但没存进「下载」文件夹；在画布上右键可以另存",
+                    "The image was created, but couldn’t be saved to the Downloads folder. To save it, right-click it on the canvas."
+                ).into());
             let made = Made {
                 file,
                 size,
@@ -373,8 +447,18 @@ fn keep(
             };
             Ok((made, said))
         }
-        (Err(_), Some(path)) => Err(format!("图画好了，在 {}，但画布存不下它", path.display())),
-        (Err(_), None) => Err("图画好了，但存不下来：看看磁盘是不是满了".into()),
+        (Err(_), Some(path)) => Err(Spoken::of(|| {
+            trf!(
+                "图画好了，在 {}，但画布存不下它",
+                "The image was created and is at {}, but couldn’t be saved to the canvas.",
+                path.display()
+            )
+        })),
+        (Err(_), None) => Err(Text::new(
+            "图画好了，但存不下来：看看磁盘是不是满了",
+            "The image was created, but couldn’t be saved. Check whether your disk is full.",
+        )
+        .into()),
     }
 }
 
@@ -445,7 +529,7 @@ pub mod tests {
         }
     }
 
-    type Done = Result<(Made, Option<String>), String>;
+    type Done = Result<(Made, Option<Spoken>), Spoken>;
 
     fn go(ways: &Ways, order: &Order) -> (Done, usize) {
         let all = Mutex::new(Vec::new());
@@ -758,7 +842,7 @@ pub mod tests {
         let order = order(vec![]);
         order.stop.store(true, Ordering::Relaxed);
         let (done, news) = go(&ways, &order);
-        assert_eq!((done.unwrap_err().as_str(), news), (STOPPED, 1));
+        assert_eq!((&*done.unwrap_err(), news), (STOPPED.s(), 1));
     }
 
     #[test]

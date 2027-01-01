@@ -2,12 +2,16 @@
   "api": 2,
   "id": "imagegen",
   "name": "AI 生图",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "FinalTools",
   "description": "打一句话就画一张，点图接着改，每一步都留在画布上。用你的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）。有图库、自动改写提示词、只改一处和透明背景；画好的图存进「下载」文件夹。它是一个独立窗口。提示词和参考图会发给你选的那一家；用订阅时算进订阅用量，用密钥时按那一家的价格计费。",
-  "keywords": ["生图", "imagegen", "画图", "banana", "节点"],
+  "keywords": ["生图", "imagegen", "画图", "banana", "节点", "image"],
   "entry": "imagegen.exe",
   "icon": "icon.png",
   "panel": false,
-  "settings": true
+  "settings": true,
+  "en": {
+    "name": "AI Images",
+    "description": "Describe an image to create it, then click it to keep changing it. Every step stays on the canvas. Use your ChatGPT subscription, an OpenAI key, or a Gemini key (Nano Banana). Includes a library, improved prompts, changes to just one area, and transparent backgrounds. Images are saved to your Downloads folder. It opens in its own window. Prompts and reference images go to the company you choose. A subscription counts toward your plan’s usage, and a key is charged at that company’s prices."
+  }
 }

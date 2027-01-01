@@ -1,15 +1,19 @@
 //! What the host keeps between two openings; it encrypts it for the person's Windows account.
 
+use lang::Text;
 use serde::{Deserialize, Serialize};
 
 use crate::api::Turn;
 use crate::cli::Offer;
 use crate::who::Who;
+use lang::Spoken;
 
 const VERSION: u32 = 3;
 /// How many talks are kept, and bytes of all their words: the host takes no more than 8 MB.
 const TALKS: usize = 100;
 const WORDS: usize = 1 << 20;
+
+const NONE: Text = Text::new("这个问题没有回答。", "There’s no answer to this question.");
 
 /// Where one of them answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +73,36 @@ pub struct Past {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub question: String,
-    /// Why there is no answer.
-    pub why: String,
+    /// Why there is no answer, in Chinese: it was in that alone before.
+    why: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    why_en: String,
+}
+
+impl Open {
+    pub fn new(question: String, why: Spoken) -> Open {
+        let Spoken { zh, en } = why;
+        Open {
+            question,
+            why: zh,
+            why_en: en,
+        }
+    }
+
+    /// The question, and why there is no answer. Of what an earlier version kept, English has only that there is none.
+    pub fn read(self) -> (String, Spoken) {
+        let known = [super::LEFT, super::STOPPED];
+        let en = if !self.why_en.is_empty() {
+            self.why_en
+        } else if let Some(known) = known.iter().find(|k| k.both()[0] == self.why) {
+            known.both()[1].into()
+        } else if lang::has_chinese(&self.why) {
+            NONE.both()[1].into()
+        } else {
+            self.why.clone()
+        };
+        (self.question, Spoken { zh: self.why, en })
+    }
 }
 
 fn turn_size(turn: &Turn) -> usize {
@@ -79,7 +111,8 @@ fn turn_size(turn: &Turn) -> usize {
 
 impl Past {
     fn size(&self) -> usize {
-        let open = self.open.as_ref().map_or(0, |o| o.question.len());
+        let open = |o: &Open| o.question.len() + o.why.len() + o.why_en.len();
+        let open = self.open.as_ref().map_or(0, open);
         self.turns.iter().map(turn_size).sum::<usize>() + open
     }
 
@@ -246,6 +279,28 @@ impl Kept {
 mod tests {
     use super::*;
 
+    /// By a program: the same in both.
+    fn said(why: &str) -> Spoken {
+        Spoken::of(|| why.into())
+    }
+
+    /// FinalTools keeps 8 MiB of a plug-in at most.
+    #[test]
+    fn why_there_was_no_answer_takes_room_too() {
+        let mut kept = Kept::new(Who::Claude);
+        for id in 1..=100 {
+            kept.remember(Past {
+                id,
+                who: Who::Claude,
+                at: id,
+                turns: Vec::new(),
+                open: Some(Open::new("a".into(), said(&"x".repeat(45 << 10)))),
+            });
+        }
+        let size = kept.record().len();
+        assert!(size > 1 << 19 && size < 8 << 20, "{size}");
+    }
+
     #[test]
     fn what_the_first_version_kept_is_geminis() {
         let first = br#"{"v":1,"to":"api","key":"AIza-abcdefgh","model":"gemini-4-neon"}"#;
@@ -335,10 +390,7 @@ mod tests {
         assert_eq!(kept.talks.len(), 2);
         assert_eq!(kept.talks[1].id, 1);
 
-        past.open = Some(Open {
-            question: "c".into(),
-            why: "offline".into(),
-        });
+        past.open = Some(Open::new("c".into(), said("no")));
         kept.remember(past.clone());
         assert_eq!(kept.talks.len(), 2);
         assert_eq!(kept.talks[0].turns, past.turns[3..]);
@@ -376,10 +428,7 @@ mod tests {
         let mut asked = past(132, WORDS - 1);
         kept.remember(asked.clone());
         assert_eq!(kept.talks[0].turns.len(), 1);
-        asked.open = Some(Open {
-            question: "c".into(),
-            why: String::new(),
-        });
+        asked.open = Some(Open::new("c".into(), said("")));
         kept.remember(asked);
         assert_eq!((kept.talks[0].id, kept.talks[0].first()), (132, "c"));
         assert_eq!(Kept::read(&kept.record()), Some(kept));

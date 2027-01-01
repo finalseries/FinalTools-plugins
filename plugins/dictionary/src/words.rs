@@ -146,6 +146,7 @@ impl Book {
             }
             None => (found, None),
         };
+        // One language: what the words mean is in Chinese in the data.
         for sense in own.iter().flat_map(|own| &own.senses) {
             let own = own.as_ref().map_or("", |own| own.head.as_str());
             found.senses.push(Sense {
@@ -183,6 +184,7 @@ impl Book {
         let Some(found) = self.find(word) else {
             return self.guess(word);
         };
+        // One language: as the data says which word it is a form of.
         found.of.or_else(|| {
             found
                 .senses

@@ -31,7 +31,7 @@ fn body(who: Who, whole: bool) -> Value {
     }
 }
 
-fn read(who: Who, body: &Value) -> Result<Turn, String> {
+fn read(who: Who, body: &Value) -> Result<Turn, Spoken> {
     answer(
         who,
         who.models()[0].id,
@@ -65,6 +65,7 @@ fn refused(who: Who, status: u16, body: Value) -> String {
         body.to_string().as_bytes(),
     )
     .unwrap_err()
+    .to_string()
 }
 
 #[test]
@@ -355,4 +356,23 @@ fn a_key_can_be_a_header() {
     for bad in ["", "short", "with a space", "密钥密钥密钥", "line\nbreak"] {
         assert!(!key_ok(bad), "{bad}");
     }
+}
+
+#[test]
+fn every_refusal_is_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        for who in Who::ALL {
+            for status in [400, 401, 402, 403, 404, 413, 429, 500] {
+                let why = answer(who, "m", "q", status, b"{}").unwrap_err();
+                assert!(!lang::has_chinese(&why), "{why}");
+            }
+            let why = answer(who, "m", "q", 200, b"?").unwrap_err();
+            assert!(!lang::has_chinese(&why), "{why}");
+        }
+        let odd = answer(Who::Claude, "m", "q", 418, b"{}").unwrap_err();
+        assert!(
+            odd.starts_with("Claude didn’t accept this request (418"),
+            "{odd}"
+        );
+    });
 }

@@ -4,6 +4,7 @@ use gpui::{
     div, percentage, px, svg, AnyElement, CursorStyle, ExternalPaths, FontWeight, MouseButton,
     Stateful, Transformation,
 };
+use lang::{tr, trf};
 
 use super::parts::{colored, filled, icon, lifted, panel, tip, FONT};
 use super::shown::Look;
@@ -57,7 +58,11 @@ fn draft_count(board: &Board, picked: Option<Id>) -> Option<u32> {
 impl Desk {
     fn library_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.shelf.open;
-        let says = if open { "收起图库" } else { "图库" };
+        let says = if open {
+            tr!("收起图库", "Hide Library")
+        } else {
+            tr!("图库", "Library")
+        };
         let color = if open { theme::accent() } else { theme::text() };
         let button = colored("library", icons::LIBRARY, 34., says, color).on_click(cx.listener(
             |d, _, _, cx| {
@@ -106,7 +111,7 @@ impl Desk {
                 let all = d.book().list();
                 d.toggle(Menu::Boards { all, sure: false }, cx);
             }))
-            .child(title.unwrap_or_else(|| "新画布".into()))
+            .child(title.unwrap_or_else(|| tr!("新画布", "New Canvas").into()))
             .child(icon(icons::DOWN, 14., theme::pale()))
             .into_any_element()
     }
@@ -168,19 +173,25 @@ impl Desk {
                     .cursor(CursorStyle::PointingHand)
                     .text_color(theme::text())
                     .hover(|s| s.bg(theme::fill()))
-                    .tooltip(tip("停下所有还没送出的"))
+                    .tooltip(tip(tr!(
+                        "停下所有还没送出的",
+                        "Stop everything not yet sent"
+                    )))
                     .on_click(cx.listener(|d, _, _, cx| d.stop(None, cx)))
-                    .child("停下")
+                    .child(tr!("停下", "Stop"))
             });
             let all = all
                 .text_color(theme::faint())
                 .child(sign)
-                .child(format!("正在画 {going} 张"))
+                .child(trf!(
+                    zh: ("正在画 {going} 张"),
+                    en: ("Creating {}", lang::count(going, "image", "images"))
+                ))
                 .children(stop);
             return Some(all.into_any_element());
         }
         let price = if price > 0. {
-            format!(" · 约 {}", dollars(price))
+            trf!(" · 约 {}", " · about {}", dollars(price))
         } else {
             String::new()
         };
@@ -189,7 +200,10 @@ impl Desk {
             .font_weight(FontWeight::SEMIBOLD)
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(theme::accent()).text_color(gpui::white()))
-            .tooltip(tip("画还没画的和改过的（Ctrl+Shift+回车）"))
+            .tooltip(tip(tr!(
+                "画还没画的和改过的（Ctrl+Shift+回车）",
+                "Create what’s new or changed (Ctrl+Shift+Enter)"
+            )))
             .on_click(cx.listener(|d, _, _, cx| d.draw_all(cx)))
             .child(
                 div()
@@ -198,7 +212,10 @@ impl Desk {
                     .bg(theme::accent())
                     .group_hover("due", |s| s.bg(gpui::white())),
             )
-            .child(format!("画 {count} 张{price}"));
+            .child(trf!(
+                zh: ("画 {} 张{price}", count),
+                en: ("Create {}{price}", lang::count(count, "Image", "Images"))
+            ));
         Some(all.into_any_element())
     }
 
@@ -218,7 +235,7 @@ impl Desk {
             .occlude()
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.bg(theme::fill()))
-            .tooltip(tip("看全部（Ctrl+0）"))
+            .tooltip(tip(tr!("看全部（Ctrl+0）", "Show All (Ctrl+0)")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|d, _, _, cx| d.fit_all(cx)))
             .child(format!("{:.0}%", self.eye.k * 100.));
@@ -234,8 +251,8 @@ impl Desk {
         let comes = self.moves.from(Key::Say, 0., 1.);
         let does = self.then.as_ref().map(|then| {
             let name = match then {
-                After::Undo | After::PutBack(_) => "撤销",
-                After::Account => "去登录",
+                After::Undo | After::PutBack(_) => tr!("撤销", "Undo"),
+                After::Account => tr!("去登录", "Sign In"),
             };
             div()
                 .id("say_does")
@@ -260,7 +277,7 @@ impl Desk {
             .gap(px(8.))
             .opacity(comes.clamp(0., 1.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.said.clone())
+            .child(self.said.to_string())
             .children(does);
         let by = 12. * (1. - comes);
         let paints = self.large.as_ref().is_some_and(Large::paints);
@@ -333,13 +350,19 @@ impl Desk {
                 div()
                     .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("还有 {going} 张在画")),
+                    .child(trf!(
+                        zh: ("还有 {going} 张在画"),
+                        en: ("Still creating {}", lang::count(going, "image", "images"))
+                    )),
             )
             .child(
                 div()
                     .text_color(theme::faint())
                     .line_height(px(20.))
-                    .child("现在关掉，已经送出的图拿不回来，但可能照样计费。也可以先收起窗口，画完存好后自己关。"),
+                    .child(tr!(
+                        "现在关掉，已经送出的图拿不回来，但可能照样计费。也可以先收起窗口，画完存好后自己关。",
+                        "If you close now, images already sent will be lost, and you may still be charged for them. Or let the window minimize and close by itself once they’re saved."
+                    )),
             )
             .child(
                 div()
@@ -348,19 +371,19 @@ impl Desk {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        answer("stay", "取消")
+                        answer("stay", tr!("取消", "Cancel"))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.asks = false;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        answer("now", "马上关")
+                        answer("now", tr!("马上关", "Close Now"))
                             .text_color(theme::danger())
                             .on_click(cx.listener(|d, _, window, cx| d.leave_now(window, cx))),
                     )
                     .child(
-                        answer("later", "画完再关")
+                        answer("later", tr!("画完再关", "Close When Done"))
                             .bg(theme::accent())
                             .text_color(gpui::white())
                             .font_weight(FontWeight::SEMIBOLD)
