@@ -1002,9 +1002,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-health"
+version = "0.1.0"
+dependencies = [
+ "disk-smart",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "disk-scan"
 version = "0.1.0"
 dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "disk-smart"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
  "windows 0.101.0",
 ]
 
