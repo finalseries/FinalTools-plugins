@@ -304,15 +304,6 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
     for name in [PAWNIO_NAME, NEW] {
         deleted(&folder.join(name)).map_err(files)?;
     }
-    // Of earlier times. One that still runs, which may be this one, goes later.
-    let mut waits = false;
-    for old in fs::read_dir(folder).map_err(files)?.flatten() {
-        let is_old = old.file_name().to_string_lossy().starts_with(OLD);
-        if is_old && (own == old.path() || fs::remove_file(old.path()).is_err()) {
-            hands.later(&old.path());
-            waits = true;
-        }
-    }
     let program = folder.join(PROGRAM);
     let old = folder.join(format!("{OLD}{}", std::process::id()));
     let has_moved = match patiently(|| fs::rename(&program, &old)) {
@@ -328,11 +319,17 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
         }
         return Err(Outcome::Files);
     }
-    // A program cannot delete itself: Windows does it when it starts the next time. Under this name, and not under the one that
-    // the next one will have.
-    if has_moved && (own.starts_with(folder) || deleted(&old).is_err()) {
-        hands.later(&old);
-        waits = true;
+    // Only now, as the list may have run one of these. A program cannot delete itself: Windows does it when it starts the next
+    // time. Under such a name, and not under the one that the next one will have.
+    let mut waits = false;
+    for one in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let one = one.path();
+        let name = one.file_name().unwrap_or_default().to_string_lossy();
+        let runs = own == one || (own == program && one == old);
+        if name.starts_with(OLD) && (runs || deleted(&one).is_err()) {
+            hands.later(&one);
+            waits = true;
+        }
     }
     if waits {
         // Only if it is empty by then.
@@ -717,9 +714,13 @@ mod tests {
         assert_eq!(case.remove(), Outcome::NotRestored);
         let runs = case.made.runs.borrow().clone();
         assert!(runs.exists() && case.made.is().listed);
-        case.made.never.set("");
         case.made.scans.take();
         case.made.scanned.take();
+        // From there, and once more in vain.
+        assert!(!remove(&case.made, &case.folder(), &runs).is_good());
+        assert!(runs.exists() && case.made.is().listed);
+        assert!(case.made.later.borrow().is_empty());
+        case.made.never.set("");
         assert_eq!(remove(&case.made, &case.folder(), &runs), Outcome::Done);
         assert_eq!(case.made.is(), Is::default());
         assert_eq!(*case.made.later.borrow(), [runs, case.folder()]);
