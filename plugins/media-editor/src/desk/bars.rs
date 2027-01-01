@@ -139,6 +139,11 @@ impl Desk {
         act: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + 'static,
     ) -> Stateful<Div> {
         let color = if can { theme::text() } else { theme::pale() };
+        let act = move |desk: &mut Desk, window: &mut Window, cx: &mut Context<Desk>| {
+            if can {
+                act(desk, window, cx);
+            }
+        };
         self.button(id, says, cx, act)
             .w(px(34.))
             .h(px(32.))
@@ -199,7 +204,7 @@ impl Desk {
             return bar;
         };
         let (w, h) = match self.cut {
-            Some(cut) => (cut.wide().round() as u32, cut.tall().round() as u32),
+            Some(cut) => work.steps.now.size_of(cut),
             None => work.steps.now.size(),
         };
         let name = match work.pasted {

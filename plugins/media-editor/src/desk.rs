@@ -129,7 +129,8 @@ pub struct Desk {
     /// Where a picture goes that has no file to lie beside.
     pictures: Option<PathBuf>,
     work: Option<Work>,
-    /// The one before, if that was only copied. It can be had again until something is done to this one.
+    /// The one before, if that was only copied. It can be had again until the next one is replaced. Who closes the window is not
+    /// asked about it: it was said when it was replaced, and is in the chat it was copied for.
     before: Option<Work>,
     opening: Option<Task<()>>,
     saving: Option<Task<()>>,
@@ -410,13 +411,22 @@ impl Desk {
     fn renew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let size = self.look().map(Look::size);
         self.cut = match (self.tool, size) {
-            (Some(Tool::Cut), Some(size)) => Some(cut::largest(size, RATIOS[self.ratio].1)),
+            (Some(Tool::Cut), Some(size)) => {
+                let all = cut::largest(size, RATIOS[self.ratio].1);
+                self.look().map(|l| l.snapped(all))
+            }
             _ => None,
         };
         if let (Some(Tool::Size), Some(size)) = (self.tool, size) {
             self.wide.update(cx, |f, cx| f.set(&size.0.to_string(), cx));
             window.focus(&self.wide.focus_handle(cx), cx);
         }
+    }
+
+    /// The frame is around all of it.
+    fn cuts_nothing(&self) -> bool {
+        let both = self.cut.zip(self.look());
+        both.is_some_and(|(cut, look)| look.is_all(cut))
     }
 
     /// The one that is there is not about to go: what is done to it then would be lost.
@@ -428,15 +438,12 @@ impl Desk {
     fn step(&mut self, with: impl FnOnce(&mut Look)) {
         if let Some(work) = self.stays() {
             work.steps.step(with);
-            if work.steps.can().0 {
-                self.before = None;
-            }
         }
     }
 
-    /// Nothing was done to this one yet, and the one before can be had again.
+    /// Nothing is left that was done to this one, and the one before can be had again.
     fn can_go_back(&self) -> bool {
-        let new = |w: &Work| w.steps.can() == (false, false);
+        let new = |w: &Work| !w.steps.can().0;
         self.before.is_some() && self.work.as_ref().is_some_and(new)
     }
 
@@ -650,12 +657,11 @@ impl Desk {
     ) -> Option<(Arc<Source>, Look)> {
         self.settle(cx);
         window.focus(&self.focus, cx);
-        if self.saving.is_some() {
+        if self.saving.is_some() || self.opening.is_some() {
             return None;
         }
         // The size that is said above is that of the frame, and nobody wants what is beside it in the file.
-        let all = self.look().map(|l| cut::largest(l.size(), None));
-        if self.cut.is_some() && self.cut != all {
+        if self.cut.is_some() && !self.cuts_nothing() {
             self.finish_cut(window, cx);
         }
         let work = self.work.as_ref()?;

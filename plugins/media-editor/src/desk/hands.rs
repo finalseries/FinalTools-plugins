@@ -109,10 +109,9 @@ impl Desk {
                 None
             }
             Some(Tool::Cut) => self.cut.map(|was| {
-                let size = look.size();
                 let sides = Sides::at(was, out, SIDE / self.view.k);
                 // A frame around all of it cannot be moved: whoever presses there draws another one.
-                let all = was == cut::largest(size, None);
+                let all = look.is_all(was);
                 Hold::Cut {
                     sides: sides.filter(|s| s.any() || !all),
                     from: out,
@@ -240,13 +239,13 @@ impl Desk {
                 }
             }
             Hold::Cut { sides, from, was } => {
-                self.cut = Some(match sides {
+                self.cut = Some(look.snapped(match sides {
                     Some(sides) => {
                         cut::pulled(*was, *sides, (out.0 - from.0, out.1 - from.1), ratio, size)
                     }
                     None if (out.0 - from.0).hypot(out.1 - from.1) * self.view.k < SLIP => *was,
                     None => cut::drawn(*from, out, ratio, size),
-                });
+                }));
             }
             Hold::Pan { from, was } => {
                 let to = pair(e.position);
@@ -330,8 +329,7 @@ impl Desk {
                     Some(Hold::Cut { sides, .. }) => *sides,
                     _ => self.over,
                 };
-                let whole = self.cut.zip(self.look());
-                let all = whole.is_some_and(|(c, l)| c == cut::largest(l.size(), None));
+                let all = self.cuts_nothing();
                 match sides {
                     Some(s) if (s.left && s.top) || (s.right && s.bottom) => {
                         CursorStyle::ResizeUpLeftDownRight

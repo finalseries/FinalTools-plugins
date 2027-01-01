@@ -434,6 +434,26 @@ fn a_frame_that_is_not_done_counts_for_what_is_kept(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_frame_is_around_whole_dots_and_says_what_is_left(cx: &mut TestAppContext) {
+    let folder = Folder::new("dots");
+    let (desk, cx) = with(&folder, cx);
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.widen_to(1600, window, cx)));
+    cx.run_until_parked();
+    pick(&desk, Tool::Cut, cx);
+    drag(&desk, (41., 101.), (983., 703.), cx);
+    let (cut, says) = desk.update(cx, |d, _| {
+        let cut = d.cut.unwrap();
+        (cut, d.look().unwrap().size_of(cut))
+    });
+    for side in [cut.left, cut.top, cut.right, cut.bottom] {
+        assert!((side / 4. - (side / 4.).round()).abs() < 0.01, "{cut:?}");
+    }
+    assert_eq!(says, (cut.wide().round() as u32, cut.tall().round() as u32));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(look(&desk, cx).size(), says);
+}
+
+#[gpui::test]
 fn nothing_is_done_to_a_picture_that_is_about_to_go(cx: &mut TestAppContext) {
     let folder = Folder::new("goes");
     let (desk, cx) = with(&folder, cx);
@@ -444,6 +464,11 @@ fn nothing_is_done_to_a_picture_that_is_about_to_go(cx: &mut TestAppContext) {
             d.turn(window, cx);
             d.widen_to(100, window, cx);
             assert_eq!(*d.look().unwrap(), Look::new((400, 300)));
+            // A copy now would be one without what is cut off by the frame.
+            d.pick(Some(Tool::Cut), window, cx);
+            d.cut = Some(Rect::of((0., 0.), (50., 50.)));
+            d.copy(window, cx);
+            assert!(d.saving.is_none() && d.cut.is_some());
         })
     });
     until(&desk, cx, |d| d.opening.is_none());
@@ -482,8 +507,10 @@ fn what_was_only_copied_can_be_had_again(cx: &mut TestAppContext) {
     take(&desk, What::File(other), cx);
     pick(&desk, Tool::Pen, cx);
     drag(&desk, (20., 20.), (120., 60.), cx);
-    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    cx.simulate_keystrokes("ctrl-z");
     assert!(look(&desk, cx).marks.is_empty());
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(look(&desk, cx), was);
 }
 
 #[gpui::test]

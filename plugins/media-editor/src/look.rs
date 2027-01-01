@@ -327,6 +327,11 @@ impl Look {
         }
     }
 
+    /// The side of a square of a mosaic, in the picture's dots. However small the picture is made, several dots are one.
+    pub fn block(&self, mark: &Mark) -> f32 {
+        mark.block().max(6. * self.per_dot())
+    }
+
     /// How many dots a line is to have for each that is chosen: on a large picture it would hardly be seen.
     pub fn unit(&self) -> f32 {
         (self.crop.w.max(self.crop.h) as f32 / 1280.).max(0.5)
@@ -347,6 +352,29 @@ impl Look {
         let (x, w) = within(r.left, r.right, was.x, was.w);
         let (y, h) = within(r.top, r.bottom, was.y, was.h);
         self.crop = Area { x, y, w, h };
+    }
+
+    /// A frame around the dots of the picture that are left by it: only whole ones can be.
+    pub fn snapped(&self, to: Rect) -> Rect {
+        let mut cut = self.clone();
+        cut.cut(to);
+        let (a, size) = (cut.crop, (cut.crop.w as f32, cut.crop.h as f32));
+        let from = (a.x as f32, a.y as f32);
+        Rect::of(from, (from.0 + size.0, from.1 + size.1)).through(self.transform())
+    }
+
+    /// How large it is once it is cut so.
+    pub fn size_of(&self, to: Rect) -> (u32, u32) {
+        let mut cut = self.clone();
+        cut.cut(to);
+        cut.size()
+    }
+
+    /// Whether such a frame leaves all of it.
+    pub fn is_all(&self, to: Rect) -> bool {
+        let mut cut = self.clone();
+        cut.cut(to);
+        cut.crop == self.crop
     }
 
     pub fn turn(&mut self) {
@@ -370,7 +398,8 @@ impl Look {
     /// taken for it when it is not for another.
     pub fn at(&self, p: Dot, slack: f32) -> Option<usize> {
         let meant = self.marks.iter().rposition(|m| m.meant(p, slack));
-        meant.or_else(|| self.marks.iter().rposition(|m| m.bounds().has(p)))
+        let inside = |m: &Arc<Mark>| matches!(m.shape, Shape::Frame(..)) && m.bounds().has(p);
+        meant.or_else(|| self.marks.iter().rposition(inside))
     }
 }
 
@@ -522,6 +551,7 @@ pub mod tests {
             Shape::Frame((10., 10.), (200., 200.)),
             Shape::Arrow((300., 20.), (300., 200.)),
             Shape::Pen(vec![(20., 250.), (380., 250.)]),
+            Shape::Pen(vec![(330., 60.), (390., 190.)]),
         ];
         look.marks = marks.map(|s| Arc::new(mark(s))).into();
         for (at, is) in [
@@ -532,6 +562,8 @@ pub mod tests {
             ((306., 195.), Some(2)),
             ((200., 254.), Some(3)),
             ((250., 120.), None),
+            // Beside a slanted line, though between its ends.
+            ((340., 180.), None),
         ] {
             assert_eq!(look.at(at, 4.), is, "{at:?}");
         }
