@@ -339,8 +339,8 @@ fn a_time_ends_where_another_word_begins() {
         );
         assert_eq!(without(text, &w), left, "{text}");
     }
-    for text in ["明天8点三", "明天3:30pmx"] {
-        assert_ne!(find_at(text, "10:00").unwrap().minute, Some(480), "{text}");
+    for (text, not) in [("明天8点三", 480), ("明天3:30pmx", 930)] {
+        assert_ne!(find_at(text, "10:00").unwrap().minute, Some(not), "{text}");
     }
 }
 

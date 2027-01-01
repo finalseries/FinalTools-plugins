@@ -197,10 +197,13 @@ impl Desk {
 
     fn draw(&mut self) {
         if self.open {
-            let tree = view::tree(self);
-            self.drawn = Some(tree.clone());
-            self.pictures.show(&self.remote, tree);
+            self.put(view::tree(self));
         }
+    }
+
+    fn put(&mut self, tree: Tree) {
+        self.drawn = Some(tree.clone());
+        self.pictures.show(&self.remote, tree);
     }
 
     /// The panel and the settings as they are now, after something changed while the person looks.
@@ -215,6 +218,7 @@ impl Desk {
                 let asked = self.asked.take();
                 self.takes = asked.filter(|a| Some(a.ask) == answer);
                 self.open = true;
+                self.drawn = None;
                 // FinalTools has none of an earlier opening.
                 self.pictures = Pictures::default();
                 for (id, bytes) in view::PICTURES {
@@ -574,8 +578,13 @@ impl Desk {
 
     /// The clock went on: what an open panel says of today, and of a time that is over by now, is another.
     pub fn tick(&mut self) {
-        if self.open && self.drawn.as_ref() != Some(&view::tree(self)) {
-            self.draw();
+        // Before the first drawing its text is still to come.
+        if !self.open || self.drawn.is_none() {
+            return;
+        }
+        let tree = view::tree(self);
+        if self.drawn.as_ref() != Some(&tree) {
+            self.put(tree);
         }
     }
 
