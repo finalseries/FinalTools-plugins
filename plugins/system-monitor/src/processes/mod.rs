@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::metrics::cards::Used;
+use crate::metrics::cards::{Had, Used};
 use crate::metrics::details::{About, Details, Integrity};
-use crate::metrics::hub::{used_of, Hub};
+use crate::metrics::hub::{had_of, used_of, Hub};
 use crate::metrics::identity::Identity;
 use crate::metrics::outside::Outside;
 use crate::metrics::processes::Process;
@@ -27,6 +27,10 @@ pub struct Entry {
     pub private: Shown<u64>,
     pub threads: Shown<u32>,
     pub cards: Shown<Used>,
+    /// What it has of each of them.
+    pub had: Vec<Had>,
+    /// Bytes a second, sent and received, as far as Windows counts them.
+    pub traffic: Shown<f64>,
     pub details: Shown<Arc<Details>>,
     pub about: Shown<Arc<About>>,
 }
@@ -72,6 +76,8 @@ impl Entry {
         let mut entry = self.clone();
         entry.private = none(lack);
         entry.cards = none(lack);
+        entry.traffic = none(lack);
+        entry.had.fill(lack.map_or(Had::READING, Had::lacking));
         entry.of.processor = none(lack);
         entry.of.moved = none(lack);
         entry.of.title = none(lack);
@@ -111,6 +117,7 @@ impl Snapshot {
             let cards = hub.cards(now);
             let hidden = private_hidden();
             let entry = |of: &Process| {
+                let had = cards.as_ref().map(|cards| had_of(cards, &of.id));
                 let mut entry = Entry {
                     of: of.clone(),
                     parent: None,
@@ -119,12 +126,16 @@ impl Snapshot {
                         false => Shown::Value(of.private),
                     },
                     threads: Shown::Value(of.threads),
-                    cards: cards.as_ref().map(|cards| used_of(cards, &of.id)),
+                    cards: had.as_ref().map(|had| used_of(had)),
+                    had: had.value().unwrap_or_default(),
+                    traffic: hub.traffic_of(&of.id, now),
                     details: hub.details(&of.id, now).map(Arc::clone),
                     about: hub.file(&of.id, now).map(Arc::clone),
                 };
                 if !of.id.is_known() {
                     entry.cards = Shown::Unavailable(Lack::Unknown);
+                    entry.had.fill(Had::lacking(Lack::Unknown));
+                    entry.traffic = Shown::Unavailable(Lack::Unknown);
                 }
                 entry
             };
@@ -269,6 +280,8 @@ pub mod tests {
                 most: Shown::Value((0., 0)),
                 missing: 0,
             }),
+            had: vec![Had::NONE],
+            traffic: Shown::Value(0.),
             details: Shown::Value(Arc::new(Details {
                 path: Shown::Value(outside(&path)),
                 native: None,

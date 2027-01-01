@@ -7,10 +7,12 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 use super::{now, text};
+use crate::metrics::cards::Had;
 use crate::metrics::details::{program, About, Details, Integrity};
 use crate::metrics::identity::{Identity, Sequence};
 use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::program::Claims;
+use crate::metrics::sys::card::Engine;
 use crate::metrics::sys::list::{processor_count, Raw};
 use crate::source::Shown;
 
@@ -30,9 +32,12 @@ struct Made {
     /// In MB, and in MB a second.
     memory: f64,
     moved: f64,
-    /// Of the card.
+    /// In MB a second.
     #[serde(default)]
-    card: f64,
+    network: f64,
+    /// Of each card: the share, and in MB its own memory and what is shared.
+    #[serde(default)]
+    cards: Vec<[f64; 3]>,
 }
 
 /// They stay as they are for as long as the program runs.
@@ -94,16 +99,32 @@ pub fn titles() -> Option<HashMap<u32, Outside>> {
     )
 }
 
-pub fn on_card() -> HashMap<Identity, Shown<f64>> {
-    let each = all().into_iter().flatten().map(|p| {
-        let id = Identity {
-            pid: p.pid,
-            created: Some(created(p.pid)),
-            sequence: Sequence::Known(p.pid.into()),
+fn id(of: &Made) -> Identity {
+    Identity {
+        pid: of.pid,
+        created: Some(created(of.pid)),
+        sequence: Sequence::Known(of.pid.into()),
+    }
+}
+
+/// `n`: which card.
+pub fn on_card(n: usize) -> HashMap<Identity, Had> {
+    let had = |p: &Made| {
+        let [share, dedicated, shared] = p.cards.get(n).copied().unwrap_or_default();
+        let bytes = |megabytes: f64| Shown::Value((megabytes * 1048576.) as u64);
+        let had = Had {
+            usage: Shown::Value((share, Engine::Draw)),
+            dedicated: bytes(dedicated),
+            shared: bytes(shared),
         };
-        (id, Shown::Value(p.card))
-    });
-    each.collect()
+        (id(p), had)
+    };
+    all().into_iter().flatten().map(had).collect()
+}
+
+pub fn traffic() -> Option<HashMap<Identity, Shown<f64>>> {
+    let rate = |p: &Made| (id(p), Shown::Value(p.network * 1048576.));
+    Some(all()?.iter().map(rate).collect())
 }
 
 pub fn details(id: &Identity) -> Option<Details> {
