@@ -1,7 +1,7 @@
 //! A server for the tests, on this computer: it answers `/__down` and `/__up` as the real ones do, or as it is told.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,12 +13,14 @@ pub enum Wrong {
     Nothing,
     /// 429 to everything, for the next 3403 seconds.
     All,
-    /// 403 to a download.
-    Down,
-    /// 413 to an upload.
-    Up,
-    /// 413 to an upload, a while after all of it was read.
-    Late,
+    /// This status to a download.
+    Down(u16),
+    /// This status to an upload.
+    Up(u16),
+    /// 413 to an upload, so many milliseconds after all of it was read.
+    Late(u64),
+    /// 429 to a request of no bytes once a download has begun.
+    Loaded,
     /// 429 to everything but the first request.
     Soon,
     /// Says that a download begins, and nothing after that.
@@ -77,12 +79,17 @@ fn answer(stream: TcpStream, wrong: Wrong, counted: &Counted) -> std::io::Result
         let status = match wrong {
             Wrong::All => 429,
             Wrong::Soon if before > 0 => 429,
-            Wrong::Down if !upload && bytes > 0 => 403,
-            Wrong::Up | Wrong::Late if upload => 413,
+            Wrong::Down(status) if !upload && bytes > 0 => status,
+            Wrong::Up(status) if upload => status,
+            Wrong::Late(_) if upload => 413,
+            Wrong::Loaded if bytes == 0 && counted.down.load(Relaxed) > 0 => 429,
             _ => 200,
         };
-        let late = upload && wrong == Wrong::Late;
-        let moves = status == 200 || late;
+        let late = match wrong {
+            Wrong::Late(ms) if upload => Some(Duration::from_millis(ms)),
+            _ => None,
+        };
+        let moves = status == 200 || late.is_some();
         let (mut chunk, mut left) = (vec![0; 16 * 1024], if moves { bytes } else { 0 });
         let pause = Duration::from_micros(chunk.len() as u64 * 8 / PACE);
         if upload {
@@ -94,8 +101,8 @@ fn answer(stream: TcpStream, wrong: Wrong, counted: &Counted) -> std::io::Result
                 std::thread::sleep(pause);
             }
         }
-        if late {
-            std::thread::sleep(Duration::from_millis(700));
+        if let Some(late) = late {
+            std::thread::sleep(late);
         }
         let close = if status == 200 {
             ""
@@ -107,6 +114,12 @@ fn answer(stream: TcpStream, wrong: Wrong, counted: &Counted) -> std::io::Result
         );
         stream.get_mut().write_all(head.as_bytes())?;
         if status != 200 {
+            // What still comes is taken first: a connection that is closed over it loses the answer on its way.
+            stream.get_mut().shutdown(Shutdown::Write)?;
+            stream
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_secs(5)))?;
+            std::io::copy(&mut stream, &mut std::io::sink())?;
             return Ok(());
         }
         if wrong == Wrong::Silent && left > 0 {
@@ -119,6 +132,5 @@ fn answer(stream: TcpStream, wrong: Wrong, counted: &Counted) -> std::io::Result
             left -= part as u64;
             std::thread::sleep(pause);
         }
-        chunk.clear();
     }
 }

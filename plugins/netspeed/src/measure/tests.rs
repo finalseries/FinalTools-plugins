@@ -78,7 +78,7 @@ fn the_next_server_is_asked_when_one_refuses() {
 
 #[test]
 fn the_next_server_is_asked_when_one_refuses_what_is_large() {
-    goes_on_after(server("b", Wrong::Down).0);
+    goes_on_after(server("b", Wrong::Down(403)).0);
 }
 
 #[test]
@@ -92,18 +92,64 @@ fn without_a_server_it_says_why() {
 
 #[test]
 fn the_speed_down_is_a_result_without_the_one_up() {
-    let (server, _) = server("one", Wrong::Up);
+    let (server, _) = server("one", Wrong::Up(413));
     let report = test(&[server]).unwrap();
     assert!(report.down.is_some() && report.up.is_none());
+    assert_eq!(report.later, None);
 }
 
 #[test]
 fn what_the_server_did_not_take_is_no_speed() {
-    let (server, counted) = server("one", Wrong::Late);
+    let (server, counted) = server("one", Wrong::Late(700));
     let report = test(&[server]).unwrap();
     // It read all of an upload before it said no.
     assert!(counted.up.load(Relaxed) > 0);
     assert!(report.down.is_some() && report.up.is_none());
+}
+
+/// Longer than the connections of a way have to end.
+#[test]
+fn an_upload_is_no_speed_before_the_server_says_that_it_took_it() {
+    let (server, counted) = server("one", Wrong::Late(4000));
+    let early = Times {
+        warm: Duration::from_millis(50),
+        ..quick()
+    };
+    let report = run(&[server], early, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(counted.up.load(Relaxed) > 0);
+    assert!(report.down.is_some() && report.up.is_none());
+}
+
+#[test]
+fn a_server_that_has_enough_of_downloads_is_asked_no_more() {
+    let (server, counted) = server("one", Wrong::Down(429));
+    assert_eq!(test(&[server]), Err(Fail::Later(3403)));
+    // Whether it is there, the latency, and once for each connection.
+    let most = 1 + KNOCKS + quick().lines;
+    assert!(counted.asked.load(Relaxed) <= most as u64);
+    assert_eq!(counted.up.load(Relaxed), 0);
+}
+
+#[test]
+fn a_server_that_has_enough_of_the_latency_while_bytes_move_ends_the_test() {
+    let (server, counted) = server("one", Wrong::Loaded);
+    let long = Times {
+        flow: Duration::from_secs(60),
+        ..quick()
+    };
+    let began = Instant::now();
+    let ended = run(&[server], long, &AtomicBool::new(false), |_| {});
+    assert_eq!(ended, Err(Fail::Later(3403)));
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert_eq!(counted.up.load(Relaxed), 0);
+}
+
+#[test]
+fn a_server_that_has_enough_of_uploads_says_for_how_long() {
+    let (server, _) = server("one", Wrong::Up(429));
+    let report = test(&[server]).unwrap();
+    assert!(report.down.is_some() && report.up.is_none());
+    assert_eq!(report.later, Some(3403));
 }
 
 #[test]

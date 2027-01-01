@@ -19,6 +19,7 @@ use crate::server;
 
 const COST: &str = "约 15 秒，几十 MB 到几 GB";
 const LOST: &str = "关掉面板后，这些结果不会保留";
+const NOT_FORGOTTEN: &str = "没有清空成功，请再试一次";
 
 /// The one picture: each that is sent takes the place of the one before.
 const DIAL: PictureId = PictureId(1);
@@ -43,6 +44,12 @@ enum Rest {
     Failed(&'static str, String),
 }
 
+struct Forgets {
+    save: RequestId,
+    /// The results since, which are to stay.
+    newer: usize,
+}
+
 pub struct Panel {
     remote: Remote,
     /// Whether FinalTools keeps records.
@@ -51,6 +58,10 @@ pub struct Panel {
     lost: bool,
     saves: u32,
     kept: Kept,
+    /// The save that forgets what was kept until then. It is there until FinalTools has done it.
+    forgets: Option<Forgets>,
+    /// The last one failed.
+    not_forgotten: bool,
     /// The test that runs.
     running: Option<Stop>,
     /// What it found so far, or the last one did.
@@ -78,6 +89,8 @@ impl Panel {
             lost: !keeps,
             saves: 0,
             kept,
+            forgets: None,
+            not_forgotten: false,
             running: None,
             report: Report::default(),
             rest: Rest::Opened,
@@ -103,11 +116,19 @@ impl Panel {
         match id {
             "go" => return self.go().map(Wish::Test),
             "past" => self.past = true,
-            "back" => self.past = false,
+            "back" => {
+                self.past = false;
+                self.not_forgotten = false;
+            }
+            "forget" if self.forgets.is_some() => return None,
+            "forget" if self.keeps => {
+                self.not_forgotten = false;
+                let save = self.send(&Kept::default());
+                self.forgets = Some(Forgets { save, newer: 0 });
+            }
             "forget" => {
                 self.kept.past.clear();
                 self.past = false;
-                self.save();
             }
             _ => return None,
         }
@@ -176,6 +197,9 @@ impl Panel {
                         latency: report.latency.map(|l| l.ms),
                         jitter: report.latency.map(|l| l.jitter),
                     });
+                    if let Some(forgets) = &mut self.forgets {
+                        forgets.newer += 1;
+                    }
                     self.save();
                 }
                 self.report = report;
@@ -183,11 +207,7 @@ impl Panel {
             Err(fail) => {
                 self.report = Report::default();
                 let (what, then) = match fail {
-                    Fail::Later(0) => ("测得太频繁了", "请过一会儿再测".into()),
-                    Fail::Later(seconds) => {
-                        let minutes = seconds.div_ceil(60);
-                        ("测得太频繁了", format!("{minutes} 分钟后才能再测"))
-                    }
+                    Fail::Later(seconds) => ("测得太频繁了", wait(seconds)),
                     Fail::Refused(status) => {
                         ("服务器拒绝了测速", format!("请过一会儿再试（{status}）"))
                     }
@@ -201,14 +221,34 @@ impl Panel {
 
     fn save(&mut self) {
         if self.keeps {
-            self.saves += 1;
-            self.remote.save(RequestId(self.saves), &self.kept.write());
+            self.send(&self.kept.clone());
         }
     }
 
-    /// Whether the record arrived where FinalTools keeps it.
-    pub fn saved(&mut self, saved: bool) {
-        if self.lost == saved {
+    fn send(&mut self, kept: &Kept) -> RequestId {
+        self.saves += 1;
+        let save = RequestId(self.saves);
+        self.remote.save(save, &kept.write());
+        save
+    }
+
+    /// Whether the record of this save arrived where FinalTools keeps it.
+    pub fn saved(&mut self, save: RequestId, saved: bool) {
+        if let Some(forgets) = self.forgets.take_if(|f| f.save == save) {
+            if saved {
+                self.kept.past.truncate(forgets.newer);
+                self.past = false;
+                self.lost = false;
+                if forgets.newer > 0 {
+                    // What was saved with them has the older ones too.
+                    self.save();
+                }
+            } else {
+                // What is kept there is what it was.
+                self.not_forgotten = true;
+            }
+            self.draw();
+        } else if self.lost == saved {
             self.lost = !saved;
             self.draw();
         }
@@ -247,6 +287,7 @@ impl Panel {
             (Some(down), Some(up)) => format!("忙时 ↓ {}　↑ {}", ms_text(down), ms_text(up)),
             _ => COST.into(),
         };
+        let later = report.later.map(wait);
         let (title, hint) = match &self.rest {
             _ if running => match report.stage {
                 Stage::Down => ("测下载", ""),
@@ -256,7 +297,10 @@ impl Panel {
             // The button says it all.
             Rest::Opened => ("", ""),
             Rest::Stopped => ("已停止", "这次没有记下来"),
-            Rest::Done if report.up.is_none() => ("上传没有测到", "可以再测一次"),
+            Rest::Done if report.up.is_none() => {
+                let then = later.as_deref().unwrap_or("可以再测一次");
+                ("上传没有测到", then)
+            }
             Rest::Done => ("", ""),
             Rest::Failed(what, then) => (*what, then.as_str()),
         };
@@ -335,11 +379,16 @@ impl Panel {
             let rows = self.kept.past.iter().enumerate();
             let rows = rows.map(|(n, past)| before(n, past, self.copied));
             let rows = rows.collect();
+            let hint = match self {
+                _ if self.not_forgotten => NOT_FORGOTTEN,
+                _ if self.lost => LOST,
+                _ => "",
+            };
             let below = vec![
                 button("back", "返回", true, true),
                 // It stretches between the two.
-                text("space", if self.lost { LOST } else { "" }, TextStyle::Hint),
-                button("forget", "清空", false, true),
+                text("space", hint, TextStyle::Hint),
+                button("forget", "清空", false, self.forgets.is_none()),
             ];
             vec![
                 node("past", Kind::List { rows }),
@@ -357,6 +406,14 @@ impl Panel {
         Tree {
             root: node("root", Kind::Column { children }),
         }
+    }
+}
+
+/// What to do about [`Fail::Later`].
+fn wait(seconds: u32) -> String {
+    match seconds.div_ceil(60) {
+        0 => "请过一会儿再测".into(),
+        minutes => format!("{minutes} 分钟后才能再测"),
     }
 }
 
@@ -527,6 +584,7 @@ mod tests {
             }),
             down: speed(271.3, 36.0),
             up: speed(1234.0, 120.4),
+            later: None,
             live: 0.0,
             part: 1.0,
         }
@@ -543,9 +601,17 @@ mod tests {
         }
     }
 
+    /// What was to be saved: the number of each, and how many results it has.
+    fn saves() -> Vec<(u32, usize)> {
+        let save = |(message, record): &(FromPlugin, Vec<u8>)| match message {
+            FromPlugin::Save { request } => Some((request.0, Kept::read(record).past.len())),
+            _ => None,
+        };
+        sent().iter().filter_map(save).collect()
+    }
+
     fn saved() -> usize {
-        let is = |m: &(FromPlugin, _)| matches!(m.0, FromPlugin::Save { .. });
-        sent().iter().filter(|m| is(m)).count()
+        saves().len()
     }
 
     #[test]
@@ -680,11 +746,65 @@ mod tests {
         act(&mut panel, "past");
         saved();
         act(&mut panel, "forget");
-        assert_eq!(
-            (saved(), panel.past, panel.shown().can_past),
-            (1, false, false)
-        );
+        assert_eq!(saves(), [(1, 0)]);
+        // They are there until FinalTools has done it, and it is asked once.
+        assert!(panel.past && panel.shown().can_past);
+        act(&mut panel, "forget");
+        assert!(saves().is_empty());
+        panel.saved(RequestId(1), true);
+        assert!(!panel.past && !panel.shown().can_past);
         assert_eq!(panel.shown().down, None);
+    }
+
+    #[test]
+    fn what_was_not_forgotten_is_still_there_and_it_says_so() {
+        let kept = Kept {
+            past: vec![past("12-24 17:42")],
+        };
+        let mut panel = with(kept, true);
+        act(&mut panel, "past");
+        act(&mut panel, "forget");
+        panel.saved(RequestId(1), false);
+        assert!(panel.past && panel.kept.past.len() == 1);
+        assert_eq!(said(&panel), NOT_FORGOTTEN);
+        // Once more, and it is.
+        saves();
+        act(&mut panel, "forget");
+        assert_eq!((said(&panel).as_str(), saves()), ("", vec![(2, 0)]));
+        panel.saved(RequestId(2), true);
+        assert!(!panel.past && panel.kept.past.is_empty());
+    }
+
+    #[test]
+    fn a_result_since_is_not_forgotten() {
+        for done in [true, false] {
+            let kept = Kept {
+                past: vec![past("12-24 17:42"), past("12-23 09:00")],
+            };
+            let mut panel = with(kept, true);
+            act(&mut panel, "past");
+            act(&mut panel, "forget");
+            act(&mut panel, "back");
+            let test = begin(&mut panel);
+            panel.ended(&test, Ok(report()), "12-24 18:00".into());
+            assert_eq!(saves(), [(1, 0), (2, 3)]);
+            panel.saved(RequestId(1), done);
+            assert_eq!(panel.kept.past[0].at, "12-24 18:00");
+            // What is kept in the end is what is shown.
+            let (left, again) = if done { (1, vec![(3, 1)]) } else { (3, vec![]) };
+            assert_eq!((panel.kept.past.len(), saves()), (left, again));
+        }
+    }
+
+    #[test]
+    fn without_records_they_are_forgotten_at_once() {
+        let kept = Kept {
+            past: vec![past("12-24 17:42")],
+        };
+        let mut panel = with(kept, false);
+        act(&mut panel, "past");
+        act(&mut panel, "forget");
+        assert!(saves().is_empty() && !panel.past && panel.kept.past.is_empty());
     }
 
     #[test]
@@ -764,7 +884,18 @@ mod tests {
             ..report()
         };
         assert_eq!(after(Ok(one)), wrong("上传没有测到", "可以再测一次"));
-        assert_eq!(panel.kept.past.len(), 1);
+        // Not before the time that the server told.
+        let limited = Report {
+            up: None,
+            later: Some(3403),
+            ..report()
+        };
+        assert_eq!(
+            after(Ok(limited)),
+            wrong("上传没有测到", "57 分钟后才能再测")
+        );
+        assert_eq!(wait(0), "请过一会儿再测");
+        assert_eq!(panel.kept.past.len(), 2);
     }
 
     /// Under the results before.
@@ -786,9 +917,9 @@ mod tests {
         assert_eq!(said(&panel), LOST);
         let mut panel = self::panel();
         assert_eq!(said(&panel), "");
-        panel.saved(false);
+        panel.saved(RequestId(1), false);
         assert_eq!(said(&panel), LOST);
-        panel.saved(true);
+        panel.saved(RequestId(2), true);
         assert_eq!(said(&panel), "");
     }
 

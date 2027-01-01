@@ -8,7 +8,7 @@
 //! time without what the server says it worked. Which it is, the connection of the first request tells.
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,6 +69,8 @@ pub struct Report {
     pub latency: Option<Latency>,
     pub down: Option<Speed>,
     pub up: Option<Speed>,
+    /// There is no speed up because of [`Fail::Later`], with its seconds.
+    pub later: Option<u32>,
     /// The speed right now, in the stages that have one.
     pub live: f64,
     /// How much of this stage is done, from 0 to 1.
@@ -120,6 +122,8 @@ const TRIES: u32 = 3;
 const BEFORE_AGAIN: Duration = Duration::from_millis(300);
 /// How long the connections of one way have to end before the next begins.
 const TO_END: Duration = Duration::from_secs(2);
+/// The same for an upload that went whole and has no answer yet: a little longer than `http` waits for one.
+const TO_ANSWER: Duration = Duration::from_secs(11);
 /// The speed shown right now is that of this long.
 const LIVE: Duration = Duration::from_secs(1);
 
@@ -192,6 +196,10 @@ fn with(
     // The speed down is a result without the one up.
     report.up = match flow(Way::Up, &mut report, tell) {
         Err(Fail::Stopped) => return Err(Fail::Stopped),
+        Err(Fail::Later(seconds)) => {
+            report.later = Some(seconds);
+            None
+        }
         up => up.ok(),
     };
     report.live = 0.0;
@@ -315,9 +323,19 @@ struct Shared {
     moved: AtomicU64,
     over: AtomicBool,
     fail: Mutex<Option<Fail>>,
-    /// Why the server did not take an upload. What went by then is counted already, and was for nothing.
+    /// Why nothing more is asked of the server. It did not take an upload: what went by then is counted already, and was for
+    /// nothing. Or it has had enough, whatever it was asked.
     refused: Mutex<Option<Fail>>,
+    /// Uploads that went whole and that the server has not answered. Nobody knows whether it took them.
+    unanswered: AtomicUsize,
     loaded: Mutex<Vec<f64>>,
+}
+
+impl Shared {
+    fn refuse(&self, fail: Fail) {
+        let refused = self.refused.lock();
+        *refused.unwrap_or_else(PoisonError::into_inner) = Some(fail);
+    }
 }
 
 /// Moves bytes one way. `tick` hears the speed right now and how much of the time is over.
@@ -365,8 +383,8 @@ fn flow(
             threads.push(thread::spawn(move || {
                 while !shared.over.load(Relaxed) {
                     let took = probe.knock();
-                    if matches!(took, Err(Fail::Later(_))) {
-                        return;
+                    if let Err(fail @ Fail::Later(_)) = took {
+                        return shared.refuse(fail);
                     }
                     let mut loaded = shared.loaded.lock().unwrap_or_else(PoisonError::into_inner);
                     loaded.extend(took);
@@ -379,14 +397,22 @@ fn flow(
         tick(samples.live(), part.min(1.0));
     };
     shared.over.store(true, Relaxed);
-    let by = Instant::now() + TO_END;
-    while threads.iter().any(|t| !t.is_finished()) && Instant::now() < by {
+    let since = Instant::now();
+    while threads.iter().any(|t| !t.is_finished()) {
+        // Only a result is worth waiting for an answer.
+        let answer = ended.is_ok() && shared.unanswered.load(Relaxed) > 0;
+        if since.elapsed() >= if answer { TO_ANSWER } else { TO_END } {
+            break;
+        }
         thread::sleep(Duration::from_millis(5));
     }
     ended?;
     // One of the last may have been refused since.
     if let Some(fail) = refused() {
         return Err(fail);
+    }
+    if shared.unanswered.load(Relaxed) > 0 {
+        return Err(Fail::Unreachable);
     }
     let mbps = samples.steady(times.warm).filter(|mbps| *mbps > 0.0);
     let Some(mbps) = mbps else {
@@ -414,8 +440,23 @@ fn line(site: &Site, way: Way, shared: &Shared) {
         let done = match way {
             Way::Down => take(site, &mut chunk, count),
             Way::Up => {
-                let sent = |bytes| count(u64::from(bytes));
-                site.post(&server::up(size), size, &chunk, sent).map(drop)
+                let (mut left, mut whole) = (size, false);
+                let sent = |bytes: u32| {
+                    left -= bytes.min(left);
+                    let on = count(u64::from(bytes));
+                    // One that is left in the middle because the time is over gets no answer, and needs none.
+                    if on && left == 0 {
+                        whole = true;
+                        shared.unanswered.fetch_add(1, Relaxed);
+                    }
+                    on
+                };
+                let done = site.post(&server::up(size), size, &chunk, sent).map(drop);
+                // A connection that broke instead of an answer leaves it unanswered.
+                if whole && done != Err(Fail::Unreachable) {
+                    shared.unanswered.fetch_sub(1, Relaxed);
+                }
+                done
             }
         };
         match done {
@@ -425,12 +466,10 @@ fn line(site: &Site, way: Way, shared: &Shared) {
                     size = (size * 2).min(UP.1);
                 }
             }
+            // Asking on would only make it longer.
+            Err(fail @ Fail::Later(_)) => return shared.refuse(fail),
             // Its bytes are no speed, so there is no result with them. A connection that breaks is another matter.
-            Err(fail @ (Fail::Refused(_) | Fail::Later(_))) if way == Way::Up => {
-                let refused = shared.refused.lock();
-                *refused.unwrap_or_else(PoisonError::into_inner) = Some(fail);
-                return;
-            }
+            Err(fail @ Fail::Refused(_)) if way == Way::Up => return shared.refuse(fail),
             Err(fail) => {
                 let mut last = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
                 *last = Some(fail);

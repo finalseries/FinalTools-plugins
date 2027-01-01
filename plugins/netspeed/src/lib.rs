@@ -119,8 +119,8 @@ impl Plugin for Netspeed {
                 let keeps = !matches!(record, None | Some(RecordOutcome::Failed));
                 self.open(host, keeps, kept);
             }
-            (ToPlugin::Saved { outcome, .. }, Some(panel)) => {
-                lock(panel).saved(outcome == SaveOutcome::Saved);
+            (ToPlugin::Saved { request, outcome }, Some(panel)) => {
+                lock(panel).saved(request, outcome == SaveOutcome::Saved);
             }
             (ToPlugin::Close, _) => self.close(),
             (ToPlugin::Event { event }, Some(panel)) => {
