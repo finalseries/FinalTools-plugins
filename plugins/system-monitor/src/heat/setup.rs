@@ -577,8 +577,12 @@ mod tests {
         let (by_short, place) = load(&short);
         assert!(is_mapped(place, &open(&short)).unwrap(), "{short:?}");
         let capitals = at("THE PROGRAM.DLL");
-        let (by_capitals, place) = load(&capitals);
-        assert!(is_mapped(place, &open(&capitals)).unwrap());
+        // Unless the folder of this person's is one where that is another file.
+        let by_capitals = capitals.exists().then(|| {
+            let (module, place) = load(&capitals);
+            assert!(is_mapped(place, &open(&capitals)).unwrap());
+            module
+        });
 
         // A folder where such names are those of two files. Not every Windows can have one.
         let folder = at("exact");
@@ -599,7 +603,8 @@ mod tests {
             )
         };
         drop(set);
-        let mut modules = vec![module, by_short, by_capitals];
+        let mut modules = vec![module, by_short];
+        modules.extend(by_capitals);
         match is_exact {
             Ok(()) => {
                 let (small, large) = (folder.join("own.dll"), folder.join("OWN.dll"));
