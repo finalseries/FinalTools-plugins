@@ -291,6 +291,19 @@ impl Look {
         if mark.has_color() {
             return at;
         }
+        let hides = Rect {
+            left: (at.left + 0.01).floor(),
+            top: (at.top + 0.01).floor(),
+            right: (at.right - 0.01).ceil(),
+            bottom: (at.bottom - 0.01).ceil(),
+        };
+        // What was cut off is in no dot that is made, so nothing has to be hidden of it.
+        let (left, top) = (self.crop.x as f32, self.crop.y as f32);
+        let (right, bottom) = (left + self.crop.w as f32, top + self.crop.h as f32);
+        if hides.right <= left || hides.bottom <= top || hides.left >= right || hides.top >= bottom
+        {
+            return hides;
+        }
         let ((w, h), (wide, high)) = (self.size(), self.part());
         let beside = |from: u32, to: u32| match from.cmp(&to) {
             // A dot between others is made of two on each side of it.
@@ -302,10 +315,10 @@ impl Look {
         let (x, y) = (beside(wide, w), beside(high, h));
         let (x, y) = if self.turns % 2 == 1 { (y, x) } else { (x, y) };
         Rect {
-            left: (at.left + 0.01).floor() - x,
-            top: (at.top + 0.01).floor() - y,
-            right: (at.right - 0.01).ceil() + x,
-            bottom: (at.bottom - 0.01).ceil() + y,
+            left: hides.left - x,
+            top: hides.top - y,
+            right: hides.right + x,
+            bottom: hides.bottom + y,
         }
     }
 

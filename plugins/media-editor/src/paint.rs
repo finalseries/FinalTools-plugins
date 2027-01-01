@@ -331,7 +331,9 @@ pub fn marks<'a>(
     }
 }
 
-/// `drawn` is all that it draws on, in the picture's dots.
+/// `drawn` is all that it draws on, in the picture's dots. [`base`] has already made dots of the picture as it is, those beside
+/// a cover of what is below it too where the picture is made larger: `drawn` has all of these ([`Look::drawn`]), so they are
+/// covered as well. The test `what_is_hidden_changes_nothing_beside_it` compares every dot.
 fn draw(dots: &mut [u8], (wide, high): (u32, u32), to: Transform, mark: &Mark, drawn: Rect) {
     let all = Rect::of((0., 0.), (wide as f32, high as f32));
     let at = drawn.through(to);
@@ -691,6 +693,30 @@ mod tests {
                             "{x}, {y} of {wide}, {turns} turns"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_hides_only_what_was_cut_off_is_not_seen() {
+        let source = flat((90, 60), [200, 100, 50, 255]);
+        let mut look = Look::new((90, 60));
+        look.cut(Rect::of((20., 10.), (70., 50.)));
+        for (a, b) in [
+            ((10., 20.), (20., 30.)),
+            ((70., 20.), (80., 30.)),
+            ((30., 2.), (40., 9.4)),
+            ((30., 50.), (40., 58.)),
+        ] {
+            look.marks = vec![Arc::new(mark(Shape::Cover(a, b)))];
+            for turns in 0..4 {
+                look.turns = turns;
+                for to in [20, 40, 50, 200] {
+                    look.widen(to);
+                    let dots = whole_picture(&source, &look);
+                    let dots = dots.as_chunks::<4>().0;
+                    assert!(dots.iter().all(|d| *d == [200, 100, 50, 255]), "{a:?} {to}");
                 }
             }
         }
