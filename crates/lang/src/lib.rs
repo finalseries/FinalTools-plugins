@@ -23,7 +23,9 @@ pub enum Lang {
 
 impl Lang {
     /// Of a tag as FinalTools has them: Simplified Chinese for any Chinese, English for every other language. None for an
-    /// empty one, which is what a FinalTools from before it told says.
+    /// empty one, which is what a FinalTools from before it told says. Those that there are come from `Lang::tag`, FinalTools'
+    /// (`vendor/ft-common/src/lang.rs`) and the one below: `zh-CN` and `en`. So the parts are apart by a hyphen and by
+    /// nothing else, as in `ft_plugin_core::manifest::English::of`.
     pub fn of(tag: &str) -> Option<Lang> {
         let first = tag.split('-').next().filter(|f| !f.is_empty())?;
         Some(if first.eq_ignore_ascii_case("zh") {
@@ -335,6 +337,9 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(Lang::of(tag), lang, "{tag}");
+        }
+        for lang in [Lang::Zh, Lang::En] {
+            assert_eq!(Lang::of(lang.tag()), Some(lang));
         }
     }
 
