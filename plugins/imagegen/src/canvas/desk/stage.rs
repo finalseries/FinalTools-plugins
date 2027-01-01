@@ -484,8 +484,23 @@ impl Desk {
     // The links.
 
     fn lines(&self) -> Lines {
-        let links = self.board.graph.links.iter().filter_map(|l| {
-            let ends = layout::ends(&self.board, *l)?;
+        let graph = &self.board.graph;
+        // A box shared by several links need only look up its references once this frame.
+        // On small boards the lookup is cheaper than allocating a table.
+        let mut areas = HashMap::new();
+        let mut area = |id| {
+            let find = || graph.node(id).map(|node| layout::area(&self.board, node));
+            if graph.links.len() <= 4 {
+                find()
+            } else {
+                *areas.entry(id).or_insert_with(find)
+            }
+        };
+        let links = graph.links.iter().filter_map(|l| {
+            let ends = [layout::out(&area(l.from)?), layout::into(&area(l.to)?)];
+            if outside(self.eye, self.room, ends) {
+                return None;
+            }
             let near = self.picked.contains(&l.from) || self.picked.contains(&l.to);
             let way = if self.busy(l.to).is_some() {
                 Way::Flows
@@ -568,6 +583,29 @@ impl Desk {
     }
 }
 
+/// The curve and its dashes stay in the hull of the ends and both controls.
+fn outside(eye: View, (w, h): (f32, f32), ends: [(f32, f32); 2]) -> bool {
+    // At the largest zoom the dots reach 7.5 px and four stroke widths are 17.5 px.
+    // Leave room for antialiasing and rounding. Don't rely on that at huge coordinates.
+    const MARGIN: f32 = 24.;
+    if !(layout::ZOOM.0..=layout::ZOOM.1).contains(&eye.k)
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.
+        || h <= 0.
+    {
+        return false;
+    }
+    let [a, b] = ends;
+    let [c, d] = layout::bend(ends);
+    let points = [a, b, c, d].map(|p| eye.screen(p));
+    points.iter().all(|(x, y)| x.abs() <= 1e6 && y.abs() <= 1e6)
+        && (points.iter().all(|p| p.0 < -MARGIN)
+            || points.iter().all(|p| p.1 < -MARGIN)
+            || points.iter().all(|p| p.0 > w + MARGIN)
+            || points.iter().all(|p| p.1 > h + MARGIN))
+}
+
 /// A point on the way of a link, and which way that goes there.
 fn on([a, d]: [(f32, f32); 2], [b, c]: [(f32, f32); 2], t: f32) -> (f32, f32) {
     let s = 1. - t;
@@ -647,4 +685,45 @@ impl Lines {
 fn dot((x, y): (f32, f32), r: f32, color: Hsla, window: &mut Window) {
     let around = Bounds::new(at((x - r, y - r)), gpui::size(px(2. * r), px(2. * r)));
     window.paint_quad(gpui::fill(around, color).corner_radii(px(r)));
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn links_can_cross_the_window_or_bend_back_into_it() {
+        let room = (800., 600.);
+        for k in [layout::ZOOM.0, 1., layout::ZOOM.1] {
+            let eye = View { x: 90., y: -80., k };
+            let gone = |a, b| outside(eye, room, [eye.world(a), eye.world(b)]);
+            assert!(!gone((-100., 100.), (900., 300.)));
+            assert!(!gone((200., 720.), (400., -100.)));
+            assert!(!gone((-30., 200.), (-900., 300.)));
+            assert!(!gone((1700., 200.), (830., 300.)));
+            assert!(!gone((100., -1.), (200., -1.)));
+            assert!(!gone((400., 601.), (400., 601.)));
+            assert!(gone((-1200., 200.), (-1000., 300.)));
+            assert!(gone((1900., 200.), (2000., 300.)));
+            assert!(gone((100., -100.), (200., -100.)));
+            assert!(gone((100., 700.), (200., 700.)));
+        }
+    }
+
+    #[test]
+    fn uncertain_geometry_is_left_to_the_painter() {
+        let eye = View {
+            x: 0.,
+            y: 0.,
+            k: 1.,
+        };
+        let room = (800., 600.);
+        let ends = [(0., -100.), (200., -100.)];
+        for x in [f32::NAN, f32::INFINITY, -1e8] {
+            assert!(!outside(eye, room, [(x, -100.), ends[1]]));
+            assert!(!outside(eye, (x, 600.), ends));
+            assert!(!outside(View { k: x, ..eye }, room, ends));
+        }
+        assert!(!outside(eye, (0., 0.), ends));
+    }
 }
