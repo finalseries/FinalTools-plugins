@@ -27,6 +27,12 @@ const STANDS: Text = Text::new(
     "Your friend paused. Waiting for them to come back",
 );
 
+/// The friend has the one from before, and the two would not stay the same.
+pub const CHANGED: Text = Text::new(
+    "等朋友的时候，这个游戏的存档变了，所以没有开始。请再联机一次",
+    "This game’s save changed while you waited, so the session didn’t start. Connect again",
+);
+
 /// Why the two do not play together any more.
 pub fn words(end: End) -> Text {
     match end {
@@ -72,10 +78,11 @@ impl Seat {
         }
     }
 
-    pub fn own_mut(&mut self) -> &mut Game {
+    /// To run it or to take it elsewhere by itself. With a cable nobody does.
+    pub fn alone(&mut self) -> &mut Game {
         match self {
             Seat::Alone(game) => game,
-            Seat::Linked(l) => l.pair.game(l.deal.seat),
+            Seat::Linked(_) => unreachable!("asked by is_linked"),
         }
     }
 
@@ -127,9 +134,14 @@ impl Linked {
             "This file isn’t a game that can be played",
         ))?;
         // By what each found where its save is from: the same on both computers, wherever they are.
-        let clock = |late: i64| Clock {
-            says: when::to_unix(deal.clock.wrapping_sub(late.wrapping_mul(1000))),
-            late,
+        let clock = |late: i64| {
+            let wall = deal.clock.wrapping_sub(late.wrapping_mul(1000));
+            let says = when::to_unix(wall);
+            Clock {
+                says,
+                ahead: wall.div_euclid(1000) - says / 1000,
+                late,
+            }
         };
         let clocks = [clock(own.late()), clock(deal.late)];
         let (games, clocks) = match deal.seat {
@@ -212,7 +224,7 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
                 lock(self.shared).apart = Some(words(End::Apart));
                 break Next::Stand;
             }
-            linked.pair.game(1 - seat).take_sound(&mut linked.unheard);
+            linked.pair.peek(1 - seat).take_sound(&mut linked.unheard);
             linked.unheard.clear();
             if linked.at.is_multiple_of(COMPARES) {
                 let mark = linked.pair.mark();

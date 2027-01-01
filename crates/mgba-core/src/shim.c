@@ -159,12 +159,22 @@ struct Seat {
 	bool sleeps;
 	/* The picture that it is to get to. */
 	uint32_t to;
+	int64_t ahead;
 };
 
 struct Cable {
 	struct GBASIOLockstepCoordinator middle;
 	struct Seat seats[2];
 };
+
+/* In milliseconds since 1970 what the computer's says; in seconds how much the wall is ahead of that, and the cartridge behind. */
+struct Clock {
+	int64_t computer;
+	int64_t ahead;
+	int64_t late;
+};
+
+void clock_on_wall(const int64_t* ahead);
 
 static void seat_sleep(struct mLockstepUser* user) {
 	((struct Seat*) user)->sleeps = true;
@@ -185,9 +195,9 @@ int64_t game_late(struct Game* game) {
 	return core->platform(core) == mPLATFORM_GBA ? ((struct GBA*) core->board)->memory.hw.rtc.offset : 0;
 }
 
-/* Switches both off and on again, with the cable in. `clocks` are then the computer's for each, in milliseconds since 1970, and go
- * on with the pictures; `late` is how many seconds each cartridge is behind that. They outlive the cable. */
-struct Cable* cable_open(struct Game* first, struct Game* second, const int64_t* clocks, const int64_t* late) {
+/* Switches both off and on again, with the cable in. The clock of each begins as `clocks` says, and goes on with the
+ * pictures. They outlive the cable. */
+struct Cable* cable_open(struct Game* first, struct Game* second, const struct Clock* clocks) {
 	struct Cable* cable = calloc(1, sizeof(*cable));
 	if (!cable) {
 		return NULL;
@@ -204,10 +214,11 @@ struct Cable* cable_open(struct Game* first, struct Game* second, const int64_t*
 		GBASIOLockstepDriverCreate(&seat->driver, &seat->user);
 		GBASIOLockstepCoordinatorAttach(&cable->middle, &seat->driver);
 		core->rtc.override = RTC_FAKE_EPOCH;
-		core->rtc.value = clocks[i];
+		core->rtc.value = clocks[i].computer;
+		seat->ahead = clocks[i].ahead;
 		core->setPeripheral(core, mPERIPH_GBA_LINK_PORT, &seat->driver.d);
 		core->reset(core);
-		((struct GBA*) core->board)->memory.hw.rtc.offset = late[i];
+		((struct GBA*) core->board)->memory.hw.rtc.offset = clocks[i].late;
 		seat->to = core->frameCounter(core);
 	}
 	return cable;
@@ -245,7 +256,9 @@ int cable_frame(struct Cable* cable, uint32_t first, uint32_t second) {
 		for (int i = 0; i < 2; ++i) {
 			struct Seat* seat = &cable->seats[i];
 			if (!seat->sleeps) {
+				clock_on_wall(&seat->ahead);
 				seat->game->core->runLoop(seat->game->core);
+				clock_on_wall(NULL);
 				ran = true;
 			}
 		}

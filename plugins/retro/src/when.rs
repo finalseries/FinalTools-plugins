@@ -135,6 +135,8 @@ pub fn on_the_wall(unix: u64) -> i64 {
 }
 
 /// When the clock on the person's wall says so, in milliseconds since 1970: what is given to somebody who reads it by that clock.
+/// In an hour that is left out here in spring there is no such moment, and it is one beside it: a game for two keeps how far that is
+/// from the wall, and goes by the wall ([`mgba_core::Clock::ahead`]).
 pub fn to_unix(wall: i64) -> i64 {
     let seconds = wall.div_euclid(1000);
     let near = seconds - ahead(seconds.max(0) as u64);

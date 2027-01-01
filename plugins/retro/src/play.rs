@@ -311,16 +311,19 @@ enum Next {
 
 /// What the game saved until now, here or with another emulator, and [`Game::late`] with it.
 pub fn saved(order: &Order) -> Result<(Vec<u8>, i64), Text> {
-    let (game, asked) = open(order)?;
-    let save = match asked.is_empty() {
-        true => beside(&order.path).map_err(|_| UNREADABLE)?,
-        false => asked,
-    };
-    Ok((save, game.late()))
+    let Opened { game, saved, .. } = open(order)?;
+    Ok((saved, game.late()))
 }
 
-/// The game with what it saved, and how much of that is written down here.
-fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
+struct Opened {
+    game: Game,
+    saved: Vec<u8>,
+    /// How much of that is written down here.
+    asked: Vec<u8>,
+}
+
+/// The game with what it saved.
+fn open(order: &Order) -> Result<Opened, Text> {
     let Order {
         path, id, folder, ..
     } = order;
@@ -345,12 +348,12 @@ fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
         "这个文件不是能玩的游戏",
         "This file isn’t a game that can be played",
     ))?;
-    Ok((game, asked))
+    Ok(Opened { game, saved, asked })
 }
 
 /// Whether the game of this order can go to a moment. An error says why it cannot even be opened.
 pub fn fits(order: &Order, moment: &[u8]) -> Result<bool, Text> {
-    let (mut game, _) = open(order)?;
+    let mut game = open(order)?.game;
     Ok(game.go_to(moment, false))
 }
 
@@ -377,8 +380,18 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         write: Sender<Job>,
         hands: H,
     ) -> Result<Self, Text> {
-        let (mut game, asked) = open(&order)?;
+        let Opened {
+            mut game,
+            saved,
+            asked,
+        } = open(&order)?;
         let link = order.link.take();
+        if link
+            .as_ref()
+            .is_some_and(|l| !l.brought(&saved, game.late()))
+        {
+            return Err(linked::CHANGED);
+        }
         let Order {
             id, from, folder, ..
         } = &order;
@@ -515,7 +528,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     fn tick(&mut self, buttons: u16, fast: bool) -> Duration {
         let times = if fast { FAST } else { 1 };
         for _ in 0..times {
-            self.seat.own_mut().frame(buttons);
+            self.seat.alone().frame(buttons);
             self.hear(times as u32);
         }
         self.show(buttons, fast)
@@ -523,7 +536,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
 
     /// Takes the sound of the picture that was just made, which goes by `times` as fast.
     fn hear(&mut self, times: u32) {
-        let game = self.seat.own_mut();
+        let game = self.seat.own();
         game.take_sound(&mut self.sound);
         // Asked each time: a game for the GBA sets it, and may do so again.
         let rate = game.sound_rate() * times;
@@ -560,7 +573,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 
     fn remember(&mut self) {
-        let Some(moment) = self.seat.own_mut().moment() else {
+        let Some(moment) = self.seat.own().moment() else {
             return;
         };
         if self.past.len() > BACK {
@@ -573,7 +586,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 
     fn write_save(&mut self) {
-        let saved = self.seat.own_mut().saved();
+        let saved = self.seat.own().saved();
         let failed = self.saves.failed.swap(false, Ordering::Relaxed);
         if saved.is_empty() || saved == self.asked && !failed {
             return;
@@ -584,7 +597,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 
     fn write_left(&mut self) {
-        let Some(moment) = self.seat.own_mut().moment() else {
+        let Some(moment) = self.seat.own().moment() else {
             return;
         };
         let picture = Picture::of(self.seat.own());
@@ -626,7 +639,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     fn go_back(&mut self, at: usize) {
         if at + 1 < self.past.len() {
             let moment = unpack(&self.past[at].packed);
-            if moment.is_some_and(|m| self.seat.own_mut().go_to(&m, true)) {
+            if moment.is_some_and(|m| self.seat.alone().go_to(&m, true)) {
                 self.past.truncate(at + 1);
             } else {
                 lock(self.shared).trouble = Some(Text::new(

@@ -41,6 +41,13 @@ struct RawCable {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct RawClock {
+    computer: i64,
+    ahead: i64,
+    late: i64,
+}
+
 extern "C" {
     fn game_setup();
     fn game_open(
@@ -67,12 +74,7 @@ extern "C" {
     ) -> i32;
     fn game_go_to(game: *mut Raw, moment: *const u8, size: usize, with_save: i32) -> i32;
     fn game_late(game: *mut Raw) -> i64;
-    fn cable_open(
-        first: *mut Raw,
-        second: *mut Raw,
-        clocks: *const i64,
-        late: *const i64,
-    ) -> *mut RawCable;
+    fn cable_open(first: *mut Raw, second: *mut Raw, clocks: *const RawClock) -> *mut RawCable;
     fn cable_close(cable: *mut RawCable);
     fn cable_frame(cable: *mut RawCable, first: u32, second: u32) -> i32;
     fn cable_mark(cable: *mut RawCable) -> u64;
@@ -86,6 +88,9 @@ pub struct Game {
     _rom: Box<[u8]>,
 }
 
+// What takes `&self` and changes something in mGBA leaves the picture alone, which is all that is lent out, and a game is at one
+// thread at a time: it is not `Sync`.
+//
 // SAFETY: mGBA keeps what is a game's with the game, and what all of them share is only read once it is set up. Nothing in it
 // asks which thread it is on.
 unsafe impl Send for Game {}
@@ -166,7 +171,7 @@ impl Game {
     }
 
     /// Adds the sound since it was last taken to `to`, left and right.
-    pub fn take_sound(&mut self, to: &mut Vec<[i16; 2]>) {
+    pub fn take_sound(&self, to: &mut Vec<[i16; 2]>) {
         let before = to.len();
         to.resize(before + KEPT, [0; 2]);
         // SAFETY: there is room for as much as is asked for.
@@ -175,7 +180,7 @@ impl Game {
     }
 
     /// What the game has saved until now, the same as the `.sav` of other emulators. Empty when it never saved.
-    pub fn saved(&mut self) -> Vec<u8> {
+    pub fn saved(&self) -> Vec<u8> {
         // SAFETY: it writes only when there is as much room as it says it needs.
         unsafe {
             let size = game_saved(self.raw, std::ptr::null_mut(), 0);
@@ -186,7 +191,7 @@ impl Game {
     }
 
     /// Everything as it is now, to go back to. Good for this game in this version of mGBA and in later ones.
-    pub fn moment(&mut self) -> Option<Vec<u8>> {
+    pub fn moment(&self) -> Option<Vec<u8>> {
         extern "C" fn give(to: *mut c_void, all: *const u8, size: usize) {
             // SAFETY: `to` is the vector below, which waits, and mGBA has `size` bytes there.
             unsafe { (*to.cast::<Vec<u8>>()).extend(std::slice::from_raw_parts(all, size)) }
@@ -206,7 +211,7 @@ impl Game {
     }
 
     /// Switches it off. What it has saved in the end, with the clock of the cartridge if it has one.
-    pub fn end(mut self) -> Vec<u8> {
+    pub fn end(self) -> Vec<u8> {
         // SAFETY: nothing runs the game after this; `saved` reads what is ours.
         unsafe { game_end(self.raw) };
         self.saved()
@@ -225,6 +230,8 @@ impl Drop for Game {
 pub struct Clock {
     /// What it says, as milliseconds since 1970 where this computer is.
     pub says: i64,
+    /// How many seconds the wall is ahead of that. It stays so, also when an hour is left out here and not where the other is.
+    pub ahead: i64,
     /// [`Game::late`] on the computer that the save is from, so that it is the same after this.
     pub late: i64,
 }
@@ -246,12 +253,15 @@ impl Pair {
         if !games.iter().all(Game::is_gba) {
             return None;
         }
-        let late = clocks.map(|c| c.late);
-        let clocks = clocks.map(|c| c.says.wrapping_add(c.late.wrapping_mul(1000)));
-        // SAFETY: both live as long as the cable: `Drop` and `part` take that out first. The numbers are read during the call.
-        let cable =
-            unsafe { cable_open(games[0].raw, games[1].raw, clocks.as_ptr(), late.as_ptr()) };
-        (!cable.is_null()).then_some(Pair { cable, games })
+        let clocks = clocks.map(|c| RawClock {
+            computer: c.says.wrapping_add(c.late.wrapping_mul(1000)),
+            ahead: c.ahead,
+            late: c.late,
+        });
+        // SAFETY: both live as long as the cable: `Drop` and `part` take that out first. The clocks are read during the call.
+        let cable = unsafe { cable_open(games[0].raw, games[1].raw, clocks.as_ptr()) };
+        // Only then: one without a cable is not to be dropped.
+        (!cable.is_null()).then(|| Pair { cable, games })
     }
 
     /// Goes on by one picture of both, with these buttons held. False when they wait for each other for ever.
@@ -262,11 +272,7 @@ impl Pair {
         unsafe { cable_frame(self.cable, first, second) != 0 }
     }
 
-    /// To look at, to hear, and to keep. It is not to be run or moved by itself.
-    pub fn game(&mut self, which: usize) -> &mut Game {
-        &mut self.games[which]
-    }
-
+    /// To look at, to hear, and to keep. It is not to be had as its own, which could be taken out while the cable is in.
     pub fn peek(&self, which: usize) -> &Game {
         &self.games[which]
     }

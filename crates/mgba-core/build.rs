@@ -11,7 +11,8 @@ const SOURCES: &[(&str, &str)] = &[
     ("gb/renderers", "cache-set software"),
     ("gb/sio", "lockstep printer"),
     ("gba", "audio bios cheats core dma gba hle-bios input io memory overrides savedata serialize sharkport sio timer video"),
-    ("gba/cart", "ereader gpio matrix unlicensed vfame"),
+    // `gpio` is in `src/clock.c`.
+    ("gba/cart", "ereader matrix unlicensed vfame"),
     ("gba/cheats", "codebreaker gameshark parv3"),
     ("gba/renderers", "cache-set common gl software-bg software-mode0 software-obj video-software"),
     ("gba/sio", "dolphin gbp lockstep"),
@@ -40,7 +41,7 @@ const DEFINES: &[&str] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    for part in ["src/shim.c", "gen", "upstream"] {
+    for part in ["src/shim.c", "src/clock.c", "gen", "upstream"] {
         println!("cargo:rerun-if-changed={part}");
     }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
@@ -53,7 +54,10 @@ fn main() {
             build.file(from.join(folder).join(name).with_extension("c"));
         }
     }
-    build.file("gen/version.c").file("src/shim.c");
+    build
+        .file("gen/version.c")
+        .file("src/shim.c")
+        .file("src/clock.c");
     for name in DEFINES {
         build.define(name, None);
     }

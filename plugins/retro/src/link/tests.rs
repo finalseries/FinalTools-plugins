@@ -91,6 +91,40 @@ fn bad_way(to: SocketAddrV4) -> SocketAddrV4 {
     own
 }
 
+/// A way on which what was sent together comes the last first.
+fn backward_way(to: SocketAddrV4) -> SocketAddrV4 {
+    let way = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(own) = way.local_addr().unwrap() else {
+        unreachable!()
+    };
+    way.set_read_timeout(Some(Duration::from_millis(4)))
+        .unwrap();
+    std::thread::spawn(move || {
+        let mut all = [0; 2048];
+        let (mut guest, mut held) = (None, Vec::new());
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(20) {
+            if let Ok((long, from)) = way.recv_from(&mut all) {
+                let to = match from == SocketAddr::V4(to) {
+                    true => guest,
+                    false => {
+                        guest = Some(from);
+                        Some(to.into())
+                    }
+                };
+                held.extend(to.map(|to| (all[..long].to_vec(), to)));
+                if held.len() < 40 {
+                    continue;
+                }
+            }
+            for (packet, to) in held.drain(..).rev() {
+                let _ = way.send_to(&packet, to);
+            }
+        }
+    });
+    own
+}
+
 /// A save that does not become small.
 fn noise(long: usize) -> Vec<u8> {
     let mut seed = 1_u32;
@@ -292,4 +326,35 @@ fn the_servers_say_where_this_computer_is() {
     assert!(places.iter().any(|p| !p.ip().is_private()));
     let guest = Link::new(has(), secret, false, places, Servers::Public).unwrap();
     assert_eq!((deal(&room).seat, deal(&guest).seat), (0, 1));
+}
+
+#[test]
+fn a_save_gets_there_whichever_part_comes_first() {
+    let game = tiny::gba();
+    let saves = [1, 2].map(|n| noise(PART * 3 / 2 + n));
+    let offers = saves.clone().map(|s| offer(&game, s, &[(&game, "here")]));
+    let links = two(offers, backward_way);
+    assert_eq!(deal(&links[0]).save, saves[1]);
+    assert_eq!(deal(&links[1]).save, saves[0]);
+}
+
+#[test]
+fn nobody_goes_further_than_where_the_other_stands() {
+    let game = tiny::gba();
+    let offers = [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")]));
+    let links = two(offers, |place| place);
+    let delay = deal(&links[0]).delay;
+    deal(&links[1]);
+    let long = Duration::from_secs(10);
+    for link in &links {
+        (0..delay + 5).for_each(|_| link.put(1));
+    }
+    (0..3).for_each(|at| assert_eq!(links[0].take(at, long), Some(1)));
+    links[0].stand(true);
+    until(|| links[1].friend().stands.then_some(()));
+    // Its buttons are there for more, and wait.
+    (0..3).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
+    assert_eq!(links[1].take(3, Duration::from_millis(150)), None);
+    links[0].stand(false);
+    (3..delay + 5).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
 }

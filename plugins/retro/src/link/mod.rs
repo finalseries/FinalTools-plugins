@@ -133,8 +133,8 @@ struct Flow {
     mine: VecDeque<u16>,
     mine_first: u32,
     theirs: VecDeque<u16>,
+    /// The picture that this computer is at.
     theirs_first: u32,
-    at: u32,
     stands: bool,
     other_at: u32,
     other_when: Instant,
@@ -155,6 +155,8 @@ struct State {
     place: Option<SocketAddrV4>,
     number: u32,
     heard_number: u32,
+    last_meet: u32,
+    last_keys: u32,
     heard: Option<(u32, Instant)>,
     /// How long it took there and back, in milliseconds.
     trips: VecDeque<f64>,
@@ -270,6 +272,8 @@ impl Link {
             place: None,
             number: 0,
             heard_number: 0,
+            last_meet: 0,
+            last_keys: 0,
             heard: None,
             trips: VecDeque::new(),
             met: None,
@@ -281,7 +285,6 @@ impl Link {
                 mine_first: 0,
                 theirs: VecDeque::new(),
                 theirs_first: 0,
-                at: 0,
                 stands: false,
                 other_at: 0,
                 other_when: now,
@@ -336,6 +339,11 @@ impl Link {
         }
     }
 
+    /// Whether this is what the other one was given of this person.
+    pub fn brought(&self, save: &[u8], late: i64) -> bool {
+        self.0.offer.save == save && self.0.offer.late == late
+    }
+
     /// None before it is [`Phase::Ready`].
     pub fn deal(&self) -> Option<Deal> {
         let state = self.0.lock();
@@ -365,10 +373,12 @@ impl Link {
     /// The other's buttons of the picture `at`, which is the one after the last. None when they did not come in time.
     pub fn take(&self, at: u32, wait: Duration) -> Option<u16> {
         let mut state = self.0.lock();
-        state.flow.at = at;
         let until = Instant::now() + wait;
         loop {
-            if state.flow.theirs_first == at {
+            let flow = &state.flow;
+            // Not further than where the other one stands, so that both have got as far when it ends there.
+            let stands = flow.other_stands && at >= flow.other_at;
+            if flow.theirs_first == at && !stands {
                 if let Some(down) = state.flow.theirs.pop_front() {
                     state.flow.theirs_first += 1;
                     return Some(down);
@@ -398,7 +408,7 @@ impl Link {
         Friend {
             stands: flow.other_stands,
             ahead: match flow.begun && !flow.other_stands {
-                true => f64::from(flow.at) - other,
+                true => f64::from(flow.theirs_first) - other,
                 false => 0.,
             },
         }
@@ -556,7 +566,7 @@ impl Inside {
         let flow = &state.flow;
         let keys = Keys {
             stands: flow.stands,
-            at: flow.at,
+            at: flow.theirs_first,
             needs: flow.theirs_first + flow.theirs.len() as u32,
             first: flow.mine_first,
             down: flow.mine.iter().take(MANY).copied().collect(),
@@ -613,23 +623,33 @@ impl Inside {
         }
         // It answers this run: it is no old packet that somebody kept.
         state.sure |= packet.to == state.own;
-        if packet.number <= state.heard_number {
-            // It came twice, or is late. What it says was said again since.
-            return;
-        }
-        let now = Instant::now();
-        (state.heard_number, state.place) = (packet.number, Some(from));
-        state.heard = Some((packet.sent, now));
-        if let Some((sent, ago)) = packet.heard {
-            let trip = f64::from(self.now().wrapping_sub(sent)) - f64::from(ago);
-            if (0. ..10_000.).contains(&trip) {
-                if state.trips.len() == 64 {
-                    state.trips.pop_front();
+        // An older one, or the same again, says nothing new of where the other is and how far away.
+        if packet.number > state.heard_number {
+            let now = Instant::now();
+            (state.heard_number, state.place) = (packet.number, Some(from));
+            state.heard = Some((packet.sent, now));
+            if let Some((sent, ago)) = packet.heard {
+                let trip = f64::from(self.now().wrapping_sub(sent)) - f64::from(ago);
+                if (0. ..10_000.).contains(&trip) {
+                    if state.trips.len() == 64 {
+                        state.trips.pop_front();
+                    }
+                    state.trips.push_back(trip);
                 }
-                state.trips.push_back(trip);
             }
         }
         if !state.sure {
+            return;
+        }
+        // What they say is only out of date by a later one of the same kind. Parts are each another, and an end is one.
+        let last = match packet.say {
+            Say::Meet(_) => Some(&mut state.last_meet),
+            Say::Keys(_) => Some(&mut state.last_keys),
+            Say::Part(..) | Say::Bye(_) => None,
+        };
+        if last
+            .is_some_and(|last| packet.number <= std::mem::replace(last, packet.number.max(*last)))
+        {
             return;
         }
         match packet.say {

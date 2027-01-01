@@ -445,7 +445,10 @@ async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
     });
     link.unwrap();
     look.settle(cx).await;
+    let began = std::time::Instant::now();
     let code = loop {
+        let failed = look.window.update(cx, |b, _, _| b.has_failed()).unwrap();
+        assert!(!failed && began.elapsed() < Duration::from_secs(20));
         look.wait(20, cx).await;
         if let Some(code) = look.window.update(cx, |b, _, _| b.code()).unwrap() {
             break code;

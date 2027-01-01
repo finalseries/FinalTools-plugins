@@ -1284,6 +1284,19 @@ fn a_room_is_opened_and_two_play(cx: &mut TestAppContext) {
     assert!(person.is(|b| reads(b, "先复制")));
     person.does(|b, cx| b.answer_with(&code, cx));
     assert!(person.is(|b| reads(b, "这是邀请码")));
+    // Each is judged by itself.
+    let answer = |room| {
+        let places = vec!["127.0.0.1:9".parse().unwrap()];
+        Code::Answer { room, places }.write()
+    };
+    let Some(Code::Invitation { secret, .. }) = Code::find(&code) else {
+        panic!("no invitation")
+    };
+    let right = crate::link::code::tag(&secret);
+    person.does(|b, cx| b.answer_with(&answer(right), cx));
+    assert!(person.is(|b| reads(b, "收到")));
+    person.does(|b, cx| b.answer_with(&answer(right.map(|b| !b)), cx));
+    assert!(person.is(|b| reads(b, "别的房间")));
 
     let link = Link::join(friends_offer(&own), &Code::find(&code).unwrap());
     let link = link.unwrap().unwrap();

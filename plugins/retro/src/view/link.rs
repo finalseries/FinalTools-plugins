@@ -209,7 +209,8 @@ impl Board {
                 if board.page != Page::Play {
                     cx.notify();
                 }
-                board.linking.is_some() || board.session.as_ref().is_some_and(|s| s.linked)
+                board.linking.as_ref().is_some_and(|l| l.link.is_some())
+                    || board.session.as_ref().is_some_and(|s| s.linked)
             });
             if !matches!(goes_on, Ok(true)) {
                 return;
@@ -302,8 +303,9 @@ impl Board {
         };
         let words = match (Code::find(text), &linking.link) {
             (Some(code @ Code::Answer { .. }), Some(link)) => {
-                linking.answered |= link.answer(&code);
-                match linking.answered {
+                let takes = link.answer(&code);
+                linking.answered |= takes;
+                match takes {
                     true => Text::new("收到，正在接上朋友…", "Got it. Connecting to your friend…"),
                     false => Text::new(
                         "这个回复码是别的房间的，让朋友再复制一次",

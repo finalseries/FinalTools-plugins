@@ -262,7 +262,7 @@ fn whoever_is_left_goes_on_without_the_cable() {
     for which in [0, 1] {
         let mut pair = pair();
         (0..60).for_each(|at| assert!(pair.frame(buttons(at))));
-        let moment = pair.game(which).moment().unwrap();
+        let moment = pair.peek(which).moment().unwrap();
         let mut left = pair.part(which);
         (0..60).for_each(|_| left.frame(0));
         // A moment from when the cable was in is good for a game without one.
@@ -280,7 +280,7 @@ fn each_of_a_pair_keeps_its_own_save() {
     let game = |save| Game::open(gba(), &[save; 0x8000]).unwrap();
     let mut pair = Pair::new([game(10), game(20)], Default::default()).unwrap();
     (0..90).for_each(|_| assert!(pair.frame([0; 2])));
-    assert_eq!([0, 1].map(|n| pair.game(n).saved()[0]), [11, 21]);
+    assert_eq!([0, 1].map(|n| pair.peek(n).saved()[0]), [11, 21]);
     assert_eq!(pair.part(1).end()[0], 21);
 }
 
@@ -290,7 +290,7 @@ fn only_two_for_the_gba_have_a_cable() {
     assert!(Pair::new(games, Default::default()).is_none());
 }
 
-/// Asks the clock of its cartridge for the date and the time, and shows each half of a byte in a point. It is called as one that has
+/// Asks the clock of its cartridge again and again for the date and the time, and shows each half of a byte in a point. It is called as one that has
 /// such a clock.
 fn clock() -> Vec<u8> {
     let mut code: Vec<u32> = vec![
@@ -303,6 +303,7 @@ fn clock() -> Vec<u8> {
         code.extend([0xe3a0_1000 | value, 0xe1c0_10b0 | at]);
     };
     put(&mut code, 8, 1); // they can be read
+    let again = code.len() as u32;
     put(&mut code, 6, 7);
     put(&mut code, 4, 1);
     put(&mut code, 4, 5);
@@ -324,7 +325,8 @@ fn clock() -> Vec<u8> {
         let at = half * 2;
         code.extend([0xe1c4_30b0 | (at >> 4) << 8 | at & 15, 0xe3a0_3000]);
     }
-    code.push(0xeaff_fffe);
+    let back = again.wrapping_sub(code.len() as u32 + 2) & 0xff_ffff;
+    code.push(0xea00_0000 | back);
     let mut rom = vec![0; 0x1000];
     rom[..4].copy_from_slice(&0xea00_003e_u32.to_le_bytes());
     rom[0xac..0xb0].copy_from_slice(b"BPEE");
@@ -341,7 +343,7 @@ fn a_clock_says_the_same_in_every_time_zone() {
     const ZONE: &str = "MGBA_CORE_ZONE";
     let name = "tests::a_clock_says_the_same_in_every_time_zone";
     let Ok(zone) = std::env::var(ZONE) else {
-        for (zone, called) in [("8", "UTC-8"), ("9", "UTC-9"), ("-5", "UTC5")] {
+        for (zone, called) in [("8", "UTC-8"), ("9", "UTC-9"), ("-5", "EST5EDT")] {
             let run = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .env(ZONE, zone)
@@ -366,6 +368,7 @@ fn a_clock_says_the_same_in_every_time_zone() {
     let wall = 1_800_000_000 + 5 * 86_400 + 2 * 3600 - hours * 3600;
     let clocks = [LATE, 0].map(|late| Clock {
         says: (wall - late) * 1000,
+        ahead: hours * 3600,
         late,
     });
     let mut pair = Pair::new(games, clocks).unwrap();
@@ -378,6 +381,18 @@ fn a_clock_says_the_same_in_every_time_zone() {
     };
     assert_eq!(says(pair.peek(0)), "27 01 20 03 07 56 56 ");
     assert_eq!(says(pair.peek(1)), "27 01 20 03 10 00 00 ");
+    // An hour that is left out in one of the zones is there all the same.
+    let games = [0, 1].map(|_| Game::open(clock(), &[]).unwrap());
+    let clocks = [Clock {
+        says: (1_804_989_598 - hours * 3600) * 1000,
+        ahead: hours * 3600,
+        late: 0,
+    }; 2];
+    let mut spring = Pair::new(games, clocks).unwrap();
+    (0..30).for_each(|_| assert!(spring.frame([0; 2])));
+    assert_eq!(says(spring.peek(0)), "27 03 14 00 01 59 58 ");
+    (0..270).for_each(|_| assert!(spring.frame([0; 2])));
+    assert_eq!(says(spring.peek(1)), "27 03 14 00 02 00 03 ");
     // What the person had set is kept with the save.
     if hours == 8 {
         let save = pair.part(0).end();

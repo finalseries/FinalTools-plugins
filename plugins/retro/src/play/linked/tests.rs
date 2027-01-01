@@ -15,6 +15,11 @@ struct Two {
 
 impl Two {
     fn new(saves: [u8; 2]) -> Two {
+        Two::with(saves, |_| {})
+    }
+
+    /// `meanwhile`: after they have met, and before they begin.
+    fn with(saves: [u8; 2], meanwhile: impl FnOnce(&[Test; 2])) -> Two {
         let tests = [Test::new(), Test::new()];
         let game = tiny::gba();
         let offers = [0, 1].map(|n| {
@@ -26,6 +31,7 @@ impl Two {
         });
         let links = two(offers, |place| place);
         links.iter().for_each(|l| drop(deal(l)));
+        meanwhile(&tests);
         let mut links = links.map(Some);
         let plays = [0, 1].map(|n| {
             let test: &Test = &tests[n];
@@ -103,4 +109,18 @@ fn it_goes_at_the_pace_of_the_console() {
     let rate = (last - first) as f64 / began.elapsed().as_secs_f64();
     // The busy computers of the tests are given some room.
     assert!((50.0..64.).contains(&rate), "{rate}");
+}
+
+#[test]
+fn a_save_that_changed_meanwhile_is_not_played_with() {
+    let two = Two::with([10, 20], |tests| {
+        let (folder, id) = (tests[0].folder(), tests[0].id());
+        folder.put_save(&id, &[99; 0x8000]).unwrap();
+    });
+    let now = until(two.play(0), |now| now.state == State::Fails);
+    assert!(is(now.trouble, CHANGED));
+    until(two.play(1), |now| {
+        now.state == State::Fails || now.apart.is_some()
+    });
+    assert_eq!(two.folder(0).save(&two.tests[0].id()).unwrap()[0], 99);
 }
