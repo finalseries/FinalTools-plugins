@@ -2,6 +2,8 @@
   "version": "0.4.0",
   "released": "2027-01-01",
   "summary": "分别调整每个应用的音量，一键静音",
+  "category": "system",
+  "online": false,
   "features": [
     "播放设备一条滑杆，下面每个应用各一条",
     "谁在发出声音，谁的滑杆里就有光在动",
@@ -13,6 +15,22 @@
   "changes": [
     "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-24",
+    "title": "只把音乐调小，别的不变",
+    "lead": "每个应用一条滑杆，谁在发出声音，一看就知道。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#5A3A1E",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Turn down the music and nothing else",
+      "lead": "Each app has its own slider, and you can see which ones are playing sound."
+    }
+  },
   "network": "不联网，不录音，不读取正在播放的内容",
   "running": "关掉面板就结束",
   "cost": "免费",

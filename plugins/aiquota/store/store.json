@@ -2,6 +2,8 @@
   "version": "0.7.0",
   "released": "2026-12-30",
   "summary": "在输入栏直接看到各家 AI 订阅还剩多少额度",
+  "category": "ask",
+  "online": true,
   "features": [
     "一打开输入栏就看得到 Claude、ChatGPT、Grok、Gemini、Antigravity、OpenCode 的圆环，不用点",
     "圆环是还剩的额度，越用越短；快用完时变成橙色、红色",
@@ -19,6 +21,77 @@
     "在设置里贴 OpenCode 的密钥，登录 ChatGPT 和 Antigravity，都不用打开面板",
     "原来的设置和账号照旧，不用重新设置"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.6.0",
+    "date": "2026-12-29",
+    "title": "Gemini 额度，也看得到了",
+    "lead": "Gemini 网页和手机应用还剩多少，看圆环就知道。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#143D33",
+      "ink": "light"
+    },
+    "points": [
+      "OpenCode Go 的额度也能看",
+      "月、周、5 小时，一圈看一种",
+      "输入栏最多放 6 个圆环"
+    ],
+    "before": "以前叫 Gemini 的圆环，看的其实是 Antigravity 的额度。",
+    "now": "两个分开了：Gemini 看网页和手机应用，Antigravity 有自己的圆环。",
+    "sections": [
+      {
+        "title": "登录一次 Google 就好",
+        "text": "在设置里按「添加 Gemini 账号」，在面板里登录一次 Google，就看得到网页和手机应用的额度。",
+        "shot": "panel.png"
+      },
+      {
+        "title": "OpenCode 有三圈",
+        "text": "贴上 OpenCode Go 的密钥，就看得到每月、每周和 5 小时的额度，各画一圈。"
+      },
+      {
+        "title": "连接哪里",
+        "text": "用你的登录和密钥，直接问 gemini.google.com 和 opencode.ai。没有添加，就不会连接它们。"
+      }
+    ],
+    "steps": [
+      "打开「管理中心 › 我的扩展 › AI 额度」",
+      "按「添加 Gemini 账号」，登录 Google",
+      "回到输入栏，就看得到圆环"
+    ],
+    "requires": "输入栏放 6 个圆环、OpenCode 的第三圈，要 FinalTools 0.17.0 或更新",
+    "en": {
+      "title": "See what’s left of your Gemini limits",
+      "lead": "One look at the ring shows what’s left for Gemini on the web and your phone.",
+      "points": [
+        "OpenCode Go limits, too",
+        "A ring each for month, week, and 5 hours",
+        "Up to 6 rings in the launcher"
+      ],
+      "before": "The ring named Gemini used to show your Antigravity limits.",
+      "now": "They’re separate now: Gemini for the web and phone apps, and Antigravity with its own ring.",
+      "sections": [
+        {
+          "title": "Sign in to Google once",
+          "text": "Add a Gemini account in settings and sign in to Google once. You’ll see what’s left for the web and phone apps."
+        },
+        {
+          "title": "Three rings for OpenCode",
+          "text": "Paste your OpenCode Go key to see your monthly, weekly, and 5-hour limits, each with its own ring."
+        },
+        {
+          "title": "What it connects to",
+          "text": "It uses your sign-in and key to ask gemini.google.com and opencode.ai directly. If you don’t add them, it never connects to them."
+        }
+      ],
+      "steps": [
+        "Open AI 额度 under your extensions in FinalTools",
+        "Add a Gemini account and sign in to Google",
+        "Go back to the launcher to see the ring"
+      ],
+      "requires": "Six rings in the launcher and OpenCode’s third ring need FinalTools 0.17.0 or later"
+    }
+  },
   "needs": "FinalTools 0.10.0 或更新；装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个；其余在插件里登录",
   "network": "查询、登录和使用重置卡时由上面那些程序连接各自的公司；Gemini 和 OpenCode 由插件用你的登录或密钥问 gemini.google.com、opencode.ai，没有添加就不联网",
   "running": "会在后台运行，但只在你打开输入栏、数据超过 5 分钟时才查",

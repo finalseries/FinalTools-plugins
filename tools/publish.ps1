@@ -23,7 +23,8 @@
 # has it: its new version gets no Release, and the index keeps the package, the page and the screenshots of the one before,
 # from the commit GitHub signed that package for. Give it with each of the steps.
 #
-# What the store's pages say and their screenshots (plugins/<id>/store) come from that same commit, not from the files here.
+# What the store's pages say and their screenshots (plugins/<id>/store), and what its first page has besides them (store/),
+# come from that same commit, not from the files here.
 #
 # The private key is read with one `op read`; it is never written to disk or printed. The public key it derives is compared
 # with FinalTools' own before anything is signed. -SkipSign makes the index and stops: nothing is signed or uploaded.
@@ -334,7 +335,7 @@ if ($Index) {
   Push-Location $root
   try {
     Invoke-Checked "fetching $commit" { git fetch -q "https://github.com/$Repo.git" $commit } | Out-Null
-    Invoke-Checked "reading the store's pages of $commit" { git archive --format=zip -o "$work\pages.zip" $commit plugins } | Out-Null
+    Invoke-Checked "reading the store's pages of $commit" { git archive --format=zip -o "$work\pages.zip" $commit plugins store } | Out-Null
     Expand-Archive "$work\pages.zip" "$work\pages"
     foreach ($plugin in $taken | Where-Object { $_.Kept }) {
       # The page that belongs to that package: of the commit its Release is for, if that is what it was built from.
@@ -346,7 +347,7 @@ if ($Index) {
       Invoke-Checked "reading the page of $tag" { git archive --format=zip -o "$work\$tag.zip" $before "plugins/$($plugin.Id)" } | Out-Null
       Expand-Archive "$work\$tag.zip" "$work\pages" -Force
     }
-    Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json --store "$work\pages\plugins" --images "$work\images" $zips } | Write-Host
+    Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json --store "$work\pages\plugins" --front "$work\pages\store" --images "$work\images" $zips } | Write-Host
   } finally { Pop-Location }
   if ($SkipSign) { Write-Host "not signed: $json"; return }
   [IO.File]::WriteAllText("$json.sig", "$(Get-Signature ([IO.File]::ReadAllBytes($json)))`n")

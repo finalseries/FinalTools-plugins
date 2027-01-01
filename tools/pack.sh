@@ -79,9 +79,12 @@ for manifest in "${manifests[@]}"; do
         --exe "$exe" "${extras[@]}" --out dist/packages
 done
 # The index these would make: a store.json that is off, or about another version, is told here and not at the release.
+# The first page goes with all of them alone: its collections may name any.
+front=()
+if (( $# == 0 )); then front=(--front store); fi
 rm -rf dist/images
 if compgen -G "dist/packages/*.zip" > /dev/null; then
-    cargo run --locked -q -p ft-store -- index --out dist/index.json --store plugins --images dist/images dist/packages/*.zip
+    cargo run --locked -q -p ft-store -- index --out dist/index.json --store plugins "${front[@]}" --images dist/images dist/packages/*.zip
 else
     echo "No package: nothing to index."
 fi

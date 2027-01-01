@@ -2,6 +2,8 @@
   "version": "0.1.0",
   "released": "2027-01-01",
   "summary": "看看硬盘快坏了没有，该不该备份",
+  "category": "system",
+  "online": false,
   "features": [
     "每块硬盘一张卡片：已用寿命、温度、累计写入和结论",
     "结论只有四种：未见告警、需留意、尽快备份、无法判断，并写明原因和该怎么办",
@@ -14,6 +16,22 @@
   "changes": [
     "第一版"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2027-01-01",
+    "title": "硬盘快坏了吗，看一眼就知道",
+    "lead": "每块硬盘一张卡片，写着寿命、温度和结论，该备份时会说。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#17543F",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Is your drive failing? See at a glance",
+      "lead": "Each drive has a card with its life used, temperature, and a verdict. It says when to back up."
+    }
+  },
   "needs": "直接装在电脑里的 NVMe 或 SATA 硬盘；USB 硬盘盒和 RAID 读不到。不需要管理员权限",
   "network": "不联网，也不保存检查的结果",
   "running": "只在面板打开时检查，关掉就停止",

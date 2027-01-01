@@ -2,6 +2,8 @@
   "version": "0.5.0",
   "released": "2026-12-31",
   "summary": "打一句话就画一张，点图接着改",
+  "category": "media",
+  "online": true,
   "features": [
     "独立窗口：打一句话按回车就画，自动存进「下载」",
     "点图接着改，每一步用线连着，都留在画布上",
@@ -16,6 +18,83 @@
     "登录和密钥搬到「管理中心 › 我的扩展 › AI 生图」，不开窗口也能改；要用比 0.17.0 新的 FinalTools，旧版仍在窗口里",
     "还没登录就按下画，窗口里照样可以当场登录或填密钥，弄好就接着画"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.4.0",
+    "date": "2026-12-30",
+    "title": "点图接着改，每一步都在",
+    "lead": "AI 生图有了自己的窗口，改过的图用线连着，都留在画布上。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#4B2A63",
+      "ink": "light"
+    },
+    "points": [
+      "涂出一处，只改那里",
+      "可以画透明背景的图",
+      "画过的图，图库里都有"
+    ],
+    "sections": [
+      {
+        "title": "每一步都留着",
+        "text": "点一张图，再说怎么改，新图会用线连着它。前面的图都还在，随时能从那里再改。",
+        "shot": "canvas.png"
+      },
+      {
+        "title": "只改一个地方",
+        "text": "在图上涂出一块，再说要改成什么，只改那里。",
+        "shot": "paint.png"
+      },
+      {
+        "title": "画过的都找得到",
+        "text": "图库里可以搜索、收藏，也能拖回画布接着改。移到回收站了，还能撤销。",
+        "shot": "library.png"
+      },
+      {
+        "title": "会发送什么",
+        "text": "提示词和参考图会发给你选的那一家。电脑上的 Codex 用 ChatGPT 登录过，就默认用它，不用再登录。"
+      }
+    ],
+    "steps": [
+      "在输入栏输入「生图」，打开 AI 生图",
+      "打一句话，按回车就画",
+      "点画好的图，再说怎么改"
+    ],
+    "requires": "ChatGPT 订阅、OpenAI 密钥，或已开通付费的 Gemini 密钥",
+    "en": {
+      "title": "Click a picture and keep changing it",
+      "lead": "AI image making has its own window, where each version stays on the canvas, linked by a line.",
+      "points": [
+        "Paint a spot to change only that",
+        "Make pictures with a clear background",
+        "Everything you make is in the library"
+      ],
+      "sections": [
+        {
+          "title": "Every step stays",
+          "text": "Click a picture and say what to change. The new one is linked to it, and earlier ones stay, so you can go back and try again."
+        },
+        {
+          "title": "Change just one spot",
+          "text": "Paint over a spot and say what it should become. Only that spot changes."
+        },
+        {
+          "title": "Find everything you’ve made",
+          "text": "Search and favorite pictures in the library, or drag one back to the canvas. You can undo moving one to the Recycle Bin."
+        },
+        {
+          "title": "What’s sent",
+          "text": "Your prompt and reference pictures go to the service you choose. If Codex on this PC is signed in with ChatGPT, it’s used by default."
+        }
+      ],
+      "steps": [
+        "Type “imagegen” in the launcher to open it",
+        "Describe a picture and press Enter",
+        "Click the picture and say what to change"
+      ],
+      "requires": "A ChatGPT subscription, an OpenAI key, or a Gemini key with billing turned on"
+    }
+  },
   "needs": "ChatGPT 订阅、OpenAI 密钥或已开通付费的 Gemini 密钥",
   "network": "提示词和参考图会发给你选的那一家",
   "running": "窗口关掉就结束",

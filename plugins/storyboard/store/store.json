@@ -2,6 +2,8 @@
   "version": "0.4.1",
   "released": "2026-12-29",
   "summary": "用数位笔画分镜，配上对白和音乐就能播放",
+  "category": "media",
+  "online": false,
   "features": [
     "一次画一格，画面尽量大；点「全部」就看到所有镜头，也能直接在上面画",
     "草稿和线稿分层，有压感和防抖；用套索圈住画好的，搬动、放大、复制到别的格",
@@ -13,6 +15,22 @@
     "给 AI 的画面只留线稿，图和提示词可以一次全部导出"
   ],
   "changes": ["电脑一时卡住、又接着画下一笔时，前一笔不再只剩一个点：会连到提笔的地方"],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-29",
+    "title": "画好分镜，直接播放",
+    "lead": "用数位笔或鼠标一格一格画，配上对白和音乐，连起来看。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#4C4034",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Draw a storyboard, then play it",
+      "lead": "Draw panel by panel with a pen or mouse, add dialogue and music, and watch it play."
+    }
+  },
   "needs": "数位板或鼠标都能画。压感要在数位板驱动里打开「使用 Windows Ink」，没打开时插件会检测到，并告诉你去哪里开",
   "network": "不联网",
   "running": "关掉窗口就结束；画的东西一直自动保存在「文档」里",

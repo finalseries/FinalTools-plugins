@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- 资源管理器右键菜单的示意图，1224×888。改文件名、菜单的字和位置；有下一层的加 more，鼠标指着的加 on。 -->
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  body { width: 1224px; height: 888px; position: relative; overflow: hidden; background: #262B55;
+         font: 38px "Segoe UI", "Microsoft YaHei UI", sans-serif; color: #1b1b1b }
+  .file { position: absolute; padding: 18px; border: 2px solid #aac8ff73; border-radius: 14px; background: #96b9ff38;
+          color: #fff; font-size: 34px; text-align: center }
+  .file img { display: block; width: 400px; height: 226px; margin-bottom: 14px; border-radius: 8px; object-fit: cover }
+  .menu { position: absolute; padding: 8px; border: 1px solid #d5d5d8; border-radius: 14px; background: #f9f9f9;
+          box-shadow: 0 18px 50px #00000073 }
+  .menu p { height: 70px; padding: 0 23px; line-height: 70px; border-radius: 8px; white-space: nowrap }
+  .menu p.on { background: #e2e3e8 }
+  .menu p.more::after { content: ""; float: right; width: 13px; height: 13px; margin-top: 28px;
+                        border: solid #555; border-width: 2.5px 2.5px 0 0; transform: rotate(45deg) }
+  .menu hr { margin: 7px 0; border: 0; border-top: 2px solid #dedee2 }
+  .pointer { position: absolute; width: 46px }
+</style>
+<div class="file" style="left: 262px; top: 30px"><img src="../../../tools/shots/samples/cover-wide.jpg">灯塔.mp4</div>
+<div class="menu" style="left: 330px; top: 386px; width: 300px">
+  <p class="more">调整尺寸<p class="more on">压缩<p class="more">旋转<p class="more">转换<p class="more">提取音频
+</div>
+<div class="menu" style="left: 622px; top: 386px; width: 520px">
+  <p>智能压缩</p><hr><p>不超过 50 MB<p>不超过 25 MB<p class="on">不超过 20 MB（Discord）<p>不超过 5 MB</p><hr><p>自定义…
+</div>
+<svg class="pointer" style="left: 1078px; top: 662px" viewBox="0 0 14 21"><path d="M1 1v17l4-3.8 2.6 6 2.7-1.2-2.5-5.8h5.4z" fill="#fff" stroke="#000"/></svg>
