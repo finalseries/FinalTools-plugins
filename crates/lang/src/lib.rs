@@ -5,7 +5,8 @@
 //! The language is one for the process and is the one FinalTools is in: a plug-in hands [`told`] what
 //! `ft_plugin_guest::Remote::language` says as it starts, and again at each `Plugin::language`, and then sends what is open
 //! again. A text is picked each time it is read, so nothing that is kept for longer than it is shown is to hold one: keep
-//! what it is about, and say it when it is drawn. A program that the plug-in starts of its own gets [`VARIABLE`].
+//! what it is about, and say it when it is drawn. A program that the plug-in starts of its own gets [`VARIABLE`], and begins
+//! with [`inherit`].
 //!
 //! What a person finds things by, what is stored and what goes to another program do not depend on it.
 
@@ -49,11 +50,10 @@ impl Lang {
 /// The environment variable a program started by a plug-in finds the language in: `command.env(lang::VARIABLE, lang::tag())`.
 pub const VARIABLE: &str = "FT_PLUGIN_LANGUAGE";
 
-const UNSET: u8 = 0;
-const ZH: u8 = 1;
-const EN: u8 = 2;
+const ZH: u8 = 0;
+const EN: u8 = 1;
 
-static LANG: AtomicU8 = AtomicU8::new(UNSET);
+static LANG: AtomicU8 = AtomicU8::new(ZH);
 
 thread_local! {
     /// What [`with`] has this thread in.
@@ -66,20 +66,9 @@ pub fn current() -> Lang {
         return lang;
     }
     match LANG.load(Ordering::Relaxed) {
-        ZH => Lang::Zh,
         EN => Lang::En,
-        // Before anything was told: what the plug-in that started this program is in. Chinese without one: tests are, and
-        // the people of a FinalTools that does not say.
-        _ => {
-            let lang = std::env::var(VARIABLE).ok().and_then(|tag| Lang::of(&tag));
-            let lang = lang.unwrap_or(Lang::Zh);
-            // What was told meanwhile stays.
-            match LANG.compare_exchange(UNSET, number(lang), Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => lang,
-                Err(EN) => Lang::En,
-                Err(_) => Lang::Zh,
-            }
-        }
+        // Also before anything was told: tests are in Chinese, and so are the people of a FinalTools that does not say.
+        _ => Lang::Zh,
     }
 }
 
@@ -92,6 +81,12 @@ fn number(lang: Lang) -> u8 {
         Lang::Zh => ZH,
         Lang::En => EN,
     }
+}
+
+/// For a program that a plug-in starts, as the first thing in its `main`: the language of that plug-in, from [`VARIABLE`].
+/// Nothing else reads the variable, so a test is in the same language wherever it runs.
+pub fn inherit() {
+    told(&std::env::var(VARIABLE).unwrap_or_default());
 }
 
 /// What FinalTools says it is in: its tag. One that says nothing leaves the language as it is.

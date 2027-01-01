@@ -565,7 +565,9 @@ fn described(program: &[u8]) -> Option<Vec<(u16, String)>> {
             let e = at + 16 + n * 8;
             Some((long(resources, e)?, long(resources, e + 4)?))
         };
-        entries.map(entry).collect()
+        let all: Vec<_> = entries.map(entry).collect::<Option<_>>()?;
+        // Windows looks one up as in a sorted list, and would miss one that is out of place.
+        all.is_sorted_by(|(a, _), (b, _)| a < b).then_some(all)
     };
     let within = |at: usize, wanted: usize| {
         let (_, next) = listed(at)?.into_iter().find(|(n, _)| *n == wanted)?;
@@ -1190,7 +1192,7 @@ mod tests {
         two[0xe00 + 0x50 + 14] = 2;
         assert_eq!(super::described(&two), None);
         // By a name that is a number too, which Windows does not look at.
-        let mut named = program_for(&[(0x804, "音乐"), (0x409, "Music")], CHINESE);
+        let mut named = program_for(&[(0x409, "Music"), (0x804, "音乐")], CHINESE);
         assert_eq!(super::described(&named).unwrap().len(), 2);
         (named[0xe00 + 0x50 + 12], named[0xe00 + 0x50 + 14]) = (1, 1);
         assert_eq!(super::described(&named), None);
@@ -1232,8 +1234,8 @@ mod tests {
         assert!(is_called(&one, &alone) && is_called(&one, &same));
         assert!(!is_called(&one, &both), "no English");
         for good in [
-            &[(cn, "音乐"), (us, "Music")][..],
-            &[(tw, "音乐"), (cn, "音乐"), (us, "Music"), (uk, "Music")],
+            &[(us, "Music"), (cn, "音乐")][..],
+            &[(tw, "音乐"), (us, "Music"), (cn, "音乐"), (uk, "Music")],
         ] {
             let program = program_for(good, CHINESE);
             assert!(is_called(&program, &both), "{good:?}");
@@ -1241,13 +1243,16 @@ mod tests {
         }
         for bad in [
             &[(us, "Music")][..],
-            &[(cn, "Music"), (us, "音乐")],
-            &[(cn, "音乐"), (us, "Song")],
-            &[(tw, "roon"), (cn, "音乐"), (us, "Music")],
-            &[(cn, "音乐"), (us, "Music"), (0x411, "Music")],
+            &[(us, "音乐"), (cn, "Music")],
+            &[(us, "Song"), (cn, "音乐")],
+            &[(tw, "roon"), (us, "Music"), (cn, "音乐")],
+            &[(us, "Music"), (0x411, "Music"), (cn, "音乐")],
             // By a name instead of a number, and by one that is too large.
-            &[(0x8000_0000 | cn, "音乐"), (us, "Music")],
+            &[(us, "Music"), (0x8000_0000 | cn, "音乐")],
             &[(cn, "音乐"), (0x1_0000 | us, "Music")],
+            // Out of order, where Windows does not find them, and one twice.
+            &[(cn, "音乐"), (us, "Music")],
+            &[(us, "Music"), (us, "Music"), (cn, "音乐")],
         ] {
             assert!(!is_called(&program_for(bad, CHINESE), &both), "{bad:?}");
         }
@@ -1520,7 +1525,7 @@ mod tests {
             // Those that are in Chinese alone get their English one by one; one that has it, has all of it.
             let en = plugin.en.as_ref().map_or(&plugin.name, |en| &en.name);
             in_english.extend(plugin.en.as_ref().map(|_| plugin.id.clone()));
-            let names = [(0x804, plugin.name.as_str()), (0x409, en.as_str())];
+            let names = [(0x409, en.as_str()), (0x804, plugin.name.as_str())];
             let names = &names[..if *en == plugin.name { 1 } else { 2 }];
             std::fs::write(s.path("p.exe"), program_for(names, CHINESE)).unwrap();
             let zip = pack(
