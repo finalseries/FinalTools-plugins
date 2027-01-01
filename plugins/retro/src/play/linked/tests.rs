@@ -1,9 +1,10 @@
+use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex};
 
 use super::super::tests::{until, Test};
 use super::*;
 use crate::kept::Folder;
-use crate::link::tests::{deal, offer, two};
+use crate::link::tests::{bad_way, deal, offer, two};
 use crate::play::{From, Order, Play, State};
 use crate::tiny;
 
@@ -15,11 +16,15 @@ struct Two {
 
 impl Two {
     fn new(saves: [u8; 2]) -> Two {
-        Two::with(saves, |_| {})
+        Two::with(saves, |place| place, |_| {})
     }
 
-    /// `meanwhile`: after they have met, and before they begin.
-    fn with(saves: [u8; 2], meanwhile: impl FnOnce(&[Test; 2])) -> Two {
+    /// `way`: as in [`two`]. `meanwhile`: after they have met, and before they begin.
+    fn with(
+        saves: [u8; 2],
+        way: impl FnOnce(SocketAddrV4) -> SocketAddrV4,
+        meanwhile: impl FnOnce(&[Test; 2]),
+    ) -> Two {
         let tests = [Test::new(), Test::new()];
         let game = tiny::gba();
         let offers = [0, 1].map(|n| {
@@ -29,7 +34,7 @@ impl Two {
             let path = test.own.0.join("Game.gba");
             offer(&game, save, &[(&game, path.to_str().unwrap())])
         });
-        let links = two(offers, |place| place);
+        let links = two(offers, way);
         links.iter().for_each(|l| drop(deal(l)));
         meanwhile(&tests);
         let mut links = links.map(Some);
@@ -77,6 +82,7 @@ fn two_play_stand_together_and_keep_their_own() {
     let waits = until(two.play(1), |now| is(now.waits, STANDS));
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(two.play(1).now().number, waits.number);
+    assert_eq!(two.play(0).now().number, waits.number);
     assert_eq!(two.play(0).now().past.len(), 1);
     two.play(0).go(0);
     until(two.play(1), |now| {
@@ -113,14 +119,43 @@ fn it_goes_at_the_pace_of_the_console() {
 
 #[test]
 fn a_save_that_changed_meanwhile_is_not_played_with() {
-    let two = Two::with([10, 20], |tests| {
-        let (folder, id) = (tests[0].folder(), tests[0].id());
-        folder.put_save(&id, &[99; 0x8000]).unwrap();
-    });
+    let two = Two::with(
+        [10, 20],
+        |place| place,
+        |tests| {
+            let (folder, id) = (tests[0].folder(), tests[0].id());
+            folder.put_save(&id, &[99; 0x8000]).unwrap();
+        },
+    );
     let now = until(two.play(0), |now| now.state == State::Fails);
     assert!(is(now.trouble, CHANGED));
     until(two.play(1), |now| {
         now.state == State::Fails || now.apart.is_some()
     });
     assert_eq!(two.folder(0).save(&two.tests[0].id()).unwrap()[0], 99);
+}
+
+#[test]
+fn both_stand_at_the_same_picture_however_late_it_is_heard() {
+    let two = Two::with([0, 0], bad_way, |_| {});
+    for (round, who) in [0, 1, 0, 1].into_iter().enumerate() {
+        let from = two.play(who).now().number;
+        until(two.play(who), |now| {
+            now.number > from + 20 + round as u64 * 3
+        });
+        two.play(who).stand();
+        let stood = until(two.play(who), |now| now.state == State::Stands).number;
+        // As soon as the one stands, the other is there too: it may end now.
+        assert_eq!(two.play(1 - who).now().number, stood);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(two.play(1 - who).now().number, stood);
+        two.play(who).go(0);
+    }
+    // Both at once.
+    let from = two.play(0).now().number;
+    until(two.play(0), |now| now.number > from + 20);
+    two.play(0).stand();
+    two.play(1).stand();
+    let stood = [0, 1].map(|n| until(two.play(n), |now| now.state == State::Stands).number);
+    assert_eq!(stood[0], stood[1]);
 }

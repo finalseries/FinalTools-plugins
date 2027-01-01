@@ -17,6 +17,8 @@ const COMPARES: u32 = 60;
 /// How long a wait is before it is said, and how long at a time.
 const LONG: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_millis(8);
+/// How long whoever stops waits for the other one to get to the same picture, when nothing goes on.
+const GIVES: Duration = Duration::from_secs(1);
 /// How much longer a picture is seen for each that this computer is ahead, so that the other need not be waited for, and at most.
 const EASE: f64 = 0.01;
 const MOST: f64 = 0.03;
@@ -186,23 +188,51 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
         self.linked().link.stand(false);
         let mut due = Instant::now();
         let mut since = None;
+        // What is next once both are at the same picture, and when this one last got further.
+        let mut stops = None;
+        let mut moved = Instant::now();
         let next = loop {
-            match tells.try_recv() {
-                Ok(Tell::Stand) => break Next::Stand,
-                Ok(Tell::End) | Err(TryRecvError::Disconnected) => break Next::End,
-                Ok(Tell::Spot(_, _, done)) => done(false),
-                Ok(Tell::Go(_)) | Err(TryRecvError::Empty) => {}
+            let mut held = None;
+            if stops.is_none() {
+                match tells.try_recv() {
+                    Ok(Tell::Stand) => stops = Some(Next::Stand),
+                    Ok(Tell::End) | Err(TryRecvError::Disconnected) => stops = Some(Next::End),
+                    Ok(Tell::Spot(_, _, done)) => done(false),
+                    Ok(Tell::Go(_)) | Err(TryRecvError::Empty) => {}
+                }
+                held = (self.hands)().and_then(|held| fresh(&mut stale, held));
+                if held.is_none() {
+                    stops.get_or_insert(Next::Stand);
+                }
+                if stops.is_some() {
+                    self.linked().link.stand(true);
+                    moved = Instant::now();
+                }
             }
-            let Some(held) = (self.hands)().and_then(|held| fresh(&mut stale, held)) else {
-                break Next::Stand;
-            };
             let linked = self.linked();
             if let Some(end) = linked.link.ends() {
                 lock(self.shared).apart = Some(words(end));
-                break Next::Stand;
+                break stops.unwrap_or(Next::Stand);
             }
-            if linked.told == linked.at + linked.deal.delay {
-                linked.tell(held.buttons);
+            match (stops, held) {
+                (Some(next), _) => {
+                    let friend = linked.link.friend();
+                    let there = linked.at == linked.told || friend.out;
+                    if there && friend.at >= linked.at || moved.elapsed() > GIVES {
+                        break next;
+                    }
+                    if there {
+                        std::thread::sleep(WAIT);
+                        continue;
+                    }
+                }
+                // After a stop there are none for the next ones yet.
+                (None, held) => {
+                    let buttons = held.map_or(0, |held| held.buttons);
+                    while linked.told <= linked.at + linked.deal.delay {
+                        linked.tell(buttons);
+                    }
+                }
             }
             let Some(others) = linked.link.take(linked.at, WAIT) else {
                 let waits = *since.get_or_insert_with(Instant::now);
@@ -213,6 +243,7 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
                 continue;
             };
             since = None;
+            moved = Instant::now();
             let own = linked.own.pop_front().unwrap_or_default();
             let seat = linked.deal.seat;
             let down = if seat == 0 {
@@ -221,6 +252,7 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
                 [others, own]
             };
             if !linked.pair.frame(down) {
+                linked.link.parts();
                 lock(self.shared).apart = Some(words(End::Apart));
                 break Next::Stand;
             }

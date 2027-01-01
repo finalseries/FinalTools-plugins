@@ -52,7 +52,7 @@ pub fn deal(link: &Link) -> Deal {
 }
 
 /// A way on which every fifth packet is lost, some come twice, and all take a while, each another one.
-fn bad_way(to: SocketAddrV4) -> SocketAddrV4 {
+pub fn bad_way(to: SocketAddrV4) -> SocketAddrV4 {
     let way = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
     let SocketAddr::V4(own) = way.local_addr().unwrap() else {
         unreachable!()
@@ -339,28 +339,63 @@ fn a_save_gets_there_whichever_part_comes_first() {
 }
 
 #[test]
-fn nobody_goes_further_than_where_the_other_stands() {
+fn who_stands_has_given_all_there_is() {
     let game = tiny::gba();
     let offers = [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")]));
     let links = two(offers, |place| place);
-    let delay = deal(&links[0]).delay;
-    deal(&links[1]);
+    links.iter().for_each(|l| drop(deal(l)));
     let long = Duration::from_secs(10);
-    for link in &links {
-        (0..delay + 5).for_each(|_| link.put(1));
-    }
-    (0..3).for_each(|at| assert_eq!(links[0].take(at, long), Some(1)));
+    (0..5).for_each(|_| links[0].put(1));
     links[0].stand(true);
     until(|| links[1].friend().stands.then_some(()));
-    // Its buttons are there for more, and wait.
-    (0..3).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
-    assert_eq!(links[1].take(3, Duration::from_millis(150)), None);
+    assert!(!links[1].friend().out);
+    (0..5).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
+    assert!(links[1].friend().out);
+    assert_eq!(links[1].take(5, Duration::from_millis(50)), None);
+    until(|| (links[0].friend().at == 5).then_some(()));
     links[0].stand(false);
-    (3..delay + 5).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
+    links[0].put(2);
+    assert_eq!(links[1].take(5, long), Some(2));
+    assert!(!links[1].friend().out);
+    // One sees that the games are not the same.
+    links[1].parts();
+    for link in &links {
+        assert_eq!(until(|| link.ends()), End::Apart);
+    }
+}
+
+#[test]
+fn buttons_of_no_picture_are_not_taken() {
+    let game = tiny::gba();
+    let offers = [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")]));
+    let links = two(offers, |place| place);
+    links.iter().for_each(|l| drop(deal(l)));
+    let mut state = links[0].0.lock();
+    for first in [u32::MAX, u32::MAX - 1, u32::MAX - 2] {
+        let down = vec![7; 2];
+        links[0].0.take_keys(
+            &mut state,
+            Keys {
+                first,
+                down,
+                ..Keys::default()
+            },
+        );
+    }
+    assert!(state.flow.theirs.is_empty());
 }
 
 #[test]
 fn another_guest_gets_in_when_the_first_gave_up() {
+    another_guest(false);
+}
+
+#[test]
+fn another_guest_gets_in_from_the_same_address() {
+    another_guest(true);
+}
+
+fn another_guest(same: bool) {
     let game = tiny::gba();
     let mine = || offer(&game, Vec::new(), &[(&game, "here")]);
     let here = || Servers::Test(Vec::new());
@@ -372,19 +407,42 @@ fn another_guest_gets_in_when_the_first_gave_up() {
     let Code::Invitation { secret, places } = Code::find(&waits(&room)).unwrap() else {
         panic!("no invitation")
     };
+    let to_room = places[0];
     // The room hears the first one, who never hears the room.
     let way = UdpSocket::bind("127.0.0.1:0").unwrap();
     way.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let first = Link::new(mine(), secret, false, vec![v4(&way)], here()).unwrap();
     let mut all = [0; 2048];
     let long = way.recv(&mut all).unwrap();
-    way.send_to(&all[..long], places[0]).unwrap();
+    way.send_to(&all[..long], to_room).unwrap();
     until(|| (room.0.lock().place == Some(v4(&way))).then_some(()));
     drop(first);
     // The next one does not get to the room by itself.
     let nobody = UdpSocket::bind("127.0.0.1:0").unwrap();
     let next = Link::new(mine(), secret, false, vec![v4(&nobody)], here()).unwrap();
-    assert!(room.answer(&Code::find(&waits(&next)).unwrap()));
+    let answer = Code::find(&waits(&next)).unwrap();
+    let Code::Answer { room: tag, places } = &answer else {
+        panic!("no answer")
+    };
+    if same {
+        // Its router gives it the address that the first one had.
+        let (own, guest) = (v4(&way), places[0]);
+        std::thread::spawn(move || loop {
+            let (long, from) = match way.recv_from(&mut all) {
+                Ok(came) => came,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(_) => return,
+            };
+            let to = if from == guest.into() { to_room } else { guest };
+            let _ = way.send_to(&all[..long], to);
+        });
+        assert!(room.answer(&Code::Answer {
+            room: *tag,
+            places: vec![own],
+        }));
+    } else {
+        assert!(room.answer(&answer));
+    }
     assert_eq!((deal(&room).seat, deal(&next).seat), (0, 1));
 }
 

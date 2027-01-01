@@ -121,6 +121,10 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Friend {
     pub stands: bool,
+    /// It stands, and all buttons that it gave before were taken: there are no more until it goes on.
+    pub out: bool,
+    /// The picture that it was at when it was last heard.
+    pub at: u32,
     /// How many pictures this computer is ahead. Below zero it is behind.
     pub ahead: f64,
 }
@@ -389,10 +393,7 @@ impl Link {
             if state.is_over() {
                 return None;
             }
-            let flow = &state.flow;
-            // Not further than where the other one stands, so that both have got as far when it ends there.
-            let stands = flow.other_stands && at >= flow.other_at;
-            if flow.theirs_first == at && !stands {
+            if state.flow.theirs_first == at {
                 if let Some(down) = state.flow.theirs.pop_front() {
                     state.flow.theirs_first += 1;
                     return Some(down);
@@ -407,7 +408,14 @@ impl Link {
         }
     }
 
-    /// The person stopped for now, or goes on.
+    /// The two games are not the same any more, by what this computer sees: it ends for both.
+    pub fn parts(&self) {
+        let mut state = self.0.lock();
+        self.0.end(&mut state, End::Apart, Some(Bye::Apart));
+    }
+
+    /// The person stopped for now, or goes on. Who stops gives no more buttons, and plays on to where those that were given end: the
+    /// other one gets as far and no further, so both stand at the same picture.
     pub fn stand(&self, stands: bool) {
         let mut state = self.0.lock();
         state.flow.stands = stands;
@@ -421,6 +429,8 @@ impl Link {
         let other = f64::from(flow.other_at) + since * PICTURES;
         Friend {
             stands: flow.other_stands,
+            out: flow.other_stands && flow.theirs.is_empty(),
+            at: flow.other_at,
             ahead: match flow.begun && !flow.other_stands {
                 true => f64::from(flow.theirs_first) - other,
                 false => 0.,
@@ -533,10 +543,10 @@ impl Inside {
 
     fn say(&self, state: &mut State, say: Say) {
         let mut to: Vec<_> = state.place.map(|p| (p, state.other)).into_iter().collect();
-        // Until it answered, the one that was heard may have gone, and another may be at the other places: for whoever it is.
+        // Until it answered, the one that was heard may have gone, and another may be at any of the places, also at the same one: for
+        // whoever it is.
         if !state.sure {
-            let others = state.places.iter().filter(|p| state.place != Some(**p));
-            to.extend(others.map(|p| (*p, 0)));
+            to.extend(state.places.iter().map(|p| (*p, 0)));
         }
         state.said = Instant::now();
         for (place, other) in to {
@@ -797,9 +807,9 @@ impl Inside {
         while flow.mine_first < keys.needs && flow.mine.pop_front().is_some() {
             flow.mine_first += 1;
         }
-        for (at, down) in (keys.first..).zip(keys.down) {
+        for (n, down) in (0..).zip(keys.down) {
             let next = flow.theirs_first + flow.theirs.len() as u32;
-            if at == next && flow.theirs.len() < 4 * MANY {
+            if keys.first.checked_add(n) == Some(next) && flow.theirs.len() < 4 * MANY {
                 flow.theirs.push_back(down & 0x3ff);
             }
         }
