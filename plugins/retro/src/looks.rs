@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use image::codecs::png::PngEncoder;
 use image::imageops::{crop_imm, resize, thumbnail, FilterType};
@@ -26,7 +26,6 @@ const ZOOM: f32 = 0.82;
 const MANY: usize = 24;
 
 /// Each as a PNG.
-/// The same are those that were made at once.
 #[derive(Clone, Debug)]
 pub struct Looks {
     /// On light and on dark ground.
@@ -46,25 +45,7 @@ fn once<T: Clone>(last: &Last<T>, files: &[PathBuf], make: impl FnOnce() -> T) -
     }
 }
 
-impl PartialEq for Looks {
-    fn eq(&self, other: &Looks) -> bool {
-        let same = |a: &Arc<Vec<u8>>, b: &Arc<Vec<u8>>| Arc::ptr_eq(a, b);
-        same(&self.wall[0], &other.wall[0]) && same(&self.es_de, &other.es_de)
-    }
-}
-
 impl Looks {
-    /// As large as the others, for as long as those are made.
-    pub fn blank() -> Looks {
-        static BLANK: OnceLock<Looks> = OnceLock::new();
-        let blank = |colours: &Colours| Arc::new(framed(empty(colours.ground), colours));
-        let make = || Looks {
-            wall: [&LIGHT, &DARK].map(blank),
-            es_de: blank(&DARK),
-        };
-        BLANK.get_or_init(make).clone()
-    }
-
     /// With the covers of these games. `theme`: a picture of ES-DE as it looks there.
     pub fn of(folder: &Folder, games: BTreeSet<String>, theme: Option<PathBuf>) -> Looks {
         static WALL: Last<[Arc<Vec<u8>>; 2]> = Mutex::new(None);
@@ -376,7 +357,7 @@ mod tests {
         assert_ne!(one.wall, none.wall);
         assert_eq!(one.es_de, none.es_de);
         let again = make(None);
-        assert!(one == again && one != none && one != Looks::blank());
+        assert!(Arc::ptr_eq(&one.wall[0], &again.wall[0]));
         assert!(Arc::ptr_eq(&one.es_de, &none.es_de));
 
         let theme = own.0.join("theme.jpg");

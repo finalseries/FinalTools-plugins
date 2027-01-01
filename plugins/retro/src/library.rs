@@ -14,7 +14,7 @@ use crate::find::{self, EmuDeck, File};
 use crate::kept::{mark, Face, Folder, Known, Spot};
 use crate::mail::Mail;
 use crate::picture::{art_shape, Picture};
-use crate::win::go_last;
+use crate::win::{go_last, is_far};
 
 /// A game that there is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,29 +74,34 @@ impl Drop for Search {
 }
 
 /// Where games are looked for: in what the person gave, and in EmuDeck's folders.
-pub fn places(folder: &Folder, deck: Option<&EmuDeck>) -> Vec<PathBuf> {
-    let mut places = folder.places();
+pub fn places(mut given: Vec<PathBuf>, deck: Option<&EmuDeck>) -> Vec<PathBuf> {
     if let Some(deck) = deck {
         let roms = esde::roms(deck);
         // Mostly those of ES-DE are the same.
         let roms = Some(&roms).filter(|r| **r != deck.games);
-        places.extend(
+        given.extend(
             [&deck.games]
                 .into_iter()
                 .chain(roms)
                 .flat_map(|g| find::places(g)),
         );
     }
-    places
+    given
 }
 
-/// The games that there are now, as far as the files were read before. It may take a while.
+/// The games that there are now, as far as their files were read before. Nothing waits for the network: what was there the last
+/// time is taken to be there still, and of other consoles there are none.
 pub fn ids(folder: &Folder, deck: Option<&EmuDeck>) -> BTreeSet<String> {
-    let known = folder.read().known;
-    let files = find::all(&places(folder, deck));
-    let own = files.iter().filter_map(|f| known.get(&f.path)?.id.clone());
-    let away = deck.map(esde::games).unwrap_or_default();
-    own.chain(away.into_iter().map(|g| g.id)).collect()
+    let places = places(folder.places(), deck).into_iter();
+    let (far, near): (Vec<_>, Vec<_>) = places.partition(|p| is_far(p));
+    let files: BTreeSet<_> = find::all(&near).into_iter().map(|f| f.path).collect();
+    let is_there = |path: &PathBuf| files.contains(path) || far.iter().any(|f| path.starts_with(f));
+    let known = folder.read().known.into_iter();
+    let own = known.filter(|(path, _)| is_there(path));
+    let away = deck.filter(|d| !is_far(&esde::roms(d)));
+    let away = away.map(esde::games).unwrap_or_default();
+    let away = away.into_iter().map(|g| g.id);
+    own.filter_map(|(_, k)| k.id).chain(away).collect()
 }
 
 pub fn search(
@@ -333,7 +338,7 @@ mod tests {
         // None is known before the files were read.
         assert!(ids(&folder, None).is_empty());
         let mail = Mail::default();
-        let places = places(&folder, None);
+        let places = places(folder.places(), None);
         let goes = || true;
         let ends = Arc::default();
         run(
@@ -357,6 +362,19 @@ mod tests {
         let all = ids(&folder, None);
         assert_eq!(all, [first.clone(), second.clone()].into());
         assert_eq!(folder.covers(all, 9), [second.clone(), first.clone()]);
+        // That of a far one is taken to be as it was.
+        let far = PathBuf::from(r"\\far\games");
+        let of = kept.known[&one.join("game.gb")].clone();
+        let other = Known {
+            id: Some("far".into()),
+            ..of
+        };
+        kept.known.insert(far.join("game.gb"), other);
+        folder.write(&kept).unwrap();
+        assert_eq!(ids(&folder, None).len(), 2);
+        folder.add_places(std::slice::from_ref(&far)).unwrap();
+        assert!(ids(&folder, None).contains("far"));
+        folder.forget_place(&far).unwrap();
         // Its cover stays, and is not shown.
         folder.forget_place(&two).unwrap();
         assert_eq!(folder.covers(ids(&folder, None), 9).concat(), first);

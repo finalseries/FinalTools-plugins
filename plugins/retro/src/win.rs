@@ -29,26 +29,34 @@ pub fn has_drive(letter: char) -> bool {
     number < 26 && all & 1 << number != 0
 }
 
-/// Whether a folder is known not to be there. One of the network is not asked: to wait for it would hold up the page.
-pub fn is_gone(place: &Path) -> bool {
+/// The letter of the drive that a path is on. None: it is another computer's.
+fn letter(place: &Path) -> Option<char> {
     use std::path::{Component, Prefix};
+    match place.components().next() {
+        Some(Component::Prefix(on)) => match on.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether it is on the network, where to ask for anything may take long.
+pub fn is_far(place: &Path) -> bool {
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     /// `DRIVE_REMOTE`.
     const FAR: u32 = 4;
-    let Some(Component::Prefix(on)) = place.components().next() else {
-        return false;
-    };
-    let letter = match on.kind() {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
-        _ => return false,
-    };
-    if !has_drive(letter.into()) {
+    let Some(letter) = letter(place) else {
         return true;
-    }
-    let root = windows::core::HSTRING::from(format!("{}:\\", char::from(letter)));
+    };
+    let root = windows::core::HSTRING::from(format!("{letter}:\\"));
     // SAFETY: the name lives through the call.
-    let far = unsafe { GetDriveTypeW(&root) } == FAR;
-    !far && !place.is_dir()
+    unsafe { GetDriveTypeW(&root) == FAR }
+}
+
+/// Whether a folder is known not to be there. One of the network is not asked: to wait for it would hold up the page.
+pub fn is_gone(place: &Path) -> bool {
+    letter(place).is_some_and(|l| !has_drive(l) || !is_far(place) && !place.is_dir())
 }
 
 /// A path that Windows gave, which is freed.

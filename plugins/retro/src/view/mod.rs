@@ -450,9 +450,9 @@ impl Board {
     // ---- the games
 
     fn look_for_games(&mut self) {
-        let places = library::places(&self.folder, self.emudeck.as_ref());
         let given = self.folder.places();
         self.made = settings::made(self.documents.as_deref()).filter(|m| given.contains(m));
+        let places = library::places(given, self.emudeck.as_ref());
         self.done = false;
         self.search = Some(search(
             places,
