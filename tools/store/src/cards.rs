@@ -93,11 +93,12 @@ pub fn said_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     crate::page::word(from).map(Some)
 }
 
-/// A file of JSON, where what is off is told with the field it is in.
+/// A file of JSON that is one object, where what is off is told with the field it is in.
 pub fn parse<T: DeserializeOwned>(text: &str) -> Result<T, String> {
     let mut from = serde_json::Deserializer::from_str(text);
-    let read = serde_path_to_error::deserialize(&mut from)
-        .map_err(|e| format!("{}: {}", e.path(), e.inner()))?;
+    let mut at = serde_path_to_error::Track::new();
+    let read = crate::page::part(serde_path_to_error::Deserializer::new(&mut from, &mut at));
+    let read = read.map_err(|e| format!("{}: {e}", at.path()))?;
     from.end().map_err(|e| e.to_string())?;
     Ok(read)
 }
@@ -400,6 +401,29 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         out
+    }
+
+    #[test]
+    fn a_file_is_an_object_and_not_a_list_of_its_fields() {
+        let dir = Scratch::new("list");
+        let file = dir.0.join(FRONT_FILE);
+        std::fs::write(&file, r#"{ "news": [], "collections": [] }"#).unwrap();
+        front(&dir.0, None, &|_| true).unwrap();
+        std::fs::write(&file, "[[], []]").unwrap();
+        let off = front(&dir.0, None, &|_| true).unwrap_err();
+        assert!(off.contains("expected an object"), "{off}");
+    }
+
+    #[test]
+    fn the_example_of_the_skill_can_be_taken_as_it_is() {
+        let example = include_str!("../../../.agents/skills/store-news/example.json");
+        let told: crate::Told = parse(example).unwrap();
+        let dir = Scratch::new("example");
+        std::fs::copy(dir.0.join("cover.png"), dir.0.join("news-cover.png")).unwrap();
+        for shot in ["consoles.png", "paused.png"] {
+            std::fs::copy(dir.0.join("part.png"), dir.0.join(shot)).unwrap();
+        }
+        card(told.news.unwrap(), &dir.pictures(), Some(&told.version)).unwrap();
     }
 
     fn feature() -> Value {
