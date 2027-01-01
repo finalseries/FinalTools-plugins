@@ -40,7 +40,8 @@ pub fn background(rgba: &mut [u8], width: usize, is_lossy: bool, inside: bool) -
     for (n, dot) in dots.iter_mut().enumerate() {
         if goes[n] {
             *dot = [0; 4];
-        } else if edge[n] {
+        } else if edge[n] && far(dot, colour) > near {
+            // What is of the colour and stays is meant to: it is inside.
             mix(dot, n, &from, &goes, width, (colour, near));
         }
     }
@@ -253,6 +254,20 @@ mod tests {
             }
         }
         assert!(soft > 50, "{soft}");
+    }
+
+    #[test]
+    fn what_is_inside_of_a_thin_line_stays() {
+        let mut all = vec![255; SIDE * SIDE * 4];
+        for (x, y) in (0..9).map(|n| (20 + n % 3, 20 + n / 3)) {
+            if (x, y) != (21, 21) {
+                all[(y * SIDE + x) * 4..][..3].fill(0);
+            }
+        }
+        background(&mut all, SIDE, false, false).unwrap();
+        assert_eq!(at(&all, 21, 21), [255; 4]);
+        assert_eq!(at(&all, 20, 20), [0, 0, 0, 255]);
+        assert_eq!(at(&all, 19, 20), [0; 4]);
     }
 
     #[test]

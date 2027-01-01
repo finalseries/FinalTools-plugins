@@ -3,6 +3,7 @@
 //! There is one for each language that is installed, none of them says how sure it is, and each makes something of any writing. So
 //! all that could be right are asked, and what they made of it tells which was.
 
+use std::marker::PhantomData;
 use std::ops::Range;
 
 use windows::core::HSTRING;
@@ -10,7 +11,7 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::{OcrEngine, OcrWord};
 use windows::Storage::Streams::{DataWriter, IBuffer};
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 use crate::picture::Picture;
 use crate::{Failed, Go, Result};
@@ -25,14 +26,41 @@ const ROWS: usize = 4000;
 const CUT: usize = 600;
 
 /// The recognizers here, those the person reads first.
-pub struct Readers(Vec<(Writing, OcrEngine)>);
+pub struct Readers {
+    all: Vec<(Writing, OcrEngine)>,
+    /// Gone after them.
+    _apartment: Apartment,
+}
+
+/// The thread can call Windows for as long as there is this. It stays with the thread.
+struct Apartment(bool, PhantomData<*const ()>);
+
+impl Apartment {
+    fn new() -> Apartment {
+        // SAFETY: it is undone by the same thread, if it was done. One that is in another apartment stays there, which is as good.
+        let is_new = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        Apartment(is_new, PhantomData)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: once for each time it was done.
+            unsafe { RoUninitialize() };
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Writing {
     Japanese,
     Korean,
     Chinese,
-    /// With letters.
+    Cyrillic,
+    Greek,
+    Arabic,
+    /// With the letters of English and whatever is on or under them.
     Other,
 }
 
@@ -42,6 +70,10 @@ impl Writing {
             "ja" => Writing::Japanese,
             "ko" => Writing::Korean,
             "zh" => Writing::Chinese,
+            "ru" | "uk" | "be" | "bg" | "mk" | "kk" | "ky" | "mn" | "tg" => Writing::Cyrillic,
+            "sr" | "bs" | "az" | "uz" if tag.contains("-Cyrl") => Writing::Cyrillic,
+            "el" => Writing::Greek,
+            "ar" | "fa" | "ur" | "ug" | "ps" => Writing::Arabic,
             _ => Writing::Other,
         }
     }
@@ -52,6 +84,9 @@ impl Writing {
             Writing::Japanese => is_kana(c),
             Writing::Korean => matches!(c, '\u{ac00}'..='\u{d7a3}'),
             Writing::Chinese => is_han(c),
+            Writing::Cyrillic => matches!(c, '\u{400}'..='\u{52f}'),
+            Writing::Greek => matches!(c, '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}'),
+            Writing::Arabic => matches!(c, '\u{600}'..='\u{6ff}' | '\u{fb50}'..='\u{fefc}'),
             Writing::Other => c.is_alphabetic() && !is_wide(c),
         };
         let all = text.chars().filter(|c| c.is_alphabetic()).count();
@@ -77,11 +112,8 @@ fn is_wide(c: char) -> bool {
 
 impl Readers {
     pub fn new() -> Result<Readers> {
+        let apartment = Apartment::new();
         let all = || -> windows::core::Result<Vec<(Writing, OcrEngine)>> {
-            // SAFETY: a thread that is in another apartment stays there, which is as good.
-            unsafe {
-                let _ = RoInitialize(RO_INIT_MULTITHREADED);
-            }
             let mut all = Vec::new();
             // It has one language for each that the person reads.
             let first = OcrEngine::TryCreateFromUserProfileLanguages()
@@ -93,8 +125,10 @@ impl Readers {
             tags.sort_by_key(|t| *t != first);
             for tag in tags {
                 let writing = Writing::of(&tag.to_string_lossy());
-                // Those with letters read each other's.
-                if writing == Writing::Other && all.iter().any(|(w, _)| *w == writing) {
+                // Those with the same letters read each other's.
+                // The two ways to write Chinese are not.
+                let is_chinese = writing == Writing::Chinese;
+                if !is_chinese && all.iter().any(|(w, _)| *w == writing) {
                     continue;
                 }
                 let made = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&tag)?);
@@ -106,16 +140,21 @@ impl Readers {
         if all.is_empty() {
             return Err(Failed::NoReader);
         }
-        Ok(Readers(all))
+        Ok(Readers {
+            all,
+            _apartment: apartment,
+        })
     }
 
     /// Empty when nothing is written there.
     pub fn read(&self, from: Picture, go: &Go) -> Result<String> {
-        let (grays, width) = grays(from)?;
+        let most = OcrEngine::MaxImageDimension().unwrap_or(2600);
+        let (grays, width) = grays(from, most)?;
+        let most = ROWS.min(most as usize);
         let mut texts = Vec::new();
-        for (writing, engine) in &self.0 {
+        for (writing, engine) in &self.all {
             let mut text = String::new();
-            for rows in bands(&grays, width) {
+            for rows in bands(&grays, width, most) {
                 go.on()?;
                 let read = read(engine, *writing, rows, width).map_err(|_| Failed::Damaged)?;
                 text.push_str(&read);
@@ -127,10 +166,9 @@ impl Readers {
 }
 
 /// A byte for each dot, as large as it is read best, and how many are in a row.
-fn grays(from: Picture) -> Result<(Vec<u8>, usize)> {
+fn grays(from: Picture, most: u32) -> Result<(Vec<u8>, usize)> {
     let (width, height) = from.size;
     let long = width.max(height);
-    let most = OcrEngine::MaxImageDimension().unwrap_or(2600);
     // Of a long one the parts are looked at, but none is wider than it may be.
     let percent = if width > most {
         (u64::from(most) * 100 / u64::from(width)).max(1) as u16
@@ -162,23 +200,24 @@ fn grays(from: Picture) -> Result<(Vec<u8>, usize)> {
     Ok((dots.iter().map(gray).collect(), width))
 }
 
-/// The rows, no more at once than are taken, cut where nothing is written.
-fn bands(grays: &[u8], width: usize) -> impl Iterator<Item = &[u8]> {
+/// The rows, no more than `most` at once, cut where nothing is written.
+fn bands(grays: &[u8], width: usize, most: usize) -> impl Iterator<Item = &[u8]> {
     let mut rest = grays;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
         let mut cut = rest.len();
-        if rest.len() / width > ROWS {
+        if rest.len() / width > most {
+            let first = most - CUT.min(most / 2);
             let changes = |row: &[u8]| -> u64 {
                 let two = row.windows(2);
                 two.map(|two| u64::from(two[0].abs_diff(two[1]))).sum()
             };
-            let last = &rest[(ROWS - CUT) * width..ROWS * width];
+            let last = &rest[first * width..most * width];
             let least = last.chunks_exact(width).enumerate();
             let least = least.min_by_key(|(_, row)| changes(row));
-            cut = (ROWS - CUT + least.map_or(0, |(n, _)| n)) * width;
+            cut = (first + least.map_or(0, |(n, _)| n)) * width;
         }
         let (band, more) = rest.split_at(cut);
         rest = more;
@@ -231,24 +270,24 @@ fn whole(lines: Vec<Vec<Word>>) -> Vec<Vec<Word>> {
             all.start.min(one.start)..all.end.max(one.end)
         })
     };
+    let is_one = |one: &[Word], other: &[Word]| {
+        let (x, y) = (around(one, |w| &w.x), around(one, |w| &w.y));
+        let (beside, level) = (around(other, |w| &w.x), around(other, |w| &w.y));
+        let both = y.end.min(level.end) - y.start.max(level.start);
+        let less = (y.end - y.start).min(level.end - level.start);
+        let gap = (x.start - beside.end).max(beside.start - x.end);
+        both > less * 0.7 && (0.0..less * FAR).contains(&gap)
+    };
     let mut all: Vec<Vec<Word>> = Vec::new();
     for mut line in lines {
-        let (x, y) = (around(&line, |w| &w.x), around(&line, |w| &w.y));
-        let high = y.end - y.start;
-        let is_beside = |other: &&mut Vec<Word>| {
-            let (beside, level) = (around(other, |w| &w.x), around(other, |w| &w.y));
-            let both = y.end.min(level.end) - y.start.max(level.start);
-            let less = high.min(level.end - level.start);
-            let gap = (x.start - beside.end).max(beside.start - x.end);
-            both > less * 0.7 && (0.0..less * FAR).contains(&gap)
-        };
-        match all.iter_mut().find(is_beside) {
-            Some(other) => {
-                other.append(&mut line);
-                other.sort_by(|a, b| a.x.start.total_cmp(&b.x.start));
-            }
-            None => all.push(line),
+        let mut at = all.len();
+        // With each it reaches further.
+        while let Some(n) = all.iter().position(|other| is_one(&line, other)) {
+            line.append(&mut all.remove(n));
+            at = at.min(n);
+            line.sort_by(|a, b| a.x.start.total_cmp(&b.x.start));
         }
+        all.insert(at.min(all.len()), line);
     }
     all
 }
@@ -271,7 +310,8 @@ fn said(line: &[Word], writing: Writing) -> String {
 
 /// Whether there is a space between two words that end and begin so, and are `far` from each other in heights of the letters.
 fn is_apart(one: char, other: char, far: f32, writing: Writing) -> bool {
-    if writing == Writing::Other {
+    use Writing::*;
+    if !matches!(writing, Japanese | Korean | Chinese) {
         return true;
     }
     // Of the others each letter may be a word, and what is between them in a word of letters or a number is not always seen.
@@ -303,16 +343,23 @@ fn numbers(text: &str) -> String {
 }
 
 /// What was read by the one whose writing it is.
-fn best(texts: Vec<(Writing, String)>) -> String {
+fn best(mut texts: Vec<(Writing, String)>) -> String {
     use Writing::*;
+    texts.retain(|(_, text)| !text.trim().is_empty());
+    let letters = |text: &str| text.chars().filter(|c| c.is_alphabetic()).count();
+    let most = texts.iter().map(|(_, text)| letters(text)).max();
     let of = |writing: Writing, least: f32| {
         let mut all = texts.iter();
         all.find(|(w, text)| *w == writing && writing.own(text) >= least)
     };
+    // Of writing that is not theirs these make a few letters here and there.
+    let all_of = |writing| of(writing, 0.5).filter(|(_, t)| letters(t) * 2 > most.unwrap_or(0));
     let found = of(Japanese, 0.15)
         .or_else(|| of(Korean, 0.3))
-        .or_else(|| of(Chinese, 0.2));
-    let found = found.or_else(|| of(Other, 0.0)).or(texts.first());
+        .or_else(|| [Cyrillic, Greek, Arabic].into_iter().find_map(all_of))
+        .or_else(|| of(Chinese, 0.2))
+        .or_else(|| of(Other, 0.0))
+        .or(texts.first());
     found
         .map(|(_, text)| text.trim().to_owned())
         .unwrap_or_default()
@@ -348,6 +395,18 @@ mod tests {
             letters
         );
         assert_eq!(of("", "", ""), "");
+        assert_eq!(of("", "", "12345"), "12345");
+        let russian = "Выберите файлы";
+        let two = |other: &str| {
+            let all = [(Writing::Other, other), (Writing::Cyrillic, russian)];
+            best(all.map(|(w, t)| (w, t.to_owned())).into())
+        };
+        assert_eq!(two("Bbl6epMTe"), russian);
+        // A few of them in much else are a mistake.
+        assert_eq!(
+            two("Something much longer than that is"),
+            "Something much longer than that is"
+        );
     }
 
     #[test]
@@ -358,6 +417,7 @@ mod tests {
         assert!(!apart('1', '1', 0.33) && apart('8', '7', 0.5));
         assert!(apart('持', 'W', 0.35) && !apart('第', '1', 0.1));
         assert!(is_apart('n', 'j', 0.1, Writing::Other));
+        assert!(is_apart('е', 'ф', -3.0, Writing::Cyrillic));
         assert_eq!(numbers("1，280·50，或 2．5"), "1,280.50，或 2.5");
     }
 
@@ -372,14 +432,15 @@ mod tests {
             }]
         };
         let parts = vec![
-            line("之后", 120.0, 2.0),
+            line("之后", 240.0, 2.0),
             line("之前：", 0.0, 0.0),
             line("下面", 0.0, 30.0),
-            line("旁边", 400.0, 0.0),
+            line("中间", 120.0, 1.0),
+            line("旁边", 500.0, 0.0),
         ];
         let whole = whole(parts);
         let said: Vec<String> = whole.iter().map(|l| said(l, Writing::Chinese)).collect();
-        assert_eq!(said, ["之前：之后", "下面", "旁边"]);
+        assert_eq!(said, ["之前：中间之后", "下面", "旁边"]);
     }
 
     #[test]
@@ -394,8 +455,10 @@ mod tests {
             }
         };
         let all: Vec<u8> = (0..ROWS + 50).flat_map(row).collect();
-        let cut: Vec<usize> = bands(&all, width).map(|b| b.len() / width).collect();
+        let cut: Vec<usize> = bands(&all, width, ROWS).map(|b| b.len() / width).collect();
         assert_eq!(cut, [ROWS - 100, 150]);
-        assert_eq!(bands(&all[..width], width).count(), 1);
+        assert_eq!(bands(&all[..width], width, ROWS).count(), 1);
+        // Another Windows may take less at once.
+        assert!(bands(&all, width, 900).all(|b| !b.is_empty() && b.len() / width <= 900));
     }
 }
