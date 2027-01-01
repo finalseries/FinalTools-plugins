@@ -9,12 +9,12 @@
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use image::RgbaImage;
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_F13};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::esde::Lean;
+use crate::esde::{written, Lean, Shelves};
 
 /// How long its window may take to come. It is there at once, unless the computer has much else to do.
 const COMES: Duration = Duration::from_secs(20);
@@ -171,24 +171,13 @@ extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
-/// What it would find if it started now, told by a thread of its own: a drive may take long to answer.
-fn stamp(program: &Path) -> Receiver<u64> {
-    let (gives, stamp) = channel();
-    let program = program.to_path_buf();
+/// What is found out by a thread of its own: a drive may take long to answer.
+fn found<T: Send + 'static>(what: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (gives, found) = channel();
     std::thread::spawn(move || {
-        let _ = gives.send(crate::esde::stamp(&program));
+        let _ = gives.send(what());
     });
-    stamp
-}
-
-/// Whether that is another one by now, told by a thread of its own as well.
-fn changed(before: Receiver<u64>, now: impl FnOnce() -> u64 + Send + 'static) -> Receiver<bool> {
-    let (gives, changed) = channel();
-    std::thread::spawn(move || {
-        let before = before.recv();
-        let _ = gives.send(before.is_ok_and(|before| before != now()));
-    });
-    changed
+    found
 }
 
 /// How large the inner part of a window is.
@@ -552,7 +541,12 @@ impl Guest {
             return Slept::Goes(None);
         }
         let begun = Instant::now();
-        let before = stamp(&self.with.program);
+        let program = self.with.program.clone();
+        let wrote = move || written(&program);
+        let before = found(wrote.clone());
+        let program = self.with.program.clone();
+        let shelves = move || Shelves::read(&program);
+        let had = found(shelves.clone());
         tell(News::Asleep);
         let own = HWND(nest.own as _);
         let out = loop {
@@ -569,16 +563,25 @@ impl Guest {
                 Err(out) => break Some(out),
             }
         };
+        // What it writes itself is looked at before it can. Not known is as good as another one: it starts again.
+        let is_same = out.is_none() && {
+            let now = found(wrote);
+            let before = before.recv_timeout(CHANGED);
+            before.is_ok() && before == now.recv_timeout(CHANGED)
+        };
+        let woke = SystemTime::now();
         // SAFETY: as above. It was stopped once.
         unsafe { NtResumeProcess(self.process.0) };
         if let Some(out) = out {
             return Slept::Goes(out);
         }
-        if inner(own) != self.size {
+        if inner(own) != self.size || !is_same {
             return Slept::Goes(None);
         }
-        let program = self.with.program.clone();
-        let changed = changed(before, move || crate::esde::stamp(&program));
+        let changed = found(move || {
+            let had = had.recv();
+            had.is_ok_and(|had| shelves().has_more_than(&had, woke))
+        });
         let had_to_end = self.watch(WAKES);
         if begun.elapsed() > DOZES {
             stir(window);
@@ -900,20 +903,6 @@ mod tests {
             }
         }
         None
-    }
-
-    #[test]
-    fn what_changed_is_told_however_long_it_takes() {
-        for (now, differs) in [(1, false), (2, true)] {
-            let (gives, before) = channel();
-            let changed = changed(before, move || {
-                std::thread::sleep(Duration::from_millis(40));
-                now
-            });
-            assert!(changed.recv_timeout(Duration::from_millis(5)).is_err());
-            gives.send(1).unwrap();
-            assert_eq!(changed.recv_timeout(Duration::from_secs(5)), Ok(differs));
-        }
     }
 
     /// Writes what it looks like to the folder in `FT_INTO`.

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::SystemTime;
 
 use super::*;
 use crate::win;
@@ -207,74 +208,106 @@ fn lay(data: &Path, to: &Path, list: &str) -> io::Result<()> {
 /// At how many folders is looked for what is new.
 const MOST: usize = 10_000;
 
-/// Tells whether ES-DE would find something else now than it did: games, a list or a setting. It is not looked into files.
-pub fn stamp(program: &Path) -> u64 {
+/// When something was last changed, and how large it is. None when it is not there.
+type State = Option<(SystemTime, u64)>;
+
+fn state(path: &Path) -> State {
+    let about = fs::metadata(path).ok()?;
+    Some((about.modified().ok()?, about.len()))
+}
+
+/// The folders in one, and whether each is there itself and not a link.
+fn folders(path: &Path) -> Vec<(PathBuf, bool)> {
+    let inside = fs::read_dir(path).into_iter().flatten().flatten();
+    let about = inside.filter_map(|one| Some((one.path(), one.file_type().ok()?)));
+    let folders = about.filter(|(_, what)| !what.is_file());
+    let mut folders: Vec<_> = folders.map(|(path, what)| (path, what.is_dir())).collect();
+    folders.sort();
+    folders
+}
+
+/// Another one when a list or a setting is another one. ES-DE writes these itself: only while it stands still does that tell
+/// that somebody else did.
+pub fn written(program: &Path) -> u64 {
     let mut all = DefaultHasher::new();
-    let mut add = |path: &Path| {
-        let changed = fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len())));
-        (path, changed.ok()).hash(&mut all);
-    };
-    // The folders in one, and whether each is there itself and not a link.
-    let folders = |path: &Path| {
-        let inside = fs::read_dir(path).into_iter().flatten().flatten();
-        let about = inside.filter_map(|one| Some((one.path(), one.file_type().ok()?)));
-        let folders = about.filter(|(_, what)| !what.is_file());
-        let mut folders: Vec<_> = folders.map(|(path, what)| (path, what.is_dir())).collect();
-        folders.sort();
-        folders
-    };
     let Some(data) = data(program) else {
         return 0;
     };
-    let settings = data.join("settings/es_settings.xml");
-    let games = read(&settings).and_then(|s| setting(&s, "ROMDirectory"));
-    // With home by its short name, and where ES-DE itself is, as it reads them.
-    let long = |games: String| {
-        let games = games.replace("%ESPATH%", &program.parent()?.to_string_lossy());
-        let games = match games.strip_prefix('~') {
-            Some(rest) => data.parent()?.join(rest.trim_start_matches(['/', '\\'])),
-            None => PathBuf::from(games),
-        };
-        Some(games).filter(|g| g.is_absolute())
-    };
-    add(&settings);
+    let mut add = |path: PathBuf| (state(&path), path).hash(&mut all);
+    add(data.join("settings/es_settings.xml"));
     for file in [SYSTEMS, "es_find_rules.xml", "es_systems_sorting.xml"] {
-        add(&data.join(CUSTOM).join(file));
+        add(data.join(CUSTOM).join(file));
     }
     // One that ran by itself in the meantime may have changed anything.
-    add(&data.join(LOGS).join("es_log.txt"));
-    add(&data.join("themes"));
-    add(&data.join("collections"));
+    add(data.join(LOGS).join("es_log.txt"));
+    add(data.join("themes"));
+    add(data.join("collections"));
     for (console, _) in folders(&data.join("gamelists")) {
-        add(&console.join("gamelist.xml"));
-    }
-    let usual = || Some(data.parent()?.join("ROMs"));
-    let mut next = VecDeque::new();
-    if let Some(games) = games.and_then(long).or_else(usual) {
-        add(&games);
-        // A console's folder may be a link to where there is more room.
-        next.extend(folders(&games).into_iter().map(|(console, _)| console));
-    }
-    // A console of the person's own may be anywhere.
-    let own = without_remarks(&read(&data.join(CUSTOM).join(SYSTEMS)).unwrap_or_default());
-    let paths = own.split("<path>").skip(1);
-    let paths = paths.filter_map(|rest| Some(rest.split_once("</path>")?.0.trim()));
-    let apart = paths.filter(|path| !path.contains("%ROMPATH%"));
-    next.extend(apart.filter_map(|path| long(path.replace("&amp;", "&"))));
-    for _ in 0..MOST {
-        let Some(folder) = next.pop_front() else {
-            break;
-        };
-        add(&folder);
-        for (one, is_itself) in folders(&folder) {
-            match is_itself {
-                true => next.push_back(one),
-                // It may lead back here.
-                false => add(&one),
-            }
-        }
+        add(console.join("gamelist.xml"));
     }
     all.finish()
+}
+
+/// The folders with games, as they are at one time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shelves(BTreeMap<PathBuf, State>);
+
+impl Shelves {
+    /// It is not looked into files. A drive may take long to answer.
+    pub fn read(program: &Path) -> Shelves {
+        let mut all = BTreeMap::new();
+        let Some(data) = data(program) else {
+            return Shelves(all);
+        };
+        let mut add = |path: &Path| {
+            all.insert(path.to_path_buf(), state(path));
+        };
+        let games = read(&data.join("settings/es_settings.xml"));
+        let games = games.and_then(|s| setting(&s, "ROMDirectory"));
+        // With home by its short name, and where ES-DE itself is, as it reads them.
+        let long = |games: String| {
+            let games = games.replace("%ESPATH%", &program.parent()?.to_string_lossy());
+            let games = match games.strip_prefix('~') {
+                Some(rest) => data.parent()?.join(rest.trim_start_matches(['/', '\\'])),
+                None => PathBuf::from(games),
+            };
+            Some(games).filter(|g| g.is_absolute())
+        };
+        let usual = || Some(data.parent()?.join("ROMs"));
+        let mut next = VecDeque::new();
+        if let Some(games) = games.and_then(long).or_else(usual) {
+            add(&games);
+            // A console's folder may be a link to where there is more room.
+            next.extend(folders(&games).into_iter().map(|(console, _)| console));
+        }
+        // A console of the person's own may be anywhere.
+        let own = without_remarks(&read(&data.join(CUSTOM).join(SYSTEMS)).unwrap_or_default());
+        let paths = own.split("<path>").skip(1);
+        let paths = paths.filter_map(|rest| Some(rest.split_once("</path>")?.0.trim()));
+        let apart = paths.filter(|path| !path.contains("%ROMPATH%"));
+        next.extend(apart.filter_map(|path| long(path.replace("&amp;", "&"))));
+        for _ in 0..MOST {
+            let Some(folder) = next.pop_front() else {
+                break;
+            };
+            add(&folder);
+            for (one, is_itself) in folders(&folder) {
+                match is_itself {
+                    true => next.push_back(one),
+                    // It may lead back here.
+                    false => add(&one),
+                }
+            }
+        }
+        Shelves(all)
+    }
+
+    /// Whether something was put there since `before` and not after `woke`: from then on, it is ES-DE and the games that do so.
+    pub fn has_more_than(&self, before: &Shelves, woke: SystemTime) -> bool {
+        let is_old = |state: &State| state.is_none_or(|(changed, _)| changed < woke);
+        let mut old = self.0.iter().filter(|(_, state)| is_old(state));
+        old.any(|(path, state)| before.0.get(path) != Some(state))
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +465,30 @@ mod tests {
             }
         };
         assert!(other(&few));
+    }
+
+    fn stamp(program: &Path) -> (u64, Shelves) {
+        (written(program), Shelves::read(program))
+    }
+
+    #[test]
+    fn what_es_de_and_the_games_write_once_awake_is_not_new() {
+        let own = Temporary::new();
+        let program = es_de(&own.0);
+        let a_while = || std::thread::sleep(std::time::Duration::from_millis(40));
+        let list = program.with_file_name("ES-DE/gamelists/c3/gamelist.xml");
+        let before = Shelves::read(&program);
+        a_while();
+        let woke = SystemTime::now();
+        a_while();
+        put(list, "liked");
+        put(own.0.join("roms/c3/Game.srm"), "saved");
+        put(own.0.join("roms/c3/states/Game.state"), "saved");
+        let now = Shelves::read(&program);
+        assert_ne!(now, before);
+        assert!(!now.has_more_than(&before, woke));
+        // And what was put there before that is, even when it is only seen now.
+        assert!(now.has_more_than(&before, SystemTime::now()));
     }
 
     #[test]

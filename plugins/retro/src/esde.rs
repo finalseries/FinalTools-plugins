@@ -24,7 +24,7 @@ use crate::setup::{self, Setup};
 use crate::win;
 
 mod lean;
-pub use lean::{stamp, Lean};
+pub use lean::{written, Lean, Shelves};
 
 /// ES-DE's own lists, for who does not have it, and where EmuDeck has what those look for elsewhere.
 const LISTS: &str = include_str!("esde/es_systems.xml");
