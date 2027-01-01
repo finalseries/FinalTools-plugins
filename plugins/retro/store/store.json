@@ -2,6 +2,7 @@
   "version": "0.4.1",
   "released": "2027-01-01",
   "summary": "在面板里玩你自己的复古游戏，回车就接着上次玩",
+  "category": "media",
   "features": [
     "GBA、GB、GBC 游戏直接在面板里玩，把文件拖进来就行，压缩包也可以",
     "所有游戏放在一面照片墙上，能拖动、放大缩小；有 15 个以上时，怎么拖都没有尽头",
@@ -19,6 +20,78 @@
     "用 ES-DE 当界面时，收起面板再打开，马上就是离开时的样子，不用重新等它启动",
     "装了 EmuDeck 的话，第一次打开 ES-DE 也快很多"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.4.0",
+    "date": "2027-01-01",
+    "title": "拖进来，就认得是哪台主机",
+    "lead": "玩其他主机的游戏，不用再找文件夹。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#12568F",
+      "ink": "light"
+    },
+    "points": [
+      "拖进面板，就认出是哪台主机的",
+      "不装 EmuDeck 也能玩",
+      "暂停时可以「从头开始」"
+    ],
+    "before": "其他主机的游戏，要自己找到对的文件夹放进去。",
+    "now": "把游戏拖进面板，点一下就放好。",
+    "sections": [
+      {
+        "title": "拖进来就认得",
+        "text": "PSP、PS2 等其他主机的游戏，直接拖进面板，会认出是哪台主机的。",
+        "shot": "consoles.png"
+      },
+      {
+        "title": "不用装 EmuDeck",
+        "text": "游戏放在自己的文件夹就行，会自动找到你装好的模拟器。还没有的，会带你去官网。"
+      },
+      {
+        "title": "想重来，就从头开始",
+        "text": "暂停画面多了「从头开始」。会先把原来的进度存成一个存档，再重新开机。",
+        "shot": "pause.png"
+      }
+    ],
+    "steps": [
+      "在输入栏输入「游戏」，打开复古游戏",
+      "把游戏文件拖进面板",
+      "点一下，就移到对的文件夹"
+    ],
+    "requires": "其他主机的游戏，要有它的模拟器。没有时会告诉你装哪个",
+    "en": {
+      "title": "Drop a game in, and it finds the right console",
+      "lead": "Play games from other consoles without hunting for the right folder.",
+      "points": [
+        "Recognizes the console when you drop a game",
+        "Works without EmuDeck",
+        "Start over from the pause screen"
+      ],
+      "before": "You had to find the right folder for each console’s games.",
+      "now": "Drop the game on the panel and click once.",
+      "sections": [
+        {
+          "title": "Drop it in",
+          "text": "Drop games for PSP, PS2, and other consoles on the panel. It recognizes which console each one is for."
+        },
+        {
+          "title": "No EmuDeck needed",
+          "text": "Keep games in your own folder. The emulators you have are found automatically, and if one is missing, you’re taken to its website."
+        },
+        {
+          "title": "Start over when you like",
+          "text": "The pause screen has a new option to start over. Your progress is saved first, then the game restarts."
+        }
+      ],
+      "steps": [
+        "Type “retro” in the launcher to open Retro Games",
+        "Drop a game file on the panel",
+        "Click once to move it to the right folder"
+      ],
+      "requires": "Games for other consoles need an emulator. If one’s missing, you’re told which to install"
+    }
+  },
   "needs": "FinalTools 0.18.0 或更新，和你自己的游戏文件。其他主机的游戏还要有它的模拟器，没有时会告诉你装哪个",
   "network": "不联网，存档只留在这台电脑上。只在你点「去官网」时用浏览器打开模拟器的网站。其他主机的模拟器自己会不会联网，由它们决定",
   "running": "关掉面板或切到别的程序，游戏自动暂停并记住进度。用 ES-DE 当界面时，收起面板后它停着不动，最多留半小时",

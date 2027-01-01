@@ -2,6 +2,8 @@
   "version": "0.1.1",
   "released": "2027-01-01",
   "summary": "连按两下 Ctrl，甩一下鼠标就打开应用",
+  "category": "system",
+  "online": false,
   "features": [
     "连按两下 Ctrl，第二下按住不放，往应用的方向甩一下鼠标，松开就打开",
     "最多 8 个应用、游戏、文件夹或文件，每个方向固定，记住后不用看",
@@ -15,6 +17,22 @@
     "默认改成连按两下 Ctrl，第二下按住不放，不再和游戏的 Alt+Q 冲突；自己选过按键的不变",
     "新增「不启动圆环的程序」，适合用窗口模式玩的游戏"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2027-01-01",
+    "title": "甩一下鼠标，应用就开了",
+    "lead": "连按两下 Ctrl，第二下按住，往应用的方向甩一下再松开。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#2C3A66",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Flick your mouse to open an app",
+      "lead": "Press Ctrl twice and hold the second time. Flick toward the app, then let go."
+    }
+  },
   "needs": "拖文件转格式要另外安装「格式转换」0.4.0 或更新",
   "network": "不联网，不记录打开了什么，也不记录按了什么键",
   "running": "在后台等你连按 Ctrl 或按住快捷键；可以在「管理中心 › 我的扩展」里关掉",

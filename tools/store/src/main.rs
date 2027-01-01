@@ -1472,6 +1472,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} has no store.json", entry.id));
             let bytes = std::fs::read(plugins.join(&entry.id).join("icon.png")).unwrap();
             assert_eq!(page.icon.unwrap().sha256, sha256(&bytes), "{}", entry.id);
+            assert!(page.category.is_some(), "{} has no category", entry.id);
         }
     }
 

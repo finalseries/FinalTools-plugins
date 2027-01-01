@@ -2,6 +2,8 @@
   "version": "0.6.0",
   "released": "2026-12-31",
   "summary": "打一句话，直接在面板里看 AI 边写边答",
+  "category": "ask",
+  "online": true,
   "features": [
     "打「? 问题」再按 Enter，Claude、ChatGPT 或 Grok 就在面板里边写边答，需要时会上网搜索",
     "用你电脑上 Claude Code、Codex、Grok CLI 已经登录的账号，不用密钥",
@@ -18,6 +20,76 @@
     "英文单词、中文和看起来像代码的不会出现这一行",
     "需要比 0.18.0 更新的 FinalTools；旧版没有这一行，其他照旧"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.6.0",
+    "date": "2026-12-31",
+    "title": "复制外文，回车就翻译",
+    "lead": "复制一句外文，打开 FinalTools，第一行就是翻译的入口。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#3A2E6E",
+      "ink": "light"
+    },
+    "points": [
+      "按 Enter 才会发出去",
+      "译文就在面板里",
+      "单词和代码不会跳出来"
+    ],
+    "before": "要先打开问 AI，贴上外文，再说要翻译。",
+    "now": "复制以后打开 FinalTools，按一下 Enter。",
+    "sections": [
+      {
+        "title": "不用再打字",
+        "text": "复制一句外文，再打开 FinalTools，第一行就是「用 问 AI 翻译」。按 Enter，就在面板里翻译成中文。"
+      },
+      {
+        "title": "什么时候会出现",
+        "text": "刚复制了外文句子才会出现。英文单词、中文和看起来像代码的，都不会。"
+      },
+      {
+        "title": "不按就不发送",
+        "text": "按 Enter 才会发出去，发给「打开时先问」的那一家。不按，就什么都不发。"
+      }
+    ],
+    "steps": [
+      "复制一句外文",
+      "打开 FinalTools，看第一行",
+      "按 Enter，看中文"
+    ],
+    "requires": "FinalTools 0.19.0 或更新；登录过 Claude Code、Codex 或 Grok CLI，或有 API 密钥",
+    "en": {
+      "title": "Copy, press Enter, and it’s in Chinese",
+      "lead": "Copy a sentence in another language, open FinalTools, and translation is the first line.",
+      "points": [
+        "Sent only when you press Enter",
+        "The translation is right in the panel",
+        "Single words and code are left alone"
+      ],
+      "before": "You had to open the AI panel, paste the text, and ask for a translation.",
+      "now": "Copy, open FinalTools, and press Enter.",
+      "sections": [
+        {
+          "title": "Nothing to type",
+          "text": "Copy a sentence in another language and open FinalTools. Press Enter on the first line to have it put into Chinese in the panel."
+        },
+        {
+          "title": "When it appears",
+          "text": "Only when you’ve just copied a sentence in another language. Single English words, Chinese, and code don’t bring it up."
+        },
+        {
+          "title": "Nothing’s sent until you say so",
+          "text": "Your text is sent only when you press Enter, to the AI you’ve chosen to ask first. Otherwise nothing is sent."
+        }
+      ],
+      "steps": [
+        "Copy a sentence in another language",
+        "Open FinalTools and look at the first line",
+        "Press Enter to read it in Chinese"
+      ],
+      "requires": "FinalTools 0.19.0 or later, and Claude Code, Codex, or Grok CLI signed in, or an API key"
+    }
+  },
   "needs": "装好并登录 Claude Code、Codex 或 Grok CLI；没有的话，在那一家的应用或网页登录过，或者有 API 密钥",
   "network": "问题会发给你选的那一家；上网和登录由它的程序负责，插件自己只在用 API 时连它的接口",
   "running": "关掉面板就结束",

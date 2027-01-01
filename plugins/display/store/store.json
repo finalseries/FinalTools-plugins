@@ -2,6 +2,8 @@
   "version": "0.2.0",
   "released": "2026-12-29",
   "summary": "调整亮度、刷新率和 HDR，多个显示器一起调",
+  "category": "system",
+  "online": false,
   "features": [
     "每个显示器一条滑杆，拖动马上生效；也可以直接打数字",
     "多个显示器一起调暗、调亮，保留彼此的差距",
@@ -12,6 +14,22 @@
   "changes": [
     "笔记本自带的屏幕也能调亮度，和系统设置里的是同一个；也能和外接显示器一起调"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-24",
+    "title": "屏幕太亮，拖一下就暗",
+    "lead": "几个显示器可以一起调，也能切换刷新率和 HDR。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#8A4A00",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Screen too bright? Just drag",
+      "lead": "Adjust several displays together, and switch refresh rate and HDR."
+    }
+  },
   "needs": "外接显示器要支持 DDC/CI 才能调亮度；笔记本屏幕要显卡驱动提供亮度调整",
   "network": "不联网",
   "running": "关掉面板就结束",

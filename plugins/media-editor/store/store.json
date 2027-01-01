@@ -2,6 +2,8 @@
   "version": "0.1.0",
   "released": "2027-01-01",
   "summary": "截图和照片改一下就能发出去",
+  "category": "media",
+  "online": false,
   "features": [
     "拖进来，或按 Ctrl+V 贴上刚截的图，就能开始改",
     "遮挡：实色完全盖住，看不回来；马赛克只是看不清",
@@ -14,6 +16,22 @@
   "changes": [
     "第一版：先能改图片，剪视频随后加上"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2027-01-01",
+    "title": "截图改一下，马上能发",
+    "lead": "盖住不想给人看的，画箭头、写字、裁剪，再复制到聊天里。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#7A2F4E",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Touch up a screenshot and send it",
+      "lead": "Cover what’s private, draw arrows, add text, or crop, then copy it into your chat."
+    }
+  },
   "needs": "HEIC、AVIF 和相机的 RAW 要 Windows 装了对应的扩展",
   "network": "不联网",
   "running": "窗口关掉就结束",

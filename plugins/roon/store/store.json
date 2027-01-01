@@ -2,6 +2,8 @@
   "version": "0.23.0",
   "released": "2027-01-01",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
+  "category": "media",
+  "online": true,
   "features": [
     "看正在播放的歌曲和封面，暂停、切歌、随机、循环",
     "歌词逐字变色，外语歌的中文意思在下面，按一句就跳到那里",
@@ -17,6 +19,78 @@
     "FinalLyrics 会收到歌名、歌手、专辑和时长。可以在「来源、翻译和特效」里关掉，其他来源照旧",
     "在「接下来」或「猜你喜欢」里选一首来放，右边会自动换成它的歌词；加到歌单时不换"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.23.0",
+    "date": "2027-01-01",
+    "title": "新的歌词来源，带注音翻译",
+    "lead": "歌词大多有注音和中文，唱到哪个字，就亮到哪个字。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#25233B",
+      "ink": "light"
+    },
+    "points": [
+      "先从 FinalLyrics 找歌词",
+      "没有这首，再问别的来源",
+      "选歌来放，歌词跟着换"
+    ],
+    "sections": [
+      {
+        "title": "上面注音，下面中文",
+        "text": "新来源的歌词大多有逐字时间、注音、中文翻译和罗马拼音。注音和翻译多半由 AI 补上，可能有错。"
+      },
+      {
+        "title": "没有，就问下一家",
+        "text": "先从 FinalLyrics 找，没有这首歌，才查 AMLL 和 lrclib.net。"
+      },
+      {
+        "title": "选歌，歌词跟着换",
+        "text": "在「接下来」或「猜你喜欢」里选一首来放，右边会自动换成它的歌词。"
+      },
+      {
+        "title": "会发送什么",
+        "text": "FinalLyrics 会收到歌名、歌手、专辑和时长。可以在「来源、翻译和特效」里关掉，其他来源照旧。"
+      }
+    ],
+    "steps": [
+      "在输入栏输入「音乐」，打开音乐",
+      "放一首歌，看右边的歌词",
+      "要调整，打开「来源、翻译和特效」"
+    ],
+    "en": {
+      "title": "New lyrics, with readings and translation",
+      "lead": "Most lyrics have readings and a Chinese translation, and light up word by word.",
+      "points": [
+        "FinalLyrics is asked first",
+        "Other sources fill the gaps",
+        "Lyrics follow the song you pick"
+      ],
+      "sections": [
+        {
+          "title": "Readings above, Chinese below",
+          "text": "Most lyrics from the new source have word timing, readings, and a Chinese translation. Many of these are added by AI and may have mistakes."
+        },
+        {
+          "title": "If one has none, ask the next",
+          "text": "FinalLyrics is asked first. AMLL and lrclib.net are only asked when it doesn’t have the song."
+        },
+        {
+          "title": "Lyrics follow your pick",
+          "text": "Play a song from the queue or your suggestions, and its lyrics appear on the right."
+        },
+        {
+          "title": "What’s sent",
+          "text": "FinalLyrics gets the title, artist, album, and length of the song. You can turn it off, and the other sources still work."
+        }
+      ],
+      "steps": [
+        "Type “music” in the launcher to open it",
+        "Play a song and watch the lyrics on the right",
+        "Open the lyrics settings to change what’s shown"
+      ]
+    }
+  },
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
   "network": "局域网的 Roon Server 和电视；YouTube、Google；FinalLyrics、lrclib.net（会收到歌名、歌手、专辑、时长），可关；GitHub；用 Claude 时连它",
   "running": "会一直在后台运行，播放音乐、连着 Roon Server、等快捷键；可以关掉",

@@ -2,6 +2,8 @@
   "version": "0.5.0",
   "released": "2027-01-01",
   "summary": "按住 Ctrl 拖文件，在圆环上选格式就转好",
+  "category": "files",
+  "online": true,
   "features": [
     "先按住 Ctrl 再拖文件，鼠标旁出现圆环，拖到要的格式上放开就开始转",
     "HEIC、相机 RAW 等图片转成 JPG、PNG、PDF，也能转成 WebP、AVIF、HEIC、ICO、GIF、BMP、SVG",
@@ -22,6 +24,84 @@
     "新的「取色器」：放大图片，点一下复制颜色",
     "压缩和调整尺寸可以自己填数字"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.5.0",
+    "date": "2027-01-01",
+    "title": "视频太大，右键压到 20 MB",
+    "lead": "选好大小就压好，原来的视频不动。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#262B55",
+      "ink": "light"
+    },
+    "points": [
+      "视频也能调整尺寸和旋转",
+      "图片里的字，存成 TXT",
+      "纯色背景，变成透明"
+    ],
+    "before": "右键点视频，只能转换和提取音频。",
+    "now": "右键点视频，还能压缩、调整尺寸和旋转。",
+    "sections": [
+      {
+        "title": "压到你要的大小",
+        "text": "可以选不超过 50、25、20 或 5 MB，也可以点「自定义…」自己填。先降低质量，不够再缩小尺寸。实在压不到，会告诉你。",
+        "shot": "news-limit.png"
+      },
+      {
+        "title": "把图片里的字存成 TXT",
+        "text": "右键点图片，选「文字识别」。用 Windows 自带的识别，不联网。Windows 里没有那种语言时，要先加上。",
+        "shot": "news-read.png"
+      },
+      {
+        "title": "去除纯色背景",
+        "text": "右键点图片，选「去除纯色背景」，会另存一张透明的 PNG。四周要是同一种颜色。"
+      },
+      {
+        "title": "第一次处理视频",
+        "text": "电脑里没有 FFmpeg 时，会先问你，再从 GitHub 下载（37 MB），只要一次。视频不上传。"
+      }
+    ],
+    "steps": [
+      "在文件夹里右键点视频，选「显示更多选项」",
+      "选「FinalTools」›「压缩」",
+      "选「不超过 20 MB（Discord）」"
+    ],
+    "en": {
+      "title": "Shrink a big video to 20 MB with a right-click",
+      "lead": "Pick a size and it’s done. Your original video stays as it is.",
+      "points": [
+        "Resize and rotate videos, too",
+        "Save the text in a picture as TXT",
+        "Make a plain background clear"
+      ],
+      "before": "Right-clicking a video only let you convert it or extract its audio.",
+      "now": "Right-click a video to compress, resize, or rotate it, too.",
+      "sections": [
+        {
+          "title": "As small as you need",
+          "text": "Choose a limit of 50, 25, 20, or 5 MB, or enter your own. Quality is lowered first, then dimensions if needed. If it can’t get that small, you’re told."
+        },
+        {
+          "title": "Save text from a picture",
+          "text": "Right-click a picture and choose to recognize its text. It uses Windows’ own recognition, offline. You may need to add the language in Windows."
+        },
+        {
+          "title": "Remove a plain background",
+          "text": "Right-click a picture and choose to remove its background. You get a new, transparent PNG. The edges must be one color."
+        },
+        {
+          "title": "Your first video",
+          "text": "If your PC doesn’t have FFmpeg, you’re asked before it’s downloaded from GitHub (37 MB, just once). Your videos are never uploaded."
+        }
+      ],
+      "steps": [
+        "Right-click a video in a folder and choose Show more options",
+        "Choose FinalTools, then the option to compress",
+        "Choose the 20 MB limit"
+      ]
+    }
+  },
   "needs": "HEIC、AVIF 和相机 RAW 要装微软商店里对应的扩展，没装时会说明",
   "network": "平时不联网，文件不上传。只有第一次处理视频、音频，或转成 WebP、AVIF 时，问过你才从 GitHub 下载 FFmpeg",
   "running": "在后台等你按住 Ctrl 拖文件；可以在「管理中心 › 我的扩展」里关掉",

@@ -2,6 +2,8 @@
   "version": "0.3.0",
   "released": "2026-12-31",
   "summary": "打「ha 客厅灯」按 Enter，灯就开了",
+  "category": "system",
+  "online": true,
   "features": [
     "打设备名或区域就找到它，按 Enter 开关",
     "调亮度、色温、温度、音量和窗帘的位置",
@@ -17,6 +19,22 @@
     "这一页需要比 0.17.0 更新的 FinalTools；旧版的「退出登录」还在面板左下角的菜单里",
     "原来的登录和收藏照旧"
   ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2026-12-25",
+    "title": "打几个字，家里的灯就开",
+    "lead": "打「ha 客厅灯」按 Enter 就行，温度和窗帘也能调。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#0B5E78",
+      "ink": "light"
+    },
+    "en": {
+      "title": "Type a few letters, and the light’s on",
+      "lead": "Type “ha” and a light’s name, then press Enter. Adjust temperature and curtains, too."
+    }
+  },
   "needs": "你自己的 Home Assistant（2024.4 或更新），这台电脑连得到它",
   "network": "只连接你的那一台 Home Assistant；在浏览器里登录，插件看不到密码",
   "running": "关掉面板就结束，不在后台运行",
