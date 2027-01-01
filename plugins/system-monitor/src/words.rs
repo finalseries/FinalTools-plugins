@@ -63,6 +63,9 @@ words! {
     CANCEL = "取消";
     DISMISS = "知道了";
     CLOSE = "关闭";
+    MINIMIZE = "最小化";
+    MAXIMIZE = "最大化";
+    AS_BEFORE = "向下还原";
     RETRY = "重试";
     BACK = "返回";
     COPY = "复制";
@@ -121,10 +124,23 @@ words! {
     // The processes.
     OF_NAME = "名称";
     OF_PID = "进程编号";
+    OF_PID_SHORT = "编号";
     OF_PROCESSOR = "处理器";
     OF_PRIVATE = "内存（专用工作集）";
     OF_CARDS = "显卡";
     OF_CARDS_WHAT = "最忙的一张显卡里，最忙的一个引擎用了多少。";
+    OF_TRAFFIC = "网络";
+    OF_TRAFFIC_WHAT = "上传加下载，由 Windows 的统计估算，可能偏低。经过 VPN 和只用 UDP 的程序不一定都算得到。";
+    OF_VIDEO = "显存";
+    OF_VIDEO_WHAT = "独立显卡上的专用显存。没有独立显卡时，是内置显卡使用的全部内存。";
+    OF_ENGINE = "GPU 引擎";
+    OF_ENGINE_WHAT = "用得最多的是哪一张显卡的哪一个引擎，例如 3D 或视频解码。";
+    OF_CARD_0 = "GPU 0";
+    OF_CARD_1 = "GPU 1";
+    OF_CARD_2 = "GPU 2";
+    OF_CARD_3 = "GPU 3";
+    OF_BORROWED = "共享显存";
+    OF_BORROWED_WHAT = "显卡向电脑借用的内存，所有显卡加在一起。";
     OF_CREATED = "建立时间";
     OF_PARENT = "父进程";
     OF_PATH = "路径";
@@ -149,8 +165,17 @@ words! {
     NUMBER_IS = "（{}）";
     BESIDE = "（{}）";
     MEMBERS = "{} 个进程";
-    HIGHEST = "最高 {}";
-    CARD_NUMBER = " 显卡 {}";
+    HIGHEST = "最高 ";
+    /// A card by its number, as Windows' own task manager has it.
+    CARD_NUMBER = "GPU {}";
+    SPACED = " {}";
+    ON_CARD = "{} · {}";
+    ENGINE_DRAW = "3D";
+    ENGINE_COPY = "复制";
+    ENGINE_ENCODE = "视频编码";
+    ENGINE_DECODE = "视频解码";
+    ENGINE_OTHER = "其他";
+    ENGINE_NONE = "没有使用";
     /// In the clipboard, for what is the person's own.
     INSTEAD_COMPUTER = "<电脑名称>";
     INSTEAD_ACCOUNT = "<账号名称>";
@@ -177,7 +202,29 @@ words! {
     GO_ON = "继续更新";
     PAUSED = "已暂停，数据时间 {}";
     GROUPS_WHAT = "分组只看路径是否相同，不代表已确认来源";
-    MOVED_NOTE = "读写：网络的部分可能偏低";
+    /// Behind a number.
+    OUT_OF = "/ {}";
+    UNIT_OUT_OF = "{} / {}";
+    CARD_BUILT_IN = "内显";
+    CARD_SEPARATE = "独显";
+    CARD_HAS = "显存 {} / {}";
+    TILE_WHAT = "按下后，{}用得最多的排在最前面";
+    MORE = "更多";
+    LOOK = "看它的详细资料";
+    LOOK_NOT = "收起详细资料";
+    LOOK_IN_GROUP = "分组里用处理器最多的是 {}，显示的是它的资料";
+    TITLE_WHAT = "前面是文件自己写的说明，没有经过验证；后面是文件的名称。";
+    END_SHORT = "结束";
+    STARTUP_SEARCH_SHORT = "搜索启动项";
+    SERVICES_SEARCH_SHORT = "搜索服务";
+    LINKS_SEARCH_SHORT = "搜索连接";
+    SEARCH_SHORT = "搜索程序";
+    NUMBERS_WHAT = "这些数字怎么算的";
+    COLUMNS_USUAL = "常用";
+    COLUMNS_CARDS = "显卡";
+    COLUMNS_MORE = "更多";
+    COLUMNS_BACK = "恢复默认栏位和栏宽";
+    COLUMN_ABOUT = "大约";
     REFUSED = "有 {} 个进程的部分数据需要管理员身份";
     REFUSED_WHY = "为什么";
     IS_CHOSEN = "已选取：{}";
@@ -280,8 +327,12 @@ words! {
     SERVICE_LOST = "选取的服务已移除：{}";
     SERVICE_NOT_CHOSEN = "不能选取：这个服务已移除";
     SERVICE_NOTHING_CHOSEN = "还没有选取服务";
-    SERVICES_ONLY_RUNNING = "只看执行中";
-    SERVICES_ONLY_STOPPED = "只看已停止";
+    SERVICES_ALL = "全部";
+    SERVICES_ONLY_RUNNING = "执行中";
+    SERVICES_ONLY_STOPPED = "已停止";
+    SERVICES_ONLY = "看哪些服务";
+    SERVICES_HEADLINE = "{} 个服务正在执行";
+    SERVICES_REMARK = "只能查看。";
     NOT_COPIED_SERVICE = "没有复制：“{}”可能含有密码或个人信息，系统监控不提供复制它的方式";
     GO_TO_PROCESS = "前往进程";
     GO_TO_PROCESS_NOT = "不能前往进程：{}";
@@ -317,10 +368,15 @@ words! {
     LINKS_NONE_READ = "没有读到任何连接项目，原因在下面";
     LINKS_NONE_FOUND = "没有符合条件的连接项目";
     LINKS_WHAT = "清单是每次更新当下的内容，存在时间比更新间隔短的连接可能不会出现。不包含虚拟机、容器等有自己网络的环境里面的连接。清单不代表连接是否安全。";
-    LINKS_ONLY_TCP = "只看 TCP";
-    LINKS_ONLY_UDP = "只看 UDP";
-    LINKS_ONLY_LISTENING = "只看监听";
-    LINKS_ONLY_CONNECTED = "只看已连接";
+    LINKS_ALL = "全部";
+    LINKS_ONLY_TCP = "TCP";
+    LINKS_ONLY_UDP = "UDP";
+    LINKS_ONLY_LISTENING = "监听";
+    LINKS_ONLY_CONNECTED = "已连接";
+    LINKS_ONLY = "看哪些连接";
+    LINKS_HEADLINE = "{} 个程序在用网络";
+    LINKS_REMARK = "只显示谁连到哪里，不代表安全或不安全。";
+    LINKS_JOINED = "{} 个连接";
     LINK_PROTOCOL = "协议";
     LINK_LOCAL = "本机地址和端口";
     LINK_REMOTE = "远程地址和端口";
@@ -458,7 +514,7 @@ words! {
     COLUMNS_CHOOSE = "选择栏位和栏宽";
     COLUMNS_CHOOSE_WHAT = "停在一栏上时，按左右方向键可以改变它的宽度；也可以用鼠标拖动列表里标题的右边缘。";
     COLUMN_WIDTH = "{}，宽 {}";
-    WIDTHS_BACK = "恢复默认栏宽";
+    COLUMN_FIXED = "这一栏一直显示，只能改变宽度。";
 
     // What is started when the person signs in.
     STARTUP = "启动项";
@@ -502,6 +558,10 @@ words! {
     STARTUP_WHAT = "这里列出登录 Windows 时自动执行的程序。不包含计划任务、系统服务、只执行一次的项目（RunOnce）、由组织原则指定的程序，以及其他账号的启动项，所以清单以外仍可能有程序在登录时执行。";
     STARTUP_COUNT = "共 {} 个启动项";
     STARTUP_FOUND = "符合 {} 个，共 {} 个启动项";
+    STARTUP_HEADLINE = "登录时会启动 {} 个程序";
+    /// Not all places could be read, or of some it is not known whether they are started.
+    STARTUP_HEADLINE_LEAST = "登录时至少会启动 {} 个程序";
+    STARTUP_REMARK = "停用的下次登录就不会启动，程序本身还在。";
     STARTUP_NONE = "这些来源里没有启动项";
     STARTUP_NONE_READ = "没有读到任何启动项，原因在下面";
     STARTUP_NONE_FOUND = "没有符合搜索的启动项";
@@ -595,12 +655,12 @@ words! {
     MEMORY_USED = "使用中";
     MEMORY_FREE = "可用";
     MEMORY_TOTAL = "总量";
-    MEMORY_CURVE = "使用中占总量、已认可占上限";
-    COMMITTED = "已认可";
-    COMMIT_LIMIT = "认可上限";
-    COMMITTED_WHAT = "已认可是 Windows 已经答应提供给程序的内存，可能大于实体内存的总量。";
-    ACTIVE = "作用时间";
-    ACTIVE_WHAT = "作用时间是磁盘不在闲置的时间比例，接近 100% 不代表已经达到最高速度。";
+    MEMORY_CURVE = "使用中占总量、已提交占上限";
+    COMMITTED = "已提交";
+    COMMIT_LIMIT = "提交上限";
+    COMMITTED_WHAT = "已提交是 Windows 已经答应提供给程序的内存，可能大于实体内存的总量。";
+    ACTIVE = "活动时间";
+    ACTIVE_WHAT = "活动时间是磁盘不在闲置的时间比例，接近 100% 不代表已经达到最高速度。";
     DISK_READ = "读取";
     DISK_WRITTEN = "写入";
     DISK_CURVE = "读取和写入";
@@ -614,7 +674,7 @@ words! {
     VOLUME_LOST = "无法确认在哪个磁盘";
     SPACE_ALL = "总容量 ";
     SPACE_FREE = "剩余 ";
-    NO_LETTER = "没有磁盘机代号";
+    NO_LETTER = "没有盘符";
     LETTER_UNSURE = "没有能确认在这个磁盘上的磁盘区";
     RECEIVED = "接收";
     SENT = "发送";
@@ -627,13 +687,50 @@ words! {
     TOTAL_WHAT = "只加总硬件接口。虚拟接口没有计入，因为同一份流量可能已经算在硬件接口里。";
     CARD_WHAT = "使用率是最忙的一个引擎，不是各引擎相加。";
     DEDICATED = "专用显存";
-    SHARED = "共用显存";
-    CARD_CURVE = "显存用量";
+    SHARED = "共享显存";
     BATTERY_LEFT = "剩余";
     BATTERY_STATE = "状态";
     CHARGING = "正在充电";
     ON_BATTERY = "使用电池";
     PLUGGED_IN = "已接电源";
+    OWN_MODEL = "型号";
+    CLOCK = "频率";
+    PROCESS_COUNT = "进程";
+    THREAD_COUNT = "线程";
+    UP = "已开机";
+    UP_HOURS = "{} 小时";
+    UP_DAYS = "{} 天 {} 小时";
+    CORES = "核心";
+    COUNT = "{} 个";
+    CORES_TWO_KINDS = "{} 个，其中 {} 个是能效核";
+    LOGICAL = "逻辑处理器";
+    BASE_CLOCK = "基准频率";
+    TEMPERATURE = "温度";
+    WARNS_AT = "过热警告";
+    DISK_NUMBER = "磁盘 {}";
+    TOTAL_OF = "{} 个硬件接口";
+    CARD_CLOCK = "核心频率";
+    POWER = "功耗";
+    POWER_OF = " 上限";
+    POWER_WHAT = "功耗是占这张显卡功耗上限的比例，不是瓦数。";
+    HOTTEST = "最高温度";
+    FASTEST = "最高核心频率";
+    DOT = " · ";
+    SHARED_SHORT = "共享 {}";
+    ENGINE_BUSIEST = "最忙的";
+    ENGINES = "引擎";
+    ENGINES_ALL = "一起看";
+    RANGE_1_SHORT = "1 分钟";
+    RANGE_10_SHORT = "10 分钟";
+    SPECIFICATIONS = "规格";
+    MOST = "谁用得最多";
+    MOST_OF_DISKS = "所有磁盘合计";
+    MOST_OF_NETWORKS = "大约，所有网卡合计";
+    MOST_OF_CARD = "只算这张显卡";
+    MOST_NONE = "现在没有程序在用";
+    MOST_WHAT = "在进程页里按这一项排序";
+    RESUMED = "已继续更新";
+    PERFORMANCE_PAUSED = "已暂停在 {}，读数仍在记录";
     COPY_ITEM = "复制这个项目";
     /// Of the curves.
     CURVE_LIVES = "即时，关闭后不保留；只记住最近 10 分钟";
@@ -691,11 +788,9 @@ words! {
     ORDER_WHAT = "没有值的一律排在最后。";
     FALLING = "由大到小";
     RISING = "由小到大";
-    SERVICES_PAGE = "服务页";
     SERVICES_SORT = "服务页排序的栏位";
     SERVICES_SORT_WHAT = "服务页依哪一栏排序。";
     SERVICES_ORDER = "服务页排序的方向";
-    LINKS_PAGE = "连接页";
     LINKS_SORT = "连接页排序的栏位";
     LINKS_SORT_WHAT = "连接页依哪一栏排序。";
     LINKS_ORDER = "连接页排序的方向";
@@ -729,6 +824,9 @@ words! {
     MENU_END = "完全结束";
     TRAY_OPEN = "系统监控：主窗口已开启";
     TRAY_BACKGROUND = "系统监控：后台运行中";
+    LOOKS = "外观与更新";
+    SERVICES_AND_LINKS = "服务与连接";
+    OTHERS = "其他";
     THREE = "后台运行、开机启动与快捷键";
     ON = "开启";
     OFF = "关闭";
@@ -777,7 +875,6 @@ words! {
     RESET_BUT_BACKGROUND = "其他设置都已回到默认值，但 FinalTools 没有照做，后台运行还开着；请再关闭一次";
     RESET_FAILED = "没有重置，所有设置都维持原样：{}";
 
-    DATA = "数据";
     LOG = "诊断记录";
     LOG_WHAT = "用来排查系统监控自己的问题，不含命令行、账号、电脑名称或 IP 地址。合计不超过 10 MB，超过时先删最旧的。";
     LOG_IS = "目前 {} 个文件，共 {}";
@@ -869,7 +966,7 @@ words! {
     // The history (10).
     HISTORY_PAGE = "历史";
     HISTORY = "历史记录";
-    HISTORY_WHAT = "开启后，每分钟把整台电脑的概况保存在这台电脑上：处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值与最大值，以及当时最忙的进程的名称、编号和建立时间。不保存命令行、环境变量、窗口标题、路径、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号，也不保存服务和连接。内容没有加密，只有目前的账号可以读取。主窗口开着或最小化时都记录；没有主窗口时，只有上面的后台运行也已开启、而且系统监控正在后台，才继续记录。关闭后立即停止，已有的记录都留着。";
+    HISTORY_WHAT = "开启后，每分钟把整台电脑的概况保存在这台电脑上：处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值与最大值，以及当时最忙的进程的名称、编号和建立时间。不保存命令行、环境变量、窗口标题、路径、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号，也不保存服务和连接。内容没有加密，只有目前的账号可以读取。主窗口开着或最小化时都记录；没有主窗口时，只有后台运行也已开启、而且系统监控正在后台，才继续记录。关闭后立即停止，已有的记录都留着。";
     HISTORY_OFF = "关闭";
     HISTORY_ON = "开启";
     HISTORY_WHERE = "放在 {}";
@@ -889,6 +986,8 @@ words! {
     DAYS_HOURS = "{} 天 {} 小时";
 
     HISTORY_NONE = "还没有历史记录";
+    HISTORY_WHO = "刚才是谁卡住了电脑？";
+    HISTORY_START = "开始记录";
     HISTORY_ABOUT = "历史记录每分钟保存一笔整台电脑的概况，让你回头查看某个时间的状况和当时最忙的进程。它默认关闭，和效能页的曲线是两份独立的数据。";
     HISTORY_TO_SETTINGS = "前往设置";
     HISTORY_FIRST_SOON = "开启后 2 分钟内会出现第一笔";
@@ -968,9 +1067,9 @@ words! {
     SPAN = "长度";
     SPAN_HOUR = "1 小时";
     SPAN_DAY = "24 小时";
-    SPAN_WEEK = "7 天（168 小时）";
+    SPAN_WEEK = "7 天";
     SPAN_ALL = "全部";
-    SPAN_WHAT = "以记录的时间计算，从最新一笔往前";
+    SPAN_WHAT = "以记录的时间计算，从最新一笔往前；7 天是 168 小时";
     EARLIEST = "最早";
     GO_EARLIER = "更早";
     LATER = "更晚";
@@ -989,7 +1088,7 @@ words! {
     HISTORY_CHARGE = "剩余百分比";
     HISTORY_GAP_IS = "斜线是没有数值的时段，不是 0。超过 1 小时的缩成固定宽度。";
     HISTORY_MARKS = "竖线顶端的实心方块是重新开机，空心方块是系统时间改变。";
-    HISTORY_HOW = "这些是过去的记录。用左右方向键逐笔查看，Home 和 End 到这段范围的两端；也可以在曲线上点选。";
+    HISTORY_HOW = "这些是过去的记录。点曲线就能看那一分钟谁最忙；也可以用左右方向键一笔一笔看，Home 和 End 到这段范围的两端。";
     HISTORY_NOT_ALL = "名称里的账号名称、电脑名称和 IP 地址，在保存时就已换成代称。";
     HISTORY_FROM_TO = "{} 至 {}";
     /// What there is of a line in what is shown.
@@ -1013,7 +1112,12 @@ words! {
     RESTARTED_HERE = "重新开机";
     CLOCK_SET_HERE = "系统时间改变";
 
-    HISTORY_CHOSEN = "选取的一笔";
+    TODAY_AT = "今天 {}";
+    YESTERDAY_AT = "昨天 {}";
+    HISTORY_THEN = "{}，";
+    HISTORY_BUSIEST = " 最忙";
+    HISTORY_PEAK = "最忙的时刻";
+    HISTORY_PEAK_WHAT = "到这段范围里{}最高的那一分钟";
     HISTORY_PAST = "过去的记录";
     HISTORY_AT = "{}，过去的记录";
     HISTORY_VALUE = "平均 {}，最大 {}";
@@ -1024,7 +1128,6 @@ words! {
     HISTORY_PARTIAL = "有接口的数值没有计入";
     HISTORY_GAP = "缺口：{}";
     HISTORY_GONE = "选取的那一笔已经删除，所以不再选取任何一笔。";
-    HISTORY_NOT_CHOSEN = "还没有选取任何一笔";
     WHY_NOT_RUNNING = "系统监控没有在运行";
     WHY_HISTORY_OFF = "历史记录已关闭";
     WHY_SLEPT = "电脑在睡眠";
@@ -1045,6 +1148,7 @@ words! {
     BUSIEST_MOVED = "读写";
     BUSIEST_NONE = "没有可以列出的进程";
     BUSIEST_UNCOUNTED = "有 {} 个进程没有计入";
+    BUSY_SHORT = "编号 {}，{}";
     BUSY_ONE = "编号 {}，建立于 {}，{}";
     BUSY_BOOT = "第 {} 次开机";
     BUSY_BOOTS = "开机次序从现有记录里最早的一次算起；这一笔的那次开机始于 {}。";
@@ -1117,7 +1221,6 @@ pub mod trial {
         TRIAL = "测试";
         TRIAL_SOURCE = "测试来源";
         TRIAL_COUNT = "第 {} 次读取";
-        TRIAL_ADMINISTRATOR = "需要管理员身份";
         TRIAL_ADMINISTRATOR_WHAT = "这项测试数据需要管理员身份才能读取。插件版不提供提高权限，说明在“关于”页。";
         TRIAL_REFUSED = "被 Windows 拒绝";
         TRIAL_REFUSED_WHAT = "已经是管理员身份，但 Windows 仍然拒绝读取这项测试数据。";
@@ -1130,8 +1233,8 @@ pub mod trial {
         ALL_TOTAL = "内存总量";
         ALL_AVAILABLE = "可用内存";
         ALL_USED = "使用中的内存";
-        ALL_COMMITTED = "已认可";
-        ALL_LIMIT = "认可上限";
+        ALL_COMMITTED = "已提交";
+        ALL_LIMIT = "提交上限";
         ALL_BATTERY = "电池";
         ALL_DISKS = "磁盘和磁盘区";
         ALL_DISK = "磁盘";

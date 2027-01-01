@@ -2,24 +2,33 @@
 
 use gpui::accesskit::Action;
 use gpui::prelude::*;
-use gpui::{canvas, div, px, rems, AnyElement, Context, FontWeight, MouseButton, Role, Window};
+use gpui::{
+    canvas, div, rems, AnyElement, Context, FontWeight, MouseButton, Role, SharedString, Window,
+};
 
 use super::super::controls::Region;
 use super::super::values::{full, named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Shell, Up};
-use crate::performance::items::Item;
-use crate::performance::Entry;
-use crate::processes::field::{Cell, Part};
-use crate::theme::color;
+use super::curves::{of_class, small, Look};
+use crate::performance::items::{Item, Key};
+use crate::performance::series::together;
+use crate::performance::{Axis, Entry, View};
+use crate::processes::field::{members, Cell, Part};
+use crate::theme::{color, Palette};
 use crate::words;
 
 /// The list among the controls.
 pub const ITEMS: &str = "performance-items";
 
+/// How wide it is beside what is chosen, where there is much room and where there is little.
+pub const WIDTH: [f32; 2] = [17., 13.5];
+
 /// What a row says in one line: states without their reasons, which are beside it and in what is chosen.
 fn short(cell: &Cell) -> String {
     let part = |part: &Part| match part {
+        Part::Small(text) | Part::Unseen(text) => text.to_string(),
+        Part::Members(count) => members(*count).to_string(),
         Part::Own(text) => text.to_string(),
         Part::State(state) => state.text().to_string(),
         Part::Missing(count) => words::BESIDE
@@ -41,26 +50,29 @@ impl Shell {
             .part(ITEMS, Region::Items, row, cx);
         let handle = handle.tab_stop(self.is_reached(Some(Region::Items)));
         let is_focused = handle.is_focused(window);
-        let model = &self.performance.model;
+        let is_wide = window.viewport_size().width / window.rem_size() >= super::WIDE;
+        let model = self.performance.seen();
         let rows = model.rows(self.performance.with_virtual);
         let count = rows.iter().filter(|r| matches!(r, Entry::Item(_))).count();
         let mut place = 0;
         let rows = rows.into_iter().map(|row| match row {
-            Entry::Class(class) => div()
-                .flex_none()
-                .px_2()
-                .pt_2()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(colors.faint))
-                .child(words_of(format!("class-{class:?}"), class.name().text()))
-                .into_any_element(),
+            // Each item says itself what it is. Where there is none, that is said of the class.
+            Entry::Class(_) => div().into_any_element(),
             Entry::Note(class, text) => div()
                 .flex_none()
-                .px_2()
-                .py_1()
+                .px(rems(0.625))
+                .py(rems(0.4))
                 .text_color(color(colors.faint))
-                .child(words_of(format!("note-{class:?}"), text))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(words_of(format!("class-{class:?}"), class.name().text())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .child(words_of(format!("note-{class:?}"), text)),
+                )
                 .into_any_element(),
             Entry::Virtual(count) => {
                 let is_open = self.performance.with_virtual;
@@ -88,6 +100,7 @@ impl Shell {
                 div()
                     .flex_none()
                     .flex()
+                    .px(rems(0.4))
                     .py_1()
                     .child(button)
                     .into_any_element()
@@ -96,27 +109,27 @@ impl Shell {
                 let Some(item) = model.get(id) else {
                     return div().into_any_element();
                 };
-                let row = self.item_view(place, item, is_focused, cx);
+                let row = self.item_view(place, item, is_focused, is_wide, cx);
                 place += 1;
                 row
             }
         });
         let rows: Vec<_> = rows.collect();
-        div()
+        self.ground()
             .id(ITEMS)
             .role(Role::ListBox)
             .aria_label(words::ITEMS.text())
             .aria_size_of_set(count)
             .track_focus(&handle)
-            .map(|d| match is_split {
-                true => d.w(rems(17.)).h_full().border_r_1(),
+            .map(|d| match (is_split, is_wide) {
+                (true, true) => d.w(rems(WIDTH[0])).h_full(),
+                (true, false) => d.w(rems(WIDTH[1])).h_full(),
                 // What is chosen stays in sight below it.
-                false => d.w_full().max_h(rems(13.)).border_1().rounded_md(),
+                _ => d.w_full().max_h(rems(13.)),
             })
             .flex_none()
-            .p_1()
-            .border_color(color(colors.line))
-            .bg(color(colors.card))
+            .p(rems(0.375))
+            .gap(rems(0.06))
             .overflow_y_scroll()
             .track_scroll(&self.performance.list)
             .flex()
@@ -138,21 +151,26 @@ impl Shell {
         place: usize,
         item: &Item,
         is_focused: bool,
+        is_wide: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = item.id;
         let is_chosen = self.chosen_item().is_some_and(|i| i.id == id);
+        let all = self.colors();
         let colors = match is_chosen {
-            true => self.colors().of_chosen(),
-            false => self.colors(),
+            true => all.of_chosen(),
+            false => all,
         };
-        let title = self.performance.model.title(item);
-        let said = format!(
-            "{}{}{}",
-            spoken(&title),
-            words::AND.text(),
-            spoken(&item.main)
+        let face = &item.face;
+        let mut said = vec![spoken(&face.title)];
+        said.extend(face.side.as_ref().map(ToString::to_string));
+        said.extend(
+            [&face.model, &item.main]
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .map(spoken),
         );
+        let said = said.join(&words::AND.text());
         let come_to = cx.listener(move |this, _: &(), window, cx| {
             if this.is_reached(Some(Region::Items)) {
                 this.focus_on(ITEMS, window, cx);
@@ -164,22 +182,51 @@ impl Shell {
                 this.choose_item(id, window, cx);
             }
         });
-        let all = self.colors();
-        // All of the name, and why there is no value.
-        let tip = {
-            let (title, main) = (title.clone(), item.main.clone());
-            self.tip(move || {
-                let title = full(&title, all).font_weight(FontWeight::SEMIBOLD);
-                div()
-                    .child(title)
-                    .child(full(&main, all))
-                    .into_any_element()
-            })
-        };
+        // Why there is no value: in the row there is no room for that.
+        let has_why = item.main.iter().any(|part| matches!(part, Part::State(_)));
+        let tip = has_why.then(|| {
+            let main = item.main.clone();
+            self.tip(move || full(&main, all).into_any_element())
+        });
         let mark = is_chosen.then(|| {
             let row = self.performance.row.clone();
             let mark = canvas(move |bounds, _, _| row.set(bounds), |_, _, _, _| ());
             mark.absolute().inset_0()
+        });
+        let side = face.side.clone().map(|side: SharedString| {
+            div()
+                .flex_none()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(colors.faint))
+                .child(side)
+        });
+        let title = div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x(rems(0.35))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(full(&face.title, colors))
+            .children(side);
+        // The name its maker gave it is never cut short: it says which one it is.
+        let model = (!face.model.is_empty()).then(|| {
+            full(&face.model, colors)
+                .text_xs()
+                .text_color(color(colors.faint))
+        });
+        let words = div()
+            .flex_1()
+            .min_w_0()
+            .line_height(rems(1.08))
+            .child(title)
+            .children(model)
+            .child(self.values_view(&item.main));
+        let curve = (item.key != Key::Battery).then(|| {
+            let (wide, high) = if is_wide { (5.5, 3.) } else { (3.6, 2.5) };
+            self.small_curve(item, is_chosen, colors)
+                .w(rems(wide))
+                .h(rems(high))
         });
         let option = div().id(("item", id)).role(Role::ListBoxOption);
         named_quietly(option, said)
@@ -195,13 +242,13 @@ impl Shell {
                     this.choose_item(id, window, cx);
                 }),
             )
-            .tooltip(tip)
+            .when_some(tip, |d, tip| d.tooltip(tip))
             .relative()
             .flex_none()
             .w_full()
-            .px_2()
-            .py(rems(0.2))
-            .rounded_md()
+            .px(rems(0.5))
+            .py(rems(0.4))
+            .rounded(rems(0.6))
             .border_2()
             .border_color(match is_chosen && is_focused {
                 true => color(colors.focus),
@@ -213,27 +260,72 @@ impl Shell {
                 false => d.hover(|d| d.bg(color(colors.hover))),
             })
             .children(mark)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .min_h(px(1.))
-                    .when(is_chosen, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .map(|d| match item.name {
-                        Some(_) => d.children(self.in_line(&title, true, colors)),
-                        None => d.child(short(&title)),
-                    }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(color(colors.faint))
-                    .truncate()
-                    .child(short(&item.main)),
-            )
+            .flex()
+            .items_center()
+            .gap(rems(0.6))
+            .child(words)
+            .children(curve)
             .into_any_element()
+    }
+
+    /// The values of a row. A number is never parted from what it is counted in.
+    fn values_view(&self, main: &Cell) -> gpui::Div {
+        let text = short(main);
+        let dot = words::DOT.text();
+        let space = words::SPACE.text();
+        let parts: Vec<_> = text.split(&*dot).collect();
+        let count = parts.len();
+        let parts = parts.into_iter().enumerate().flat_map(|(n, part)| {
+            let sign = if n + 1 < count { dot.trim_end() } else { "" };
+            let mut parts: Vec<_> = part.split(&*space).map(str::to_owned).collect();
+            if let Some(last) = parts.last_mut() {
+                last.push_str(sign);
+            }
+            parts
+        });
+        let parts = parts.map(|part| div().whitespace_nowrap().child(part));
+        let row = div().text_xs().flex().flex_wrap().gap_x(rems(0.2));
+        row.children(parts.collect::<Vec<_>>())
+    }
+
+    /// How that went, as long as the curves beside it are. Of a network it is both directions together.
+    fn small_curve(&self, item: &Item, is_chosen: bool, colors: Palette) -> gpui::Div {
+        let model = self.performance.seen();
+        let range = self.range();
+        let chart = model.charts(item, View::Whole).into_iter().next();
+        let lines = chart.map_or(Vec::new(), |chart| chart.lines);
+        let mut lines = lines
+            .iter()
+            .map(|(line, _)| model.stretches(item, *line, range));
+        let mut of = lines.next().unwrap_or_default();
+        let is_network = matches!(item.key, Key::Total | Key::Network(..));
+        if let Some(other) = lines.next().filter(|_| is_network) {
+            of = together(of, &other);
+        }
+        let most = of.iter().filter_map(|s| s.what.ok()).map(|v| v.value);
+        let top = match is_network {
+            true => Axis::Rate.top(most.fold(0., f64::max)),
+            false => 1.,
+        };
+        let own = match is_chosen {
+            true => color(colors.on_chosen),
+            false => color(of_class(item.class(), colors.of)),
+        };
+        let look = Look {
+            shade: own,
+            is_filled: true,
+            gap: Some(color(colors.edge)),
+        };
+        div()
+            .flex_none()
+            .overflow_hidden()
+            .rounded(rems(0.44))
+            .border_1()
+            .border_color(match colors.contrast {
+                true => color(colors.edge),
+                false => own.opacity(0.4),
+            })
+            .when(!colors.contrast, |d| d.bg(own.opacity(0.07)))
+            .child(small(of, range, model.at(), top, look))
     }
 }

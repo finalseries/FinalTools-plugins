@@ -6,6 +6,8 @@
 //! - `bare`: takes away what is noted about a picture;
 //! - `picture`: decodes and encodes with Windows' own codecs, a few rows at a time;
 //! - `still`: writes pictures of a few other kinds;
+//! - `cut`: takes a background of one colour away;
+//! - `read`: what is written in a picture, by Windows' own recognizers;
 //! - `render`: the pages of a PDF as pictures, drawn by Windows;
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
 //! - `media`: sound and moving pictures, by FFmpeg;
@@ -20,6 +22,7 @@
 
 mod bare;
 mod book;
+mod cut;
 #[allow(unsafe_code)]
 mod job;
 #[allow(unsafe_code)]
@@ -29,6 +32,8 @@ mod media;
 mod picture;
 #[allow(unsafe_code)]
 mod place;
+#[allow(unsafe_code)]
+mod read;
 #[allow(unsafe_code)]
 mod render;
 mod still;
@@ -136,6 +141,10 @@ pub enum To {
     Turned(u16),
     /// A picture without what is noted about it. Its dots are not touched.
     Bare,
+    /// What is written in a picture, as a text.
+    Read,
+    /// A picture of which the background was taken away, which was of one colour. If this is true, of what is inside too.
+    Cut(bool),
 }
 
 /// The kinds of pictures these are for: of others there is no smaller one, or nothing is known of their notes.
@@ -169,7 +178,7 @@ impl To {
             To::Word => "docx",
             To::Markdown => "md",
             To::Html => "html",
-            To::Text => "txt",
+            To::Text | To::Read => "txt",
             To::Webp => "webp",
             To::Avif => "avif",
             To::Heic => "heic",
@@ -179,6 +188,7 @@ impl To {
             To::Svg => "svg",
             // That of its original.
             To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => "",
+            To::Cut(_) => "png",
         }
     }
 }
@@ -255,6 +265,14 @@ pub enum Failed {
     Unknown,
     /// Part of it is missing or makes no sense.
     Damaged,
+    /// Windows has nothing here that reads what is written in a picture.
+    NoReader,
+    /// Nothing is written there.
+    NoWords,
+    /// What is around is not of one colour, or nothing else is there.
+    NotPlain,
+    /// Nothing is around it already.
+    NoBackground,
     /// Windows has nothing here that makes a HEIC.
     NoHeif,
     /// It has more dots or bytes than are taken.
@@ -290,6 +308,10 @@ impl fmt::Display for Failed {
         match self {
             Failed::Unknown => write!(f, "not a kind of file that can be read here"),
             Failed::Damaged => write!(f, "damaged"),
+            Failed::NoReader => write!(f, "no recognizer for what is written"),
+            Failed::NoWords => write!(f, "nothing is written there"),
+            Failed::NotPlain => write!(f, "no background of one colour"),
+            Failed::NoBackground => write!(f, "has no background"),
             Failed::NoHeif => write!(f, "no encoder for HEIC"),
             Failed::TooLarge => write!(f, "too large"),
             Failed::Unfit => write!(f, "not for files of this kind"),
@@ -403,7 +425,7 @@ pub fn convert(
         To::Mp4 | To::Webm | To::Gif => 1,
         // All of a picture is in memory, more than once.
         To::Smaller(_) | To::Turned(_) | To::Webp | To::Avif => 2,
-        To::GifPicture | To::Bmp | To::Ico => 2,
+        To::GifPicture | To::Bmp | To::Ico | To::Cut(_) => 2,
         _ => AT_ONCE,
     };
     let threads = cores.clamp(1, at_once).min(files.len());
@@ -420,7 +442,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
         (Kind::Picture, To::Smaller(most)) => smaller(path, most, go),
         (Kind::Picture, To::Scaled(percent)) => {
             let more = format!("-{percent}%");
-            changed(path, &more, go, |one| one.scaled(percent))
+            changed(path, &more, go, |one| one.scaled(percent.into()))
         }
         (Kind::Picture, To::Turned(degrees)) => {
             let more = format!("-{degrees}°");
@@ -433,6 +455,8 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
             })
         }
 
+        (Kind::Picture, To::Cut(inside)) => cut(path, inside, go),
+        (Kind::Picture, To::Read) => read(path, go),
         (Kind::Picture, To::Png | To::Jpg | To::Heic) => pictures(path, to, go),
         (Kind::Picture, To::Ico | To::GifPicture | To::Bmp | To::Svg) => {
             let from = picture::read(path)?;
@@ -446,6 +470,8 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
             | To::Scaled(_)
             | To::Turned(_)
             | To::Bare
+            | To::Read
+            | To::Cut(_)
             | To::Heic
             | To::Ico
             | To::GifPicture
@@ -541,6 +567,40 @@ fn pages(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     place::several(path, to.extension(), from.count(), go, |n, out| {
         let png = from.draw(n)?;
         picture::of_bytes(png)?.open(0)?.save(to, out, go)
+    })
+}
+
+fn cut(path: &Path, inside: bool, go: &Go) -> Result<PathBuf> {
+    let from = picture::read(path)?;
+    if from.count() > 1 {
+        return Err(Failed::Unfit);
+    }
+    let one = from.open(0)?;
+    let (mut dots, size) = (one.rgba()?, one.size);
+    cut::background(&mut dots, size.0 as usize, one.is_lossy, inside)?;
+    go.on()?;
+    let made = one.on_screen(&dots, size, true)?;
+    place::named(&[path], "-去背景", To::Png.extension(), go, |out| {
+        made.save(To::Png, out, go)
+    })
+}
+
+/// Of all pages into one, with a line between them.
+fn read(path: &Path, go: &Go) -> Result<PathBuf> {
+    let readers = read::Readers::new()?;
+    let from = picture::read(path)?;
+    let mut texts = Vec::new();
+    for n in 0..from.count() {
+        go.on()?;
+        texts.push(readers.read(from.open(n)?, go)?);
+    }
+    texts.retain(|t| !t.is_empty());
+    if texts.is_empty() {
+        return Err(Failed::NoWords);
+    }
+    let text = texts.join("\n\n") + "\n";
+    place::file(&[path], To::Read.extension(), go, |out| {
+        Ok(std::fs::write(out, text.replace('\n', "\r\n"))?)
     })
 }
 

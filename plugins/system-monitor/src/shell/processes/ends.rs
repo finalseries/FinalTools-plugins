@@ -13,7 +13,7 @@ use gpui::{
     ListOffset, ListState, MouseButton, Role, SharedString, Stateful, Window,
 };
 
-use super::super::controls::Region;
+use super::super::controls::{faced, switched_off, Kind as Face, Region};
 use super::super::values::{named_quietly, spoken};
 use super::super::{Does, Down, End as ToEnd, Home, PageDown, PageUp, Question, Shell, Up};
 use super::{Key, Of};
@@ -641,26 +641,44 @@ impl Shell {
         kinds.iter().map(button).collect()
     }
 
-    /// They are always there, so that anybody finds out how it is done.
-    pub(super) fn end_buttons_of_chosen(
+    /// It is always there, so that anybody finds out how it is done. With all that is started by it, it is ended from the menu of
+    /// its row and beside what is known of it.
+    pub(super) fn end_button_of_chosen(
         &self,
         of: Option<&Of>,
         cx: &mut Context<Self>,
-    ) -> Vec<Stateful<Div>> {
-        const PLACE: &str = "processes";
-        if let Some(of) = of {
-            return self.end_buttons(PLACE, of, false, cx);
+    ) -> Stateful<Div> {
+        let kind = match of {
+            Some(Of::Group(_)) => Kind::Group,
+            _ => Kind::One,
+        };
+        let why = match of {
+            Some(of) => self.end_what(kind, of, false).err(),
+            None => Some(words::NOTHING_CHOSEN.text()),
+        };
+        let face = match why {
+            Some(_) => Face::Off,
+            None => Face::Ends,
+        };
+        let of = of.cloned();
+        let button = self
+            .pressable(
+                "processes-end".into(),
+                Role::Button,
+                kind.name().text(),
+                Some(Region::Page),
+                cx,
+                move |this, _, cx| match &of {
+                    Some(of) => this.end(kind, of, false, cx),
+                    None => this.say(words::NOTHING_CHOSEN.text(), cx),
+                },
+            )
+            .flex_none()
+            .child(faced(words::END_SHORT.text(), face, self.colors()));
+        match why {
+            Some(why) => switched_off(button).aria_description(why),
+            None => button,
         }
-        let why = words::NOTHING_CHOSEN.text();
-        let button = self.button_or_why(
-            format!("{PLACE}-end"),
-            Kind::One.name().text(),
-            Some(why.clone()),
-            Region::Page,
-            cx,
-            move |this, _, cx| this.say(why.clone(), cx),
-        );
-        vec![button]
     }
 
     /// Finds out which processes that is. The person is asked when it is known.

@@ -4,11 +4,13 @@
 pub(super) mod closer;
 mod copying;
 mod ends;
+mod faces;
 mod hosting;
 pub(super) mod list;
 pub(super) mod popup;
 #[cfg(test)]
 pub mod tests;
+mod tiles;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -33,12 +35,12 @@ use super::{Letter, Page, Shell};
 use crate::clipboard;
 use crate::metrics::identity::Identity;
 use crate::metrics::outside::Outside;
-use crate::processes::field::{Field, State};
+use crate::processes::field::{Field, State, COLUMNS};
 use crate::processes::search::{self, Query};
 use crate::processes::table::{Go, How, Key, Lost, Of, Table};
 use crate::processes::{Entry, Found, Snapshot};
 use crate::services::Hosted;
-use crate::settings::{Settings, ORDER, SORT, VIEW};
+use crate::settings::{Settings, COLUMN, ITEMS, ORDER, SORT, VIEW};
 use crate::source::{Shown, LIMIT};
 use crate::stop::Stopper;
 use crate::system::NoPlace;
@@ -48,7 +50,9 @@ use closer::{Closer, Fate};
 use copying::Copying;
 pub use copying::{CommandLine, Copied, NotCopied};
 use ends::Ends;
+use faces::Faces;
 use popup::Popup;
+use tiles::Tiles;
 
 /// The list, and the box to search in, among the controls.
 pub const LIST: &str = "processes";
@@ -80,6 +84,10 @@ pub struct Processes {
     said: Steady,
     /// How much of the columns beside the name is left of the window.
     aside: Pixels,
+    /// How wide the name and the columns beside it were when the titles were drawn.
+    titled: Cell<(Pixels, Pixels)>,
+    pub(super) faces: Faces,
+    tiles: Tiles,
     /// How wide the person made them, by [`Field::key`].
     pub widths: BTreeMap<String, f32>,
     /// Where the pointer began to drag, and what was there then.
@@ -119,9 +127,10 @@ fn drawn_with(of: Palette) -> Colors {
     }
 }
 
-/// A box to look for something in a list.
+/// A box to look for something in a list. `name` says all of what is looked in.
 pub(super) fn search_box(
     hint: SharedString,
+    name: SharedString,
     colors: &Rc<Cell<Palette>>,
     typed: fn(&mut Shell, Said, &mut Window, &mut Context<Shell>),
     window: &mut Window,
@@ -129,8 +138,8 @@ pub(super) fn search_box(
 ) -> Entity<Line> {
     let of = colors.clone();
     let search = cx.new(|cx| {
-        let field = Line::new("", hint.clone(), 14., move || drawn_with(of.get()), cx);
-        field.whole(search::MOST, search::pasted).named(hint)
+        let field = Line::new("", hint, 13., move || drawn_with(of.get()), cx);
+        field.whole(search::MOST, search::pasted).named(name)
     });
     cx.subscribe_in(&search, window, move |this, _, said: &Said, window, cx| {
         typed(this, *said, window, cx);
@@ -152,12 +161,14 @@ pub(super) fn search_box(
 /// How wide a column is until the person changes it, in lengths of the text.
 fn usual_width(of: Field) -> f32 {
     match of {
-        Field::Name => 18.,
-        Field::Pid | Field::Threads => 6.,
-        Field::Processor | Field::Integrity => 7.,
-        Field::Moved => 8.,
-        Field::Cards => 9.,
-        Field::Private => 10.,
+        // The least there is of it: it has all that the others leave.
+        Field::Name => 14.,
+        Field::Pid => 4.,
+        Field::Processor | Field::Private | Field::Video | Field::OfCard(_) => 5.,
+        Field::Moved | Field::Traffic | Field::Borrowed => 5.75,
+        Field::Cards => 5.5,
+        Field::Threads | Field::Integrity => 5.,
+        Field::Engine => 8.5,
         Field::Created | Field::Account | Field::Company => 11.,
         Field::Path => 24.,
         _ => 14.,
@@ -174,7 +185,14 @@ impl Processes {
         cx: &mut Context<Shell>,
     ) -> Processes {
         let colors = Rc::new(Cell::new(colors));
-        let search = search_box(words::SEARCH.text(), &colors, Shell::typed, window, cx);
+        let search = search_box(
+            words::SEARCH_SHORT.text(),
+            words::SEARCH.text(),
+            &colors,
+            Shell::typed,
+            window,
+            cx,
+        );
         let mut widths = widths.unwrap_or_default();
         widths.retain(|_, width| (WIDTHS.0..=WIDTHS.1).contains(width));
         Processes {
@@ -185,6 +203,9 @@ impl Processes {
             list: UniformListScrollHandle::new(),
             said: Steady::default(),
             aside: px(0.),
+            titled: Cell::default(),
+            faces: Faces::default(),
+            tiles: Tiles::default(),
             widths,
             drag: Default::default(),
             search,
@@ -272,6 +293,9 @@ impl Shell {
                 self.show_processes(Shown::Reading, cx);
             }
         }
+        if !self.is_looking_at_computer() {
+            self.performance.forget_programs();
+        }
         if !self.is_looking() {
             self.reader.forget_processes();
         }
@@ -293,7 +317,11 @@ impl Shell {
     pub(super) fn show_new_processes(&mut self, now: Instant, cx: &mut Context<Self>) {
         if let Some(hub) = &self.reader.hub {
             let shown = Snapshot::read(hub, now).map(Arc::new);
+            if let Shown::Value(snapshot) = &shown {
+                self.processes.tiles.note(snapshot);
+            }
             self.show_processes(shown, cx);
+            self.make_tiles(now);
         }
     }
 
@@ -316,6 +344,11 @@ impl Shell {
             Shown::Unavailable(lack) => Some(lack),
             _ => None,
         };
+        let last = self
+            .reader
+            .hub
+            .as_ref()
+            .and_then(|hub| hub.processes.last());
         let lost = processes.table.take(shown.value(), is_still, now);
         if processes.table.snapshot().is_none() {
             processes.last_chosen = was.clone();
@@ -323,7 +356,7 @@ impl Shell {
         if let Some(closer) = &mut processes.closer {
             match processes.table.snapshot() {
                 Some(snapshot) => closer.follow(snapshot),
-                None => closer.wait(lack),
+                None => closer.wait(lack, last, now),
             }
         }
         self.told_lost(lost, was, cx);
@@ -407,6 +440,17 @@ impl Shell {
         self.show_by([(VIEW, choice)], cx);
     }
 
+    /// Those that are shown, in order. What one card does is what all do where there is only that one.
+    pub(super) fn columns(&self) -> Vec<Field> {
+        let cards = self.processes.table.snapshot().map_or(0, |s| s.cards.len());
+        let mut columns = self.settings.columns();
+        columns.retain(|field| match field {
+            Field::OfCard(n) => cards > 1 && usize::from(*n) < cards,
+            _ => true,
+        });
+        columns
+    }
+
     /// By this column; the other way round if it was already (SM-REQ-409).
     fn sort_by(&mut self, field: Field, cx: &mut Context<Self>) {
         let how = self.settings.how();
@@ -414,9 +458,11 @@ impl Shell {
             true => !how.falling,
             false => field.is_number(),
         };
-        let place = crate::processes::field::COLUMNS
-            .iter()
-            .position(|c| *c == field);
+        self.sort_so(field, falling, cx);
+    }
+
+    fn sort_so(&mut self, field: Field, falling: bool, cx: &mut Context<Self>) {
+        let place = COLUMNS.iter().position(|c| *c == field);
         let order = (ORDER, usize::from(!falling));
         self.show_by([order, (SORT, place.unwrap_or_default())], cx);
         let word = match falling {
@@ -531,7 +577,11 @@ impl Shell {
         if let Some(hub) = &mut self.reader.hub {
             hub.read_again(of.id(), Instant::now());
         }
-        self.processes.closer = Some(Closer::new(of));
+        let mut closer = Closer::new(of);
+        if let Some(snapshot) = self.processes.table.snapshot() {
+            closer.follow(snapshot);
+        }
+        self.processes.closer = Some(closer);
     }
 
     /// What Enter and two presses do: a process is looked at closer, and a group opened or closed (SM-REQ-419).
@@ -682,6 +732,26 @@ impl Shell {
         }
     }
 
+    /// The one that is chosen is looked at closer, or not any more. Of a group it is the one that does the most.
+    fn look_or_not(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.processes.closer.is_some() {
+            return self.close_closer(window, cx);
+        }
+        let of = match self.processes.table.chosen_one() {
+            Some(Of::Process(of)) => of,
+            Some(Of::Group(of)) => {
+                let does = |e: &&Arc<Entry>| e.of.processor.value().unwrap_or(-1.);
+                let most = of.members.iter().max_by(|a, b| does(a).total_cmp(&does(b)));
+                let Some(most) = most else { return };
+                self.say(words::LOOK_IN_GROUP.with(&[&name_of_process(most)]), cx);
+                most.clone()
+            }
+            None => return self.say(words::NOTHING_CHOSEN.text(), cx),
+        };
+        self.look_closer(of);
+        cx.notify();
+    }
+
     fn close_closer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.processes.closer = None;
         self.focus_on(LIST, window, cx);
@@ -767,6 +837,12 @@ impl Shell {
     }
 
     fn widths_back(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let usual = COLUMNS.iter().enumerate().skip(1);
+        let usual = usual.map(|(n, _)| (COLUMN + n - 1, ITEMS[COLUMN + n - 1].default));
+        let other = usual.filter(|(item, choice)| self.settings.value(*item) != *choice);
+        for (item, choice) in other.collect::<Vec<_>>() {
+            self.show_by([(item, choice)], cx);
+        }
         self.processes.widths.clear();
         self.processes.aside = px(0.);
         self.placed(window);

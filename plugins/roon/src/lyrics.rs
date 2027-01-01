@@ -1,11 +1,13 @@
-//! The words of what plays, until the person switches them off: Roon tells an extension none. AMLL's collection knows when each
-//! word is sung and what many lines mean ([`amll`]); lrclib.net has more songs ([`lrclib`]). Each can be switched off by itself.
-//! lrclib.net is told a song's title, artist, album and length, GitHub only which file of AMLL's is taken, and nobody anything
-//! about the person. Only the words of what plays are asked for, they stay on this computer, and none are in this program.
+//! The words of what plays, until the person switches them off: Roon tells an extension none. FinalLyrics is asked first
+//! ([`library`]), and the others only when it has none: AMLL's collection knows when each word is sung and what many lines mean
+//! ([`amll`]); lrclib.net has more songs ([`lrclib`]). Each can be switched off by itself. FinalLyrics and lrclib.net are told a
+//! song's title, artist, album and length, GitHub only which file of AMLL's is taken, and nobody anything about the person.
+//! Only the words of what plays are asked for, they stay on this computer, and none are in this program.
 //! What a song means where nobody has written it down is asked of Claude Code when the person wants that ([`translate`]).
 
 mod amll;
 mod file;
+mod library;
 mod lrclib;
 pub mod sheet;
 pub mod translate;
@@ -17,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use amll::Amll;
+use library::Library;
 use sheet::{Sheet, Site};
 use translate::Shelf;
 
@@ -76,6 +79,10 @@ impl Words {
     }
 }
 
+/// It did not answer, or not as it does.
+#[derive(Debug, PartialEq)]
+pub struct Silent;
+
 /// Asks for an address: the answer's status and body, or nothing.
 pub type Get = Arc<dyn Fn(&str) -> Option<(u32, Vec<u8>)> + Send + Sync>;
 
@@ -120,26 +127,51 @@ fn shorn<'a>(title: &'a str, known: &[&str], other: &[&str]) -> &'a str {
 /// Who is asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sites {
+    pub library: bool,
     pub amll: bool,
     pub lrclib: bool,
 }
 
 impl Sites {
-    /// What is told to whom while they are asked.
-    pub fn told(self) -> &'static str {
-        match (self.amll, self.lrclib) {
-            (true, true) => "歌名、歌手、专辑和时长会发给 lrclib.net；从 AMLL 只下载这首歌的歌词",
-            (true, false) => "从 AMLL 只下载这首歌的歌词",
-            (false, true) => "歌名、歌手、专辑和时长会发给 lrclib.net",
-            (false, false) => "两个来源都关掉了，不会去查",
-        }
+    pub fn any(self) -> bool {
+        self.library || self.amll || self.lrclib
     }
 
-    pub fn names(self) -> &'static str {
-        match (self.amll, self.lrclib) {
-            (true, true) => "AMLL 和 lrclib.net",
-            (true, false) => "AMLL",
-            _ => "lrclib.net",
+    fn of(all: &[(bool, &'static str)]) -> Vec<&'static str> {
+        all.iter().filter(|s| s.0).map(|s| s.1).collect()
+    }
+
+    /// What is told to whom while they are asked.
+    pub fn told(self) -> String {
+        let to = Sites::of(&[
+            (self.library, Site::Library.name()),
+            (self.lrclib, Site::Lrclib.name()),
+        ]);
+        let to = to.join("，没有时再发给 ");
+        let mut told = Vec::new();
+        if !to.is_empty() {
+            told.push(format!("歌名、歌手、专辑和时长会发给 {to}"));
+        }
+        if self.amll {
+            told.push("从 AMLL 只下载这首歌的歌词".into());
+        }
+        if told.is_empty() {
+            told.push("来源都关掉了，不会去查".into());
+        }
+        told.join("；")
+    }
+
+    /// Those that are asked, in that order.
+    pub fn names(self) -> String {
+        let mut names = Sites::of(&[
+            (self.library, Site::Library.name()),
+            (self.amll, Site::Amll.name()),
+            (self.lrclib, Site::Lrclib.name()),
+        ]);
+        let last = names.pop().unwrap_or_default();
+        match names.is_empty() {
+            true => last.into(),
+            false => format!("{} 和 {last}", names.join("、")),
         }
     }
 }
@@ -149,10 +181,18 @@ impl Sites {
 fn find(
     song: &Song,
     sites: Sites,
-    amll: &mut Amll,
+    (library, amll): (&mut Library, &mut Amll),
     get: &Get,
     soon: impl FnOnce(&Words),
 ) -> Option<(Words, bool)> {
+    let mut answered = true;
+    if sites.library {
+        match library.find(song, get) {
+            Ok(Some(sheet)) => return Some((Words::Timed(sheet.into()), true)),
+            Ok(None) => {}
+            Err(Silent) => answered = false,
+        }
+    }
     let mut own = lrclib::Found::default();
     if sites.lrclib {
         own = lrclib::find(song, get);
@@ -160,7 +200,7 @@ fn find(
             soon(words);
         }
     }
-    let mut all = own.words.is_some() || !sites.lrclib;
+    let mut all = answered && (own.words.is_some() || !sites.lrclib);
     let mut words = own.words.take();
     if sites.amll {
         let lines = match &words {
@@ -179,7 +219,7 @@ fn find(
                 };
             }
             Ok(None) => {}
-            Err(amll::Silent) => all = false,
+            Err(Silent) => all = false,
         }
     }
     if let Some(Words::Timed(sheet)) = &words {
@@ -234,7 +274,8 @@ fn mean(player: Arc<Mutex<Player>>, shelf: Shelf, song: Song, sheet: Arc<Sheet>)
 pub fn follow(player: Arc<Mutex<Player>>, get: Get, folder: PathBuf, rings: Receiver<()>) {
     std::thread::spawn(move || {
         let mut known = Known::default();
-        let (mut amll, shelf) = (Amll::new(&folder), Shelf::new(&folder));
+        let (mut library, mut amll) = (Library::default(), Amll::new(&folder));
+        let shelf = Shelf::new(&folder);
         let tell = |song: &Song, sites: Sites, mut words: Words| {
             if let Words::Timed(sheet) = &mut words {
                 shelf.fill(song, Arc::make_mut(sheet));
@@ -288,11 +329,13 @@ pub fn follow(player: Arc<Mutex<Player>>, get: Get, folder: PathBuf, rings: Rece
                         ends.fetch_or(!wanted, Ordering::Relaxed);
                         wanted.then(|| get(url)).flatten()
                     });
-                    let silent = amll.silent();
-                    let found = find(&song, sites, &mut amll, &get, soon);
+                    let silent = (library.silent, amll.silent());
+                    let ask = (&mut library, &mut amll);
+                    let found = find(&song, sites, ask, &get, soon);
                     if over.load(Ordering::Relaxed) {
                         // Nor is that the site's fault.
-                        amll.set_silent(silent);
+                        library.silent = silent.0;
+                        amll.set_silent(silent.1);
                         continue;
                     }
                     match found {
@@ -397,6 +440,7 @@ mod tests {
         let show = |lyrics| {
             lock(&player).set_look(Look {
                 lyrics,
+                library: false,
                 amll: false,
                 ..look
             });
@@ -443,6 +487,12 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let asks = asked.clone();
         let get = move |url: &str| {
+            if let Some(own) = url.strip_prefix(library::AT) {
+                let own = format!("library/{}", own.split('?').next().unwrap());
+                let known = all.iter().find(|a| a.0 == own);
+                asks.lock().unwrap().push(own);
+                return known.map(|a| (200, a.1.clone().into_bytes()));
+            }
             let (_, own) = url
                 .split_once("/api/")
                 .or(url.split_once("/main/"))
@@ -496,6 +546,7 @@ mod tests {
     }
 
     const BOTH: Sites = Sites {
+        library: false,
         amll: true,
         lrclib: true,
     };
@@ -504,7 +555,8 @@ mod tests {
         let folder = crate::tests::Folder::new();
         let mut soon = false;
         let mut amll = Amll::new(&folder.0);
-        let words = find(&lights(), sites, &mut amll, get, |_| soon = true);
+        let ask = (&mut Library::default(), &mut amll);
+        let words = find(&lights(), sites, ask, get, |_| soon = true);
         (words, soon)
     }
 
@@ -532,7 +584,7 @@ mod tests {
         let own = player.clone();
         let get = move |url: &str| {
             asks.send(url.to_string()).unwrap();
-            // It is switched off while lrclib.net answers.
+            // It is switched off while the first one answers.
             let look = lock(&own).look();
             lock(&own).set_look(Look {
                 lyrics: false,
@@ -545,7 +597,7 @@ mod tests {
         assert!(asked
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
-            .contains("/get?"));
+            .contains(library::AT));
         assert!(asked.recv_timeout(Duration::from_millis(400)).is_err());
         lock(&player).close();
     }
@@ -598,6 +650,7 @@ mod tests {
             ("raw-lyrics/1.ttml", ttml([1, 3, 5])),
         ];
         let one = |amll| Sites {
+            library: false,
             amll,
             lrclib: !amll,
         };
@@ -610,6 +663,59 @@ mod tests {
         let (words, _) = sheet(words);
         assert!(!soon && words.from == Site::Lrclib && words.is_by_word());
         assert_eq!(asked.lock().unwrap()[..], ["get"]);
+    }
+
+    #[test]
+    fn the_library_is_asked_first_and_alone_when_it_has_the_words() {
+        let all = Sites {
+            library: true,
+            ..BOTH
+        };
+        let others = || {
+            vec![
+                ("get", json!({"syncedLyrics": LINES_}).to_string()),
+                (INDEX, index()),
+                ("raw-lyrics/1.ttml", ttml([1, 3, 5])),
+            ]
+        };
+        let mut known = others();
+        known.push(("library/lyrics", ttml([1, 3, 5])));
+        let (get, asked) = sites(known);
+        let (words, soon) = found(all, &get);
+        let (words, whole) = sheet(words);
+        assert!(!soon && whole && words.from == Site::Library && words.is_by_word());
+        assert_eq!(words.verses[1].under, "灯火");
+        assert_eq!(asked.lock().unwrap()[..], ["library/lyrics"]);
+        // It has no times of them: the others have.
+        let mut plain = others();
+        plain.push(("library/lyrics", "<tt><body><p>we</p></body></tt>".into()));
+        let (get, asked) = sites(plain);
+        let (words, whole) = sheet(found(all, &get).0);
+        assert!(whole && words.from == Site::Amll);
+        assert_eq!(asked.lock().unwrap()[..2], ["library/lyrics", "get"]);
+        // It does not answer: so have the others, and it is asked again when the song is played again.
+        let (words, whole) = sheet(found(all, &sites(others()).0).0);
+        assert!(!whole && words.from == Site::Amll);
+    }
+
+    #[test]
+    fn it_is_said_who_is_told_what() {
+        let of = |library, amll, lrclib| Sites {
+            library,
+            amll,
+            lrclib,
+        };
+        assert_eq!(
+            of(true, true, true).names(),
+            "FinalLyrics、AMLL 和 lrclib.net"
+        );
+        assert_eq!(of(true, false, true).names(), "FinalLyrics 和 lrclib.net");
+        assert_eq!(of(false, true, false).names(), "AMLL");
+        let told = of(true, true, true).told();
+        assert_eq!(told, "歌名、歌手、专辑和时长会发给 FinalLyrics，没有时再发给 lrclib.net；从 AMLL 只下载这首歌的歌词");
+        assert_eq!(of(false, true, false).told(), "从 AMLL 只下载这首歌的歌词");
+        assert!(!of(false, false, false).any());
+        assert!(of(false, false, false).told().contains("关掉"));
     }
 
     #[test]
@@ -660,10 +766,12 @@ mod tests {
             for (amll_, lrclib) in [(true, false), (false, true), (true, true)] {
                 let begun = Instant::now();
                 let sites = Sites {
+                    library: false,
                     amll: amll_,
                     lrclib,
                 };
-                let words = find(&song, sites, &mut amll, &internet(), |_| ());
+                let ask = (&mut Library::default(), &mut amll);
+                let words = find(&song, sites, ask, &internet(), |_| ());
                 // Not the words themselves.
                 let told = match &words {
                     Some((Words::Timed(sheet), _)) => {

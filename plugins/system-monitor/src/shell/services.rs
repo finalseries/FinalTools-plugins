@@ -247,10 +247,7 @@ impl Shell {
 
     fn only_services(&mut self, only: Only, cx: &mut Context<Self>) {
         let services = &mut self.services;
-        services.only = match services.only == only {
-            true => Only::All,
-            false => only,
-        };
+        services.only = only;
         self.search_in::<OfServices>(cx);
     }
 

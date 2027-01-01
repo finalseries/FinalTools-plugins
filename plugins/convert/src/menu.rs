@@ -87,7 +87,12 @@ fn pictures() -> Vec<Item> {
         Item::more("压缩", smaller).only(&SMALLER),
         Item::more("旋转", turns.into()),
         into(formats),
+        item(To::Read),
         item(To::Bare).only(&BARE),
+        Item::more(
+            "去除纯色背景",
+            [false, true].map(|i| item(To::Cut(i))).into(),
+        ),
     ]
 }
 

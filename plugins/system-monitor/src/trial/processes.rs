@@ -11,7 +11,7 @@ use crate::metrics::cards::Had;
 use crate::metrics::details::{program, About, Details, Integrity};
 use crate::metrics::identity::{Identity, Sequence};
 use crate::metrics::outside::{Outside, SHORT};
-use crate::metrics::program::Claims;
+use crate::metrics::program::{Claims, Icon, Kind};
 use crate::metrics::sys::card::Engine;
 use crate::metrics::sys::list::{processor_count, Raw};
 use crate::source::Shown;
@@ -38,6 +38,9 @@ struct Made {
     /// Of each card: the share, and in MB its own memory and what is shared.
     #[serde(default)]
     cards: Vec<[f64; 3]>,
+    /// The path of a PNG that is its icon.
+    #[serde(default)]
+    icon: Option<String>,
 }
 
 /// They stay as they are for as long as the program runs.
@@ -143,12 +146,24 @@ pub fn details(id: &Identity) -> Option<Details> {
 
 /// What the file at that path says.
 pub fn about(path: &[u16]) -> Option<About> {
-    let of = all()?.iter().find(|p| units(&p.path) == path)?;
+    // What is started when the person signs in is known by the name of its device in the place of the drive.
+    let is = |p: &&Made| path == units(&p.path);
+    let is_below = |p: &&Made| {
+        let rest = p.path.get(2..).filter(|rest| rest.starts_with('\\'));
+        rest.is_some_and(|rest| path.ends_with(&units(rest)))
+    };
+    let is_device = path.starts_with(&units("\\Device\\"));
+    let all = all()?;
+    let below = || all.iter().filter(|_| is_device).find(is_below);
+    let of = all.iter().find(is).or_else(below)?;
     let said = |text: &str| Shown::Value(Outside::of(text, SHORT));
     Some(About::Said(Claims {
         description: said(&of.description),
         company: said(&of.company),
         version: said("1.0"),
-        icon: Shown::Value(None),
+        icon: Shown::Value(of.icon.as_ref().map(|path| Icon {
+            side: 64,
+            kind: Kind::Png(std::fs::read(path).expect("no such icon")),
+        })),
     }))
 }

@@ -17,6 +17,7 @@ use person::{has_word, pause, until, Person, Place, LONG};
 use sample::{again, Made, Sample};
 use serde_json::json;
 use system_monitor::clipboard;
+use system_monitor::metrics::sys::{card, plug};
 use system_monitor::processes::field::{Field, ALL, COLUMNS};
 use system_monitor::words::{self, Word};
 use windows::core::{w, Owned};
@@ -266,6 +267,17 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
     // What it is, and what there is of its file and its window, comes a little later.
     person.waits_for(TITLE, LONG);
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2"])]);
+    // Of each card only where there are several, and only of those there are.
+    let cards = plug::cards().expect("the cards").into_iter();
+    let cards = cards.filter(|c| !card::is_software(c).expect("which it is"));
+    let cards = match cards.count() {
+        1 => 0,
+        many => many,
+    };
+    let has = |f: &Field| match f {
+        Field::OfCard(n) => usize::from(*n) < cards,
+        _ => true,
+    };
     for (view, rows) in [
         (words::VIEW_GROUPS, vec![members.to_string(), own.clone()]),
         (words::VIEW_LIST, vec![own.clone()]),
@@ -286,13 +298,19 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
                 .map(|l| l.split('\t').collect())
                 .collect();
             assert_eq!(lines.len(), 2, "{text}");
-            assert_eq!((lines[0].len(), lines[1].len()), (13, 13), "{text}");
+            let fields: Vec<_> = COLUMNS
+                .iter()
+                .filter(|f| !f.is_private())
+                .filter(|f| has(f))
+                .collect();
+            let count = fields.len();
+            assert_eq!((lines[0].len(), lines[1].len()), (count, count), "{text}");
             let mut name = "a[U+202E]b <电脑名称> <IP 地址> x.exe".to_owned();
             if row != own {
                 name.push_str(&members);
             }
             assert_eq!(lines[1][0], name);
-            for (n, field) in COLUMNS.iter().filter(|f| !f.is_private()).enumerate() {
+            for (n, field) in fields.into_iter().enumerate() {
                 assert_eq!(lines[0][n], t(field.name()));
                 let word = words::COPY_CELL.with(&[&field.name().text()]);
                 let (_, text) = copies(&place, || menu(&word));
@@ -310,7 +328,9 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
 
     // One field at a time, with the keyboard alone.
     person.key(ENTER);
-    for (n, field) in ALL.into_iter().enumerate() {
+    let all: Vec<_> = ALL.into_iter().filter(has).collect();
+    let count = all.len();
+    for (n, field) in all.into_iter().enumerate() {
         let name = words::IS.with(&[&field.name().text(), ""]);
         until("field", LONG, || {
             let mut fields = person.rows().into_iter();
@@ -329,7 +349,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
         } else {
             is_clean(&copies(&place, press).1);
         }
-        if n + 1 < ALL.len() {
+        if n + 1 < count {
             person.goes_to(&t(words::DETAILS));
             person.key(DOWN);
         }
@@ -521,9 +541,13 @@ fn texts_of_others_are_that_and_leave_what_is_beside_them() {
         for view in [words::VIEW_GROUPS, words::VIEW_LIST, words::VIEW_TREE] {
             person.presses(&t(view));
             let row = own_place(&person, pid);
-            // The name is all of the first, and the number all of the next.
-            let start = format!("{said}，{}，", number(pid));
-            assert!(row.name.starts_with(&start), "{start}: {}", row.name);
+            // What its file says it is, then the name, and the number is all of the next.
+            let own = format!(" {said}，{}，", number(pid));
+            let (about, _) = row.name.split_once(&own).unwrap_or_else(|| {
+                panic!("{own}: {}", row.name);
+            });
+            let is_said = said_of(Field::Description, about);
+            assert!(row.name.contains(&format!("，{is_said}，")), "{}", row.name);
             if view == words::VIEW_GROUPS {
                 let start = format!("{said}{members}，");
                 let rows = rows(&person);
@@ -554,11 +578,7 @@ fn texts_of_others_are_that_and_leave_what_is_beside_them() {
                 .contains(&said_of(Field::Title, said))
                 .then_some(row)
         });
-        let beside = format!(
-            "，{}，{} ",
-            said_of(Field::Title, said),
-            t(words::OF_THREADS)
-        );
+        let beside = format!("，{}，{} ", said_of(Field::Title, said), t(words::OF_PATH));
         assert!(row.name.contains(&beside), "{beside}: {}", row.name);
     }
     person.quits();

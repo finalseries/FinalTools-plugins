@@ -1,7 +1,7 @@
 //! The page of the computer as a whole (06): what is chosen, what is looked at in the curves, and what the person does there.
 //! What there is to be shown is in [`crate::performance`]; [`list`], [`details`] and [`curves`] draw it.
 
-mod curves;
+pub(super) mod curves;
 mod details;
 mod list;
 #[cfg(test)]
@@ -9,27 +9,41 @@ mod tests;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{div, rems, AnyElement, Bounds, Context, Pixels, ScrollHandle, SharedString, Window};
 
 use super::controls::Region;
+use super::processes::time_of;
+use super::view::PAGE;
 use super::{Page, Shell};
-use crate::performance::items::Item;
-use crate::performance::{Entry, Model, RANGES};
-use crate::processes::copy;
+use crate::performance::items::{Item, Key};
+use crate::performance::{Entry, Model, View, RANGES};
+use crate::processes::field::Field;
+use crate::processes::{copy, Snapshot};
 use crate::settings::{EACH, RANGE};
 use crate::words;
 use curves::Probe;
 use list::ITEMS;
 
 /// From this width on, in lengths of the text, what is chosen is beside the list and not below it.
-const WIDE: f32 = 62.;
+const SPLIT: f32 = 38.;
+/// And from this on there is room for more round everything.
+const WIDE: f32 = 58.;
 
 #[derive(Default)]
 pub struct Performance {
     pub model: Model,
+    /// What it was when the person stopped it, and the time then. What is read is still taken down in `model`.
+    stopped: Option<(Box<Model>, i64)>,
+    /// Which curves of a card are shown. It begins with the busiest engine each time.
+    engines: View,
+    /// What the programs do, for those that do the most of what is chosen.
+    programs: Option<Arc<Snapshot>>,
+    /// How the numbers come about is told below them.
+    is_explained: bool,
     /// Whether the interfaces that are no hardware are shown. It is not kept (SM-REQ-629).
     with_virtual: bool,
     /// Which of the logical processors the keyboard is at.
@@ -45,6 +59,31 @@ pub struct Performance {
     pub word: SharedString,
 }
 
+impl Performance {
+    /// What is on the page.
+    pub fn seen(&self) -> &Model {
+        self.stopped.as_ref().map_or(&self.model, |(of, _)| of)
+    }
+
+    /// Whether it is another.
+    fn choose(&mut self, id: u32) -> bool {
+        let is_other = self.model.choose(id);
+        let stopped = self.stopped.as_mut().map(|(of, _)| of.choose(id));
+        stopped.unwrap_or(is_other)
+    }
+
+    /// Whether programs do anything with what is chosen, and that goes on.
+    pub fn has_programs(&self) -> bool {
+        let is_battery = |i: &Item| i.key == Key::Battery;
+        self.stopped.is_none() && !self.model.chosen().is_some_and(is_battery)
+    }
+
+    /// Nobody looks at them any more.
+    pub fn forget_programs(&mut self) {
+        self.programs = None;
+    }
+}
+
 impl Shell {
     fn range(&self) -> Duration {
         RANGES[self.settings.value(RANGE)]
@@ -54,31 +93,55 @@ impl Shell {
         self.settings.value(EACH) == 1
     }
 
+    fn view(&self) -> View {
+        match self.chosen_item().map(|i| &i.key) {
+            Some(Key::Processors) if self.is_each() => View::Each,
+            Some(Key::Card(_)) => self.performance.engines,
+            _ => View::Whole,
+        }
+    }
+
     /// Whether the list stays where it is while the rest is scrolled.
     pub(super) fn is_split(&self, window: &Window) -> bool {
         self.page == Page::Performance
             && !self.broken.contains(&self.page)
-            && window.viewport_size().width / window.rem_size() >= WIDE
+            && window.viewport_size().width / window.rem_size() >= SPLIT
+    }
+
+    /// How wide what is chosen can be, in lengths of the text.
+    fn room_for_details(&self, window: &Window) -> f32 {
+        let wide = window.viewport_size().width / window.rem_size() - 2. * PAGE;
+        match (self.is_split(window), wide + 2. * PAGE >= WIDE) {
+            (true, true) => wide - list::WIDTH[0] - 0.75 - 2.8,
+            (true, false) => wide - list::WIDTH[1] - 0.625 - 2.,
+            _ => wide - 2.,
+        }
     }
 
     pub(super) fn performance_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let list = self.items_view(window, cx);
         let details = self.details_view(window, cx);
         if self.is_split(window) {
+            let is_wide = window.viewport_size().width / window.rem_size() >= WIDE;
+            let (beside, above) = if is_wide { (1.4, 1.1) } else { (1., 0.875) };
             return div()
                 .size_full()
+                .px(rems(PAGE))
+                .pb_4()
                 .flex()
+                .gap(rems(if is_wide { 0.75 } else { 0.625 }))
                 .child(list)
                 .child(
-                    div()
+                    self.ground()
                         .id("performance-details")
                         .flex_1()
                         .min_w_0()
                         .h_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.page_scroll)
-                        .p_4()
-                        .child(div().max_w(rems(56.)).child(details)),
+                        .px(rems(beside))
+                        .py(rems(above))
+                        .child(details),
                 )
                 .into_any_element();
         }
@@ -87,7 +150,7 @@ impl Shell {
             .flex_col()
             .gap_3()
             .child(list)
-            .child(details)
+            .child(self.ground().p_4().child(details))
             .into_any_element()
     }
 
@@ -99,7 +162,7 @@ impl Shell {
             performance.model.look(hub, now);
         }
         // What was looked at has gone out at the left.
-        let start = performance.model.at().checked_sub(range);
+        let start = performance.seen().at().checked_sub(range);
         let is_past = |probe: &Probe| probe.is_before(start);
         if performance.probe.as_ref().is_some_and(is_past) {
             performance.probe = None;
@@ -119,8 +182,9 @@ impl Shell {
     fn choose_item(&mut self, id: u32, window: &Window, cx: &mut Context<Self>) {
         let is_split = self.is_split(window);
         let performance = &mut self.performance;
-        if performance.model.choose(id) {
+        if performance.choose(id) {
             performance.probe = None;
+            performance.engines = View::Whole;
             performance.seat = 0;
             performance.word = SharedString::default();
             if is_split {
@@ -138,7 +202,7 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let model = &self.performance.model;
+        let model = self.performance.seen();
         let rows = model.rows(self.performance.with_virtual);
         let ids: Vec<u32> = rows
             .iter()
@@ -160,14 +224,56 @@ impl Shell {
     }
 
     fn chosen_item(&self) -> Option<&Item> {
-        self.performance.model.chosen()
+        self.performance.seen().chosen()
+    }
+
+    /// It stays as it is until the person has it go on. Nothing is missing in the curves then.
+    fn stop_or_go_on(&mut self, cx: &mut Context<Self>) {
+        let performance = &mut self.performance;
+        performance.stopped = match performance.stopped {
+            Some(_) => None,
+            None => Some((Box::new(performance.model.clone()), crate::time::now())),
+        };
+        performance.probe = None;
+        let word = match &performance.stopped {
+            Some((_, at)) => words::PERFORMANCE_PAUSED.with(&[&time_of(*at)]),
+            None => words::RESUMED.text(),
+        };
+        self.read_aloud(&word);
+        cx.notify();
+    }
+
+    fn show_engines(&mut self, view: View, cx: &mut Context<Self>) {
+        self.performance.engines = view;
+        self.performance.probe = None;
+        self.performance.seat = 0;
+        cx.notify();
+    }
+
+    fn explain_or_not(&mut self, cx: &mut Context<Self>) {
+        self.performance.is_explained = !self.performance.is_explained;
+        cx.notify();
+    }
+
+    /// Takes in what the programs do now.
+    pub(super) fn show_programs(&mut self, now: Instant) {
+        let Some(hub) = &self.reader.hub else { return };
+        if self.performance.stopped.is_none() {
+            self.performance.programs = Snapshot::read(hub, now).value().map(Arc::new);
+        }
+    }
+
+    /// The programs with those first that do the most of it.
+    fn go_to_those_with_most(&mut self, of: Field, window: &mut Window, cx: &mut Context<Self>) {
+        self.order_by(of, cx);
+        self.go(Page::Processes, window, cx);
     }
 
     /// All that is said of what is chosen (SM-REQ-635).
     pub(super) fn copy_item(&mut self) {
-        let model = &self.performance.model;
+        let model = self.performance.seen();
         let Some(item) = model.chosen() else { return };
-        let lines = model.copied(item, self.range(), self.is_each());
+        let lines = model.copied(item, self.range(), self.view());
         self.copy(move |names| copy::lines(&lines, names));
     }
 

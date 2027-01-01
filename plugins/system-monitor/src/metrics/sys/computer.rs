@@ -1,9 +1,11 @@
 //! The memory and the battery.
 
 use std::mem::size_of;
+use std::time::Duration;
 
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 
 use super::lack;
 use crate::source::Lack;
@@ -15,6 +17,16 @@ pub struct Memory {
     pub available: u64,
     pub committed: u64,
     pub limit: u64,
+    pub running: Running,
+}
+
+/// What Windows tells with the memory: how much runs, and since when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Running {
+    pub processes: u32,
+    pub threads: u32,
+    /// Since Windows was started, the time asleep with it.
+    pub up: Duration,
 }
 
 pub fn memory() -> Result<Memory, Lack> {
@@ -33,6 +45,12 @@ pub fn memory() -> Result<Memory, Lack> {
         available: bytes(all.PhysicalAvailable),
         committed: bytes(all.CommitTotal),
         limit: bytes(all.CommitLimit),
+        running: Running {
+            processes: all.ProcessCount,
+            threads: all.ThreadCount,
+            // SAFETY: it only gives back a number.
+            up: Duration::from_millis(unsafe { GetTickCount64() }),
+        },
     })
 }
 

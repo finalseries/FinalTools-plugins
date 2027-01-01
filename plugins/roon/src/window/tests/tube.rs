@@ -13,6 +13,7 @@ use crate::tube::{
     shelf::LIBRARY, Ad, Linking, Lists, Own, Picks, Plan, Saving, Standing, Unpicked, Went, Who,
     Why, OUTPUT,
 };
+use crate::window::panel::Tab;
 
 /// The panel with YouTube as the source, and nothing to play yet.
 fn tube(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
@@ -1264,4 +1265,136 @@ fn claude_chooses_once_the_person_wants_it(cx: &mut TestAppContext) {
     // Who opens the player later is not taken to them once more.
     stands(picks(Picks::There(CLAUDES)), &t, &board, cx);
     assert!(board.update(cx, |b, _| b.guess_at != CLAUDES));
+}
+
+fn tab(board: &Entity<Board>, cx: &mut VisualTestContext) -> Tab {
+    board.update(cx, |b, _| b.panel.as_ref().unwrap().tab)
+}
+
+#[gpui::test]
+fn a_song_of_those_that_play_next_brings_its_words(cx: &mut TestAppContext) {
+    for source in [Source::Roon, Source::YouTube] {
+        let (mut t, board, cx) = tube(cx);
+        if source == Source::Roon {
+            from(source, &t, &board, cx);
+            t.zones(json!([zone(1, "playing", "歌", 30)]), &board, cx);
+        } else {
+            zoned("playing", true, &mut t, &board, cx);
+        }
+        let ask = board.update(cx, |b, _| b.player().queue().unwrap().ask);
+        let items: Vec<Value> = (7..10).map(|n| json!({"queue_item_id": n})).collect();
+        let items = Some(crate::queue::items(&json!({"items": items})));
+        t.news(News::Queue { ask, items }, &board, cx);
+        t.ordered();
+        click("tab-next", cx);
+        let one = at("row-0", cx).origin + point(px(120.), px(20.));
+        cx.simulate_click(one, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!((tab(&board, cx), t.ordered().len()), (Tab::Next, 0));
+        click_twice("row-0", cx);
+        assert_eq!((tab(&board, cx), t.ordered().len()), (Tab::Words, 1));
+        click("tab-next", cx);
+        click_in("row-1", "play-from-1", cx);
+        assert_eq!((tab(&board, cx), t.ordered().len()), (Tab::Words, 1));
+        // Who does not want them stays where they are.
+        click("tab-next", cx);
+        board.update(cx, |b, cx| b.lyrics(cx));
+        press("down enter", &board, cx);
+        assert_eq!((tab(&board, cx), t.ordered().len()), (Tab::Next, 1));
+    }
+}
+
+#[gpui::test]
+fn a_song_that_may_be_liked_brings_its_words_once_it_plays(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    let acted = |t: &Test, cx: &mut VisualTestContext| {
+        until(&board, cx, |b| !b.guess.acting());
+        t.done().len()
+    };
+    let chooses: [fn(&Entity<Board>, &mut VisualTestContext); 4] = [
+        |_, cx| click_twice("row-1", cx),
+        |board, cx| press("down enter", board, cx),
+        |_, cx| click("guess-play", cx),
+        |_, cx| {
+            click_in("row-0", "entry-more", cx);
+            click("similar", cx);
+        },
+    ];
+    for choose in chooses {
+        zoned("stopped", false, &mut t, &board, cx);
+        click("tab-next", cx);
+        until(&board, cx, guessed);
+        choose(&board, cx);
+        assert_eq!(acted(&t, cx), 1);
+        // There is nothing to sing yet.
+        assert_eq!(tab(&board, cx), Tab::Next);
+        zoned("playing", true, &mut t, &board, cx);
+        assert_eq!(tab(&board, cx), Tab::Words);
+        // Only that once.
+        click("tab-next", cx);
+        zoned("paused", true, &mut t, &board, cx);
+        assert_eq!(tab(&board, cx), Tab::Next);
+    }
+}
+
+#[gpui::test]
+fn what_goes_into_a_list_or_does_not_play_brings_no_words(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    stands(signed(), &t, &board, cx);
+    let again = |t: &mut Test, cx: &mut VisualTestContext| {
+        zoned("stopped", false, t, &board, cx);
+        click("tab-next", cx);
+        until(&board, cx, guessed);
+    };
+    again(&mut t, cx);
+    for one in ["save-to", "love"] {
+        click_in("row-0", "entry-more", cx);
+        click(one, cx);
+        until(&board, cx, |b| !b.guess.acting());
+    }
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Next);
+    // What was chosen did not come, and something else plays later.
+    again(&mut t, cx);
+    click_twice("row-1", cx);
+    let (text, wrong) = ("放不了".into(), true);
+    board.update(cx, |b, cx| b.say(Told { text, wrong }, cx));
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Next);
+    // The words were switched off meanwhile, and on again later.
+    again(&mut t, cx);
+    click_twice("row-1", cx);
+    board.update(cx, |b, cx| b.lyrics(cx));
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Next);
+    board.update(cx, |b, cx| b.lyrics(cx));
+    zoned("paused", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Next);
+    // The person went elsewhere meanwhile.
+    again(&mut t, cx);
+    click_twice("row-1", cx);
+    click("tab-lists", cx);
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Lists);
+}
+
+#[gpui::test]
+fn what_comes_after_the_song_leaves_the_list_there(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    let mut one = zone(1, "playing", "歌", 30);
+    one["zone_id"] = json!(OUTPUT);
+    one["outputs"][0]["output_id"] = json!(OUTPUT);
+    one["queue_items_remaining"] = json!(1);
+    one["settings"] = json!({"shuffle": false, "loop": "disabled", "auto_radio": false});
+    t.zones(json!([one]), &board, cx);
+    click("tab-next", cx);
+    until(&board, cx, guessed);
+    click("add-0", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    click_in("row-0", "entry-more", cx);
+    click("after", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(tab(&board, cx), Tab::Next);
+    click_twice("row-0", cx);
+    assert_eq!(tab(&board, cx), Tab::Words);
 }

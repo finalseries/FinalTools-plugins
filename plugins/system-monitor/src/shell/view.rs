@@ -3,20 +3,42 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use gpui::accesskit::Live;
+use gpui::accesskit::{Action, Live};
 use gpui::prelude::*;
-use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
+use gpui::{
+    div, img, linear_color_stop, linear_gradient, px, relative, rems, rgb, text, AnyElement,
+    Context, FontWeight, Role, SharedString, Window, WindowControlArea,
+};
 
-use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
+use super::controls::{switched_off, together, Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
+use super::icons::{self, icon, own};
 use super::links::OfLinks;
 use super::services::OfServices;
 use super::startup::OfStartup;
 use super::*;
 use crate::startup::change::Ask;
-use crate::theme::color;
+use crate::theme::{color, font};
 
-/// Narrower than this, in lengths of the text, the pages are listed at the top.
-pub const NARROW: f32 = 46.;
+/// The pages about the program itself have one place among the others.
+const ITSELF: [Page; 3] = [Page::Settings, Page::Privacy, Page::About];
+
+/// How high the bar at the top is, and how wide a button of the window. In lengths of the text, as all widths here.
+const TOP: f32 = 3.5;
+const CAPTION: f32 = 2.75;
+/// The room at both sides of a page.
+pub(super) const PAGE: f32 = 1.4;
+
+/// How the pages are at the top, from the most room to the least.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Room {
+    /// With the name of the program at the left.
+    All,
+    NoName,
+    /// Without their pictures.
+    Plain,
+    /// In lines of their own.
+    Below,
+}
 
 /// A line of its own for a screen reader, by a name that is there once.
 pub(super) fn words_of(name: impl Into<SharedString>, words: SharedString) -> gpui::Text {
@@ -28,9 +50,9 @@ impl Render for Shell {
         let colors = self.colors();
         self.controls.get_mut().begin();
         self.fit_search(window, cx);
-        let narrow = window.viewport_size().width / window.rem_size() < NARROW;
-
-        let list = self.list(narrow, cx);
+        let top = self.top(window, cx);
+        let itself = ITSELF.contains(&self.page).then(|| self.itself(cx));
+        let mark = self.administrator_view();
         let notices = self.notices_view(cx);
         let page = self.page_view(window, cx);
         let popup = self.popup_view(window, cx);
@@ -54,7 +76,9 @@ impl Render for Shell {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(mark)
             .children(notices)
+            .children(itself)
             .child(page);
         div()
             // Without one none of the keys counts that are for wherever nobody types.
@@ -62,11 +86,11 @@ impl Render for Shell {
             .size_full()
             .relative()
             .flex()
-            .when(narrow, |d| d.flex_col())
+            .flex_col()
             .bg(color(colors.paper))
             .text_color(color(colors.text))
-            .font_family("Microsoft YaHei UI")
-            .text_sm()
+            .font(font())
+            .text_size(rems(0.8125))
             .line_height(relative(1.5))
             .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &Previous, window, cx| window.focus_prev(cx)))
@@ -87,7 +111,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &PageUp, w, cx| this.scroll(|h| h / 2., w, cx)))
             .on_action(cx.listener(|this, _: &Home, w, cx| this.scroll(|_| px(1e6), w, cx)))
             .on_action(cx.listener(|this, _: &End, w, cx| this.scroll(|_| px(-1e6), w, cx)))
-            .child(list)
+            .child(top)
             .child(content)
             .children(popup)
             .children(question)
@@ -95,65 +119,301 @@ impl Render for Shell {
     }
 }
 
+/// How wide so many characters are at most, in lengths of the text: most are as wide as they are high.
+fn long(text: &str) -> f32 {
+    let of = |c: char| if c.is_ascii() { 0.5 } else { 0.84 };
+    text.chars().map(of).sum()
+}
+
+fn room(wide: f32, name: &str, pages: &[Page]) -> Room {
+    let names: f32 = pages.iter().map(|p| long(&p.name().text())).sum();
+    let count = pages.len() as f32;
+    let (plain, pictures) = (names + count * 1.8, names + count * 3.3);
+    // At the right, and as much at the left so that the pages are in the middle.
+    let right = 2.5 + 3. * CAPTION;
+    let left = 1.1 + 1.5 + 0.5 + long(name) + 1.;
+    match wide {
+        _ if wide >= pictures + 2. * f32::max(right, left) => Room::All,
+        _ if wide >= pictures + 3. + right => Room::NoName,
+        _ if wide >= plain + 3. + right => Room::Plain,
+        _ => Room::Below,
+    }
+}
+
+/// The picture of a page on its own colour.
+fn tile(page: Page, size: f32) -> gpui::Div {
+    let (name, from, to) = match page {
+        Page::Processes => (icons::processes, 0x4aa8ff, 0x0a6cff),
+        Page::Performance => (icons::performance, 0x5fe07f, 0x17a647),
+        Page::History => (icons::history, 0xffb84d, 0xf27a00),
+        Page::Startup => (icons::startup, 0xc08bff, 0x7a3dff),
+        Page::Services => (icons::services, 0xa9adb8, 0x6b707d),
+        Page::Links => (icons::links, 0x5ad8e6, 0x0093b8),
+        _ => (icons::more, 0xa2a2aa, 0x66666e),
+    };
+    let stop = |of: u32, at| linear_color_stop(color(of), at);
+    div()
+        .size(rems(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(rems(size * 0.29))
+        .bg(linear_gradient(180., stop(from, 0.), stop(to, 1.)))
+        .child(icon(name, size * 0.62, gpui::white()))
+}
+
 impl Shell {
-    /// The pages, and the mark of an administrator, which is always to be seen (SM-REQ-107).
-    fn list(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The bar by which the window is moved: its name, the pages, and its own buttons.
+    fn top(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
-        let tabs = PAGES.iter().enumerate();
+        let pages = PAGES.iter().filter(|p| !ITSELF.contains(p));
         #[cfg(feature = "trial")]
-        let tabs = tabs.filter(|(n, _)| *n > 1 || !crate::trial::wants("as-released"));
-        let tabs = tabs.map(|(n, page)| {
-            let page = *page;
-            let kind = Kind::Tab(self.page == page);
-            let go = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
-                this.go(page, window, cx)
-            };
-            self.control(page.key(), page.name().text(), kind, None, cx, go)
+        let pages = pages.filter(|p| {
+            !matches!(p, Page::Trial | Page::All) || !crate::trial::wants("as-released")
+        });
+        let pages: Vec<Page> = pages.copied().collect();
+        let wide = window.viewport_size().width / window.rem_size();
+        let name = title(self.elevated);
+        let room = room(wide, &name, &pages);
+        let has_name = matches!(room, Room::All | Room::Below);
+        let tabs = pages.iter().enumerate().map(|(n, page)| {
+            self.tab(*page, room < Room::Plain, cx)
                 .aria_position_in_set(n)
         });
-        let tabs = div()
+        let tabs = together(colors)
             .id("pages")
             .role(Role::TabList)
             .aria_label(words::PAGES.text())
-            .aria_size_of_set(PAGES.len())
-            .flex()
-            .when(!narrow, |d| d.flex_col())
-            .when(narrow, |d| d.flex_wrap())
-            .gap_1()
+            .aria_size_of_set(pages.len())
+            .occlude()
             .children(tabs.collect::<Vec<_>>());
-        let mark = self.elevated.then(|| {
-            div()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(color(colors.edge))
-                .text_xs()
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(words_of("administrator", words::ADMINISTRATOR.text())),
-                )
-                .child(words_of(
-                    "administrator-why",
-                    words::ADMINISTRATOR_WHY.text(),
-                ))
-                .children(self.ends_although().then(|| {
-                    let ends = words::ADMINISTRATOR_ENDS.text();
-                    div().child(words_of("administrator-ends", ends))
-                }))
-        });
+        let gear = self.gear(cx);
+        let name = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(img(own()).size(rems(1.5)).flex_none())
+            .when(has_name, |d| {
+                let of = div().truncate().text_size(rems(0.875));
+                d.child(of.font_weight(FontWeight::SEMIBOLD).child(name))
+            });
+        let (above, below) = match room {
+            Room::Below => (None, Some(tabs)),
+            _ => (Some(tabs), None),
+        };
         div()
             .flex_none()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
-            .bg(color(colors.side))
-            .border_color(color(colors.line))
-            .when(narrow, |d| d.w_full().border_b_1())
-            .when(!narrow, |d| d.w(rems(12.)).h_full().border_r_1())
-            .child(tabs)
-            .children(mark)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(rems(TOP))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(div().flex_1().min_w_0().pl(rems(1.1)).child(name))
+                    .children(above.map(|tabs| div().flex_none().child(tabs)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .child(gear)
+                            .child(self.captions(window, cx)),
+                    ),
+            )
+            .children(below.map(|tabs| div().flex().px_2().pb_2().child(tabs)))
+    }
+
+    fn tab(
+        &self,
+        page: Page,
+        has_picture: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let colors = self.colors();
+        let is_shown = self.page == page;
+        let name = page.name().text();
+        let picture = has_picture.then(|| tile(page, 1.3));
+        let on_it = match (is_shown, colors.contrast) {
+            (true, true) => colors.on_chosen,
+            (true, false) => colors.text,
+            _ => colors.faint,
+        };
+        let behind = match colors.contrast {
+            true => colors.chosen,
+            false => colors.raised,
+        };
+        let face = div()
+            .h(rems(1.95))
+            .px(rems(0.7))
+            .when(has_picture, |d| d.pl(rems(0.4)))
+            .flex()
+            .items_center()
+            .gap(rems(0.45))
+            .rounded(rems(0.56))
+            .text_color(color(on_it))
+            .when(is_shown, |d| {
+                d.bg(color(behind)).font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(is_shown && !colors.contrast, |d| d.shadow_sm())
+            .when(!is_shown, |d| d.hover(|d| d.text_color(color(colors.text))))
+            .children(picture)
+            .child(name.clone());
+        let go = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+            this.go(page, window, cx)
+        };
+        self.pressable(page.key().into(), Role::Tab, name, None, cx, go)
+            .aria_selected(is_shown)
+            .child(face)
+    }
+
+    /// To the pages about the program itself.
+    fn gear(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        let is_shown = ITSELF.contains(&self.page);
+        let (behind, on_it) = match (is_shown, colors.contrast) {
+            (true, true) => (color(colors.chosen), colors.on_chosen),
+            (true, false) => (color(colors.fill_hover), colors.text),
+            _ => (gpui::transparent_black(), colors.faint),
+        };
+        let face = div()
+            .size(rems(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(rems(0.56))
+            .bg(behind)
+            .when(!is_shown, |d| d.hover(|d| d.bg(color(colors.fill))))
+            .child(icon(icons::settings, 1.15, color(on_it)));
+        let name = Page::Settings.name().text();
+        let key = Page::Settings.key();
+        let tip = name.clone();
+        // It stands apart from the list of pages, and so it is none of its tabs.
+        let role = Role::Button;
+        self.pressable(key.into(), role, name, None, cx, |this, window, cx| {
+            this.go(Page::Settings, window, cx);
+        })
+        .occlude()
+        .when(is_shown, |d| {
+            d.aria_description(words::NOW_IS.with(&[&self.page.name().text()]))
+        })
+        .tooltip(self.tip(move || div().child(tip.clone()).into_any_element()))
+        .child(face)
+    }
+
+    /// Windows itself does what they do, by where they are. Only a screen reader presses them here.
+    fn captions(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        let is_large = window.is_maximized();
+        let (size, picture) = match is_large {
+            true => (words::AS_BEFORE, icons::as_before),
+            false => (words::MAXIMIZE, icons::larger),
+        };
+        let all = [
+            (WindowControlArea::Min, words::MINIMIZE, icons::smaller),
+            (WindowControlArea::Max, size, picture),
+            (WindowControlArea::Close, words::CLOSE, icons::close),
+        ];
+        let buttons = all.map(|(area, word, picture)| {
+            let press = cx.listener(move |this, _: &(), window, cx| match area {
+                WindowControlArea::Min => window.minimize_window(),
+                WindowControlArea::Max => window.zoom_window(),
+                _ => {
+                    if this.may_close(window, cx) {
+                        window.remove_window();
+                    }
+                }
+            });
+            div()
+                .id(("caption", picture.len()))
+                .role(Role::Button)
+                .aria_label(word.text())
+                .on_a11y_action(Action::Click, move |_, window, cx| press(&(), window, cx))
+                .window_control_area(area)
+                .occlude()
+                .w(rems(CAPTION))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|d| match area {
+                    WindowControlArea::Close => d.bg(rgb(0xc42b1c)),
+                    _ => d.bg(color(colors.fill)),
+                })
+                .child(icon(picture, 0.8, color(colors.text)))
+        });
+        div().h_full().flex().children(buttons)
+    }
+
+    /// The pages about the program itself, of which one is shown.
+    fn itself(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = ITSELF.iter().enumerate().map(|(n, page)| {
+            let page = *page;
+            let (key, name) = match page {
+                Page::Settings => ("page-general", words::GENERAL.text()),
+                _ => (page.key(), page.name().text()),
+            };
+            let kind = Kind::Tab(self.page == page);
+            self.control(key, name, kind, None, cx, move |this, window, cx| {
+                this.go(page, window, cx);
+            })
+            .aria_position_in_set(n)
+        });
+        let tabs = together(self.colors())
+            .id("pages-itself")
+            .role(Role::TabList)
+            .aria_label(Page::Settings.name().text())
+            .aria_size_of_set(ITSELF.len())
+            .children(tabs.collect::<Vec<_>>());
+        let row = div().flex_none().flex().justify_center();
+        row.px(rems(PAGE)).pb(rems(0.9)).child(tabs)
+    }
+
+    /// The mark of an administrator, which is always to be seen (SM-REQ-107).
+    fn administrator_view(&self) -> Option<impl IntoElement> {
+        let colors = self.colors();
+        self.elevated.then(|| {
+            div().flex_none().px(rems(PAGE)).pb_2().child(
+                div()
+                    .px_3()
+                    .py(rems(0.3))
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .rounded(rems(0.6))
+                    .bg(color(colors.fill))
+                    .when(colors.contrast, |d| {
+                        d.border_1().border_color(color(colors.edge))
+                    })
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(words_of("administrator", words::ADMINISTRATOR.text())),
+                    )
+                    .child(words_of(
+                        "administrator-why",
+                        words::ADMINISTRATOR_WHY.text(),
+                    ))
+                    .children(self.ends_although().then(|| {
+                        let ends = words::ADMINISTRATOR_ENDS.text();
+                        words_of("administrator-ends", ends)
+                    })),
+            )
+        })
     }
 
     fn notices_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -195,9 +455,10 @@ impl Shell {
                 .role(Role::Note)
                 .aria_label(notice.text.clone())
                 .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(color(colors.edge))
+                .rounded(rems(0.75))
+                .when(colors.contrast, |d| {
+                    d.border_1().border_color(color(colors.edge))
+                })
                 .bg(color(colors.notice))
                 .flex()
                 .flex_col()
@@ -222,8 +483,7 @@ impl Shell {
                 .max_h(relative(0.5))
                 .overflow_y_scroll()
                 .track_scroll(&self.notices_scroll)
-                .p_3()
-                .pb_0()
+                .px(rems(PAGE - 0.15))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -274,14 +534,18 @@ impl Shell {
                 Page::Performance if is_split => d.child(made),
                 // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
                 Page::Processes | Page::Startup | Page::Services | Page::Links => d
-                    .p_2()
+                    .px(rems(PAGE))
+                    .pb_4()
                     .child(div().min_h_full().flex().flex_col().child(made)),
                 _ => d
-                    .p_4()
+                    .px(rems(PAGE))
+                    .pb_4()
                     // The history has its items beside what is shown of one.
                     .child(
                         div()
-                            .max_w(rems(if page == Page::History { 76. } else { 48. }))
+                            .w_full()
+                            .when(page != Page::History, |d| d.mx_auto())
+                            .max_w(rems(if page == Page::History { 76. } else { 46. }))
                             .flex()
                             .flex_col()
                             .gap_4()
@@ -431,7 +695,8 @@ impl Shell {
                 .role(Role::Document)
                 .aria_label(words::INFO_TEXT.text())
                 .aria_value(info.clone())
-                .p_2()
+                .p_3()
+                .rounded(rems(0.6))
                 .border_1()
                 .border_color(color(colors.line))
                 .bg(color(colors.paper))
@@ -448,7 +713,8 @@ impl Shell {
                 .role(Role::Document)
                 .aria_label(words::SWITCH_ASK_COMMAND.text())
                 .aria_value(command.spoken())
-                .p_2()
+                .p_3()
+                .rounded(rems(0.6))
                 .border_1()
                 .border_color(color(colors.line))
                 .bg(color(colors.paper))
@@ -460,10 +726,11 @@ impl Shell {
                 )
                 .child(self.long_text(command))
         });
-        let cancel = self.button(
+        let cancel = self.control(
             CANCEL,
             cancel.text(),
-            Region::Question,
+            Kind::Main,
+            Some(Region::Question),
             cx,
             |this, window, cx| this.cancel(window, cx),
         );
@@ -473,6 +740,10 @@ impl Shell {
                 window.prevent_default();
             }
         });
+        let is_harmless = matches!(
+            asking.question,
+            Question::Enable(_) | Question::CopyInfo(_) | Question::CopyCommand(_)
+        );
         let answer = |name, word: Word, cx: &mut Context<Self>| {
             let is_other = name == OTHER;
             let (label, why) = match (&ending, &of_history) {
@@ -480,14 +751,20 @@ impl Shell {
                 (None, Some(words)) => (words[2].clone(), None),
                 (None, None) => (word.text(), None),
             };
-            let button = self.button_or_why(
-                name,
-                label,
-                why,
-                Region::Question,
-                cx,
-                move |this, window, cx| this.confirm(is_other, window, cx),
-            );
+            let kind = match why {
+                Some(_) => Kind::Off,
+                None if is_harmless => Kind::Button,
+                None => Kind::Warns,
+            };
+            let region = Some(Region::Question);
+            let does = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.confirm(is_other, window, cx)
+            };
+            let button = self.control(name, label, kind, region, cx, does);
+            let button = match why {
+                Some(why) => switched_off(button).aria_description(why),
+                None => button,
+            };
             // The press counts by when it began: one that was held down as the question came up is not an answer to it.
             button
                 .capture_any_mouse_down(cx.listener(|this, event, _, _| {
@@ -529,19 +806,24 @@ impl Shell {
             .aria_description(whole)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .occlude()
-            .w(rems(if is_ending { 38. } else { 30. }))
+            .w(rems(if is_ending { 38. } else { 27. }))
             .max_w(relative(0.94))
             .max_h(relative(0.94))
             .flex()
             .flex_col()
             .map(|d| match is_ending {
-                true => d.p_3().gap_2(),
-                false => d.p_4().gap_3(),
+                true => d.p_4().gap_2(),
+                false => d.p_5().gap_4(),
             })
-            .rounded_lg()
+            .rounded(rems(1.25))
             .border_1()
-            .border_color(color(colors.edge))
+            .border_color(color(if colors.contrast {
+                colors.edge
+            } else {
+                colors.line
+            }))
             .bg(color(colors.card))
+            .shadow_xl()
             .child(
                 div()
                     .id("question-text")
@@ -600,17 +882,20 @@ impl Shell {
             .size(px(1.))
     }
 
+    /// What belongs together, on a ground of its own.
     pub(super) fn card(&self) -> gpui::Div {
+        self.ground().p_4().flex().flex_col().gap_3()
+    }
+
+    pub(super) fn ground(&self) -> gpui::Div {
         let colors = self.colors();
         div()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(color(colors.line))
+            .rounded(rems(0.875))
             .bg(color(colors.card))
+            .map(|d| match colors.contrast {
+                true => d.border_1().border_color(color(colors.line)),
+                false => d.shadow_xs(),
+            })
     }
 
     pub(super) fn heading(&self, name: &'static str, words: SharedString) -> impl IntoElement {
