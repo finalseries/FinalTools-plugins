@@ -1,11 +1,13 @@
 //! The games of the other consoles, as ES-DE knows them: EmuDeck sets it up, and it says in files of its own which consoles there
-//! are, what a game is called, where its pictures are, and which emulator plays it. They are only read. An EmuDeck without it has
-//! the same folders and emulators, and ES-DE's own lists are here for it (`esde/README.md`).
+//! are, what a game is called, where its pictures are, and which emulator plays it. They are only read. Whoever has no ES-DE has
+//! the same folders, and its own lists are here for them (`esde/README.md`). Neither of the two has to be there: then the games are
+//! in the person's folders, and the emulators are those that they installed themselves.
 //!
 //! These games are played in a window of their emulator. Where EmuDeck has a script that starts it, that one is used: it brings
 //! the saves from the person's cloud first, and takes them there afterwards.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -16,6 +18,8 @@ use ft_plugin_guest::outlive;
 use sha2::{Digest, Sha256};
 
 use crate::find::{self, EmuDeck};
+use crate::setup::{self, Setup};
+use crate::win;
 
 /// ES-DE's own lists, for who does not have it, and where EmuDeck has what those look for elsewhere.
 const LISTS: &str = include_str!("esde/es_systems.xml");
@@ -26,6 +30,25 @@ const OWN: [&str; 3] = ["gba", "gb", "gbc"];
 const OTHERS: &str = "7z";
 /// Consoles of ES-DE's that are none.
 const NONE: [&str; 2] = ["emulators", "desktop"];
+/// What is not taken for a console in the person's own folders: a folder that is called so has programs in it, or is anything.
+const APART: [&str; 8] = [
+    "windows",
+    "windows3x",
+    "windows9x",
+    "dos",
+    "pc",
+    "ports",
+    "doom",
+    "quake",
+];
+/// Programs that are called like an emulator and may be anything. They are only taken from the place where it is known to be.
+const COMMON: [&str; 5] = [
+    "play.exe",
+    "player.exe",
+    "emulator.exe",
+    "fuse.exe",
+    "steam.exe",
+];
 /// What Windows opens by itself.
 const LINKS: [&str; 4] = ["lnk", "url", "bat", "cmd"];
 /// How deep in a console's folder is looked, how many games are taken at most, and how large a file of ES-DE's may be.
@@ -96,15 +119,33 @@ struct Desk {
     is_there: bool,
     program: PathBuf,
     data: PathBuf,
-    games: PathBuf,
+    /// The folder for games that it, or EmuDeck, has.
+    games: Option<PathBuf>,
+    /// The same, or the one of the person's that is laid out like it.
+    home: Option<PathBuf>,
     media: PathBuf,
+    shown: Vec<PathBuf>,
+    wide: bool,
+    /// All programs there are, once they were looked for.
+    around: OnceCell<Vec<PathBuf>>,
 }
 
 impl Desk {
-    fn of(deck: &EmuDeck) -> Desk {
-        let program = deck.own.join("EmulationStation-DE");
-        // EmuDeck's stands with all it has in one folder.
-        let data = program.join("ES-DE");
+    fn of(setup: &Setup) -> Desk {
+        let (program, data, usual) = match (&setup.deck, &setup.alone) {
+            (Some(deck), _) => {
+                let program = deck.own.join("EmulationStation-DE");
+                // EmuDeck's stands with all it has in one folder.
+                let data = program.join("ES-DE");
+                (program, data, Some(deck.games.clone()))
+            }
+            (None, Some(alone)) => {
+                // Where it has them when it was not told otherwise.
+                let usual = alone.data.parent().map(|p| p.join("ROMs"));
+                (alone.program.clone(), alone.data.clone(), usual)
+            }
+            (None, None) => Default::default(),
+        };
         // What it wrote stays when it is removed.
         let own = program.join("resources/systems/windows/es_systems.xml");
         let is_there = data.is_dir() && own.is_file();
@@ -113,11 +154,15 @@ impl Desk {
         let settings = settings.unwrap_or_default();
         let set = |name| setting(&settings, name).map(PathBuf::from);
         let media = set("MediaDirectory").filter(|p| p.is_absolute());
-        let games = set("ROMDirectory").filter(|p| p.is_absolute());
+        let games = set("ROMDirectory").filter(|p| p.is_absolute()).or(usual);
         Desk {
             is_there,
-            games: games.unwrap_or_else(|| deck.games.clone()),
+            home: games.clone().or_else(|| setup.laid_out()),
+            games,
             media: media.unwrap_or_else(|| data.join("downloaded_media")),
+            shown: setup.shown.clone(),
+            wide: setup.wide,
+            around: OnceCell::new(),
             program,
             data,
         }
@@ -146,15 +191,34 @@ impl Desk {
         [own, all].map(|f| self.is_there.then(|| read(&f.join(name))).flatten())
     }
 
-    fn folder(&self, system: &System) -> PathBuf {
-        let games = self.games.to_string_lossy();
-        tidy(Path::new(&system.path.replace("%ROMPATH%", &games)))
+    /// The folder that ES-DE has for a console.
+    fn folder(&self, system: &System) -> Option<PathBuf> {
+        Some(system.within(self.games.as_ref()?))
     }
 
-    fn list(&self, system: &str, folder: &Path) -> List {
-        let file = Path::new("gamelists").join(system).join("gamelist.xml");
-        // What is left of one that was removed says nothing any more.
-        let own = self.is_there.then(|| read(&self.data.join(file))).flatten();
+    /// All folders with games of a console: that one, and those in the person's own.
+    fn folders(&self, system: &System, own: &[PathBuf]) -> Vec<PathBuf> {
+        let mut folders: Vec<_> = self.folder(system).into_iter().collect();
+        // One that stands somewhere else is there once.
+        let moves = system.path.contains("%ROMPATH%");
+        for place in own.iter().filter(|_| moves && system.is_console()) {
+            // It may be the folder of this console itself.
+            let beside = place.parent().map(|p| system.within(p));
+            let is_it = beside.filter(|b| known_by(b) == known_by(place));
+            folders.push(is_it.unwrap_or_else(|| system.within(place)));
+        }
+        let mut seen = BTreeSet::new();
+        folders.retain(|f| seen.insert(known_by(f)));
+        folders
+    }
+
+    fn list(&self, system: &System, folder: &Path) -> List {
+        let file = Path::new("gamelists")
+            .join(&system.name)
+            .join("gamelist.xml");
+        // It is about that one folder. What is left of one that was removed says nothing any more.
+        let own = self.is_there && self.folder(system).as_deref() == Some(folder);
+        let own = own.then(|| read(&self.data.join(file))).flatten();
         let mut list = own.map_or_else(List::default, |l| list(&l, folder));
         // What other programs leave beside the games fills in what is missing.
         let beside = read(&folder.join("gamelist.xml"));
@@ -171,26 +235,43 @@ impl Desk {
         list
     }
 
-    /// The program that a name in a command stands for.
+    /// The program that a name in a command stands for: the one that the person showed, the one that the lists know of, or any that
+    /// is called so on this computer.
     fn emulator(&self, name: &str) -> Option<PathBuf> {
-        self.rule("emulator", name, &|entry| {
-            if !entry.contains(['\\', '/']) {
-                // One that Windows finds by itself.
-                let all = std::env::var_os("PATH")?;
-                return std::env::split_paths(&all)
-                    .map(|p| p.join(entry))
-                    .find(|p| p.is_file());
-            }
-            one(&tidy(Path::new(&filled(entry, &|name, _| {
-                self.place(name)
-            })?)))
-        })
+        let entries = self.entries("emulator", name);
+        let names = entries.iter().filter_map(|e| e.rsplit(['\\', '/']).next());
+        let names: Vec<_> = names.map(str::to_lowercase).collect();
+        let is_it = |path: &&PathBuf| {
+            let called = path.file_name().unwrap_or_default().to_string_lossy();
+            names.iter().any(|name| fits(&called, name))
+        };
+        let shown = self.shown.iter().filter(is_it).find(|p| p.is_file());
+        let listed = || entries.iter().find_map(|entry| self.program(entry));
+        let around = || {
+            let look = || self.wide.then(setup::programs).unwrap_or_default();
+            let all = self.around.get_or_init(look);
+            let mut all = all.iter().filter(|p| !COMMON.contains(&called(p).as_str()));
+            all.find(is_it).cloned()
+        };
+        shown.cloned().or_else(listed).or_else(around)
+    }
+
+    fn program(&self, entry: &str) -> Option<PathBuf> {
+        if !entry.contains(['\\', '/']) {
+            // One that Windows finds by itself.
+            let all = std::env::var_os("PATH")?;
+            return std::env::split_paths(&all)
+                .map(|p| p.join(entry))
+                .find(|p| p.is_file());
+        }
+        let place = filled(entry, &|name, _| self.place(name))?;
+        one(&tidy(Path::new(&place)))
     }
 
     /// A part of an emulator, as `RETROARCH` and `\\name_libretro.dll`: in the first of the places for them where it is.
     fn core(&self, name: &str, file: &str, emulator: &Path) -> Option<PathBuf> {
         let home = emulator.parent()?;
-        self.rule("core", name, &|entry| {
+        self.entries("core", name).iter().find_map(|entry| {
             let place = filled(entry, &|name, _| match name {
                 "EMUPATH" => Some(text(home)),
                 name => self.place(name),
@@ -201,39 +282,76 @@ impl Desk {
 
     fn place(&self, name: &str) -> Option<String> {
         match name {
-            "ESPATH" => Some(text(&self.program)),
-            "ROMPATH" => Some(text(&self.games)),
+            "ESPATH" => Some(text(&self.program)).filter(|p| !p.is_empty()),
+            "ROMPATH" => self.home.as_deref().map(text),
             _ => None,
         }
     }
 
-    fn rule(
-        &self,
-        kind: &str,
-        name: &str,
-        finds: &dyn Fn(&str) -> Option<PathBuf>,
-    ) -> Option<PathBuf> {
+    /// Where the lists say that an emulator, or its parts, may be.
+    fn entries(&self, kind: &str, name: &str) -> Vec<String> {
         let own = self.files("es_find_rules.xml").into_iter().flatten();
         let ours = (!self.is_there).then_some(RULES).into_iter();
         let ours = ours.chain([MORE_RULES]).map(Cow::Borrowed);
-        own.map(Cow::Owned).chain(ours).find_map(|file| {
-            let rules = roxmltree::Document::parse(&file).ok()?;
+        let mut entries = Vec::new();
+        for file in own.map(Cow::Owned).chain(ours) {
+            let Ok(rules) = roxmltree::Document::parse(&file) else {
+                continue;
+            };
             let of =
                 |n: &roxmltree::Node| n.has_tag_name(kind) && n.attribute("name") == Some(name);
-            let rule = rules.descendants().find(of)?;
-            // What is in the registry is of programs that were installed, and EmuDeck unpacks its own.
+            // What is in the registry is of programs that were installed. Those are found all the same.
             let there = |r: &roxmltree::Node| {
                 matches!(
                     r.attribute("type"),
                     Some("staticpath" | "systempath" | "corepath")
                 )
             };
-            rule.children()
-                .filter(there)
-                .flat_map(|r| r.children().filter(|e| e.has_tag_name("entry")))
-                .find_map(|e| finds(e.text()?.trim()))
-        })
+            let rule = rules.descendants().find(of);
+            let rules = rule.into_iter().flat_map(|r| r.children()).filter(there);
+            let all = rules.flat_map(|r| r.children().filter(|e| e.has_tag_name("entry")));
+            entries.extend(all.filter_map(|e| Some(e.text()?.trim().to_string())));
+        }
+        entries
     }
+}
+
+impl System {
+    /// Its folder in one for games.
+    fn within(&self, games: &Path) -> PathBuf {
+        let games = games.to_string_lossy();
+        tidy(Path::new(&self.path.replace("%ROMPATH%", &games)))
+    }
+
+    /// Not a computer whose programs would be opened by themselves.
+    fn is_console(&self) -> bool {
+        let opens = |(_, command): &(String, String)| command.contains("%EMULATOR_OS-SHELL%");
+        !APART.contains(&self.name.as_str()) && !self.commands.iter().all(opens)
+    }
+}
+
+/// A file's name, in small letters.
+fn called(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().to_lowercase()
+}
+
+/// Whether a file is called so. There may be a star in `name`, which is in small letters.
+fn fits(called: &str, name: &str) -> bool {
+    let called = called.to_lowercase();
+    match name.split_once('*') {
+        None => called == name,
+        Some((begins, ends)) => {
+            called.len() >= begins.len() + ends.len()
+                && called.starts_with(begins)
+                && called.ends_with(ends)
+        }
+    }
+}
+
+/// Whether one is in a folder, or is it, however the two are written.
+pub fn is_in(path: &Path, folder: &Path) -> bool {
+    Path::new(&known_by(path)).starts_with(known_by(folder))
 }
 
 fn text(path: &Path) -> String {
@@ -495,9 +613,14 @@ fn art(media: &Path, within: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Where the games are: the person may have told ES-DE another folder than EmuDeck's.
-pub fn roms(deck: &EmuDeck) -> PathBuf {
-    tidy(&Desk::of(deck).games)
+/// Where EmuDeck or ES-DE has the games: the person may have told ES-DE another folder than EmuDeck's.
+pub fn roms(setup: &Setup) -> Option<PathBuf> {
+    Desk::of(setup).games.map(|g| tidy(&g))
+}
+
+/// The folder that has one for every console, when there is any.
+pub fn home(setup: &Setup) -> Option<PathBuf> {
+    Desk::of(setup).home.map(|h| tidy(&h))
 }
 
 /// A console's folder for games, whether it is there yet or not.
@@ -508,80 +631,116 @@ pub struct Home {
     pub kinds: Vec<String>,
 }
 
-pub fn homes(deck: Option<&EmuDeck>) -> Vec<Home> {
-    let Some(deck) = deck else { return Vec::new() };
-    let desk = Desk::of(deck);
+/// Where games are to go. For whoever has no folder for them it is the one that is made then.
+pub fn homes(setup: &Setup) -> Vec<Home> {
+    let desk = Desk::of(setup);
+    let Some(games) = desk.home.clone().or_else(|| setup.made.clone()) else {
+        return Vec::new();
+    };
     let home = |system: System| Home {
-        folder: desk.folder(&system),
+        folder: system.within(&games),
         system: system.name,
         kinds: system.kinds,
     };
     desk.systems().into_iter().map(home).collect()
 }
 
+/// All folders that games of other consoles are read from.
+pub fn all_homes(setup: &Setup) -> Vec<Home> {
+    let desk = Desk::of(setup);
+    let homes = |system: System| {
+        let folders = desk.folders(&system, &setup.own).into_iter();
+        let home = move |folder| Home {
+            folder,
+            system: system.name.clone(),
+            kinds: system.kinds.clone(),
+        };
+        folders.map(home).collect::<Vec<_>>()
+    };
+    desk.systems().into_iter().flat_map(homes).collect()
+}
+
 /// Whether there is an emulator for a game, which may not be in its place yet.
-pub fn can_play(deck: &EmuDeck, system: &str, rom: &Path) -> bool {
-    let desk = Desk::of(deck);
+pub fn can_play(setup: &Setup, system: &str, rom: &Path) -> bool {
+    let desk = Desk::of(setup);
     let system = desk.systems().into_iter().find(|s| s.name == system);
     system.is_some_and(|s| choose(&desk, &s, rom).is_some())
 }
 
-/// All games in those folders that are not played in the panel.
-pub fn games(deck: &EmuDeck) -> Vec<Game> {
-    let desk = Desk::of(deck);
+/// All games in those folders that are not played in the panel. `near`: without those on the network.
+pub fn games(setup: &Setup, near: bool) -> Vec<Game> {
+    let desk = Desk::of(setup);
     let mut all: Vec<Game> = Vec::new();
     let mut seen = BTreeSet::new();
     for mut system in desk.systems() {
         if OWN.contains(&system.name.as_str()) {
             system.kinds.retain(|k| k == OTHERS);
         }
-        let folder = desk.folder(&system);
-        let found = look_in(&folder, &system.kinds);
-        if found.is_empty() {
-            continue;
-        }
-        let mut list = desk.list(&system.name, &folder);
-        for path in found {
-            let by = known_by(&path);
-            // Two consoles may be in one folder.
-            if all.len() >= MANY || !seen.insert(by.clone()) {
-                continue;
-            }
-            let listed = list.games.remove(&by).unwrap_or_default();
-            if listed.hidden {
-                continue;
-            }
-            let within = path.strip_prefix(&folder).unwrap_or(&path);
-            let is_folder = path.is_dir();
-            let stem = if is_folder {
-                within.to_path_buf()
-            } else {
-                within.with_extension("")
-            };
-            let media = desk.is_there.then(|| desk.media.join(&system.name));
-            let art = media.and_then(|m| art(&m, &stem));
-            let id = format!(
-                "{}\n{}",
-                system.name,
-                within.to_string_lossy().to_lowercase()
-            );
-            let id = Sha256::digest(id.as_bytes());
-            all.push(Game {
-                id: id.iter().take(12).map(|b| format!("{b:02x}")).collect(),
-                name: match listed.name.is_empty() {
-                    true => find::name(&path),
-                    false => listed.name,
-                },
-                away: Away {
-                    system: system.name.clone(),
-                    console: system.full.clone(),
-                    art: art.or_else(|| listed.image.filter(|i| i.is_file())),
-                },
-                path,
-            });
+        let folders = desk.folders(&system, &setup.own).into_iter();
+        for folder in folders.filter(|f| !(near && win::is_far(f))) {
+            add(&desk, &system, &folder, &mut all, &mut seen);
         }
     }
     all
+}
+
+/// The games of one console that are in this folder. Each is there once, wherever it is as well.
+fn add(
+    desk: &Desk,
+    system: &System,
+    folder: &Path,
+    all: &mut Vec<Game>,
+    seen: &mut BTreeSet<String>,
+) {
+    let found = look_in(folder, &system.kinds);
+    if found.is_empty() {
+        return;
+    }
+    let mut list = desk.list(system, folder);
+    for path in found {
+        let by = known_by(&path);
+        // Two consoles may be in one folder.
+        if all.len() >= MANY || !seen.insert(by.clone()) {
+            continue;
+        }
+        let listed = list.games.remove(&by).unwrap_or_default();
+        if listed.hidden {
+            continue;
+        }
+        let within = path.strip_prefix(folder).unwrap_or(&path);
+        let is_folder = path.is_dir();
+        let stem = if is_folder {
+            within.to_path_buf()
+        } else {
+            within.with_extension("")
+        };
+        let media = desk.is_there.then(|| desk.media.join(&system.name));
+        let art = media.and_then(|m| art(&m, &stem));
+        let id = format!(
+            "{}\n{}",
+            system.name,
+            within.to_string_lossy().to_lowercase()
+        );
+        let id = Sha256::digest(id.as_bytes());
+        let id: String = id.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        // A copy in another folder is the same game.
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        all.push(Game {
+            id,
+            name: match listed.name.is_empty() {
+                true => find::name(&path),
+                false => listed.name,
+            },
+            away: Away {
+                system: system.name.clone(),
+                console: system.full.clone(),
+                art: art.or_else(|| listed.image.filter(|i| i.is_file())),
+            },
+            path,
+        });
+    }
 }
 
 /// ES-DE itself, when it is on this computer: EmuDeck's, or one that was installed without it.
@@ -672,21 +831,11 @@ fn file(path: &Path) -> PathBuf {
 
 /// A path with a star in its last part, as `pcsx2-qt*.exe`: the first that there is.
 fn one(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
-    let Some((begins, ends)) = name.split_once('*') else {
+    let name = called(path);
+    if !name.contains('*') {
         return path.is_file().then(|| path.into());
-    };
-    let fits = |p: &PathBuf| {
-        let name = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        name.len() >= begins.len() + ends.len()
-            && name.starts_with(begins)
-            && name.ends_with(ends)
-            && p.is_file()
-    };
+    }
+    let fits = |p: &PathBuf| fits(&called(p), &name) && p.is_file();
     let all = fs::read_dir(path.parent()?).ok()?;
     let mut all: Vec<_> = all.flatten().map(|e| e.path()).filter(fits).collect();
     all.sort();
@@ -805,7 +954,8 @@ fn script(deck: &EmuDeck, program: &Path) -> Option<PathBuf> {
 
 /// How the game of a console is started here: as the person chose in ES-DE, or else with the first emulator that there is.
 fn choose(desk: &Desk, system: &System, rom: &Path) -> Option<Start> {
-    let list = desk.list(&system.name, &desk.folder(system));
+    let folder = desk.folder(system);
+    let list = folder.map_or_else(List::default, |f| desk.list(system, &f));
     let own = list.games.get(&known_by(rom)).and_then(|g| g.with.clone());
     let chosen = [own, list.with].into_iter().flatten();
     let chosen = chosen.flat_map(|label| system.commands.iter().filter(move |c| c.0 == label));
@@ -814,20 +964,35 @@ fn choose(desk: &Desk, system: &System, rom: &Path) -> Option<Start> {
         .find_map(|(_, command)| plan(desk, command, rom))
 }
 
-/// Starts a game in its emulator. What it says is for the person.
-pub fn start(deck: &EmuDeck, system: &str, rom: &Path) -> Result<(), String> {
-    let desk = Desk::of(deck);
+/// Why a game was not started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// There is nothing on this computer that plays it.
+    NoEmulator,
+    /// What to say to the person.
+    Words(String),
+}
+
+impl From<&str> for Trouble {
+    fn from(words: &str) -> Trouble {
+        Trouble::Words(words.into())
+    }
+}
+
+/// What starts a game in its emulator.
+pub fn ready(setup: &Setup, system: &str, rom: &Path) -> Result<Command, Trouble> {
+    let desk = Desk::of(setup);
     if !rom.exists() {
         return Err("找不到这个游戏的文件，它可能被移走了".into());
     }
     let system = desk.systems().into_iter().find(|s| s.name == system);
     let system = system.ok_or("现在认不出这台主机了，请重新打开复古游戏")?;
-    let start = choose(&desk, &system, rom);
-    let start = start.ok_or_else(|| {
-        let console = &system.full;
-        format!("还没有能玩 {console} 的模拟器，请先在 EmuDeck 里装好")
-    })?;
-    let mut command = command(deck, start);
+    let start = choose(&desk, &system, rom).ok_or(Trouble::NoEmulator)?;
+    Ok(command(setup.deck.as_ref(), start))
+}
+
+pub fn start(setup: &Setup, system: &str, rom: &Path) -> Result<(), Trouble> {
+    let mut command = ready(setup, system, rom)?;
     let done = outlive(&mut command, NO_WINDOW).spawn();
     done.map(drop).map_err(|_| "没能打开模拟器".into())
 }
@@ -851,7 +1016,7 @@ fn click(what: &str) -> Command {
     command
 }
 
-fn command(deck: &EmuDeck, start: Start) -> Command {
+fn command(deck: Option<&EmuDeck>, start: Start) -> Command {
     match start {
         Start::Open(path) => click(&text(&path)),
         Start::Run {
@@ -859,7 +1024,7 @@ fn command(deck: &EmuDeck, start: Start) -> Command {
             with,
             folder,
         } => {
-            let mut command = match script(deck, &program) {
+            let mut command = match deck.and_then(|d| script(d, &program)) {
                 Some(script) => {
                     let shell = r"System32\WindowsPowerShell\v1.0\powershell.exe";
                     let mut command = Command::new(windows().join(shell));
@@ -921,7 +1086,42 @@ pub mod tests {
   <game><path>./more/second.cso</path><altemulator>Two</altemulator></game>
 </gameList>"#;
 
-    /// An EmuDeck with ES-DE, a few games, and emulators that are none.
+    impl From<&EmuDeck> for Setup {
+        fn from(deck: &EmuDeck) -> Setup {
+            Setup {
+                deck: Some(deck.clone()),
+                ..Setup::default()
+            }
+        }
+    }
+
+    fn games(deck: &EmuDeck) -> Vec<Game> {
+        super::games(&deck.into(), false)
+    }
+
+    fn roms(deck: &EmuDeck) -> PathBuf {
+        super::roms(&deck.into()).unwrap()
+    }
+
+    /// Whether the lists that are here have this emulator for a console, and know what it is called.
+    pub fn plays(system: &str, emulator: &str) -> bool {
+        let desk = Desk::of(&Setup::default());
+        let systems = desk.systems();
+        let system = systems.iter().find(|s| s.name == system).unwrap();
+        let name = format!("%EMULATOR_{emulator}%");
+        let mut commands = system.commands.iter();
+        commands.any(|c| c.1.contains(&name)) && !desk.entries("emulator", emulator).is_empty()
+    }
+
+    /// Where it is on this computer.
+    pub fn finds(emulator: &str) -> Option<PathBuf> {
+        let setup = Setup {
+            wide: true,
+            ..Setup::default()
+        };
+        Desk::of(&setup).emulator(emulator)
+    }
+
     /// An EmuDeck that has nothing yet, and no ES-DE.
     pub fn bare_deck(own: &Temporary) -> EmuDeck {
         EmuDeck {
@@ -931,6 +1131,7 @@ pub mod tests {
         }
     }
 
+    /// An EmuDeck with ES-DE, a few games, and emulators that are none.
     pub fn deck(own: &Temporary) -> EmuDeck {
         let put = |path: &str, what: &[u8]| {
             let path = own.0.join(path);
@@ -1067,8 +1268,8 @@ pub mod tests {
         }
         // It has none of the emulators yet.
         let sea = deck.games.join("psp/Tower & Sea.iso");
-        let said = start(&deck, "psp", &sea).unwrap_err();
-        assert!(said.contains("PlayStation Portable 的模拟器"), "{said}");
+        let said = start(&(&deck).into(), "psp", &sea).unwrap_err();
+        assert_eq!(said, Trouble::NoEmulator);
         for (system, game, emulator) in [
             ("psp", "Tower & Sea.iso", "PPSSPP/PPSSPPWindows64.exe"),
             ("switch", "One.nsp", "eden-windows-msvc/eden.exe"),
@@ -1085,6 +1286,79 @@ pub mod tests {
                 panic!("{system}")
             };
             assert_eq!(known_by(&found), known_by(&program));
+        }
+    }
+
+    /// Without EmuDeck and ES-DE: the person's own folders, and an emulator from wherever it is.
+    #[test]
+    fn a_folder_of_ones_own_does_as_well() {
+        let own = Temporary::new();
+        let put = |path: &str| {
+            let path = own.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"x").unwrap();
+            path
+        };
+        let tower = put("mine/PSP/Tower.cso");
+        for other in [
+            "more/psp/Tower.cso",
+            "more/psp/Another.cso",
+            "apart/ps2/One.iso",
+            "apart/psp/Not.cso",
+            "mine/gba/Mine.gba",
+            "mine/windows/setup.lnk",
+            "mine/doom/setup.bat",
+            "mine/What.iso",
+        ] {
+            put(other);
+        }
+        let mut setup = Setup {
+            own: ["mine", "more", "apart/ps2"].map(|p| own.0.join(p)).into(),
+            ..Setup::default()
+        };
+        let games = super::games(&setup, false);
+        let about = games
+            .iter()
+            .map(|g| (g.away.system.as_str(), g.name.as_str()));
+        let about: BTreeSet<_> = about.collect();
+        // A copy is the same game, and a folder of one console is not one for all.
+        let all = [("ps2", "One"), ("psp", "Another"), ("psp", "Tower")];
+        assert_eq!((games.len(), about), (3, all.into()));
+        assert!(games.iter().any(|g| is_in(&g.path, &tower)));
+        assert_eq!(super::roms(&setup), None);
+        assert_eq!(home(&setup), Some(own.0.join("mine")));
+
+        assert!(!can_play(&setup, "psp", &tower));
+        assert_eq!(start(&setup, "psp", &tower), Err(Trouble::NoEmulator));
+        // One that is not for it does not count, and one that is gone neither.
+        let program = put("anywhere/PPSSPPWindows64.exe");
+        setup.shown = vec![
+            put("anywhere/pcsx2-qt.exe"),
+            own.0.join("PPSSPPWindows64.exe"),
+        ];
+        assert!(!can_play(&setup, "psp", &tower));
+        setup.shown.push(program.clone());
+        let desk = Desk::of(&setup);
+        let systems = desk.systems();
+        let psp = systems.iter().find(|s| s.name == "psp").unwrap();
+        let Some(Start::Run {
+            program: found,
+            with,
+            ..
+        }) = choose(&desk, psp, &tower)
+        else {
+            panic!()
+        };
+        assert_eq!((found, with), (program, vec![text(&tower)]));
+        assert!(can_play(&setup, "ps2", &own.0.join("apart/ps2/One.iso")));
+    }
+
+    #[test]
+    fn a_program_is_known_by_its_name() {
+        assert!(fits("PCSX2-QTx64.exe", "pcsx2-qt*.exe"));
+        assert!(fits("ares.EXE", "ares.exe"));
+        for other in ["pcsx2.exe", "ares.exe.lnk", "my ares.exe"] {
+            assert!(!fits(other, "ares.exe") && !fits(other, "pcsx2-qt*.exe"));
         }
     }
 
@@ -1105,7 +1379,7 @@ pub mod tests {
     }
 
     fn starts(deck: &EmuDeck, system: &str, game: &str) -> Option<Start> {
-        let desk = Desk::of(deck);
+        let desk = Desk::of(&deck.into());
         let systems = desk.systems();
         let system = systems.iter().find(|s| s.name == system).unwrap();
         choose(&desk, system, &deck.games.join(&system.name).join(game))
@@ -1162,11 +1436,11 @@ pub mod tests {
         );
         let link = at("roms\\ps3\\Link.lnk");
         assert_eq!(starts(&deck, "ps3", "Link.lnk"), Some(Start::Open(link)));
-        // No emulator at all: it is said which console it is.
-        let said = start(&deck, "psx", &at("roms/psx/alone.bin")).unwrap_err();
-        assert!(said.contains("Sony PlayStation 的模拟器"), "{said}");
-        let said = start(&deck, "psx", &at("roms/psx/gone.bin")).unwrap_err();
-        assert!(said.contains("移走"));
+        // No emulator at all.
+        let said = start(&(&deck).into(), "psx", &at("roms/psx/alone.bin")).unwrap_err();
+        assert_eq!(said, Trouble::NoEmulator);
+        let said = start(&(&deck).into(), "psx", &at("roms/psx/gone.bin")).unwrap_err();
+        assert!(matches!(said, Trouble::Words(w) if w.contains("移走")));
     }
 
     /// The signs of a command may be in the name of a folder, and a part of an emulator in the second place for them.
@@ -1195,7 +1469,7 @@ pub mod tests {
         let core = text(&more.join("psp.dll"));
         assert_eq!(with, ["-L".into(), core.clone(), text(&game)]);
         // There may be something before it in the same word.
-        let desk = Desk::of(&deck);
+        let desk = Desk::of(&(&deck).into());
         let command =
             r"%EMULATOR_MANY% --in=%BASENAME%CORE_%CORE_MANY%\psp.dll %BASENAME%CORE_a.cfg";
         let Some(Start::Run { with, .. }) = plan(&desk, command, &game) else {
@@ -1356,7 +1630,9 @@ pub mod tests {
             with: with.clone(),
             folder,
         };
-        let done = command(&deck, start).creation_flags(NO_WINDOW).output();
+        let done = command(Some(&deck), start)
+            .creation_flags(NO_WINDOW)
+            .output();
         let done = done.unwrap();
         let said = fs::read_to_string(launchers.join("said.txt"));
         let said = said.unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&done.stderr)));
@@ -1368,7 +1644,7 @@ pub mod tests {
     #[ignore = "looks at the EmuDeck of this computer"]
     fn mine() {
         let deck = EmuDeck::here().unwrap();
-        let desk = Desk::of(&deck);
+        let desk = Desk::of(&(&deck).into());
         println!("{} consoles", desk.systems().len());
         for game in games(&deck) {
             let systems = desk.systems();

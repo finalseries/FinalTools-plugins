@@ -1,5 +1,6 @@
 //! What the panel can show, as pictures to choose from in the settings. Both are the person's own: the wall with the covers of their
-//! games, and ES-DE with the theme they chose in it. What is missing of that is painted here.
+//! games, and their ES-DE as it was when the panel showed it last, or with the theme they chose in it. What is missing of that is
+//! painted here.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -395,7 +396,7 @@ mod tests {
         println!("{theme:?}");
         let began = std::time::Instant::now();
         let folder = Folder::new(&kept);
-        let games = crate::library::ids(&folder, crate::find::EmuDeck::here().as_ref());
+        let games = crate::library::ids(&folder, &crate::setup::Setup::here(&folder));
         println!("{} games {:?}", games.len(), began.elapsed());
         let looks = Looks::of(&folder, games, theme);
         println!("{:?}", began.elapsed());

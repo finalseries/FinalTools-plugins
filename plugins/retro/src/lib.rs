@@ -23,6 +23,7 @@ mod mail;
 mod picture;
 mod play;
 mod settings;
+mod setup;
 mod sort;
 #[allow(unsafe_code)]
 mod sound;
@@ -49,10 +50,10 @@ mod plugin {
     use ft_plugin_guest::{Host, Plugin, Remote};
 
     use crate::app::{self, Ask};
-    use crate::find::EmuDeck;
     use crate::kept::{Folder, CANNOT};
     use crate::looks::Looks;
     use crate::settings::{self, Now, Wish};
+    use crate::setup::Setup;
     use crate::{esde, library, win};
 
     /// Whether a window to choose a folder in is open. One is enough.
@@ -82,22 +83,23 @@ mod plugin {
         // A later one is to have the last word.
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let deck = EmuDeck::here();
-        let looks = esde::program(deck.as_ref()).map(|program| {
-            let games = library::ids(folder, deck.as_ref());
-            Looks::of(folder, games, esde::theme(&program))
+        let setup = Setup::here(folder);
+        let looks = esde::program(setup.deck.as_ref()).map(|program| {
+            let games = library::ids(folder, &setup);
+            // As it was the last time, or else as those who made the theme show it.
+            let own = Some(folder.es_de_file()).filter(|f| f.is_file());
+            Looks::of(folder, games, own.or_else(|| esde::theme(&program)))
         });
         *LOOKS.lock().unwrap_or_else(PoisonError::into_inner) = looks;
     }
 
     fn page(folder: &Folder) -> Page {
-        let deck = EmuDeck::here();
         let now = Now {
             looks: LOOKS.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             asks: ASKS.load(Ordering::Acquire),
             turned: TURNED.load(Ordering::Relaxed),
         };
-        settings::page(folder, deck.as_ref(), &now)
+        settings::page(folder, &Setup::here(folder), &now)
     }
 
     fn open(place: &Path) -> Result<(), String> {
@@ -166,7 +168,7 @@ mod plugin {
             if let Some(front) = settings::front(id, &value) {
                 return Ok(folder.set_front(front).map_err(|_| CANNOT)?);
             }
-            let wish = settings::wish(id, &folder, EmuDeck::here().as_ref());
+            let wish = settings::wish(id, &folder, &Setup::here(&folder));
             match wish.ok_or("这个文件夹已经不在列表里了")? {
                 Wish::Add => ask(folder, host.remote(), None),
                 Wish::Change(place) => ask(folder, host.remote(), Some((id.into(), place))),
@@ -174,7 +176,7 @@ mod plugin {
                     TURNED.fetch_add(1, Ordering::Relaxed);
                 }
                 Wish::Make => {
-                    let made = settings::make(&folder, win::documents().as_deref())?;
+                    let made = settings::make(&folder, Setup::here(&folder).made)?;
                     see(&folder);
                     app::ask(Ask::Look(Vec::new()));
                     open(&made)?;

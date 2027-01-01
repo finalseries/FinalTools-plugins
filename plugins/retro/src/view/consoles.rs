@@ -1,12 +1,11 @@
-//! The consoles that there are games of, each a shelf to choose from. While EmuDeck has none here yet: the one thing to be done next.
+//! The consoles that there are games of, each a shelf to choose from. While there is none of another console yet: how it comes here.
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, px, size, AnyElement, Bounds,
-    BoxShadow, ClickEvent, Context, Corners, Div, FontWeight, SharedString, Stateful, Window,
+    BoxShadow, ClickEvent, Context, Corners, Div, FontWeight, Stateful, Window,
 };
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use super::pages::{title, DISPLAY};
@@ -14,11 +13,8 @@ use super::parts::{self, icon, main, On};
 use super::stage::{layer, night, round};
 use super::{theme, Board, Game, Page};
 use crate::esde;
-use crate::find::EmuDeck;
 use crate::kept::Face;
 
-/// Where EmuDeck is had from.
-const EMUDECK: &str = "https://www.emudeck.com/";
 /// How often it is looked whether the person did what is asked of them.
 const AGAIN: Duration = Duration::from_secs(3);
 
@@ -34,13 +30,6 @@ pub struct Shelf {
     /// All of the console's name. Only this tells one from another.
     pub name: String,
     pub games: Vec<usize>,
-}
-
-/// What is still to be done for games of other consoles to be here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Next {
-    EmuDeck,
-    Games,
 }
 
 /// A console as people say it: whoever made it goes without saying, and so do its other names.
@@ -94,15 +83,9 @@ impl Board {
         }
     }
 
-    /// None when there are games of other consoles.
-    pub fn next(&self) -> Option<Next> {
-        if self.games.iter().any(Game::is_away) {
-            None
-        } else if self.emudeck.is_none() {
-            Some(Next::EmuDeck)
-        } else {
-            Some(Next::Games)
-        }
+    /// Whether there is no game of another console yet.
+    pub fn is_bare(&self) -> bool {
+        !self.games.iter().any(Game::is_away)
     }
 
     pub fn open_consoles(&mut self, cx: &mut Context<Self>) {
@@ -112,14 +95,14 @@ impl Board {
         let was = was.and_then(|name| self.shelves().iter().position(|s| s.name == name));
         self.shelf = was.unwrap_or(0);
         self.shelves_at.scroll_to_item(self.shelf);
-        self.check(cx);
-        // What the person does in EmuDeck is seen here by itself.
+        self.look_for_games();
+        // What the person puts into the folders is seen here by itself.
         self.checks = cx.spawn(async move |board, cx| loop {
             cx.background_executor().timer(AGAIN).await;
-            let goes = board.update(cx, |board, cx| {
+            let goes = board.update(cx, |board, _| {
                 let goes = board.page == Page::Consoles;
-                if goes && board.next().is_some() && board.done {
-                    board.check(cx);
+                if goes && board.is_bare() && board.done {
+                    board.look_for_games();
                 }
                 goes
             });
@@ -128,18 +111,6 @@ impl Board {
             }
         });
         self.changed(cx);
-    }
-
-    /// EmuDeck may have been installed just now, or a game put into its folders.
-    pub fn check(&mut self, cx: &mut Context<Self>) {
-        if !self.test {
-            self.emudeck = EmuDeck::here();
-        }
-        self.roms = self.emudeck.as_ref().map(esde::roms);
-        if self.emudeck.is_some() {
-            self.look_for_games();
-        }
-        cx.notify();
     }
 
     pub fn close_consoles(&mut self, cx: &mut Context<Self>) {
@@ -161,12 +132,11 @@ impl Board {
         }
     }
 
-    /// What the button of a step does. None when that has to be done elsewhere.
-    fn does(&self, next: Next) -> Option<(&'static str, &'static str, String)> {
-        let path = |p: &PathBuf| p.to_string_lossy().into_owned();
-        match next {
-            Next::EmuDeck => Some((parts::out, "打开 EmuDeck 官网", EMUDECK.into())),
-            Next::Games => Some((parts::folder, "打开游戏文件夹", path(self.roms.as_ref()?))),
+    /// Opens the folder for games, which is made for whoever has none.
+    fn open_roms(&mut self, cx: &mut Context<Self>) {
+        match self.roms.clone() {
+            Some(roms) => self.open_outside(&roms.to_string_lossy(), cx),
+            None => self.make_folder(cx),
         }
     }
 
@@ -174,11 +144,9 @@ impl Board {
         if matches!(key, "escape" | "backspace") {
             return self.close_consoles(cx);
         }
-        if let Some(next) = self.next() {
+        if self.is_bare() {
             if key == "enter" {
-                if let Some((_, _, what)) = self.does(next) {
-                    self.open_outside(&what, cx);
-                }
+                self.open_roms(cx);
             }
             return;
         }
@@ -203,10 +171,10 @@ impl Board {
     }
 
     pub fn consoles(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let page = match self.next() {
-            Some(_) if !self.looked && self.games.is_empty() && self.roms.is_some() => layer(),
-            Some(next) => self.step_page(next, cx),
-            None => self.shelves_page(window, cx),
+        let page = match self.is_bare() {
+            true if !self.looked && self.games.is_empty() => layer(),
+            true => self.bare_page(cx),
+            false => self.shelves_page(window, cx),
         };
         layer()
             .bg(theme::ground())
@@ -302,9 +270,10 @@ impl Board {
                     .top(px(25.))
                     .child("主机"),
             )
-            .when_some(self.does(Next::Games), |d, (name, words, what)| {
-                let button = parts::other("roms", name, Some(words.into()), On::Library)
-                    .on_click(cx.listener(move |b, _, _, cx| b.open_outside(&what, cx)));
+            .when(self.roms.is_some(), |d| {
+                let words = Some("打开游戏文件夹".into());
+                let button = parts::other("roms", parts::folder, words, On::Library)
+                    .on_click(cx.listener(|b, _, _, cx| b.open_roms(cx)));
                 d.child(div().absolute().right(px(28.)).top(px(20.)).child(button))
             })
     }
@@ -402,47 +371,28 @@ impl Board {
             .into_any_element()
     }
 
-    fn step_page(&mut self, next: Next, cx: &mut Context<Self>) -> Div {
-        let (head, words): (_, SharedString) = match next {
-            Next::EmuDeck => (
-                "其他主机的游戏，也放进来",
-                "用 EmuDeck 装好 PSP、PS2、NDS 等主机的模拟器，它们的游戏就会自动出现在这里。"
-                    .into(),
-            ),
-            Next::Games => (
-                "放进第一个游戏",
-                "把游戏拖到这里，会帮你放进对的文件夹。也可以自己放，比如 PSP 的放进 psp。".into(),
-            ),
+    fn bare_page(&mut self, cx: &mut Context<Self>) -> Div {
+        let words = match self.roms {
+            Some(_) => "打开游戏文件夹",
+            None => "建一个游戏文件夹",
         };
-        let number = next as usize;
-        let dots = (0..2).map(|n| {
-            div()
-                .w(px(if n == number { 22. } else { 7. }))
-                .h(px(7.))
-                .rounded_full()
-                .bg(match n <= number {
-                    true => theme::ink(),
-                    false => theme::well_on(),
-                })
-        });
-        let button = self.does(next).map(|(name, words, what)| {
-            main("next", name, words, On::Library)
-                .on_click(cx.listener(move |b, _, _, cx| b.open_outside(&what, cx)))
-        });
+        let button = main("next", parts::folder, words, On::Library)
+            .on_click(cx.listener(|b, _, _, cx| b.open_roms(cx)));
         // Where there is less room, all of it goes up a little.
         let up = (self.size.1 - own_window::hosted::LARGE.1) * 0.5;
+        let more = "也可以自己放：每台主机一个文件夹，比如 PSP 的放进 psp";
         layer()
             .flex()
             .flex_col()
             .items_center()
             .child(
                 div()
-                    .mt(px(70. + up))
+                    .mt(px(84. + up))
                     .w(px(660.))
                     .h(px(168.))
                     .child(self.windows()),
             )
-            .child(title(32.).mt(px(34.)).child(head))
+            .child(title(32.).mt(px(34.)).child("其他主机的游戏，也拖进来"))
             .child(
                 div()
                     .mt(px(8.))
@@ -451,25 +401,17 @@ impl Board {
                     .text_size(px(15.5))
                     .line_height(px(23.))
                     .text_color(theme::dim())
-                    .child(words),
+                    .child(
+                        "PSP、PS2、NDS 等都可以：会帮你放进对的文件夹，再用电脑上的模拟器打开。",
+                    ),
             )
-            .child(div().mt(px(26.)).h(px(44.)).children(button))
+            .child(div().mt(px(26.)).h(px(44.)).child(button))
             .child(
                 div()
-                    .absolute()
-                    .bottom(px(30.))
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(div().flex().gap(px(6.)).children(dots))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme::dim())
-                            .child(format!("第 {} 步，共 2 步", number + 1)),
-                    ),
+                    .mt(px(16.))
+                    .text_size(px(12.5))
+                    .text_color(theme::dim())
+                    .child(more),
             )
     }
 

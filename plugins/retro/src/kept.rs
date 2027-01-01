@@ -134,6 +134,8 @@ pub fn mark(art: &Path) -> Option<String> {
 const PLACES: &str = "places.json";
 /// What the panel shows, for the same reason in a file of its own.
 const FRONT: &str = "front.json";
+/// The emulators that the person showed.
+const EMULATORS: &str = "emulators.json";
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +240,41 @@ impl Folder {
     pub fn set_front(&self, front: Front) -> io::Result<()> {
         let all = serde_json::to_vec(&front).map_err(io::Error::other)?;
         put(&self.0.join(FRONT), &all)
+    }
+
+    /// What the person's ES-DE looked like when the panel showed it last.
+    pub fn es_de_file(&self) -> PathBuf {
+        self.0.join("es-de.png")
+    }
+
+    /// No larger than it is shown anywhere.
+    pub fn put_es_de(&self, picture: &image::RgbaImage) -> io::Result<()> {
+        const WIDE: u32 = 1280;
+        let (wide, high) = picture.dimensions();
+        let small = (wide > WIDE)
+            .then(|| image::imageops::thumbnail(picture, WIDE, (high * WIDE / wide).max(1)));
+        let mut all = io::Cursor::new(Vec::new());
+        let picture = small.as_ref().unwrap_or(picture);
+        let done = picture.write_to(&mut all, image::ImageFormat::Png);
+        done.map_err(io::Error::other)?;
+        put(&self.es_de_file(), all.get_ref())
+    }
+
+    /// The last one first.
+    pub fn emulators(&self) -> Vec<PathBuf> {
+        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
+        let kept = fs::read(self.0.join(EMULATORS)).ok().and_then(read);
+        kept.unwrap_or_default()
+    }
+
+    pub fn add_emulator(&self, program: &Path) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.emulators();
+        all.retain(|p| p != program);
+        all.insert(0, program.into());
+        all.truncate(50);
+        let all = serde_json::to_vec(&all).map_err(io::Error::other)?;
+        put(&self.0.join(EMULATORS), &all)
     }
 
     fn game(&self, id: &str) -> PathBuf {
@@ -491,6 +528,20 @@ pub mod tests {
         fs::create_dir(own.0.join(PLACES)).unwrap();
         assert!(folder.add_places(&more).is_err());
         assert!(own.0.join(PLACES).is_dir());
+    }
+
+    #[test]
+    fn emulators_that_were_shown_are_kept() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        assert!(folder.emulators().is_empty());
+        for one in ["C:/a.exe", "C:/b.exe", "C:/a.exe"] {
+            folder.add_emulator(Path::new(one)).unwrap();
+        }
+        assert_eq!(
+            folder.emulators(),
+            ["C:/a.exe", "C:/b.exe"].map(PathBuf::from)
+        );
     }
 
     #[test]

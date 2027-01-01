@@ -8,14 +8,15 @@ use ft_plugin_guest::core::settings::{Confirm, Group, Kind, Page, Preview, Row, 
 use sha2::{Digest, Sha256};
 
 use crate::esde;
-use crate::find::EmuDeck;
 use crate::kept::{Folder, Front, CANNOT};
 use crate::looks::Looks;
+use crate::setup::{self, Setup};
 use crate::win;
 
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
 const MADE: &str = "复古游戏";
-const CONSOLES: [&str; 3] = ["gba", "gb", "gbc"];
+/// What says there which folder is for what: their names are those of every other program, and not of people.
+const ABOUT: &str = "哪个文件夹放哪台主机.txt";
 /// How many folders are shown at a time.
 const SHOWN: usize = 30;
 /// What it means that a folder is not read any more.
@@ -42,11 +43,18 @@ pub fn made(documents: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Makes that folder, or finds it there, and has it read from now on.
-pub fn make(folder: &Folder, documents: Option<&Path>) -> Result<PathBuf, String> {
-    let made = made(documents).ok_or("找不到「文档」文件夹，请用「添加文件夹」选一个")?;
+pub fn make(folder: &Folder, made: Option<PathBuf>) -> Result<PathBuf, String> {
+    let made = made.ok_or("找不到「文档」文件夹，请用「添加文件夹」选一个")?;
+    // For every program that shows it: with the mark in front, and lines as Windows has them.
+    let mut about = String::from("\u{feff}把游戏放进对应的文件夹，打开复古游戏就会出现。\r\n\r\n");
     let make = || {
-        for console in CONSOLES {
+        for (console, called) in setup::folders() {
             std::fs::create_dir_all(made.join(console))?;
+            about += &format!("{console}\t{called}\r\n");
+        }
+        let file = made.join(ABOUT);
+        if !file.exists() {
+            std::fs::write(file, about)?;
         }
         folder.add_places(std::slice::from_ref(&made))
     };
@@ -106,7 +114,7 @@ pub struct Now {
     pub turned: usize,
 }
 
-pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
+pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
     let mut page = Page::new();
     if let Some(looks) = &now.looks {
         let [light, dark] = [0, 1].map(|n| page.picture(&looks.wall[n]));
@@ -136,9 +144,12 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
         });
     }
     let mut rows = Vec::new();
-    if let Some(deck) = deck {
-        let roms = esde::roms(deck);
-        let words = "EmuDeck（自动找到）";
+    let roms = esde::roms(setup);
+    if let Some(roms) = &roms {
+        let words = match setup.deck {
+            Some(_) => "EmuDeck（自动找到）",
+            None => "ES-DE（自动找到）",
+        };
         let open = button("打开文件夹");
         rows.push(row("emudeck".into(), words, &roms.to_string_lossy(), open));
     }
@@ -207,8 +218,8 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
     };
     let words = "放在哪里、叫什么名字都可以，里面的文件夹也会一起找";
     rows.push(row("add".into(), "添加文件夹", words, add));
-    if deck.is_none() && folders.is_empty() {
-        let words = "在「文档」里建好「复古游戏」，里面分 gba、gb、gbc，把游戏放进去就行";
+    if roms.is_none() && folders.is_empty() {
+        let words = "在「文档」里建好「复古游戏」，里面每台主机一个文件夹，把游戏放进去就行";
         rows.push(row(
             "make".into(),
             "还没有游戏文件夹？",
@@ -220,10 +231,10 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
     if !files.is_empty() {
         note += &format!("另外还读取单独加入的 {} 个游戏文件。", files.len());
     }
-    note += match deck {
-        Some(_) => "PSP、PS2 等其他主机的游戏，拖进面板就会问你要不要移到对的文件夹。",
-        None => "装了 EmuDeck 会自动找到它的文件夹，PSP、PS2 等其他主机的游戏也会一起出现。",
-    };
+    note += "PSP、PS2 等其他主机的游戏，拖进面板就会问你要不要移到对的文件夹。";
+    if setup.deck.is_none() {
+        note += "它们用你电脑上的模拟器打开，还没装的会告诉你去哪里装。";
+    }
     page.groups.push(Group {
         title: "游戏文件夹".into(),
         rows,
@@ -246,14 +257,14 @@ pub fn front(id: &str, value: &Value) -> Option<Front> {
 }
 
 /// What the button `id` is for. None when its folder is not there any more.
-pub fn wish(id: &str, folder: &Folder, deck: Option<&EmuDeck>) -> Option<Wish> {
+pub fn wish(id: &str, folder: &Folder, setup: &Setup) -> Option<Wish> {
     let place = |of: &str| folder.places().into_iter().find(|p| mark(p) == of);
     match id.split_once('-') {
         Some(("open", of)) => place(of).map(Wish::Open),
         Some(("change", of)) => place(of).map(Wish::Change),
         Some(("forget", of)) => place(of).map(Wish::Forget),
         _ => match id {
-            "emudeck" => deck.map(|d| Wish::Open(esde::roms(d))),
+            "emudeck" => esde::roms(setup).map(Wish::Open),
             "add" => Some(Wish::Add),
             "make" => Some(Wish::Make),
             "next" => Some(Wish::Next),
@@ -278,22 +289,24 @@ mod tests {
     fn whoever_has_no_folder_has_one_made() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0.join("own"));
-        let shown = page(&folder, None, &Now::default());
+        let shown = page(&folder, &Setup::default(), &Now::default());
         assert_eq!(shown.check(0), Ok(()));
         assert_eq!(titles(&shown), ["添加文件夹", "还没有游戏文件夹？"]);
-        assert_eq!(wish("make", &folder, None), Some(Wish::Make));
+        assert_eq!(wish("make", &folder, &Setup::default()), Some(Wish::Make));
         assert!(make(&folder, None).is_err() && folder.places().is_empty());
 
         let documents = own.0.join("Documents");
-        let place = make(&folder, Some(&documents)).unwrap();
+        let place = make(&folder, made(Some(&documents))).unwrap();
         assert!(place.starts_with(&documents) && place.join("gbc").is_dir());
+        let about = std::fs::read_to_string(place.join(ABOUT)).unwrap();
+        assert!(place.join("psx").is_dir() && about.contains("psx\tPS1\r\n"));
         // Once more is the same one.
         std::fs::write(place.join("gba/mine.gba"), b"x").unwrap();
-        assert_eq!(make(&folder, Some(&documents)), Ok(place.clone()));
+        assert_eq!(make(&folder, made(Some(&documents))), Ok(place.clone()));
         assert!(place.join("gba/mine.gba").is_file());
         assert_eq!(folder.places(), [place]);
         assert_eq!(
-            titles(&page(&folder, None, &Now::default())),
+            titles(&page(&folder, &Setup::default(), &Now::default())),
             ["复古游戏", "添加文件夹"]
         );
     }
@@ -311,7 +324,7 @@ mod tests {
         let deck = crate::esde::tests::deck(&own);
         let shown = page(
             &folder,
-            Some(&deck),
+            &(&deck).into(),
             &Now {
                 asks: true,
                 ..Now::default()
@@ -332,10 +345,15 @@ mod tests {
         assert_eq!((opens(&one), opens(&two)), (true, false));
         // One window to choose a folder in is enough.
         let changes = |shown: &Page| shown.takes(&format!("change-{}", mark(&two)), &pressed);
-        assert!(!changes(&shown) && changes(&page(&folder, None, &Now::default())));
+        assert!(!changes(&shown) && changes(&page(&folder, &Setup::default(), &Now::default())));
 
-        let asks =
-            |what: &str, place: &Path| wish(&format!("{what}-{}", mark(place)), &folder, None);
+        let asks = |what: &str, place: &Path| {
+            wish(
+                &format!("{what}-{}", mark(place)),
+                &folder,
+                &Setup::default(),
+            )
+        };
         assert_eq!(asks("open", &one), Some(Wish::Open(one.clone())));
         assert_eq!(asks("forget", &two), Some(Wish::Forget(two.clone())));
         assert_eq!(asks("change", &two), Some(Wish::Change(two.clone())));
@@ -352,10 +370,10 @@ mod tests {
         assert_eq!(asks("forget", &one), None);
         assert_eq!(folder.places(), [file]);
         assert_eq!(
-            wish("emudeck", &folder, Some(&deck)),
+            wish("emudeck", &folder, &(&deck).into()),
             Some(Wish::Open(deck.games.clone()))
         );
-        assert_eq!(wish("emudeck", &folder, None), None);
+        assert_eq!(wish("emudeck", &folder, &Setup::default()), None);
     }
 
     #[test]
@@ -369,7 +387,7 @@ mod tests {
         for turned in 0..14 {
             let shown = page(
                 &folder,
-                Some(&deck),
+                &(&deck).into(),
                 &Now {
                     turned,
                     ..Now::default()
@@ -386,7 +404,7 @@ mod tests {
         let titled = |turned| {
             titles(&page(
                 &folder,
-                None,
+                &Setup::default(),
                 &Now {
                     turned,
                     ..Now::default()
@@ -397,7 +415,7 @@ mod tests {
         assert!(titled(13).contains("第 391–401 个，一共 401 个"));
         // After the last come the first again, also when some went meanwhile.
         assert_eq!(titled(14), titled(0));
-        assert_eq!(wish("next", &folder, None), Some(Wish::Next));
+        assert_eq!(wish("next", &folder, &Setup::default()), Some(Wish::Next));
         for place in &all[SHOWN..] {
             folder.forget_place(place).unwrap();
         }
@@ -408,7 +426,10 @@ mod tests {
     fn what_the_panel_shows_is_asked_of_whoever_has_es_de() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0);
-        assert_eq!(titles(&page(&folder, None, &Now::default())).len(), 2);
+        assert_eq!(
+            titles(&page(&folder, &Setup::default(), &Now::default())).len(),
+            2
+        );
         let has = Now {
             looks: Some(Looks {
                 wall: [vec![1], vec![2; 2]].map(Arc::new),
@@ -417,7 +438,7 @@ mod tests {
             ..Now::default()
         };
         let chosen = || {
-            let shown = page(&folder, None, &has);
+            let shown = page(&folder, &Setup::default(), &has);
             // As it is sent.
             let sizes = shown.pictures.iter().map(|p| p.len() as u32).collect();
             let sent = Page {

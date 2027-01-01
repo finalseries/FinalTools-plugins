@@ -116,7 +116,10 @@ impl Desk {
                 self.number += 1;
                 let (number, news) = (self.number, self.news.clone());
                 let tell = move |said| news.send((number, said));
-                self.inside = Some(Inside::start(&self.program, nest, tell));
+                let folder = self.folder.clone();
+                // For the settings, which show what there is to choose from. The next one may do when this cannot be written.
+                let shows = move |picture| drop(folder.put_es_de(&picture));
+                self.inside = Some(Inside::start(&self.program, nest, shows, tell));
                 self.state = State::Begins;
                 cx.notify();
             }

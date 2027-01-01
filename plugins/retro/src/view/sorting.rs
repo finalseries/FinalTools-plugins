@@ -16,8 +16,9 @@ use super::stage::{layer, round};
 use super::{theme, Board, Page};
 use crate::carry::{carry, why, Trouble, Way};
 use crate::esde;
-use crate::find::{self, EmuDeck};
+use crate::find;
 use crate::kept::CANNOT;
+use crate::settings;
 use crate::sort::{sort, Batch, Sorted};
 
 /// How many consoles stand side by side.
@@ -68,13 +69,10 @@ impl Board {
     /// Takes what the person gave: what is played here stays where it is, and the rest is asked about.
     /// `placed`: the settings have them among the folders already, and the person may take them out again there.
     pub(super) fn take_in(&mut self, given: Vec<PathBuf>, placed: bool, cx: &mut Context<Self>) {
-        if !self.test {
-            self.emudeck = EmuDeck::here();
-            self.roms = self.emudeck.as_ref().map(esde::roms);
-        }
-        let deck = self.emudeck.clone();
+        self.look_around();
+        let setup = self.setup.clone();
         let sorted = cx.background_executor().spawn(async move {
-            let sorted = sort(deck.as_ref(), &given);
+            let sorted = sort(&setup, &given);
             (sorted, given)
         });
         cx.spawn(async move |board, cx| {
@@ -99,7 +97,6 @@ impl Board {
             own,
             batches,
             there,
-            needs,
         } = sorted;
         let nothing = own.is_empty() && there.is_empty();
         if !own.is_empty() {
@@ -119,19 +116,8 @@ impl Board {
         self.sorting.left.extend(batches);
         if !self.sorting.left.is_empty() {
             self.ask_console(cx);
-        } else if let Some(called) = needs {
-            // The page says how, one thing after the other.
-            if self.session.is_none() && nothing {
-                self.open_consoles(cx);
-            }
-            let what = called.map_or("其他主机".into(), |c| format!(" {c} "));
-            self.say_for(LONG, format!("这是{what}的游戏，要先装 EmuDeck 才能玩"), cx);
         } else if nothing {
-            let words = match self.emudeck {
-                Some(_) => "里面没有认得出来的游戏",
-                None => "里面没有能玩的游戏。支持 .gba、.gb、.gbc 和装着它们的 .zip",
-            };
-            self.say(words, cx);
+            self.say("里面没有认得出来的游戏", cx);
         }
         self.changed(cx);
     }
@@ -152,13 +138,12 @@ impl Board {
         let batch = self.sorting.left.front();
         let of =
             batch.and_then(|b| Some((b.consoles.get(b.guess?)?.clone(), &b.loads.first()?.main)));
-        let Some(((console, main), deck)) = of.zip(self.emudeck.clone()) else {
-            return;
-        };
+        let Some((console, main)) = of else { return };
+        let setup = self.setup.clone();
         let rom = console.folder.join(main.file_name().unwrap_or_default());
         let looks = cx
             .background_executor()
-            .spawn(async move { esde::can_play(&deck, &console.system, &rom) });
+            .spawn(async move { esde::can_play(&setup, &console.system, &rom) });
         self.sorting.asks = Some(cx.spawn(async move |board, cx| {
             let ready = looks.await;
             let _ = board.update(cx, |board, cx| {
@@ -194,6 +179,14 @@ impl Board {
             return;
         };
         let (folder, loads) = (console.folder.clone(), batch.loads.clone());
+        // The first game of whoever has no folder for them yet.
+        if self.roms.is_none() {
+            if let Err(words) = settings::make(&self.folder, self.setup.made.clone()) {
+                return self.say(words, cx);
+            }
+            crate::tell(&self.folder, &self.remote, None);
+            self.look_around();
+        }
         let moving = Moving {
             way: Arc::default(),
             over: Arc::default(),
@@ -404,7 +397,7 @@ impl Board {
             (Some(console), None) => {
                 let missing = (self.sorting.ready == Some(false)).then(|| {
                     let called = console.called;
-                    format!("还没装 {called} 的模拟器。先放好，再到 EmuDeck 里装上就能玩")
+                    format!("这台电脑上还没有 {called} 的模拟器。先放好，打开时会告诉你装哪个")
                 });
                 page.child(badge())
                     .child(

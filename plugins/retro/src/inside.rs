@@ -13,8 +13,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use image::RgbaImage;
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::*;
@@ -32,6 +35,11 @@ const UNSEEN: Duration = Duration::from_millis(900);
 const ENDS: Duration = Duration::from_secs(5);
 /// How long the end of our window waits until the other one is out of it.
 const LEAVES: Duration = Duration::from_millis(700);
+
+/// When pictures of it are taken, after it came: it may still read its games at first. Then it is one every now and then, for the
+/// person may have given it another theme.
+const PICTURES: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(8)];
+const AGAIN: Duration = Duration::from_secs(30);
 
 /// What is told of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,13 +60,18 @@ pub struct Inside {
 }
 
 impl Inside {
-    /// Starts `program` for this place, whose size it takes.
-    pub fn start(program: &Path, nest: Nest, tell: impl Fn(News) + Send + 'static) -> Inside {
+    /// Starts `program` for this place, whose size it takes. `shows` is given what it looks like, from time to time.
+    pub fn start(
+        program: &Path,
+        nest: Nest,
+        shows: impl Fn(RgbaImage) + Send + 'static,
+        tell: impl Fn(News) + Send + 'static,
+    ) -> Inside {
         let (ends, end) = channel();
         let program = program.to_path_buf();
         std::thread::spawn(move || {
             let said = match Guest::start(&program, HWND(nest.own as _)) {
-                Some(guest) => guest.stay(&nest, &end, &tell),
+                Some(guest) => guest.stay(&nest, &end, &shows, &tell),
                 None => News::Failed,
             };
             nest.child.store(0, Ordering::Release);
@@ -102,6 +115,53 @@ fn inner(window: HWND) -> (i32, i32) {
     // SAFETY: only asks.
     let _ = unsafe { GetClientRect(window, &mut r) };
     (r.right, r.bottom)
+}
+
+/// What a window of another program shows. None when that is nothing but one colour, as before it has drawn anything.
+fn picture(window: HWND) -> Option<RgbaImage> {
+    /// With what the graphics card drew.
+    const ALL: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
+    let (wide, high) = inner(window);
+    if wide < 1 || high < 1 {
+        return None;
+    }
+    let mut points = vec![0u8; wide as usize * high as usize * 4];
+    // SAFETY: what is made is let go of in turn, and there is room for as many points as are asked for.
+    let done = unsafe {
+        let screen = GetDC(None);
+        let on = CreateCompatibleDC(Some(screen));
+        let bits = CreateCompatibleBitmap(screen, wide, high);
+        let was = SelectObject(on, bits.into());
+        let printed = PrintWindow(window, on, ALL).as_bool();
+        SelectObject(on, was);
+        let mut how = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: wide,
+                // From the top.
+                biHeight: -high,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let to = points.as_mut_ptr().cast();
+        let lines = GetDIBits(on, bits, 0, high as u32, Some(to), &mut how, DIB_RGB_COLORS);
+        let _ = DeleteObject(bits.into());
+        let _ = DeleteDC(on);
+        ReleaseDC(None, screen);
+        printed && lines == high
+    };
+    let (points, _) = points.as_chunks_mut::<4>();
+    for point in points.iter_mut() {
+        *point = [point[2], point[1], point[0], 255];
+    }
+    let first = *points.first()?;
+    let differs = |p: &&[u8; 4]| p.iter().zip(first).any(|(a, b)| a.abs_diff(b) > 24);
+    let much = points.iter().filter(differs).count() > points.len() / 50;
+    let points = points.as_flattened().to_vec();
+    (done && much).then(|| RgbaImage::from_raw(wide as u32, high as u32, points))?
 }
 
 impl Guest {
@@ -215,7 +275,13 @@ impl Guest {
     }
 
     /// From its first moment to its last.
-    fn stay(self, nest: &Nest, end: &Receiver<Sender<()>>, tell: &impl Fn(News)) -> News {
+    fn stay(
+        self,
+        nest: &Nest,
+        end: &Receiver<Sender<()>>,
+        shows: &impl Fn(RgbaImage),
+        tell: &impl Fn(News),
+    ) -> News {
         let (own, place) = (HWND(nest.own as _), HWND(nest.place as _));
         let begun = Instant::now();
         let window = loop {
@@ -250,6 +316,9 @@ impl Guest {
         nest.child.store(window.0 as isize, Ordering::Release);
         tell(News::Here);
         let mut unseen: Option<Instant> = None;
+        let here = Instant::now();
+        let mut pictures = PICTURES.into_iter();
+        let mut next = pictures.next().unwrap_or(AGAIN);
         loop {
             match end.recv_timeout(LOOKS) {
                 Err(RecvTimeoutError::Timeout) => {}
@@ -280,6 +349,14 @@ impl Guest {
             // It makes itself a little wider while a game runs.
             if inner(window) != self.size && !self.plays() {
                 self.place(window, SET_WINDOW_POS_FLAGS(0));
+            }
+            if seen && here.elapsed() > next && !self.plays() {
+                next = pictures.next().unwrap_or(here.elapsed() + AGAIN);
+                let had_to_end = self.watch(ENDS);
+                let picture = picture(window);
+                if !had_to_end() {
+                    picture.into_iter().for_each(shows);
+                }
             }
         }
     }
@@ -484,5 +561,78 @@ unsafe extern "system" fn passes(
             _ => {}
         }
         said
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Outside of every screen: nobody sees it.
+    fn window() -> HWND {
+        let how = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let (at, kind) = (-30000, WS_POPUP | WS_VISIBLE);
+        // SAFETY: a window of a kind that Windows has, which goes with the thread.
+        unsafe {
+            CreateWindowExW(
+                how,
+                w!("STATIC"),
+                w!(""),
+                kind,
+                at,
+                at,
+                1470,
+                828,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_window_of_one_colour_is_no_picture() {
+        assert!(picture(window()).is_none());
+        assert!(picture(HWND::default()).is_none());
+    }
+
+    /// Writes what it looks like to the folder in `FT_INTO`.
+    #[test]
+    #[ignore = "starts the ES-DE in FT_ES_DE"]
+    fn it_has_a_picture() {
+        let of = |name| {
+            std::env::var_os(name)
+                .map(std::path::PathBuf::from)
+                .unwrap()
+        };
+        let folder = crate::kept::Folder::new(&of("FT_INTO"));
+        let nest = Nest::new(window().0 as usize as u64).unwrap();
+        let (shows, shown) = channel();
+        let (tells, _told) = channel();
+        let inside = Inside::start(
+            &of("FT_ES_DE"),
+            nest,
+            move |picture| drop(shows.send(picture)),
+            move |said| tells.send(said).unwrap_or_default(),
+        );
+        let begun = Instant::now();
+        let picture = loop {
+            let mut one = MSG::default();
+            // SAFETY: what is for the windows of this thread.
+            unsafe {
+                while PeekMessageW(&mut one, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&one);
+                }
+            }
+            if let Ok(picture) = shown.recv_timeout(Duration::from_millis(10)) {
+                break picture;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(25));
+        };
+        folder.put_es_de(&picture).unwrap();
+        assert_eq!(picture.dimensions(), (1470, 828));
+        drop(inside);
     }
 }

@@ -10,7 +10,6 @@ use ft_plugin_guest::core::ui::Event;
 use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use own_window::hosted::LARGE;
 
-use super::consoles::Next;
 use super::{Begin, Board, Page};
 use crate::find::EmuDeck;
 use crate::hands::{Button, Held, Keys};
@@ -18,6 +17,7 @@ use crate::kept::tests::Temporary;
 use crate::kept::{Case, Face, Folder, Kept, SPOTS};
 use crate::library::News;
 use crate::picture::dusk;
+use crate::setup::Setup;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
 
@@ -52,8 +52,11 @@ impl Person<'_> {
         let begin = Begin {
             folder: own.0.join("own"),
             remote: Default::default(),
-            emudeck,
-            documents: Some(own.0.join("Documents")),
+            setup: Setup {
+                deck: emudeck,
+                made: Some(own.0.join("Documents/games")),
+                ..Setup::default()
+            },
             test: true,
         };
         // Other threads wake this one.
@@ -148,7 +151,7 @@ fn games_are_given_found_and_taken_away(cx: &mut TestAppContext) {
     let mut person = Person::new(&own, cx);
     assert!(person.is(|b| b.games.is_empty()));
     person.gives(own.0.join("nothing"));
-    assert!(person.is(|b| b.said.clone().unwrap().contains("没有能玩的游戏")));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没有认得出来的游戏")));
 
     let place = games(&own, 3);
     person.gives(place.clone());
@@ -586,31 +589,31 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
 }
 
-/// Whoever has no EmuDeck, or no game for it, is told the one thing to do next; and what was done is seen without leaving.
+/// Whoever has no game of another console is told how they come here; and what was done is seen without leaving.
 #[gpui::test]
 fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let deck = crate::esde::tests::deck(&own);
     let mut person = Person::with(&own, None, cx);
     person.does(|b, cx| b.open_consoles(cx));
-    assert!(person.is(|b| b.page == Page::Consoles && b.next() == Some(Next::EmuDeck)));
+    assert!(person.is(|b| b.page == Page::Consoles && b.is_bare() && b.roms.is_none()));
     let games = own.0.join("games aside");
     // It need not have ES-DE.
     fs::remove_dir_all(deck.own.join("EmulationStation-DE")).unwrap();
     fs::rename(&deck.games, &games).unwrap();
     let found = deck.clone();
-    person.does(|b, cx| {
-        b.emudeck = Some(found);
-        b.check(cx);
+    person.does(|b, _| {
+        b.setup.deck = Some(found);
+        b.look_for_games();
     });
     person.until(|b| b.done);
-    assert_eq!(person.is(Board::next), Some(Next::Games));
+    assert!(person.is(|b| b.is_bare() && b.roms.is_some()));
     // What is to be done stays there while it is looked again.
-    person.does(|b, cx| b.check(cx));
+    person.does(|b, _| b.look_for_games());
     assert!(person.is(|b| !b.done && b.looked));
     fs::rename(&games, &deck.games).unwrap();
-    person.does(|b, cx| b.check(cx));
-    person.until(|b| b.done && b.next().is_none());
+    person.does(|b, _| b.look_for_games());
+    person.until(|b| b.done && !b.is_bare());
     person.press("escape");
     assert_eq!(person.is(|b| b.page), Page::Wall);
 }
@@ -619,10 +622,10 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
 fn folders_are_made_and_changed_beside_the_panel(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let mut person = Person::new(&own, cx);
-    assert!(person.is(|b| b.made.is_none() && b.games.is_empty()));
+    assert!(person.is(|b| b.roms.is_none() && b.games.is_empty()));
     person.does(|b, cx| b.make_folder(cx));
     person.until(|b| b.done);
-    let made = person.is(|b| b.made.clone().unwrap());
+    let made = person.is(|b| b.roms.clone().unwrap());
     fs::write(made.join("gba/Mine.gba"), tiny::gba()).unwrap();
     person.does(|b, cx| b.other_places(Vec::new(), cx));
     person.until(|b| b.done);
@@ -639,7 +642,7 @@ fn folders_are_made_and_changed_beside_the_panel(cx: &mut TestAppContext) {
     folder.forget_place(&made).unwrap();
     person.does(|b, cx| b.other_places(Vec::new(), cx));
     person.until(|b| b.done);
-    assert_eq!(person.is(|b| (b.games.len(), b.made.clone())), (2, None));
+    assert_eq!(person.is(|b| (b.games.len(), b.roms.clone())), (2, None));
     assert!(made.join("gba/Mine.gba").is_file());
 }
 
@@ -766,13 +769,12 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     let id = person.is(|b| b.games[sea].id.clone());
     person.until(|b| b.faces.is_ready(&(id.clone(), Face::Cover)));
 
-    // One that could not be handed over was not opened. A test starts nothing, and says what it was asked for.
+    // One that could not be handed over was not opened. A test starts nothing.
     let folder = Folder::new(&own.0.join("own"));
     let (file, aside) = (deck.games.join("psp/Tower & Sea.iso"), own.0.join("aside"));
     fs::rename(&file, &aside).unwrap();
     person.press("enter");
-    person.until(|b| b.said.as_ref().is_some_and(|s| s.starts_with("psp ")));
-    assert!(person.is(|b| b.said.clone().unwrap().ends_with("Tower & Sea.iso")));
+    person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("移走")));
     assert!(person.is(|b| b.starts.is_empty() && b.games[sea].played == 0));
     assert!(folder.read().games.get(&*id).is_none_or(|g| g.played == 0));
     fs::rename(&aside, &file).unwrap();
@@ -930,15 +932,49 @@ fn a_folder_that_was_taken_out_meanwhile_stays_out(cx: &mut TestAppContext) {
     assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
 }
 
+/// Without EmuDeck: the game goes to a folder that is made for it, and is played with the emulator that the person has.
 #[gpui::test]
-fn whoever_has_no_emudeck_is_told_what_it_takes(cx: &mut TestAppContext) {
+fn whoever_has_no_emudeck_plays_all_the_same(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let game = own.0.join("Tower.cso");
     fs::write(&game, "x").unwrap();
     let mut person = Person::new(&own, cx);
     person.does(|b, cx| b.add(vec![game.clone()], cx));
-    person.until(|b| b.page == Page::Consoles);
-    let said = person.is(|b| b.said.clone().unwrap());
-    assert!(said.contains("PSP") && said.contains("EmuDeck"));
-    assert!(game.is_file());
+    person.until(|b| b.sorting.is_at("PSP"));
+    assert!(!own.0.join("Documents").exists());
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall && b.games.len() == 1);
+    let there = own.0.join("Documents/games/psp/Tower.cso");
+    assert!(there.is_file() && !game.exists());
+    assert_eq!(
+        Folder::new(&own.0.join("own")).places(),
+        [own.0.join("Documents/games")]
+    );
+
+    // There is no emulator. It is said so, and the one that the person shows is taken when it is one for this game.
+    person.press("enter");
+    person.until(|b| b.page == Page::Needs);
+    let [other, program] = ["Other.exe", "PPSSPPWindows64.exe"].map(|n| own.0.join("x").join(n));
+    fs::create_dir_all(own.0.join("x")).unwrap();
+    fs::write(&other, "").unwrap();
+    fs::write(&program, "").unwrap();
+    person.does(|b, cx| b.show_emulator(vec![other], cx));
+    person.until(|b| b.said.is_some());
+    assert!(person.is(|b| b.said.clone().unwrap().contains("PPSSPP")));
+    assert!(person.is(|b| b.setup.shown.is_empty()));
+    person.does(|b, cx| b.show_emulator(vec![program.clone()], cx));
+    person.until(|b| b.needs.as_ref().is_some_and(|n| n.ready));
+    assert_eq!(person.is(|b| b.setup.shown.clone()), [program]);
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall && b.games[0].played > 0);
+
+    // Whoever does not want to goes back.
+    fs::remove_file(own.0.join("x/PPSSPPWindows64.exe")).unwrap();
+    person.does(|b, cx| {
+        b.starts.clear();
+        b.hand_over(0, cx);
+    });
+    person.until(|b| b.page == Page::Needs);
+    person.press("escape");
+    assert!(person.is(|b| b.page == Page::Wall && b.needs.is_none()));
 }

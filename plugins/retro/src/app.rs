@@ -18,6 +18,7 @@ use crate::esde;
 use crate::find::EmuDeck;
 use crate::kept::{Folder, Front};
 use crate::mail::Mail;
+use crate::setup::Setup;
 use crate::view::{front, parts::Icons, theme, Begin, Board};
 use crate::Retro;
 
@@ -172,8 +173,7 @@ impl Desk {
         let begin = Begin {
             folder: remote.data_dir().into(),
             remote: remote.clone(),
-            emudeck: EmuDeck::here(),
-            documents: crate::win::documents(),
+            setup: Setup::here(&Folder::new(remote.data_dir())),
             test: false,
         };
         let window = cx.update(|cx| {

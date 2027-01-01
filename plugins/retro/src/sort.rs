@@ -1,4 +1,4 @@
-//! Which console the files are for that the person gives, so that nobody has to know what EmuDeck's folders are called. Some tell it
+//! Which console the files are for that the person gives, so that nobody has to know what the folders are called. Some tell it
 //! by their names and some by what is in them. Of the rest the person is asked.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,11 +7,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use crate::esde::{self, Home};
-use crate::find::{self, EmuDeck};
+use crate::find;
+use crate::setup::Setup;
 
 /// The consoles that people have games of, by ES-DE's names and as they are called here, the most common ones first. The files that
 /// are for nothing else are called so.
-const CONSOLES: [(&str, &str, &[&str]); 21] = [
+pub const CONSOLES: [(&str, &str, &[&str]); 21] = [
     ("psp", "PSP", &["cso"]),
     ("ps2", "PS2", &[]),
     ("psx", "PS1", &[]),
@@ -110,18 +111,22 @@ pub struct Batch {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Sorted {
-    /// What is played here, and stays where it is.
+    /// What is read from where it is: games that are played here, and folders that have one for every console.
     pub own: Vec<PathBuf>,
     pub batches: Vec<Batch>,
-    /// Games that are in EmuDeck's folders already.
+    /// Games that are in their console's folder already.
     pub there: Vec<PathBuf>,
-    /// There are games of other consoles, and no EmuDeck to play them: what the first is for, if that is known.
-    pub needs: Option<Option<&'static str>>,
 }
 
-pub fn sort(deck: Option<&EmuDeck>, given: &[PathBuf]) -> Sorted {
-    let homes = esde::homes(deck);
-    let roms = deck.map(esde::roms);
+pub fn sort(setup: &Setup, given: &[PathBuf]) -> Sorted {
+    let homes = esde::homes(setup);
+    let there = esde::all_homes(setup);
+    // EmuDeck and ES-DE have a place for every game. Without them a folder that is laid out like theirs is as good as one.
+    let mut with = Setup::default();
+    if esde::roms(setup).is_none() {
+        with.own = given.iter().filter(|g| g.is_dir()).cloned().collect();
+    }
+    let laid_out = esde::all_homes(&with);
     let mut sorted = Sorted::default();
     let kinds: Vec<String> = CONSOLES
         .iter()
@@ -149,11 +154,18 @@ pub fn sort(deck: Option<&EmuDeck>, given: &[PathBuf]) -> Sorted {
     }
     let mut batches: BTreeMap<(usize, String), Batch> = BTreeMap::new();
     for (load, asked) in whole(found) {
-        if roms.as_ref().is_some_and(|r| load.main.starts_with(r)) {
+        let kind = esde::kind(&load.main);
+        let is_home =
+            |home: &Home| home.kinds.contains(&kind) && esde::is_in(&load.main, &home.folder);
+        if there.iter().any(is_home) {
             sorted.there.push(load.main);
             continue;
         }
-        let kind = esde::kind(&load.main);
+        if laid_out.iter().any(is_home) {
+            let of = with.own.iter().find(|g| esde::is_in(&load.main, g));
+            sorted.own.extend(of.cloned());
+            continue;
+        }
         // One of ours may be in it, and is played from there.
         if kind == "zip" && inside(&load.main).any(|k| is_own(&k)) {
             continue;
@@ -161,12 +173,6 @@ pub fn sort(deck: Option<&EmuDeck>, given: &[PathBuf]) -> Sorted {
         let told = tell(&load);
         let is_game = GAMES.contains(&kind.as_str()) || asked && MAYBE.contains(&kind.as_str());
         if told.is_none() && !is_game {
-            continue;
-        }
-        if deck.is_none() {
-            let called = told.and_then(|t| CONSOLES.iter().find(|c| c.0 == t));
-            let needs = sorted.needs.get_or_insert(None);
-            *needs = needs.or(called.map(|c| c.1));
             continue;
         }
         let consoles = consoles(&homes, &kind);
@@ -191,6 +197,8 @@ pub fn sort(deck: Option<&EmuDeck>, given: &[PathBuf]) -> Sorted {
         batch.loads.push(load);
     }
     sorted.batches = batches.into_values().collect();
+    let mut seen = BTreeSet::new();
+    sorted.own.retain(|o| seen.insert(o.clone()));
     sorted
 }
 
@@ -576,9 +584,8 @@ pub mod tests {
         put(&own, "more/Three.iso", &disc(b"PSP GAME", b"y", b""));
 
         let given = [&mine, &one, &two, &what, &ds, &packed].map(Clone::clone);
-        let sorted = sort(Some(&deck), &given);
+        let sorted = sort(&(&deck).into(), &given);
         assert_eq!(sorted.own, [mine.clone(), packed]);
-        assert_eq!(sorted.needs, None);
         let told = |b: &Batch| b.guess.map(|g| b.consoles[g].system.clone());
         let of = |sorted: &Sorted| -> Vec<(Option<String>, Vec<PathBuf>)> {
             let loads = |b: &Batch| b.loads.iter().map(|l| l.main.clone()).collect();
@@ -599,7 +606,7 @@ pub mod tests {
 
         // Of a whole folder only what is sure is asked about: there may be anything in it.
         let folder = own.0.join("mine");
-        let sorted = sort(Some(&deck), std::slice::from_ref(&folder));
+        let sorted = sort(&(&deck).into(), std::slice::from_ref(&folder));
         assert_eq!(sorted.own, [folder]);
         let loads: usize = sorted.batches.iter().map(|b| b.loads.len()).sum();
         assert_eq!(
@@ -613,7 +620,7 @@ pub mod tests {
         let folder = own.0.join("mine");
         let what = own.0.join("mine/What.iso");
         for given in [[folder.clone(), what.clone()], [what.clone(), folder]] {
-            let sorted = sort(Some(&deck), &given);
+            let sorted = sort(&(&deck).into(), &given);
             let mut mains = sorted
                 .batches
                 .iter()
@@ -621,17 +628,36 @@ pub mod tests {
             assert!(mains.clone().any(|m| *m == what) && !mains.any(|m| *m == mixed));
         }
 
-        // Without EmuDeck there is no place for them.
-        let sorted = sort(None, &[mine.clone(), two.clone()]);
-        assert_eq!((sorted.own, sorted.needs), (vec![mine], Some(Some("PSP"))));
-        assert!(sorted.batches.is_empty());
+        // Without EmuDeck they go to the folder that is made for it, or to the one that the person has.
+        let (made, laid) = (own.0.join("made"), own.0.join("laid"));
+        let mut setup = Setup {
+            made: Some(made.clone()),
+            ..Setup::default()
+        };
+        let goes = |setup: &Setup| {
+            let sorted = sort(setup, &[mine.clone(), two.clone()]);
+            assert_eq!(sorted.own, std::slice::from_ref(&mine));
+            sorted.batches[0].consoles[0].folder.clone()
+        };
+        assert_eq!(goes(&setup), made.join("psp"));
+        // One that has a folder for every console is read as it is, and so is such a folder by itself.
+        fs::create_dir_all(laid.join("PSP")).unwrap();
+        fs::write(laid.join("PSP/Here.cso"), b"x").unwrap();
+        for folder in [laid.clone(), laid.join("PSP")] {
+            let sorted = sort(&setup, std::slice::from_ref(&folder));
+            assert_eq!((sorted.own, sorted.batches), (vec![folder], vec![]));
+        }
+        setup.own = vec![laid.clone()];
+        assert_eq!(goes(&setup), laid.join("psp"));
+        let here = laid.join("PSP/Here.cso");
+        assert_eq!(sort(&setup, std::slice::from_ref(&here)).there, [here]);
 
         // One that is in its place stays there.
         fs::create_dir_all(deck.games.join("psp")).unwrap();
         let there = deck.games.join("psp/There.cso");
         fs::write(&there, b"x").unwrap();
         assert_eq!(
-            sort(Some(&deck), std::slice::from_ref(&there)).there,
+            sort(&(&deck).into(), std::slice::from_ref(&there)).there,
             [there]
         );
     }
@@ -650,7 +676,7 @@ pub mod tests {
         // Whichever of them is given.
         for given in [vec![&sheet], vec![&sound], vec![&first, &sheet, &sound]] {
             let given: Vec<_> = given.into_iter().cloned().collect();
-            let sorted = sort(Some(&deck), &given);
+            let sorted = sort(&(&deck).into(), &given);
             assert_eq!(sorted.batches.len(), 1);
             let batch = &sorted.batches[0];
             assert_eq!(batch.consoles[batch.guess.unwrap()].system, "psx");
@@ -666,7 +692,7 @@ pub mod tests {
         let two = put(&own, "two/C.cue", b"FILE \"C.bin\" BINARY");
         put(&own, "two/C.bin", b"x");
         let list = put(&own, "C.m3u", b"two/C.cue");
-        let sorted = sort(Some(&deck), &[list]);
+        let sorted = sort(&(&deck).into(), &[list]);
         let load = &sorted.batches[0].loads[0];
         assert_eq!(load.files.len(), 3);
         let way = load.way(Path::new("X:\\psx"));
@@ -675,7 +701,7 @@ pub mod tests {
         let more = put(&own, "C again.m3u", b"two/C.cue");
         let (list, two) = (own.0.join("mine/C.m3u"), own.0.join("mine/two/C.cue"));
         for given in [[two.clone(), list.clone()], [list.clone(), two.clone()]] {
-            let sorted = sort(Some(&deck), &given);
+            let sorted = sort(&(&deck).into(), &given);
             let loads = &sorted.batches[0].loads;
             assert_eq!((sorted.batches.len(), loads.len()), (1, 1));
             assert_eq!(loads[0].files.len(), 4);
@@ -686,6 +712,6 @@ pub mod tests {
         // One that would leave a part behind stays.
         put(&own, "aside/D.bin", b"x");
         let far = put(&own, "here/D.cue", b"FILE \"..\\aside\\D.bin\" BINARY");
-        assert!(sort(Some(&deck), &[far]).batches.is_empty());
+        assert!(sort(&(&deck).into(), &[far]).batches.is_empty());
     }
 }

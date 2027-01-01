@@ -82,6 +82,7 @@ impl Render for Board {
             Page::Keys => self.keys_page(cx),
             Page::Consoles => self.consoles(window, cx),
             Page::Sort => self.sort_page(cx),
+            Page::Needs => self.needs_page(cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -153,15 +154,12 @@ impl Board {
             linear_color_stop(dusk.1.opacity(0.98), 0.3),
             linear_color_stop(dusk.1.opacity(0.), 1.),
         );
-        let there = self.roms.as_ref().or(self.made.as_ref()).cloned();
-        let hint: SharedString = match &self.roms {
-            None if self.made.is_some() => {
-                "或放进「文档」里的「复古游戏」文件夹，下次打开就会出现".into()
-            }
+        let there = self.roms.clone();
+        let hint: SharedString = match &there {
             Some(roms) => {
                 format!("哪台主机的都行，会帮你放进对的文件夹：{}", roms.display()).into()
             }
-            None => "支持 .gba、.gb、.gbc，压缩包也可以".into(),
+            None => "GBA、GB、GBC 直接在这里玩，PSP、PS2 等用你电脑上的模拟器打开".into(),
         };
         layer()
             .child(picture)

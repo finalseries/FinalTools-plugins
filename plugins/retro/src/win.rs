@@ -216,23 +216,83 @@ pub fn delete(file: std::fs::File) -> bool {
 
 /// The person's documents, wherever they moved them.
 pub fn documents() -> Option<PathBuf> {
+    known(&FOLDERID_Documents)
+}
+
+pub fn desktop() -> Option<PathBuf> {
+    known(&FOLDERID_Desktop)
+}
+
+fn known(folder: &windows::core::GUID) -> Option<PathBuf> {
     // SAFETY: what it gives is taken once.
     unsafe {
-        let name = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok()?;
+        let name = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None).ok()?;
         Some(taken(name))
     }
 }
 
-/// Has the person choose a folder, or `several`, and waits for it. None when they think better of it. For a thread of its own.
-pub fn ask_for_folders(several: bool) -> Vec<PathBuf> {
+/// Whether there is a drive of this letter that stays in the computer.
+pub fn is_fixed(letter: char) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    /// `DRIVE_FIXED`.
+    const FIXED: u32 = 3;
+    let root = windows::core::HSTRING::from(format!("{letter}:\\"));
+    // SAFETY: the name lives through the call.
+    has_drive(letter) && unsafe { GetDriveTypeW(&root) == FIXED }
+}
+
+/// Does something that needs COM, on a thread that may not have it.
+fn with_com<T>(what: impl FnOnce() -> T) -> T {
     // SAFETY: paired below, after all that was made in between is gone.
     let entered = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let chosen = choose(several).unwrap_or_default();
+    let done = what();
     if entered.is_ok() {
         // SAFETY: as above.
         unsafe { CoUninitialize() };
     }
-    chosen
+    done
+}
+
+/// What shortcuts lead to, as it is written in them: nothing is looked for when it is not there any more.
+pub fn lead_to(links: &[PathBuf]) -> Vec<PathBuf> {
+    use windows::core::{Interface, HSTRING};
+    let all = || -> windows::core::Result<Vec<PathBuf>> {
+        // SAFETY: COM is there on this thread, and every string lives through its call.
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let file: IPersistFile = link.cast()?;
+            let lead = |path: &PathBuf| {
+                let mut name = [0; 1024];
+                file.Load(&HSTRING::from(path.as_os_str()), STGM_READ)
+                    .ok()?;
+                link.GetPath(&mut name, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                    .ok()?;
+                let long = name.iter().position(|c| *c == 0)?;
+                let name = filled(&OsString::from_wide(&name[..long]))?;
+                (!name.as_os_str().is_empty()).then_some(name)
+            };
+            Ok(links.iter().filter_map(lead).collect())
+        }
+    };
+    with_com(all).unwrap_or_default()
+}
+
+/// A path with the names between two `%` in it filled in by Windows.
+fn filled(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let mut filled = [0; 1024];
+    // SAFETY: the name lives through the call, and no more is written than there is room for.
+    let long = unsafe {
+        ExpandEnvironmentStringsW(&windows::core::HSTRING::from(path), Some(&mut filled))
+    } as usize;
+    // With the nought at its end.
+    let name = filled.get(..long.checked_sub(1)?)?;
+    Some(OsString::from_wide(name).into())
+}
+
+/// Has the person choose a folder, or `several`, and waits for it. None when they think better of it. For a thread of its own.
+pub fn ask_for_folders(several: bool) -> Vec<PathBuf> {
+    with_com(|| choose(several)).unwrap_or_default()
 }
 
 fn choose(several: bool) -> windows::core::Result<Vec<PathBuf>> {
