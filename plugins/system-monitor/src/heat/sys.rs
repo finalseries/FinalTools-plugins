@@ -50,21 +50,6 @@ impl Service {
         }
     }
 
-    /// Whether it runs, and in which process.
-    fn is(&self) -> Option<(SERVICE_STATUS_CURRENT_STATE, u32)> {
-        let mut status = SERVICE_STATUS_PROCESS::default();
-        let mut long = 0;
-        // SAFETY: the buffer is all of the structure, which has only numbers in it.
-        let to = unsafe {
-            let long = size_of::<SERVICE_STATUS_PROCESS>();
-            std::slice::from_raw_parts_mut((&raw mut status).cast::<u8>(), long)
-        };
-        // SAFETY: the service is open, and the buffer outlives the call.
-        unsafe { QueryServiceStatusEx(self.0 .0, SC_STATUS_PROCESS_INFO, Some(to), &mut long) }
-            .ok()?;
-        Some((status.dwCurrentState, status.dwProcessId))
-    }
-
     /// The number of its process once it runs.
     pub fn runs(&self, limit: Duration) -> Option<u32> {
         // SAFETY: the service is open.
@@ -75,7 +60,7 @@ impl Service {
         }
         let step = Duration::from_millis(50);
         for _ in 0..limit.as_millis() / step.as_millis() {
-            match self.is()? {
+            match state(self.0 .0).ok()? {
                 (SERVICE_RUNNING, process) => return Some(process),
                 (SERVICE_STOPPED, _) => return None,
                 _ => std::thread::sleep(step),
@@ -83,6 +68,20 @@ impl Service {
         }
         None
     }
+}
+
+/// Whether it runs, and in which process.
+pub fn state(service: SC_HANDLE) -> windows::core::Result<(SERVICE_STATUS_CURRENT_STATE, u32)> {
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut long = 0;
+    // SAFETY: the buffer is all of the structure, which has only numbers in it.
+    let to = unsafe {
+        let long = size_of::<SERVICE_STATUS_PROCESS>();
+        std::slice::from_raw_parts_mut((&raw mut status).cast::<u8>(), long)
+    };
+    // SAFETY: the service is open, and the buffer outlives the call.
+    unsafe { QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(to), &mut long) }?;
+    Ok((status.dwCurrentState, status.dwProcessId))
 }
 
 /// Milliseconds since Windows began, also those it slept: the same for every process.

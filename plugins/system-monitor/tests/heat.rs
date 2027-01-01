@@ -48,20 +48,6 @@ fn answers(place: &Place, outcome: Outcome) {
     place.wish_with("heat-answer", &outcome.code().to_string());
 }
 
-/// An answer counts only half a second after the question could be seen, which is late where much else begins as well: then it
-/// is given again, as a person would.
-fn answers_with(person: &Person, word: words::Word) {
-    person.waits_for(&t(words::READER_ASK), LONG);
-    until("the question is gone", LONG, || {
-        pause(1000);
-        if !person.finds(&t(words::READER_ASK)) {
-            return Some(());
-        }
-        person.presses(&t(word));
-        None
-    });
-}
-
 fn to_settings(person: &Person) {
     person.presses(&t(words::SETTINGS));
     person.waits_for(&t(words::HEAT), LONG);
@@ -72,7 +58,7 @@ fn it_is_offered_once_and_no_is_an_answer() {
     let place = Place::new("heat-offer");
     place.wish("heat-offer");
     let person = place.open(exe());
-    answers_with(&person, words::READER_LATER);
+    person.answers(words::READER_ASK, words::READER_LATER);
     until("it is kept", LONG, || was_asked(&place).then_some(()));
     until("it is off", LONG, || {
         (setting(&place, "administrator") == Some(false)).then_some(())
@@ -113,7 +99,7 @@ fn the_service_comes_without_the_driver() {
     place.wish("heat-impossible");
     answers(&place, Outcome::Done);
     let person = place.open(exe());
-    answers_with(&person, words::READER_GO);
+    person.answers(words::READER_ASK, words::READER_GO);
     person.waits_for(&t(words::READER_INSTALLED), LONG);
     to_settings(&person);
     person.waits_for(&t(words::HEAT_IMPOSSIBLE), LONG);
@@ -128,7 +114,7 @@ fn the_service_comes_without_the_driver() {
     pause(1000);
     person.presses(&t(words::HEAT));
     pause(500);
-    answers_with(&person, words::READER_GO);
+    person.answers(words::READER_ASK, words::READER_GO);
     person.waits_for(&t(words::READER_INSTALLED), LONG);
     person.closes();
     assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
@@ -140,7 +126,7 @@ fn what_became_of_it_is_told() {
     let place = Place::new("heat-answers");
     place.wish("heat-offer");
     let person = place.open(exe());
-    answers_with(&person, words::READER_GO);
+    person.answers(words::READER_ASK, words::READER_GO);
     person.waits_for(&t(words::HEAT_REFUSED), LONG);
     until("it is kept", LONG, || was_asked(&place).then_some(()));
     until("it is off", LONG, || {

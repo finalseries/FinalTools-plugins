@@ -48,9 +48,11 @@ pub trait Hands {
     fn is_listed(&self) -> Done<bool>;
     fn list(&self, program: &Path) -> Done;
     fn unlist(&self) -> Done;
-    /// Whether the driver came with it: that is written down before it is.
-    fn brought(&self) -> Done<bool>;
-    fn set_brought(&self, is: bool) -> Done;
+    /// Whether the driver that is there came with it. That is written at the driver's own entry, and so goes with it: one that
+    /// somebody else puts there afterwards is not taken for ours.
+    fn is_ours(&self) -> Done<bool>;
+    /// Fails when there is none.
+    fn make_ours(&self) -> Done;
     /// Deleted when Windows starts the next time.
     fn later(&self, of: &Path);
 }
@@ -132,10 +134,7 @@ pub fn install(hands: &impl Hands, folder: &Path, own: &Path, with_driver: bool)
             }
             outcome
         }
-        Err(why) => match change.undo() {
-            true => why,
-            false => Outcome::NotRestored,
-        },
+        Err(why) => change.undo(why),
     }
 }
 
@@ -144,7 +143,7 @@ struct Before {
     service: bool,
     driver: bool,
     listed: bool,
-    brought: bool,
+    ours: bool,
 }
 
 impl Before {
@@ -154,7 +153,7 @@ impl Before {
             service: hands.has_service().map_err(|_| Outcome::Service)?,
             driver: hands.has_driver().map_err(unsure)?,
             listed: hands.is_listed().map_err(unsure)?,
-            brought: hands.brought().map_err(unsure)?,
+            ours: hands.is_ours().map_err(unsure)?,
         })
     }
 }
@@ -176,6 +175,13 @@ struct Change<'a, H: Hands> {
     has_driver: bool,
 }
 
+/// What became of the driver that came just now and is not to be there.
+enum Back {
+    Gone,
+    AtRestart,
+    Stays,
+}
+
 impl<H: Hands> Change<'_, H> {
     fn make(&mut self) -> Result<Outcome, Outcome> {
         let hands = self.hands;
@@ -185,8 +191,6 @@ impl<H: Hands> Change<'_, H> {
         copy(self.own, &new).map_err(files)?;
         let mut outcome = Outcome::Done;
         if self.with_driver && !self.before.driver {
-            // First, so that it is known whose it is even if this ends in the middle.
-            hands.set_brought(true).map_err(|_| Outcome::Files)?;
             self.has_driver = true;
             match setup(hands, self.folder, "-install") {
                 Ok(0) => {}
@@ -196,6 +200,8 @@ impl<H: Hands> Change<'_, H> {
             if !hands.has_driver().unwrap_or(false) {
                 return Err(Outcome::Driver);
             }
+            // Should this end just before, it stays when ours goes, as one of somebody else: better than to take away theirs.
+            hands.make_ours().map_err(|_| Outcome::Driver)?;
         }
         hands.stop().map_err(|_| Outcome::Service)?;
         match patiently(|| fs::rename(&self.program, &self.old)) {
@@ -211,8 +217,8 @@ impl<H: Hands> Change<'_, H> {
         Ok(outcome)
     }
 
-    /// Whether all is as it was. Each step is taken, whatever became of the one before.
-    fn undo(&mut self) -> bool {
+    /// Has all be as it was, and says what the person is to be told. Each step is taken, whatever became of the one before.
+    fn undo(&mut self, why: Outcome) -> Outcome {
         let (hands, before) = (self.hands, self.before);
         let mut all = true;
         let mut also = |is: bool| all &= is;
@@ -223,9 +229,15 @@ impl<H: Hands> Change<'_, H> {
             }
         }
         // A driver that will not go again can still be removed in the list of programs, for which the program has to stay.
-        let stays = self.has_driver && !self.takes_driver_back();
+        let driver = match self.has_driver {
+            true => self.takes_driver_back(),
+            false => Back::Gone,
+        };
+        let stays = matches!(driver, Back::Stays);
         also(!stays);
         if stays {
+            // It may have come without that being written yet.
+            also(hands.make_ours().is_ok());
             if !self.has_file && !self.has_moved && !before.service {
                 also(copy(self.own, &self.program).is_ok());
             }
@@ -246,18 +258,24 @@ impl<H: Hands> Change<'_, H> {
         if !before.listed && !stays {
             also(hands.unlist().is_ok());
         }
-        all
+        match (all, driver) {
+            (false, Back::AtRestart) => Outcome::NotRestoredRestart,
+            (false, _) => Outcome::NotRestored,
+            (true, Back::AtRestart) => Outcome::BackAtRestart,
+            (true, _) => why,
+        }
     }
 
-    /// Whether the one that came just now is gone, and what is written of it is as before.
-    fn takes_driver_back(&self) -> bool {
-        let hands = self.hands;
-        match hands.has_driver() {
-            Ok(false) => {}
-            Ok(true) if goes(hands, self.folder).is_some() => {}
-            _ => return false,
+    fn takes_driver_back(&self) -> Back {
+        match self.hands.has_driver() {
+            Ok(false) => Back::Gone,
+            Ok(true) => match goes(self.hands, self.folder) {
+                Some(false) => Back::Gone,
+                Some(true) => Back::AtRestart,
+                None => Back::Stays,
+            },
+            Err(Failed) => Back::Stays,
         }
-        hands.set_brought(self.before.brought).is_ok()
     }
 }
 
@@ -304,12 +322,8 @@ pub fn remove_driver(hands: &impl Hands, folder: &Path) -> Outcome {
 
 fn take_driver_away(hands: &impl Hands, folder: &Path, before: Before) -> Result<Outcome, Outcome> {
     let mut outcome = Outcome::Done;
-    if before.brought && before.driver && goes(hands, folder).ok_or(Outcome::KeptDriver)? {
+    if before.driver && before.ours && goes(hands, folder).ok_or(Outcome::KeptDriver)? {
         outcome = Outcome::NeedsRestart;
-    }
-    if before.brought {
-        // One that somebody else puts there from now on is not ours.
-        hands.set_brought(false).map_err(|_| Outcome::Files)?;
     }
     Ok(outcome)
 }
@@ -416,7 +430,7 @@ mod tests {
         service: bool,
         driver: bool,
         listed: bool,
-        brought: bool,
+        ours: bool,
     }
 
     /// A computer that is made up.
@@ -489,7 +503,8 @@ mod tests {
             if !puts && self.driver_stays.get() {
                 return Ok(i32::from(!self.driver_lies.get()));
             }
-            self.is.borrow_mut().driver = puts;
+            let mut is = self.is.borrow_mut();
+            (is.driver, is.ours) = (puts, false);
             Ok(if self.reboots.get() { REBOOT } else { 0 })
         }
         fn is_listed(&self) -> Done<bool> {
@@ -508,16 +523,16 @@ mod tests {
                 *self.scanned.borrow_mut() = Some(held.unwrap());
             }
             self.step("unlist")?;
-            let mut is = self.is.borrow_mut();
-            (is.listed, is.brought) = (false, false);
+            self.is.borrow_mut().listed = false;
             Ok(())
         }
-        fn brought(&self) -> Done<bool> {
-            Ok(self.is.borrow().brought)
+        fn is_ours(&self) -> Done<bool> {
+            Ok(self.is.borrow().ours)
         }
-        fn set_brought(&self, brought: bool) -> Done {
-            self.step("brought")?;
-            self.is.borrow_mut().brought = brought;
+        fn make_ours(&self) -> Done {
+            assert!(self.is.borrow().driver, "there is one");
+            self.step("ours")?;
+            self.is.borrow_mut().ours = true;
             Ok(())
         }
         fn later(&self, of: &Path) {
@@ -593,7 +608,7 @@ mod tests {
         service: true,
         driver: true,
         listed: true,
-        brought: true,
+        ours: true,
     };
 
     fn program(what: &str) -> Vec<(String, String)> {
@@ -642,7 +657,7 @@ mod tests {
         service: true,
         driver: false,
         listed: true,
-        brought: false,
+        ours: false,
     };
 
     #[test]
@@ -717,7 +732,7 @@ mod tests {
         let case = Case::new();
         case.made.is.borrow_mut().driver = true;
         assert_eq!(case.install(), Outcome::Done);
-        assert!(!case.made.is().brought);
+        assert!(!case.made.is().ours);
         assert_eq!(case.remove(), Outcome::Done);
         let only = Is {
             driver: true,
@@ -728,6 +743,25 @@ mod tests {
         assert!(!steps.iter().any(|s| s.contains("driver")), "{steps:?}");
     }
 
+    /// Ours was removed by itself, and another program has brought its own since.
+    #[test]
+    fn a_driver_that_came_after_ours_stays() {
+        for again in [false, true] {
+            let case = Case::with_one();
+            case.made.is.borrow_mut().ours = false;
+            if again {
+                assert_eq!(case.install(), Outcome::Done);
+            }
+            assert_eq!(case.remove(), Outcome::Done);
+            let only = Is {
+                driver: true,
+                ..Is::default()
+            };
+            assert_eq!(case.made.is(), only);
+            assert!(!case.folder().exists());
+        }
+    }
+
     #[test]
     fn a_driver_that_will_not_go_can_be_removed_later() {
         let case = Case::with_one();
@@ -736,7 +770,7 @@ mod tests {
             case.made.driver_lies.set(lies);
             assert_eq!(case.remove(), Outcome::KeptDriver);
             let is = case.made.is();
-            assert!(is.driver && is.listed && is.brought && !is.service);
+            assert!(is.driver && is.listed && is.ours && !is.service);
             assert!(case.folder().join(PROGRAM).exists());
         }
         case.made.driver_stays.set(false);
@@ -747,7 +781,12 @@ mod tests {
     /// The same when it came with what then failed: there is still a program that can be asked to take it away.
     #[test]
     fn a_driver_that_came_for_nothing_and_stays_is_listed() {
-        for (step, lies) in [("stop", false), ("create", true), ("list", false)] {
+        for (step, lies) in [
+            ("ours", false),
+            ("stop", false),
+            ("create", true),
+            ("list", false),
+        ] {
             let case = Case::new();
             case.install();
             let n = case.made.steps.borrow().iter().position(|s| *s == step);
@@ -757,10 +796,7 @@ mod tests {
             case.made.fails.set(n.unwrap() + 1);
             assert_eq!(case.install(), Outcome::NotRestored);
             let is = case.made.is();
-            assert!(
-                is.driver && is.listed && is.brought && !is.service,
-                "{step}"
-            );
+            assert!(is.driver && is.listed && is.ours && !is.service, "{step}");
             assert!(case.folder().join(PROGRAM).exists(), "{step}");
         }
     }
@@ -779,7 +815,7 @@ mod tests {
         let case = Case::with_one();
         assert_eq!(case.remove(), Outcome::Done);
         let steps = case.made.steps.borrow().len();
-        assert!(steps >= 5);
+        assert!(steps >= 4);
         for n in 1..=steps {
             let case = Case::with_one();
             case.made.fails.set(n);
@@ -793,7 +829,10 @@ mod tests {
         let setup = case.folder().join(PAWNIO_NAME);
         fs::write(&setup, "").unwrap();
         // Without a driver to be removed it is not written anew.
-        case.made.is.borrow_mut().driver = false;
+        {
+            let mut is = case.made.is.borrow_mut();
+            (is.driver, is.ours) = (false, false);
+        }
         let held = File::options().read(true).share_mode(1).open(&setup);
         assert_eq!(case.remove(), Outcome::Files);
         assert!(case.folder().join(PROGRAM).exists() && case.made.is().listed);
@@ -858,6 +897,31 @@ mod tests {
         case.made.reboots.set(true);
         assert_eq!(case.install(), Outcome::NeedsRestart);
         assert_eq!(case.remove(), Outcome::NeedsRestart);
+        assert!(case.is_all_gone());
+    }
+
+    /// All is as it was but for the driver, which goes only then: that is neither all, nor a failure to put it back.
+    #[test]
+    fn a_restart_is_told_also_when_it_was_for_nothing() {
+        for step in ["ours", "create", "list"] {
+            let case = Case::new();
+            case.made.reboots.set(true);
+            case.made.never.set(step);
+            assert_eq!(case.install(), Outcome::BackAtRestart, "{step}");
+            assert!(case.is_all_gone(), "{step}");
+        }
+        // The service does not go again either: both are told.
+        let case = Case::new();
+        case.made.reboots.set(true);
+        case.made.never.set("create");
+        case.made.fails.set(6);
+        assert_eq!(case.install(), Outcome::NotRestoredRestart);
+        assert_eq!(case.made.steps.borrow()[3..6], ["create", "stop", "delete"]);
+        // Without the driver there is nothing to wait for.
+        let case = Case::new();
+        case.made.reboots.set(true);
+        case.made.never.set("driver");
+        assert_eq!(case.install(), Outcome::Driver);
         assert!(case.is_all_gone());
     }
 

@@ -245,6 +245,9 @@ fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
         }
     }
     traffic.end();
-    // The threads end with the process, which is over when this is said to be.
+    // Free before it is said to be over, and not opened again: the threads end only with the process.
+    let mut measured = measured.lock().unwrap_or_else(PoisonError::into_inner);
+    measured.driver = None;
+    std::mem::forget(measured);
     Ok(())
 }

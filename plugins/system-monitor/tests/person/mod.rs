@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use system_monitor::words::{ABOUT, GENERAL, PRIVACY, SETTINGS};
+use system_monitor::words::{Word, ABOUT, GENERAL, PRIVACY, SETTINGS};
 use windows::core::{implement, w, Interface, BOOL, BSTR, HRESULT, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -835,6 +835,20 @@ impl Person {
             return self.presses_one(&GENERAL.text(), false);
         }
         self.presses_one(name, false);
+    }
+
+    /// An answer counts only half a second after the question could be seen, which is late where much else begins as well:
+    /// then it is given again, as a person would.
+    pub fn answers(&self, question: Word, answer: Word) {
+        self.waits_for(&question.text(), LONG);
+        until("the question is gone", LONG, || {
+            pause(1000);
+            if !self.finds(&question.text()) {
+                return Some(());
+            }
+            self.presses(&answer.text());
+            None
+        });
     }
 
     pub fn presses_last(&self, name: &str) {

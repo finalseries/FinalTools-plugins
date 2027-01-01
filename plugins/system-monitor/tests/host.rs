@@ -11,6 +11,7 @@ use std::time::Duration;
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use person::{modules, pause, until, windows, Person, LONG, NETWORK};
+use system_monitor::heat::client;
 use system_monitor::{system, words};
 use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 
@@ -114,6 +115,10 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     let (pid, resident) = (person.pid, person.resident);
     let old = data.marks();
     assert!(old >= 2, "one of each process");
+    // Nobody has answered yet on this account. It is never agreed to here: that would change this computer.
+    if client::is_possible() && !client::is_in_place() {
+        person.answers(words::READER_ASK, words::READER_LATER);
+    }
     person.presses(&words::ABOUT.text());
     let rights = if system::is_elevated() {
         words::ADMINISTRATOR_WHY
@@ -198,6 +203,8 @@ fn loads_nothing_from_beside_it(exe: &Path, names: &[String]) {
     let person = open(&exe_there);
     pause(1000);
     let found = marks();
+    // It was answered the first time, and is not asked again.
+    assert!(!person.finds(&words::READER_ASK.text()));
     person.quits();
     std::env::set_current_dir(was).unwrap();
     assert!(found.is_empty(), "{found:?}");
