@@ -62,6 +62,19 @@ pub struct Linking {
     still: bool,
 }
 
+impl Linking {
+    /// What is known of the link now. True when the person gave the other one a code that is not the one any more: where this
+    /// computer is to be reached was only found out later, or has changed.
+    fn sees(&mut self, phase: Phase) -> bool {
+        let other = match (&self.phase, &phase) {
+            (Phase::Waits { code: old, .. }, Phase::Waits { code: new, .. }) => old != new,
+            _ => false,
+        };
+        self.phase = phase;
+        other && std::mem::take(&mut self.copied)
+    }
+}
+
 type Does = fn(&mut Board, &mut Context<Board>);
 /// A button: what it is known by, its icon, its words, and what it does.
 type Key = (&'static str, &'static str, &'static str, Does);
@@ -229,7 +242,16 @@ impl Board {
             return;
         }
         let Some(link) = &linking.link else { return };
-        linking.phase = link.phase();
+        let phase = link.phase();
+        if linking.sees(phase) {
+            let words = || {
+                tr!(
+                    "码更新了，请再复制一次发给朋友",
+                    "The code changed. Copy it again and send it to your friend"
+                )
+            };
+            return self.say(words, cx);
+        }
         match linking.phase {
             Phase::Ready => {}
             Phase::Ends(_) => return linking.link = None,
@@ -544,5 +566,41 @@ impl Board {
             linking.since = Instant::now().checked_sub(TRIES).unwrap();
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_that_changed_is_to_be_copied_again() {
+        let mut linking = Linking {
+            game: "".into(),
+            name: String::new(),
+            link: None,
+            guest: false,
+            phase: Phase::Opens,
+            since: Instant::now(),
+            copied: false,
+            answered: false,
+            still: false,
+        };
+        let waits = |code: &str, near| Phase::Waits {
+            code: code.into(),
+            near,
+        };
+        assert!(!linking.sees(waits("a", true)));
+        // Nobody has the old one.
+        assert!(!linking.sees(waits("b", true)));
+        linking.copied = true;
+        assert!(!linking.sees(waits("b", true)));
+        assert!(linking.copied);
+        assert!(linking.sees(waits("c", false)));
+        assert!(!linking.copied);
+        // It is said once, and not when the other one came.
+        assert!(!linking.sees(waits("c", false)));
+        linking.copied = true;
+        assert!(!linking.sees(Phase::Swaps(0)));
     }
 }

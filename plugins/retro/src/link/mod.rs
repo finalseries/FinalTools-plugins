@@ -907,8 +907,10 @@ impl Inside {
             || keys.needs < flow.mine_first
             || keys.saw < flow.other_saw
             || keys.turn < flow.other_turn;
+        // What is not here yet is given again and again, so none is left out.
+        let gap = keys.first > flow.theirs_first + flow.theirs.len() as u32;
         let ends = keys.first.checked_add(keys.down.len() as u32);
-        if more || less || ends.is_none_or(|ends| ends > keys.at.saturating_add(AHEAD)) {
+        if more || less || gap || ends.is_none_or(|ends| ends > keys.at.saturating_add(AHEAD)) {
             return self.end(state, End::Version, Some(Bye::Version));
         }
         flow.begun = true;

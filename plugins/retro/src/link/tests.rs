@@ -788,6 +788,8 @@ fn what_cannot_be_ends_it() {
         (None, says(0, 3, 1)),
         (None, says(2, 1, 1)),
         (None, says(2, 2, 2)),
+        // None for the first picture.
+        (None, from(1, says(0, 0, 0))),
         // Buttons of pictures that are far away, or are none.
         (None, from(AHEAD - 8, says(0, 0, 0))),
         (None, from(u32::MAX, says(0, 0, 0))),
