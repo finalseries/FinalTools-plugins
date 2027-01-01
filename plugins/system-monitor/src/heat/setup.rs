@@ -31,13 +31,14 @@ use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Services::*;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use super::ask::Outcome;
 use super::plan::{self, Failed, Hands, PAWNIO_NAME};
-use super::{sys, EDITION, SERVICE};
+use super::{sys, EDITION, PROGRAM, SERVICE};
 use crate::words;
 
 /// Version 2.2.0, as its maker has published and signed it. It may be given on unchanged (pawnio/README.md).
@@ -353,16 +354,12 @@ fn stop() -> windows::core::Result<()> {
         }
         if number != 0 && all.last().is_none_or(|(of, _)| *of != number) {
             if let Some(process) = Process::open(number)? {
-                all.push((number, process));
-            }
-            let (is, of) = sys::state(own.0)?;
-            // It may have stopped meanwhile, and its process still be there.
-            if is == SERVICE_STOPPED {
-                break;
-            }
-            // It has begun anew meanwhile. The one before is waited for as well.
-            if of != number {
-                continue;
+                // Opened after that was asked, its number may be another program's by then. It is its own if the service still
+                // has it, and may be if it has just stopped or begun anew: then it is told by its name.
+                let (is, of) = sys::state(own.0)?;
+                if (is != SERVICE_STOPPED && of == number) || process.is(PROGRAM)? {
+                    all.push((number, process));
+                }
             }
         }
         // While it begins it takes no word, and it is told again once it does.
@@ -392,18 +389,38 @@ fn is_between(e: &windows::core::Error) -> bool {
         .any(|of| of.to_hresult() == e.code())
 }
 
-/// To wait for, and nothing else.
+/// To wait for, and to see what it is.
 struct Process(OwnedHandle);
 
 impl Process {
     /// None when it is gone.
     fn open(number: u32) -> windows::core::Result<Option<Process>> {
         // SAFETY: what is opened is closed by its owner, once.
-        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, number) } {
+        let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        match unsafe { OpenProcess(rights, false, number) } {
             Ok(own) => Ok(Some(Process(unsafe {
                 OwnedHandle::from_raw_handle(own.0)
             }))),
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether it runs the program of this name. Of one that is gone it does not matter any more.
+    fn is(&self, program: &str) -> windows::core::Result<bool> {
+        let mut path = vec![0; 32768];
+        let mut long = path.len() as u32;
+        let handle = HANDLE(self.0.as_raw_handle());
+        let to = PWSTR(path.as_mut_ptr());
+        // SAFETY: the process is open, and the place is as long as said and outlives the call.
+        match unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, to, &mut long) } {
+            Ok(()) => {
+                let path = PathBuf::from(OsString::from_wide(&path[..long as usize]));
+                Ok(path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(program)))
+            }
+            Err(_) if self.ends(Instant::now()) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -655,9 +672,11 @@ mod tests {
             .unwrap();
         let process = Process::open(child.id()).unwrap().unwrap();
         assert!(!process.ends(Instant::now() + Duration::from_millis(100)));
+        assert!(process.is("FINDSTR.exe").unwrap() && !process.is(PROGRAM).unwrap());
         drop(child.stdin.take());
         assert!(process.ends(Instant::now() + Duration::from_secs(10)));
         child.wait().unwrap();
+        assert!(!process.is(PROGRAM).unwrap());
     }
 
     #[test]
