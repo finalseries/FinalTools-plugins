@@ -38,16 +38,29 @@ pub fn of(
         });
     }
     let is_twice = settings.keys == keys::TWICE;
-    let how = keys::how(&settings.keys);
+    let has_none = settings.keys.is_empty();
+    let how = match has_none {
+        true => "还没有快捷键。有了以后，按住它，往应用的方向甩一下鼠标，松开就打开".to_owned(),
+        false => format!(
+            "{}，往应用的方向甩一下鼠标，松开就打开",
+            keys::how(&settings.keys)
+        ),
+    };
     let presses = [(TWICE, "连按两下 Ctrl"), (TOGETHER, "快捷键")];
     let press = if is_twice { TWICE } else { TOGETHER };
     // Keys another program has can be changed while there is no ring for them.
     let mut open = open
         .toggle(LAUNCH, "启动圆环", settings.launch)
-        .detail(&format!("{how}，往应用的方向甩一下鼠标，松开就打开"))
+        .detail(&how)
         .segments(PRESS, "怎么打开", &presses, press);
     if !is_twice {
         open = open.hotkey(KEYS, "按住这个键", &settings.keys);
+        if has_none {
+            open = open.detail(match settings.launch {
+                true => "常用的几个都被别的程序占用了，录一个别的",
+                false => "打开「启动圆环」时自动选一个没被占用的，也可以自己录",
+            });
+        }
     }
     let count = match settings.not_in.len() {
         0 => "没有".to_owned(),

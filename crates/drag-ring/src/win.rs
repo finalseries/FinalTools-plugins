@@ -321,11 +321,21 @@ pub fn hears_keys(ring: HWND, hears: bool) -> bool {
     }
 }
 
-/// The files are not away from the ring any more: Esc is not waited for.
-fn hears_no_esc(ring: HWND) {
-    if !with(|s| s.hold.as_ref().is_some_and(Hold::hears_keys)) {
-        hears_keys(ring, false);
-    }
+/// The keyboard is heard while files are away from the ring, for Esc, or while Ctrl may be pressed twice, and else not.
+/// Called after either has changed.
+fn hears() {
+    let (ring, needs) = with(|s| {
+        let needs = s.phase == Phase::Stays || s.hold.as_ref().is_some_and(Hold::hears_keys);
+        (s.windows[RING], needs)
+    });
+    hears_keys(ring, needs);
+}
+
+/// Whether the hotkey is for the ring now.
+fn looks() -> bool {
+    let is_on = with(|s| s.hold.as_mut().is_some_and(Hold::look));
+    hears();
+    is_on
 }
 
 /// # Safety
@@ -385,6 +395,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                         let hold = keys.and_then(|keys| Hold::new(ring, keys, in_full, not_in));
                         let _ = say.send(hold.is_some());
                         with(|s| s.hold = hold);
+                        hears();
                     }
                     Do::Takes(parts, files, id, at) => takes(parts, files, id, at),
                     // SAFETY: ends the loop of this thread.
@@ -401,11 +412,11 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             return LRESULT(0);
         }
         hold::FRONT => {
-            with(|s| s.hold.as_mut().map(Hold::look));
+            looks();
             return LRESULT(0);
         }
         WM_TIMER if w.0 == hold::LOOKS => {
-            with(|s| s.hold.as_mut().map(Hold::look));
+            looks();
             return LRESULT(0);
         }
         WM_HOTKEY => {
@@ -712,7 +723,7 @@ fn hide() {
         (s.windows[RING], disc.is_some(), stayed)
     });
     if stayed {
-        hears_no_esc(ring);
+        hears();
     }
     is_there(ring, false);
     if !fades {
@@ -967,9 +978,10 @@ fn here(at: POINT) {
 /// The hotkey went down here: the ring opens, and the pointer is in its middle.
 fn pressed(at: POINT) {
     // A game that had the screen only now is not to lose more than this once.
+    let is_on = looks();
     let keys = with(|s| {
-        let hold = s.hold.as_mut()?;
-        (hold.look() && s.phase == Phase::Hidden).then_some(hold.keys)
+        let hold = s.hold.as_ref()?;
+        (is_on && s.phase == Phase::Hidden).then_some(hold.keys)
     });
     let Some(keys) = keys else {
         return;
@@ -1198,10 +1210,7 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let files = files(data.ok()?);
-        let (ring, stayed) = with(|s| (s.windows[RING], s.phase == Phase::Stays));
-        if stayed {
-            hears_no_esc(ring);
-        }
+        let stayed = with(|s| s.phase == Phase::Stays);
         let (ring, takes) = with(|s| {
             if s.phase == Phase::Stays {
                 // Unless it is seen again, it goes.
@@ -1240,6 +1249,9 @@ impl IDropTarget_Impl for Target_Impl {
             }
             (s.windows[RING], takes)
         });
+        if stayed {
+            hears();
+        }
         answer(effect, takes);
         if takes {
             go();
@@ -1263,15 +1275,15 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragLeave(&self) -> Result<()> {
         chooses(None);
         // It is called when the drag ends as well.
-        let (ring, stays) = with(|s| {
+        let stays = with(|s| {
             let stays = s.phase == Phase::Seen && goes_on(s.held);
             if stays {
                 s.phase = Phase::Stays;
             }
-            (s.windows[RING], stays)
+            stays
         });
         if stays {
-            hears_keys(ring, true);
+            hears();
         } else {
             hide();
         }
@@ -1475,8 +1487,9 @@ mod tests {
         assert!(!waited());
 
         // Another key or the wheel, before there is a ring and after.
-        let presses: [fn(); 3] = [
+        let presses: [fn(); 4] = [
             || typed(Key::Other, true, 230),
+            || typed(Key::Ctrl { right: true }, true, 230),
             || clicked(RI_MOUSE_WHEEL),
             || {
                 with(|s| s.discs[RING].iter_mut().for_each(|d| d.at = (-9_000, 0)));
@@ -1497,10 +1510,15 @@ mod tests {
         }
         typed(other, false, 310);
 
-        // Files that left the ring and come back leave the keyboard to it.
-        hears_no_esc(ring);
+        // Each leaves the keyboard to the other: files that left the ring, and a program in front that the keys are left to.
+        hears();
         assert_eq!(who_hears_keys(), Some(ring));
+        with(|s| s.phase = Phase::Stays);
         drop(with(|s| s.hold.take()));
+        hears();
+        assert_eq!(who_hears_keys(), Some(ring));
+        escaped();
+        assert!(with(|s| s.phase == Phase::Hidden));
         assert_eq!(who_hears_keys(), None);
     }
 

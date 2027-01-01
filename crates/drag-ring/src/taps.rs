@@ -38,7 +38,9 @@ enum State {
         right: bool,
         at: u32,
     },
-    Twice,
+    Twice {
+        right: bool,
+    },
     /// Down for something else, until it is let go.
     Used,
 }
@@ -63,9 +65,14 @@ impl Taps {
                     at: then,
                 },
                 true,
-            ) if was == right && at.wrapping_sub(then) <= SOON => (State::Twice, Turn::Twice),
+            ) if was == right && at.wrapping_sub(then) <= SOON => {
+                (State::Twice { right }, Turn::Twice)
+            }
             (State::Up | State::Between { .. }, true) => (State::Once { right, at }, Turn::Nothing),
             (State::Once { right: was, .. }, true) if was != right => (State::Used, Turn::Nothing),
+            // Both are down: when the one is let go would not be known.
+            (State::Twice { right: was }, true) if was != right => (State::Used, Turn::Other),
+            (State::Twice { right: was }, false) if was != right => (self.0, Turn::Nothing),
             // It repeats for as long as it is down.
             (down, true) => (down, Turn::Nothing),
             (
@@ -94,7 +101,7 @@ impl Taps {
 
     /// Whether it is down for the second time, and nothing else was pressed since.
     pub fn is_twice(&self) -> bool {
-        self.0 == State::Twice
+        matches!(self.0, State::Twice { .. })
     }
 }
 
@@ -207,11 +214,19 @@ mod tests {
             taps.press(LEFT, is_down, at);
         }
         assert!(taps.is_twice());
-        assert_eq!(taps.press(c, down, 150), Turn::Other);
+        // It repeats, and then the other one comes as well.
+        assert_eq!(taps.press(LEFT, down, 130), Turn::Nothing);
+        assert_eq!(taps.press(RIGHT, down, 140), Turn::Other);
+        assert!(!taps.is_twice());
+        for (is_down, at) in [(up, 150), (down, 200), (up, 250), (down, 300)] {
+            taps.press(LEFT, is_down, at);
+        }
+        assert!(taps.is_twice());
+        assert_eq!(taps.press(c, down, 350), Turn::Other);
         assert!(!taps.is_twice());
         // It is not the first of two before it was let go.
-        taps.press(LEFT, down, 160);
-        taps.press(LEFT, up, 170);
-        assert_eq!(taps.press(LEFT, down, 200), Turn::Nothing);
+        taps.press(LEFT, down, 360);
+        taps.press(LEFT, up, 370);
+        assert_eq!(taps.press(LEFT, down, 400), Turn::Nothing);
     }
 }

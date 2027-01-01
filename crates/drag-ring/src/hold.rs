@@ -152,9 +152,8 @@ fn unregister(window: HWND, keys: Keys) {
             // SAFETY: the window is this thread's, and so is the hotkey.
             let _ = unsafe { UnregisterHotKey(Some(window), NUMBER) };
         }
-        Keys::CtrlTwice => {
-            win::hears_keys(window, false);
-        }
+        // Files that left the ring may need the keyboard still: `win::hears` asks what does.
+        Keys::CtrlTwice => {}
     }
 }
 

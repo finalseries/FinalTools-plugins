@@ -30,6 +30,7 @@ pub const APPS: &str = r"shell:AppsFolder\";
 pub struct Settings {
     /// Whether the hotkey opens the ring, and which it is.
     pub launch: bool,
+    /// Empty until one of [`TOGETHER`](crate::keys::TOGETHER) is free, for who wants such.
     pub keys: String,
     /// Whether the person said so.
     pub is_chosen: bool,

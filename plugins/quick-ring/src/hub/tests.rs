@@ -169,6 +169,13 @@ fn the_keys_are_what_was_chosen() {
     assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
     assert_eq!(press(&mut hub, page::TOGETHER), keys::TOGETHER[0]);
 
+    // While there is no ring nobody knows which are free: it is found out when there is one.
+    assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
+    hub.set(page::LAUNCH, &Value::On(false)).unwrap();
+    assert_eq!(press(&mut hub, page::TOGETHER), "");
+    hub.set(page::LAUNCH, &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, keys::TOGETHER[0]);
+
     // A program stays on the list while it is not open, under the same number.
     let game = Program {
         file: "no such game.exe".into(),
@@ -184,6 +191,47 @@ fn the_keys_are_what_was_chosen() {
     assert!(page.row("not0").is_some() && page.row("keys").is_some());
     hub.set("not0", &Value::On(false)).unwrap();
     assert!(hub.store.now.not_in.is_empty() && !hub.programs().contains(&0));
+}
+
+/// Others have all of those: the person can still say which.
+#[test]
+fn keys_that_others_have_are_passed_over() {
+    let folder = Folder::new("taken");
+    let (mut hub, _heard) = hub(&folder);
+    let ring = || {
+        let ear = Ear {
+            words: channel().0,
+            now: Arc::default(),
+            held: Mutex::default(),
+        };
+        Ring::quiet(ear).unwrap()
+    };
+    // Those that are not given are another program's already.
+    let others: Vec<_> = keys::TOGETHER
+        .iter()
+        .map(|typed| {
+            let ring = ring();
+            ring.hold(keys::read(typed).ok(), true, Vec::new());
+            ring
+        })
+        .collect();
+    hub.ring = Some(ring());
+    let together = Value::Chosen(page::TOGETHER.into());
+    hub.set(page::PRESS, &together).unwrap();
+    assert_eq!(Store::open(&folder.0).now.keys, "");
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let row = answered.recv().unwrap().row(page::KEYS).cloned().unwrap();
+    assert!(row.detail.contains("占用") && !row.off);
+    let taken = Value::Text(keys::TOGETHER[0].into());
+    assert!(hub.set(page::KEYS, &taken).unwrap_err().contains("占用"));
+    assert_eq!(hub.store.now.keys, "");
+    // As soon as there is one it is that.
+    drop(others);
+    hub.holds().unwrap();
+    let found = Store::open(&folder.0).now.keys;
+    assert_eq!(found, hub.store.now.keys);
+    println!("{found:?}");
 }
 
 #[test]

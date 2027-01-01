@@ -209,7 +209,7 @@ impl Hub {
                     is_new: true,
                 });
                 // Another program may have let go of the keys since.
-                self.trouble = self.hold().err();
+                self.trouble = self.holds().err();
                 let words = self.words.clone();
                 std::thread::spawn(move || words.send(Word::Found(apps::installed())));
                 // The pictures of what is on the desktop take a moment, and come right after.
@@ -346,8 +346,6 @@ impl Hub {
     fn set(&mut self, id: &str, value: &Value) -> Result<(), String> {
         let mut now = self.store.now.clone();
         let text = value.text().unwrap_or_default();
-        // Any that are free.
-        let mut is_any = false;
         match (id, value.on()) {
             (page::LAUNCH, Some(on)) => now.launch = on,
             (page::FULL, Some(on)) => now.full = on,
@@ -369,7 +367,10 @@ impl Hub {
                 (now.keys, now.is_chosen) = (keys::TWICE.into(), true);
             }
             (page::PRESS, _) => {
-                is_any = now.keys == keys::TWICE;
+                if now.keys == keys::TWICE {
+                    // Any that are free.
+                    now.keys.clear();
+                }
                 now.is_chosen = true;
             }
             (id, Some(on)) if id.starts_with(page::NOT_IN) => {
@@ -385,7 +386,7 @@ impl Hub {
         }
         let was = std::mem::replace(&mut self.store.now, now.clone());
         // Keys that another program has are not kept.
-        let given = if is_any { self.hold_any() } else { self.hold() };
+        let given = self.hold_any();
         now.keys.clone_from(&self.store.now.keys);
         self.store.now = was;
         if let Err(why) = given.and_then(|()| self.store.change(now)) {
@@ -421,24 +422,36 @@ impl Hub {
             Ok(ring) => {
                 self.ring = Some(ring);
                 self.here = ring_link::here().ok();
-                self.trouble = self.hold().err();
+                self.trouble = self.holds().err();
             }
             Err(e) => self.trouble = Some(format!("现在没有圆环（{e}）")),
         }
         self.show();
     }
 
-    /// With the first keys that no other program has.
+    /// The same, or with the first keys that no other program has where there are none yet. They stay empty if there is no such.
     fn hold_any(&mut self) -> Result<(), String> {
-        let mut given = Ok(());
+        if !self.store.now.launch || !self.store.now.keys.is_empty() {
+            return self.hold();
+        }
         for keys in keys::TOGETHER {
             self.store.now.keys = keys.into();
-            given = self.hold();
-            if given.is_ok() {
-                break;
+            if self.hold().is_ok() {
+                return Ok(());
             }
         }
-        given
+        self.store.now.keys.clear();
+        self.hold()
+    }
+
+    /// As it is set. What was found is the same from now on.
+    fn holds(&mut self) -> Result<(), String> {
+        let had = self.store.now.keys.is_empty();
+        self.hold_any()?;
+        if had && !self.store.now.keys.is_empty() {
+            return self.store.change(self.store.now.clone());
+        }
+        Ok(())
     }
 
     /// The numbers of those the keys are left to, and of those that are open now.
@@ -465,8 +478,7 @@ impl Hub {
             return Ok(());
         };
         let settings = &self.store.now;
-        let keys = settings
-            .launch
+        let keys = (settings.launch && !settings.keys.is_empty())
             .then(|| keys::read(&settings.keys))
             .transpose()?;
         let not_in = settings.not_in.iter().map(|p| p.file.clone()).collect();
