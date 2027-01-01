@@ -1,0 +1,14 @@
+{
+  "api": 2,
+  "id": "todo",
+  "name": "待办",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "一行字记下要做的事，比如「明天下午3点 给小王回电话」，按 Enter 前就能看到它认成哪一天几点。到时间右下角出现提醒，不抢键盘，可以完成、过 10 分钟再提醒或改到明天。选中或复制的文字也能直接加进来。全部存在这台电脑，不联网。为了准时提醒，会在后台运行；可以关掉。",
+  "keywords": ["todo", "待办", "daiban"],
+  "entry": "todo.exe",
+  "icon": "icon.png",
+  "background": true,
+  "settings": true,
+  "answers": { "attached": 300 }
+}
