@@ -17,6 +17,7 @@ use line_field::{Field as Line, Said};
 
 use super::processes::popup::What;
 use super::processes::{closer, search_box, Pause};
+use super::saying::Saying;
 use super::steady::Steady;
 use super::{Page, Shell};
 use crate::listing::{Listable, Listed, Lost, Table};
@@ -274,11 +275,11 @@ pub struct List<P: Pane> {
     /// The keyboard has gone to another row or field, which is to be in sight.
     pub moved: Flag<bool>,
     said: Steady,
-    /// What was chosen is called that, also while nobody knows of it, and why that is.
-    chosen: Option<String>,
+    /// What was chosen, also while nobody knows of it, and why that is.
+    chosen: Option<P::Row>,
     lack: Option<State>,
     /// The last word on what was done here.
-    pub word: SharedString,
+    pub word: Saying,
     pub pause: Pause,
     /// When what is shown was read, in milliseconds since 1970.
     pub clock: Option<i64>,
@@ -311,7 +312,7 @@ impl<P: Pane> List<P> {
             said: Steady::default(),
             chosen: None,
             lack: None,
-            word: SharedString::default(),
+            word: Saying::default(),
             pause: Pause::No,
             clock: None,
         }
@@ -340,7 +341,7 @@ impl<P: Pane> List<P> {
     /// What is looked at closer goes with what is chosen.
     fn follow(&mut self) {
         let row = self.table.chosen_row();
-        self.chosen = row.map(P::name);
+        self.chosen = row.cloned();
         self.lack = None;
         if let (Some(row), Some(closer)) = (row, &mut self.closer) {
             closer.row = row.clone();
@@ -371,7 +372,7 @@ impl Shell {
         }
         list.lack = list.table.chosen().and_then(&lacking);
         if let Some(row) = list.table.chosen_row() {
-            list.chosen = Some(P::name(row));
+            list.chosen = Some(row.clone());
         }
         if let Some(closer) = &mut list.closer {
             let is_over = matches!(closer.fate, Fate::Gone(_));
@@ -395,7 +396,7 @@ impl Shell {
     fn told_lost_row<P: Pane>(
         &mut self,
         lost: Option<Lost>,
-        was: Option<String>,
+        was: Option<P::Row>,
         cx: &mut Context<Self>,
     ) {
         let Some(lost) = lost else { return };
@@ -408,8 +409,8 @@ impl Shell {
             Lost::Gone => P::WORDS.lost,
             Lost::Unseen => words::LOST_UNSEEN,
         };
-        let word = word.with(&[&was.unwrap_or_default()]);
-        self.say_on(P::PAGE, word, cx);
+        let name = move || was.as_ref().map_or_else(String::new, P::name);
+        self.say_on(P::PAGE, Saying::of(move || word.with(&[&name()])), cx);
     }
 
     pub(super) fn adopt_search<P: Pane>(&mut self, cx: &mut Context<Self>) {
@@ -466,7 +467,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if !self.press_listed::<P>(key, cx) {
-            return self.say(P::WORDS.not_chosen.text(), cx);
+            return self.say(P::WORDS.not_chosen, cx);
         }
         let list = P::of_mut(self);
         let row = list.table.chosen_row().cloned();
@@ -563,7 +564,7 @@ impl Shell {
         let list = P::of_mut(self);
         let was = list.chosen.clone();
         let lost = list.table.look_for(query, Instant::now());
-        list.word = SharedString::default();
+        list.word = Saying::default();
         self.told_lost_row::<P>(lost, was, cx);
         let counting = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TYPED).await;
@@ -622,7 +623,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if !self.press_listed::<P>(key, cx) {
-            return self.say(P::WORDS.not_chosen.text(), cx);
+            return self.say(P::WORDS.not_chosen, cx);
         }
         self.open_popup(What::Listed(at), "menu-0".into(), window, cx);
     }

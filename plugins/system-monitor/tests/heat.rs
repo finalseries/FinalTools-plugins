@@ -216,7 +216,8 @@ fn what_became_of_it_is_told() {
     to_settings(&person);
     answers(&place, Outcome::KeptDriver);
     person.presses(&t(words::HEAT_REMOVE));
-    person.waits_for(&t(words::HEAT_KEPT_DRIVER), LONG);
+    let why = words::HEAT_KEPT_DRIVER.with(&[&t(words::HEAT_PROGRAM)]);
+    person.waits_for(&why, LONG);
     answers(&place, Outcome::Done);
     person.presses(&t(words::READER_REMOVE));
     person.waits_for(&t(words::READER_REMOVED), LONG);

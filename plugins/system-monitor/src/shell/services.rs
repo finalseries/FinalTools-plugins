@@ -19,6 +19,7 @@ use windows::core::HSTRING;
 use super::acts::why_not_done;
 use super::listed::{Fate, List};
 use super::processes::Pause;
+use super::saying::Saying;
 use super::{Letter, Page, Shell, SERVICES_ORDER, SERVICES_SORT};
 use crate::acts::{self, Act, Outcome};
 use crate::metrics::details::About;
@@ -89,7 +90,7 @@ impl Services {
 
 /// What became of one that was to be started or stopped.
 pub struct Came {
-    name: String,
+    name: Outside,
     stops: bool,
     how: How,
 }
@@ -97,7 +98,40 @@ pub struct Came {
 enum How {
     Did(Outcome),
     /// Nothing was asked for: these need it, and they run.
-    Needed(Vec<String>),
+    Needed(Vec<Outside>),
+}
+
+impl Came {
+    fn text(&self) -> SharedString {
+        let (name, stops) = (self.name.within(), self.stops);
+        let outcome = match &self.how {
+            How::Needed(all) => {
+                let some: Vec<_> = all.iter().take(SAID).map(Outside::within).collect();
+                let some = some.join(&words::LIST.text());
+                let why = match all.len() > SAID {
+                    true => words::SERVICE_NEEDED_BY_MORE.with(&[&some, &all.len().to_string()]),
+                    false => words::SERVICE_NEEDED_BY.with(&[&some]),
+                };
+                return words::SERVICE_NOT_STOPPED.with(&[&name, &why]);
+            }
+            How::Did(outcome) => *outcome,
+        };
+        if let Some(why) = why_not_done(outcome) {
+            let word = match stops {
+                true => words::SERVICE_NOT_STOPPED,
+                false => words::SERVICE_NOT_STARTED,
+            };
+            return word.with(&[&name, &why]);
+        }
+        let word = match outcome {
+            Outcome::Unsure | Outcome::StillAtIt => words::SERVICE_AT_IT,
+            Outcome::Unknown => words::SERVICE_UNSAID,
+            Outcome::Ended => words::SERVICE_ENDED,
+            _ if stops => words::SERVICE_IS_STOPPED,
+            _ => words::SERVICE_IS_STARTED,
+        };
+        word.with(&[&name])
+    }
 }
 
 /// It is stopped unless it is stopped already.
@@ -288,13 +322,13 @@ impl Shell {
 
     /// Starts or stops it, whichever it was drawn with. Windows asks the person.
     fn act_on_service(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, stops) = (Self::service_name(row), is_to_stop(row));
+        let (name, stops) = (name_of(&row.of).clone(), is_to_stop(row));
         if let Some(why) = self.why_not_acted(row) {
             let word = match stops {
                 true => words::SERVICE_NOT_STOPPED,
                 false => words::SERVICE_NOT_STARTED,
             };
-            return self.say(word.with(&[&name, &why]), cx);
+            return self.say(word.with(&[&name.within(), &why]), cx);
         }
         self.services.acting = true;
         let owner = crate::system::handle(window).map(|own| own.0 as isize);
@@ -303,7 +337,8 @@ impl Shell {
             true => words::SERVICE_STOPS,
             false => words::SERVICE_STARTS,
         };
-        self.say(word.with(&[&name]), cx);
+        let of_it = name.clone();
+        self.say(Saying::of(move || word.with(&[&of_it.within()])), cx);
         std::thread::spawn(move || {
             // Before Windows asks: the answer would be of no use.
             let needed = match stops {
@@ -311,7 +346,7 @@ impl Shell {
                 false => Vec::new(),
             };
             let how = match (needed.is_empty(), stops) {
-                (false, _) => How::Needed(needed.iter().map(Outside::within).collect()),
+                (false, _) => How::Needed(needed),
                 (true, true) => How::Did(acts::have(&Act::StopService(of), owner)),
                 (true, false) => How::Did(acts::have(&Act::StartService(of), owner)),
             };
@@ -319,35 +354,9 @@ impl Shell {
         });
     }
 
-    fn service_name(row: &Row) -> String {
-        name_of(&row.of).within()
-    }
-
     pub(super) fn service_done(&mut self, came: Came, window: &mut Window, cx: &mut Context<Self>) {
         self.services.acting = false;
-        let Came { name, stops, how } = came;
-        let word = match how {
-            How::Needed(all) => {
-                let some = all.iter().take(SAID).cloned().collect::<Vec<_>>();
-                let some = some.join(&words::LIST.text());
-                let why = match all.len() > SAID {
-                    true => words::SERVICE_NEEDED_BY_MORE.with(&[&some, &all.len().to_string()]),
-                    false => words::SERVICE_NEEDED_BY.with(&[&some]),
-                };
-                words::SERVICE_NOT_STOPPED.with(&[&name, &why])
-            }
-            How::Did(outcome) => match (why_not_done(outcome), stops) {
-                (None, _) if outcome == Outcome::Unsure => words::SERVICE_AT_IT.with(&[&name]),
-                (None, _) if outcome == Outcome::Unknown => words::SERVICE_UNSAID.with(&[&name]),
-                (Some(why), true) => words::SERVICE_NOT_STOPPED.with(&[&name, &why]),
-                (Some(why), false) => words::SERVICE_NOT_STARTED.with(&[&name, &why]),
-                (None, _) if outcome == Outcome::StillAtIt => words::SERVICE_AT_IT.with(&[&name]),
-                (None, _) if outcome == Outcome::Ended => words::SERVICE_ENDED.with(&[&name]),
-                (None, true) => words::SERVICE_IS_STOPPED.with(&[&name]),
-                (None, false) => words::SERVICE_IS_STARTED.with(&[&name]),
-            },
-        };
-        self.say_on(Page::Services, word, cx);
+        self.say_on(Page::Services, Saying::of(move || came.text()), cx);
         if let Some(hub) = &mut self.services.hub {
             hub.hurry();
             self.read_services(window, cx);

@@ -6,6 +6,7 @@ use ft_plugin_guest::core::ui::{
     Action, Dial, DialButton, DialLine, Kind as Part, ListRow, Node, TextStyle, Tree, MAX_DIALS,
     MAX_SMALL_DIALS,
 };
+use lang::{tr, trf};
 
 use super::state::{row, Disk, State, View};
 use super::words;
@@ -74,15 +75,20 @@ fn all(state: &State) -> Tree {
         }
     }
     let (says, style) = match &state.said {
-        Some((said, level)) => (said.to_string(), style(*level)),
+        Some((said, level)) => (String::from(*said), style(*level)),
         None => (sum(state, listed.len()), TextStyle::Hint),
     };
     children.push(text("sum", says, style));
     let first = match listed.first() {
-        Some(disk) => action("first", format!("查看 {}", disk.model()), "", true),
-        None => action("first", "查看", "", false),
+        Some(disk) => action("first", trf!("查看 {}", "View {}", disk.model()), "", true),
+        None => action("first", tr!("查看", "View"), "", false),
     };
-    let again = action("again", "重新检测硬盘", "ctrl+r", !state.looking);
+    let again = action(
+        "again",
+        tr!("重新检测硬盘", "Rescan Disks"),
+        "ctrl+r",
+        !state.looking,
+    );
     let actions = vec![first, again];
     children.push(node("actions", Part::Actions { actions }));
     let root = node("all", Part::Column { children });
@@ -100,24 +106,33 @@ fn style(of: Level) -> TextStyle {
 fn sum(state: &State, listed: usize) -> String {
     let all = state.disks.len();
     if state.failed {
-        let old = if all > 0 {
-            "，下面是之前的结果"
-        } else {
-            ""
-        };
-        return format!("没能取得硬盘清单{old}。按 Ctrl+R 再试一次");
+        return match all {
+            0 => tr!(
+                "没能取得硬盘清单。按 Ctrl+R 再试一次",
+                "Couldn’t get the list of disks. Press Ctrl+R to try again."
+            ),
+            _ => tr!(
+                "没能取得硬盘清单，下面是之前的结果。按 Ctrl+R 再试一次",
+                "Couldn’t get the list of disks. These are the earlier results. Press Ctrl+R to try again."
+            ),
+        }
+        .into();
     }
     if all == 0 {
-        let none = "没有找到硬盘";
+        let none = tr!("没有找到硬盘", "No disks found");
         return if state.looking {
-            "正在查找硬盘…"
+            tr!("正在查找硬盘…", "Looking for disks…")
         } else {
             none
         }
         .into();
     }
     if listed == 0 {
-        return format!("没有型号、盘符或连接方式是“{}”的硬盘", state.text());
+        return trf!(
+            "没有型号、盘符或连接方式是“{}”的硬盘",
+            "No disk has “{}” as its model, drive letter, or connection",
+            state.text()
+        );
     }
     let of = |grade| {
         state
@@ -126,16 +141,15 @@ fn sum(state: &State, listed: usize) -> String {
             .filter(|d| d.grade() == Some(grade))
             .count()
     };
-    let mut parts = vec![format!("{all} 块硬盘")];
+    let mut parts = vec![trf!(zh: ("{all} 块硬盘"), en: ("{}", lang::count(all, "disk", "disks")))];
     for grade in [Grade::Backup, Grade::Attend, Grade::Clear, Grade::Unknown] {
         match of(grade) {
             0 => {}
-            n if n == all => parts.push(format!("都{}", words::grade(Some(grade)))),
-            n => parts.push(format!("{n} 块{}", words::grade(Some(grade)))),
+            n => parts.push(words::of_all(grade, n, all)),
         }
     }
     if listed < all {
-        parts.push(format!("显示 {listed} / {all}"));
+        parts.push(trf!("显示 {listed} / {all}", "showing {listed} of {all}"));
     }
     parts.join(" · ")
 }
@@ -172,23 +186,35 @@ fn card(disk: &Disk, large: bool) -> Dial {
         Some(numbers) => {
             let degrees = numbers.temperature.map(|t| format!("{t} °C"));
             let third = match numbers.used {
-                Some(_) => ("累计写入", numbers.written.map(words::size), Level::Info),
-                None => ("通电时间", numbers.hours.map(words::hours), Level::Info),
+                Some(_) => (
+                    tr!("累计写入", "Data written"),
+                    numbers.written.map(words::size),
+                    Level::Info,
+                ),
+                None => (
+                    tr!("通电时间", "Power-on hours"),
+                    numbers.hours.map(words::hours),
+                    Level::Info,
+                ),
             };
             let lines = [
-                ("结论", Some(words::grade(grade).into()), level),
                 (
-                    "温度",
+                    tr!("结论", "Status"),
+                    Some(words::grade(grade).into()),
+                    level,
+                ),
+                (
+                    tr!("温度", "Temperature"),
                     degrees.filter(|_| numbers.used.is_some()),
                     Level::Info,
                 ),
                 third,
             ];
             let (value, unit, label) = match (numbers.used, numbers.temperature) {
-                (Some(255), _) => (">254".into(), "%", "已用寿命"),
-                (Some(used), _) => (used.to_string(), "%", "已用寿命"),
+                (Some(255), _) => (">254".into(), "%", tr!("已用寿命", "Percentage used")),
+                (Some(used), _) => (used.to_string(), "%", tr!("已用寿命", "Percentage used")),
                 // One that does not wear out by being written to, or does not say how much.
-                (None, Some(degrees)) => (degrees.to_string(), "°C", "温度"),
+                (None, Some(degrees)) => (degrees.to_string(), "°C", tr!("温度", "Temperature")),
                 (None, None) => (String::new(), "", words::grade(grade)),
             };
             let ring = |used: u8| Ring {
@@ -227,9 +253,12 @@ fn card(disk: &Disk, large: bool) -> Dial {
         };
         dial.buttons = match numbers {
             None if disk.may_be_asked() => {
-                vec![button("check", "检查", true), button("open", "详情", true)]
+                vec![
+                    button("check", tr!("检查", "Check"), true),
+                    button("open", tr!("详情", "Details"), true),
+                ]
             }
-            _ => vec![button("open", "查看详情", true)],
+            _ => vec![button("open", tr!("查看详情", "View Details"), true)],
         };
     } else {
         // A small one has one line under its number.
@@ -300,7 +329,11 @@ fn says(state: &State, disk: &Disk) -> Vec<Node> {
         for (n, found) in seen.verdict.findings.iter().enumerate() {
             let found = words::finding(*found);
             let found = if old {
-                format!("上次（{}）：{found}", words::clock(seen.at))
+                trf!(
+                    "上次（{}）：{found}",
+                    "Last time ({}): {found}",
+                    words::clock(seen.at)
+                )
             } else {
                 found
             };
@@ -315,47 +348,59 @@ fn says(state: &State, disk: &Disk) -> Vec<Node> {
         }
     }
     let about = match (&state.said, seen) {
-        (Some((said, level)), _) => text("about", *said, style(*level)),
+        (Some((said, level)), _) => text("about", said.s(), style(*level)),
         (None, Some(seen)) => text(
             "about",
-            format!("{} 检查", words::clock(seen.at)),
+            trf!("{} 检查", "Checked at {}", words::clock(seen.at)),
             TextStyle::Hint,
         ),
         (None, None) => text("about", "", TextStyle::Hint),
     };
     let (idle, may) = (!disk.busy(), disk.may_be_asked());
     let check = if disk.sleeps() {
-        "仍然检查…"
+        tr!("仍然检查…", "Check Anyway…")
     } else {
-        "重新检查"
+        tr!("重新检查", "Check Again")
     };
     let children = vec![
         about,
-        button("copy", "复制结果", idle),
+        button("copy", tr!("复制结果", "Copy Results"), idle),
         button("check", check, may),
     ];
     all.push(node("line", Part::Row { children }));
     let back = if state.rings { "esc" } else { "ctrl+u" };
     let actions = vec![
         action("check", check, "ctrl+r", may),
-        action("copy", "复制结果", "ctrl+shift+c", idle),
-        action("back", "返回全部硬盘", back, true),
+        action(
+            "copy",
+            tr!("复制结果", "Copy Results"),
+            "ctrl+shift+c",
+            idle,
+        ),
+        action("back", tr!("返回全部硬盘", "Back to All Disks"), back, true),
     ];
     all.push(node("actions", Part::Actions { actions }));
     all
 }
 
 fn question() -> Vec<Node> {
-    let says = "检查会让休眠的硬盘转起来，可能要等十几秒，也会有一点声音。";
+    let says = tr!(
+        "检查会让休眠的硬盘转起来，可能要等十几秒，也会有一点声音。",
+        "Checking makes the sleeping disk spin up. That can take 10 to 20 seconds and make a little noise."
+    );
     vec![
-        text("question", "唤醒这块硬盘来检查？", TextStyle::Title),
+        text(
+            "question",
+            tr!("唤醒这块硬盘来检查？", "Wake this disk to check it?"),
+            TextStyle::Title,
+        ),
         text("why", says, TextStyle::Body),
         node(
             "line",
             Part::Row {
                 children: vec![
-                    button("no", "取消", true),
-                    button("yes", "唤醒并检查", true),
+                    button("no", tr!("取消", "Cancel"), true),
+                    button("yes", tr!("唤醒并检查", "Wake and Check"), true),
                 ],
             },
         ),
@@ -363,8 +408,13 @@ fn question() -> Vec<Node> {
             "actions",
             Part::Actions {
                 actions: vec![
-                    action("no", "取消", "", true),
-                    action("yes", "唤醒并检查", "ctrl+shift+w", true),
+                    action("no", tr!("取消", "Cancel"), "", true),
+                    action(
+                        "yes",
+                        tr!("唤醒并检查", "Wake and Check"),
+                        "ctrl+shift+w",
+                        true,
+                    ),
                 ],
             },
         ),

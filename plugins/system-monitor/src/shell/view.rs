@@ -121,7 +121,7 @@ impl Render for Shell {
 
 /// How wide so many characters are at most, in lengths of the text: most are as wide as they are high.
 fn long(text: &str) -> f32 {
-    let of = |c: char| if c.is_ascii() { 0.5 } else { 0.84 };
+    let of = |c: char| if c.is_ascii() { 0.47 } else { 0.84 };
     text.chars().map(of).sum()
 }
 
@@ -242,7 +242,8 @@ impl Shell {
                             .items_center()
                             .justify_end()
                             .gap_1()
-                            .child(gear)
+                            // However close the pages come, it does not touch them.
+                            .child(div().ml(rems(0.5)).child(gear))
                             .child(self.captions(window, cx)),
                     ),
             )
@@ -807,8 +808,8 @@ impl Shell {
         let other = other.map(|word| answer(OTHER, word, cx));
         let confirm = confirm.map(|word| answer(CONFIRM, word, cx));
         let title = match &asking.question {
-            Question::CopyCommand(of) => title.with(&[&of.name]),
-            Question::Enable(of) => title.with(&[&of.name]),
+            Question::CopyCommand(of) => title.with(&[&of.name()]),
+            Question::Enable(of) => title.with(&[&of.name()]),
             Question::History(_) => of_history
                 .as_ref()
                 .map_or_else(|| title.text(), |w| w[0].clone()),

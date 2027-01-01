@@ -135,6 +135,17 @@ impl DiskHealth {
 }
 
 impl Plugin for DiskHealth {
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        if let Some(panel) = &self.panel {
+            lock(panel).draw();
+        }
+    }
+
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         match message {
             ToPlugin::Open { .. } => self.open(host),

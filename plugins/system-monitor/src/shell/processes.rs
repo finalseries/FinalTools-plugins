@@ -23,11 +23,13 @@ use gpui::{
     px, Bounds, Context, Entity, Focusable, Pixels, ScrollHandle, ScrollStrategy, SharedString,
     Task, UniformListScrollHandle, Window,
 };
+use lang::Lang;
 use line_field::{Colors, Field as Line, Left, Said};
 
 use super::controls::Region;
 use super::links::{order_of_links, OfLinks};
 use super::listed::{on_pane, Pane};
+use super::saying::Saying;
 use super::services::{order_of_services, OfServices};
 use super::startup::OfStartup;
 use super::steady::Steady;
@@ -45,7 +47,7 @@ use crate::source::{Shown, LIMIT};
 use crate::stop::Stopper;
 use crate::system::NoPlace;
 use crate::theme::{color, Palette};
-use crate::words;
+use crate::words::{self, Word};
 use closer::{Closer, Fate};
 use copying::Copying;
 pub use copying::{CommandLine, Copied, NotCopied};
@@ -104,7 +106,7 @@ pub struct Processes {
     /// The keyboard has gone to another row or field, which is to be in sight in a page that is longer than the window.
     moved: Cell<bool>,
     /// The last word on what was done here.
-    pub(super) word: SharedString,
+    pub(super) word: Saying,
     /// Takes a text, and whether it is to be kept from the history and other devices. Tests have one of their own: the
     /// computer's is the person's.
     pub(super) clipboard: Clipboard,
@@ -160,6 +162,13 @@ pub(super) fn search_box(
 
 /// How wide a column is until the person changes it, in lengths of the text.
 fn usual_width(of: Field) -> f32 {
+    match (of, lang::current()) {
+        // What these are called is longer than what is in them.
+        (Field::Video, Lang::En) => return 6.5,
+        (Field::Borrowed, Lang::En) => return 9.25,
+        (Field::Integrity, Lang::En) => return 7.25,
+        _ => {}
+    }
     match of {
         // The least there is of it: it has all that the others leave.
         Field::Name => 14.,
@@ -217,7 +226,7 @@ impl Processes {
             popup: None,
             popup_scroll: ScrollHandle::new(),
             moved: Cell::new(false),
-            word: SharedString::default(),
+            word: Saying::default(),
             clipboard: Arc::new(|text, is_private| {
                 #[cfg(feature = "trial")]
                 if let Some(done) = crate::trial::copies(text, is_private) {
@@ -269,6 +278,25 @@ pub(super) fn time_of(clock: i64) -> String {
 }
 
 impl Shell {
+    pub(super) fn processes_in_another_language(&mut self, cx: &mut Context<Self>) {
+        self.processes.word.in_another_language();
+        self.processes.ends.in_another_language();
+        let [hint, name] = [words::SEARCH_SHORT, words::SEARCH].map(Word::text);
+        let search = &self.processes.search;
+        search.update(cx, |field, cx| field.rename(hint, name, cx));
+        self.listed_in_another_language::<OfStartup>(cx);
+        self.listed_in_another_language::<OfServices>(cx);
+        self.listed_in_another_language::<OfLinks>(cx);
+    }
+
+    fn listed_in_another_language<P: super::listed::Pane>(&mut self, cx: &mut Context<Self>) {
+        let list = P::of_mut(self);
+        list.word.in_another_language();
+        let [hint, name] = [P::WORDS.short, P::WORDS.hint].map(Word::text);
+        let search = &list.search;
+        search.update(cx, |field, cx| field.rename(hint, name, cx));
+    }
+
     pub(super) fn processes_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = self.processes.search.focus_handle(cx);
         self.controls.get_mut().adopt(SEARCH, field);
@@ -374,19 +402,20 @@ impl Shell {
             Lost::Unseen => words::LOST_UNSEEN,
             Lost::Ungrouped => words::LOST_UNGROUPED,
         };
-        self.say(word.with(&[&name_of(&was)]), cx);
+        self.say(Saying::of(move || word.with(&[&name_of(&was)])), cx);
     }
 
     /// Shows it on the page, and has a screen reader read it out.
-    pub(super) fn say(&mut self, word: SharedString, cx: &mut Context<Self>) {
+    pub(super) fn say(&mut self, word: impl Into<Saying>, cx: &mut Context<Self>) {
         self.say_on(self.page, word, cx);
     }
 
     /// The same of what was asked for on that page. Whoever has left it finds the word there, and does not take it for one
     /// about what is here.
-    pub(super) fn say_on(&mut self, page: Page, word: SharedString, cx: &mut Context<Self>) {
+    pub(super) fn say_on(&mut self, page: Page, word: impl Into<Saying>, cx: &mut Context<Self>) {
+        let word = word.into();
         if page == self.page {
-            self.read_news(&word);
+            self.read_news(&word.text());
         }
         match page {
             Page::Performance => self.performance.word = word,
@@ -681,7 +710,7 @@ impl Shell {
         let query = Query::new(processes.search.read(cx).text(), processes.with_commands);
         let was = processes.table.chosen_one();
         let lost = processes.table.look_for(query, Instant::now());
-        self.processes.word = SharedString::default();
+        self.processes.word = Saying::default();
         self.told_lost(lost, was, cx);
         self.processes.counting = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TYPED).await;
@@ -743,10 +772,13 @@ impl Shell {
                 let does = |e: &&Arc<Entry>| e.of.processor.value().unwrap_or(-1.);
                 let most = of.members.iter().max_by(|a, b| does(a).total_cmp(&does(b)));
                 let Some(most) = most else { return };
-                self.say(words::LOOK_IN_GROUP.with(&[&name_of_process(most)]), cx);
-                most.clone()
+                let of = most.clone();
+                let word = move || words::LOOK_IN_GROUP.with(&[&name_of_process(&of)]);
+                let most = most.clone();
+                self.say(Saying::of(word), cx);
+                most
             }
-            None => return self.say(words::NOTHING_CHOSEN.text(), cx),
+            None => return self.say(words::NOTHING_CHOSEN, cx),
         };
         self.look_closer(of);
         cx.notify();
@@ -777,7 +809,7 @@ impl Shell {
             self.focus_on(LIST, window, cx);
             self.chose(cx);
         } else {
-            self.say(words::PARENT_NOT_THERE.text(), cx);
+            self.say(words::PARENT_NOT_THERE, cx);
         }
     }
 
@@ -791,7 +823,7 @@ impl Shell {
     pub(super) fn open_place_of(&mut self, path: &Outside, cx: &mut Context<Self>) {
         // What is opened by an administrator's program would be one too (SM-REQ-120).
         if self.elevated {
-            return self.say(words::OPEN_PLACE_ADMINISTRATOR.text(), cx);
+            return self.say(words::OPEN_PLACE_ADMINISTRATOR, cx);
         }
         if path.is_cut() {
             return self.place_shown(Err(NoPlace::Odd), cx);
@@ -806,9 +838,11 @@ impl Shell {
     pub(super) fn place_shown(&mut self, result: Result<(), NoPlace>, cx: &mut Context<Self>) {
         let word = match result {
             Ok(()) => return,
-            Err(NoPlace::Odd) => words::OPEN_PLACE_NOT.with(&[&words::OPEN_PLACE_ODD.text()]),
-            Err(NoPlace::Gone) => words::OPEN_PLACE_GONE.text(),
-            Err(NoPlace::Failed) => words::OPEN_PLACE_FAILED.text(),
+            Err(NoPlace::Odd) => {
+                Saying::of(|| words::OPEN_PLACE_NOT.with(&[&words::OPEN_PLACE_ODD.text()]))
+            }
+            Err(NoPlace::Gone) => words::OPEN_PLACE_GONE.into(),
+            Err(NoPlace::Failed) => words::OPEN_PLACE_FAILED.into(),
         };
         self.say(word, cx);
     }

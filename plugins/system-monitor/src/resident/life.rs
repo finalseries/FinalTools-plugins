@@ -43,6 +43,8 @@ pub enum Event {
     Read(u64, Option<Kept>),
     /// What came of the history.
     History(Told),
+    /// Another language was chosen in FinalTools.
+    Language,
     /// Windows made the taskbar anew, without icons, or this one was lost.
     Taskbar,
     /// FinalTools ends the program.
@@ -266,6 +268,11 @@ impl<H: Hands> Life<H> {
             }
             Event::Read(after, kept) => self.read(after, kept),
             Event::History(told) => self.hands.says(ToWindow::History(told)),
+            Event::Language => {
+                self.hands.says(ToWindow::Language(lang::tag().into()));
+                // The icon says it once more.
+                self.says = None;
+            }
             Event::Taskbar => {
                 if self.now.tray != Tray::Off {
                     (self.now.tray, self.says) = (Tray::Coming, None);

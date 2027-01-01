@@ -22,6 +22,7 @@ impl Child {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut process = Command::new(std::env::current_exe()?)
             .arg(WINDOW)
+            .env(lang::VARIABLE, lang::tag())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

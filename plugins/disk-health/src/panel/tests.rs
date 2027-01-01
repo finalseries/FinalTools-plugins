@@ -1,16 +1,17 @@
 //! The panel over disks that are made up.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use disk_smart::ask::{Answer, Bus, Found, Identity, Lack, Query};
+use disk_smart::verdict::{verdict, Unknown};
 use disk_smart::worker::{Places, Report};
 use ft_plugin_guest::core::protocol::{FromPlugin, Level, ToPlugin};
 use ft_plugin_guest::core::ui::{Action, Dial, Event, Kind as Part, Node, Tree};
 use ft_plugin_guest::{deliver, sent};
 
-use super::state::{Job, State, View, Work};
+use super::state::{Job, State, Trouble, View, Work};
 use super::{tree, words, DiskHealth};
 use crate::desktop::{Desktop, Gone, Heard};
 
@@ -765,6 +766,27 @@ fn what_is_typed_is_a_letter_first_and_then_a_name() {
 }
 
 #[test]
+fn a_disk_without_a_name_is_found_in_either_language() {
+    let mut shown = Shown::new(|f| {
+        f.add("", 'C', well(""));
+        f.add("Fast One", 'D', well("Fast One"));
+    });
+    for (lang, called) in [
+        (lang::Lang::Zh, "没有名称的硬盘"),
+        (lang::Lang::En, "Unnamed Disk"),
+    ] {
+        lang::with(lang, || {
+            for typed in ["没有名称", "unnamed"] {
+                shown.typed(typed);
+                assert_eq!(shown.titles(), [called], "{typed}");
+            }
+            shown.typed("fast");
+            assert_eq!(shown.titles(), ["Fast One"]);
+        });
+    }
+}
+
+#[test]
 fn what_is_copied_does_not_tell_whose_disk_it_is() {
     let mut shown = Shown::new(|f| f.add("One", 'Q', well("One")));
     shown.act("first");
@@ -839,6 +861,159 @@ fn numbers_are_written_as_on_a_disk() {
     }
     assert_eq!(words::size(u128::MAX).split(' ').next_back(), Some("PB"));
     assert_eq!(words::grouped(1_234_567), "1,234,567");
+}
+
+#[test]
+fn all_of_it_is_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        let bad = nvme("Old One", 500, |l| {
+            (l[0], l[5]) = (4 | 1, 255);
+            l[3] = 4;
+            put(l, 160, 1);
+        });
+        let mut shown = Shown::new(|f| {
+            f.add("Fast One", 'C', well("Fast One"));
+            f.add("Old One", 'D', Says::Report(bad));
+            f.add("Turning", 'E', Says::Report(hard_disk(8)));
+            f.add("Ssd", 'F', Says::Report(sata_ssd()));
+            f.add("Sleeper", 'G', Says::Lack(Lack::Asleep));
+            let usb = report("Stick", Bus::Other(7), 64, Vec::new());
+            f.add("Stick", 'H', Says::Report(usb));
+        });
+        let english = |shown: &Shown| {
+            let all = format!("{:?}", shown.tree);
+            assert!(!lang::has_chinese(&all), "{all}");
+        };
+        english(&shown);
+        assert_eq!(
+            shown.says("sum"),
+            "6 disks · 1 to back up soon · 1 needs attention · 2 with no warnings · 2 with unknown status"
+        );
+        let titles: Vec<String> = shown.titles().iter().map(|t| t.to_string()).collect();
+        for title in titles.iter().filter(|t| *t != "Stick") {
+            shown.typed(title);
+            shown.act("first");
+            english(&shown);
+            match title.as_str() {
+                "Old One" => {
+                    assert_eq!(shown.says("verdict"), "Back up soon");
+                    assert_eq!(
+                        [shown.says("finding1"), shown.says("finding2")],
+                        [
+                            "The disk’s available spare is down to 4%, below its limit of 10%.",
+                            "Data couldn’t be read or written correctly 1 time so far.",
+                        ]
+                    );
+                    assert_eq!(shown.fact("Critical warning"), "Yes (code 05h)");
+                    assert_eq!(shown.fact("Power-on hours"), "8,632");
+                }
+                "ST4000DM004" => {
+                    let found = shown.says("finding0");
+                    assert_eq!(found, "8 sectors can’t be read reliably right now.");
+                    assert_eq!(shown.fact("05 Reallocated Sectors Count"), "0");
+                }
+                "Sleeper" => {
+                    shown.act("check");
+                    english(&shown);
+                    shown.act("no");
+                }
+                _ => assert_eq!(shown.says("verdict"), "No warnings"),
+            }
+            shown.act("copy");
+            english(&shown);
+            shown.act("back");
+        }
+        let copied = shown.fake.copied.lock().unwrap().join("\n");
+        assert!(!lang::has_chinese(&copied), "{copied}");
+        assert!(copied.starts_with("Disk Health: Fast One\r\nStatus: No warnings\r\n"));
+
+        shown.typed("usb");
+        assert_eq!(shown.titles(), ["Stick"]);
+        shown.fake.unlisted.store(true, Ordering::Relaxed);
+        shown.act("again");
+        english(&shown);
+
+        let whys = [
+            Unknown::Virtual,
+            Unknown::Bus(Bus::Other(8)),
+            Unknown::NotAsked,
+            Unknown::OnlyExpects,
+            Unknown::Kind,
+            Unknown::Maker,
+        ]
+        .map(Trouble::Unknown);
+        let lacks = [
+            Lack::SleepUnknown,
+            Lack::Denied,
+            Lack::NotProvided,
+            Lack::Gone,
+            Lack::Unreasonable,
+            Lack::Other(5),
+        ]
+        .map(Trouble::Lack);
+        for why in whys
+            .into_iter()
+            .chain(lacks)
+            .chain([Trouble::Late, Trouble::Failed])
+        {
+            assert!(!lang::has_chinese(words::trouble(why)));
+        }
+    });
+}
+
+/// The list beside the disk is narrow: what is longer is cut.
+#[test]
+fn what_a_number_means_fits_beside_it_in_english() {
+    lang::with(lang::Lang::En, || {
+        let mut all = words::facts(&verdict(&nvme("Fast One", 1000, |_| ())));
+        for standard in [true, false] {
+            let mut of = verdict(&sata_ssd());
+            let sata = of.sata.as_mut().unwrap();
+            (sata.standard, sata.turns) = (standard, true);
+            sata.reading.nand = Some(4000);
+            sata.attributes
+                .extend(verdict(&hard_disk(8)).sata.unwrap().attributes);
+            of.limits.0 = Some(70);
+            all.extend(words::facts(&of));
+            all.extend(words::attributes(&of));
+        }
+        for name in ["Media errors", "Pending sectors", "NAND written"] {
+            assert!(all.iter().any(|f| f.0 == name && !f.2.is_empty()), "{name}");
+        }
+        for (name, _, about) in all {
+            assert!(about.chars().count() <= 28, "{name}: {about}");
+        }
+    });
+}
+
+/// They are two files of one version: a newer one is taken for both.
+#[test]
+fn the_attributes_have_english_names_where_they_have_chinese_ones() {
+    // A line may be there twice, so how many there are does not tell.
+    fn keys(names: &str) -> BTreeSet<(&str, u8)> {
+        let mut section = "";
+        let mut keys = BTreeSet::new();
+        for line in names.lines() {
+            match words::section(line) {
+                Some(name) => section = name,
+                None => {
+                    let (id, name) = line.split_once('=').unwrap();
+                    assert!(!name.trim().is_empty(), "{section} {line}");
+                    let number = u8::from_str_radix(id, 16).unwrap();
+                    // It is looked for as it is written.
+                    assert_eq!(id, format!("{number:02X}"), "{section} {line}");
+                    keys.insert((section, number));
+                }
+            }
+        }
+        keys
+    }
+    assert!(!lang::has_chinese(words::NAMES_EN));
+    let chinese = include_str!("../../../../crates/cdi-rules/upstream/names.txt");
+    let (chinese, english) = (keys(chinese), keys(words::NAMES_EN));
+    assert!(chinese.len() > 100);
+    let apart: Vec<_> = chinese.symmetric_difference(&english).collect();
+    assert!(apart.is_empty(), "{apart:?}");
 }
 
 /// The pictures of the shop page: `tools/shots.ps1`.

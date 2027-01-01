@@ -17,6 +17,7 @@ use gpui::{Bounds, Context, Pixels, SharedString, UniformListScrollHandle, Windo
 
 pub use flow::Asked;
 
+use super::saying::Saying;
 use super::{Letter, Page, Shell};
 use crate::between::ToResident;
 use crate::history::recording::{letter, system};
@@ -114,7 +115,7 @@ pub struct History {
     told: Option<Plan>,
     /// The other process was asked to look at it again, because something of it cannot be read.
     is_doubted: bool,
-    pub word: SharedString,
+    pub word: Saying,
     parts: UniformListScrollHandle,
     pub moved: Cell<bool>,
     row: Rc<Cell<Bounds<Pixels>>>,
@@ -146,7 +147,7 @@ impl Default for History {
             flow: Flow::default(),
             told: None,
             is_doubted: false,
-            word: SharedString::default(),
+            word: Saying::default(),
             parts: UniformListScrollHandle::new(),
             moved: Cell::default(),
             row: Rc::default(),
@@ -232,6 +233,11 @@ impl History {
         });
     }
 
+    pub(super) fn in_another_language(&mut self) {
+        self.word.in_another_language();
+        self.look_along();
+    }
+
     /// Nothing more is read, and what was takes no room.
     fn close(&mut self) {
         self.viewer = None;
@@ -264,7 +270,7 @@ impl Shell {
     pub(super) fn begin_or_end_history(&mut self, cx: &mut Context<Self>) {
         if self.page != Page::History {
             self.history.close();
-            self.history.word = SharedString::default();
+            self.history.word = Saying::default();
         }
         // It was said for the page it was said on, and only until that is left.
         self.history.is_let.take_if(|on| *on != self.page);
@@ -438,7 +444,7 @@ impl Shell {
         history.meant = own.filter(|_| matches!(history.chosen, Some(Spot::Lost(_))));
         if now == Some(None) {
             history.busiest = None;
-            history.word = words::HISTORY_GONE.text();
+            history.word = words::HISTORY_GONE.into();
             self.read_news(&words::HISTORY_GONE.text());
         }
         if is_another {
@@ -467,7 +473,7 @@ impl Shell {
     fn choose_history_item(&mut self, key: Key, cx: &mut Context<Self>) {
         if self.history.key != key {
             self.history.key = key;
-            self.history.word = SharedString::default();
+            self.history.word = Saying::default();
             self.history.seen = None;
             self.want_of_history(Want::Item(key));
         }
@@ -542,7 +548,7 @@ impl Shell {
         // Where it is and what is shown stay as they are from now on, whatever comes.
         history.end = Some(history.shown().1);
         (history.chosen, history.meant) = (Some(spot), None);
-        history.word = SharedString::default();
+        history.word = Saying::default();
         if let Some(row) = history.seen.as_ref().and_then(|s| s.track.row(spot)) {
             let strategy = gpui::ScrollStrategy::Nearest;
             history.parts.scroll_to_item(row, strategy);

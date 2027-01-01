@@ -456,10 +456,15 @@ impl Place {
             false => startup,
         };
         let _startup = Variable::set("SYSTEM_MONITOR_STARTUP", &startup);
-        match stays {
+        let mut run = match stays {
             Some(stays) => Run::start_with_stays(exe, stays, |_| ()),
             None => Run::start(exe, |_| ()),
+        };
+        // It begins in Chinese. `FT_PLUGIN_LANGUAGE=en` is for the test, which looks for what the window says.
+        if lang::current() != lang::Lang::Zh {
+            run.tell(|h| h.language(lang::tag()));
         }
+        run
     }
 
     pub fn open(&self, exe: &Path) -> Person {
@@ -832,7 +837,18 @@ impl Person {
         // These two are within the settings, wherever the window is.
         let is_within = [ABOUT, PRIVACY].iter().any(|w| *w.text() == *name);
         if is_within && !is_there(name) {
-            self.presses_one(&SETTINGS.text(), false);
+            // A window that has just come up may not take it the first time: then it is pressed again, as a person would.
+            until(name, LONG, || {
+                self.presses_one(&SETTINGS.text(), false);
+                let soon = Instant::now() + Duration::from_secs(5);
+                while !is_there(name) {
+                    if Instant::now() > soon {
+                        return None;
+                    }
+                    pause(50);
+                }
+                Some(())
+            });
         }
         // From them the settings are beside them: what is above all three is chosen already.
         if *name == *SETTINGS.text() && is_there(&GENERAL.text()) {
@@ -971,7 +987,7 @@ impl Person {
 
     /// The row of the page of processes in whose name that is, with a comma after it.
     pub fn row(&self, words: &str) -> Option<Thing> {
-        let words = format!("{words}，");
+        let words = format!("{words}{}", system_monitor::words::AND.text());
         let all = self.things().into_iter();
         let mut rows = all.filter(|t| Self::is_row(t.kind));
         rows.find(|t| t.name.contains(&words))
@@ -994,7 +1010,7 @@ impl Person {
 
     /// The one of these that has the other words in it as well.
     pub fn presses_row_with(&self, words: &str, and: &str) {
-        let words = format!("{words}，");
+        let words = format!("{words}{}", system_monitor::words::AND.text());
         until(&format!("row “{words}”"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {

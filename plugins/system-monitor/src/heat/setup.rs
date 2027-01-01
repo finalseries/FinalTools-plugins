@@ -88,6 +88,17 @@ pub fn remove_driver() -> Outcome {
     go(|hands, folder, _| plan::remove_driver(hands, folder))
 }
 
+/// How Windows lists it, for where the person is told to look for it there: in the language it was put there in, by whichever
+/// account that was. As it would be listed now where it is not.
+pub fn listed_as() -> String {
+    // What the tests find is not to depend on the computer, and the trial puts nothing there.
+    let is_real = cfg!(not(any(test, feature = "trial")));
+    #[cfg(all(feature = "trial", not(test)))]
+    let is_real = is_real || crate::trial::wants("heat-real");
+    let listed = is_real.then(|| text(OWN_KEY, w!("DisplayName"))).flatten();
+    listed.unwrap_or_else(|| words::HEAT_PROGRAM.text().to_string())
+}
+
 /// Whether the driver is there, and whether it came with the service. Anybody may see that. None when it cannot be told.
 pub fn driver() -> Option<(bool, bool)> {
     let is = is_there(PAWNIO_KEY).ok()?;
@@ -293,6 +304,26 @@ fn number(key: PCWSTR, name: PCWSTR) -> windows::core::Result<Option<u32>> {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
         other => Err(other.into()),
     }
+}
+
+/// None when it cannot be read, or nothing is written there. Of more than anybody would write it is none, too.
+fn text(key: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut value = [0_u16; 256];
+    let mut long = size_of_val(&value) as u32;
+    // SAFETY: the names and places outlive the call, and the place is as long as said.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key,
+            name,
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut long),
+        )
+    };
+    let units = value.split(|unit| *unit == 0).next()?;
+    (read == ERROR_SUCCESS && !units.is_empty()).then(|| String::from_utf16_lossy(units))
 }
 
 /// Never makes the entry: that there is one says that the driver is there.

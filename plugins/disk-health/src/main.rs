@@ -7,6 +7,7 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .is_some_and(|a| a == disk_smart::worker::WORKER)
     {
+        lang::inherit();
         return disk_smart::worker::serve();
     }
     ft_plugin_guest::run::<disk_health::DiskHealth>()

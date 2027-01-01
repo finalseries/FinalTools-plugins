@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "released": "2027-01-01",
   "summary": "看看硬盘快坏了没有，该不该备份",
   "category": "system",
@@ -14,7 +14,7 @@
     "不吵醒休眠的硬盘：要检查会先问一次"
   ],
   "changes": [
-    "第一版"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -42,5 +42,31 @@
     { "file": "worn.png", "title": "发现了什么，该怎么办" },
     { "file": "sectors.png", "title": "机械硬盘有没有坏扇区" },
     { "file": "wake.png", "title": "吵醒休眠的硬盘前先问" }
-  ]
+  ],
+  "en": {
+    "summary": "See whether a disk is about to fail and whether to back up",
+    "features": [
+      "A card for each disk, with life used, temperature, total data written, and a verdict",
+      "Just four verdicts: No warnings, Needs attention, Back up soon, and Unknown, each with the reason and what to do",
+      "Checks hard drives for bad sectors",
+      "Details show every number, such as available spare, data errors, power-on hours, and unsafe shutdowns. SATA disks also show all SMART attributes",
+      "Type a drive letter, model, or connection to find a disk",
+      "Copy the results to ask someone for help. They don’t include serial numbers or the name of your PC",
+      "Doesn’t wake sleeping disks. It asks before it checks one"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "An NVMe or SATA disk installed inside your PC. USB enclosures and RAID can’t be read. No administrator rights needed",
+    "network": "Doesn’t go online or save the results",
+    "running": "Checks only while the panel is open, and stops when you close it",
+    "cost": "Free",
+    "note": "NVMe was tested on real disks, but SATA wasn’t, so its numbers may be off. If something can’t be read, it says Unknown. The numbers in the screenshots are made up",
+    "shots": [
+      { "file": "all-en.png", "title": "See at a glance how each disk is doing" },
+      { "file": "worn-en.png", "title": "What was found, and what to do about it" },
+      { "file": "sectors-en.png", "title": "Whether a hard drive has bad sectors" },
+      { "file": "wake-en.png", "title": "It asks before it wakes a sleeping disk" }
+    ]
+  }
 }

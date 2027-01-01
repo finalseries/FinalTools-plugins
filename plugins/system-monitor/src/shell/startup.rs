@@ -16,6 +16,7 @@ use gpui::{Context, SharedString, Task, Window};
 
 use super::acts::why_not_done;
 use super::listed::List;
+use super::saying::Saying;
 use super::{Letter, Page, Question, Shell, READY};
 use crate::acts;
 use crate::metrics::outside::{Outside, LONG};
@@ -29,7 +30,7 @@ use crate::startup::hub::{Did, Do, Hub, Row, Snapshot, Told, With};
 use crate::startup::item::{Locked, Program, State};
 use crate::startup::records::{self, NotBegun};
 use crate::startup::sys::is_refusal;
-use crate::startup::table::{is_doubtful, name_of, notes, why_locked, Field};
+use crate::startup::table::{name_of, notes, why_locked, Field};
 use crate::startup::{Key, Origin};
 use crate::theme::Palette;
 use crate::{time, words};
@@ -39,8 +40,14 @@ use crate::{time, words};
 pub struct Enabling {
     seen: Seen,
     pub ask: Ask,
-    pub name: String,
+    name: Outside,
     pub command: Outside,
+}
+
+impl Enabling {
+    pub fn name(&self) -> String {
+        name_of(&self.seen.key, &self.name)
+    }
 }
 
 /// What is of this page alone among those that are a list.
@@ -264,7 +271,7 @@ impl Shell {
                 .map(|_| words::STARTUP_SETTINGS_FAILED),
         };
         if let Some(word) = word {
-            self.say(word.text(), cx);
+            self.say(word, cx);
         }
     }
 
@@ -346,22 +353,24 @@ impl Shell {
         }
         let Some(seen) = row.seen() else { return };
         if seen.key.origin.is_machine() {
-            return self.switch_for_all(&seen, to_off, name(row), window, cx);
+            return self.switch_for_all(&seen, to_off, row, window, cx);
         }
-        match (to_off, row.ask, &row.item.command) {
-            (true, _, _) => self.startup_does(Do::Off(seen), name(row), cx),
-            (false, None, _) => self.startup_does(Do::On(seen, None), name(row), cx),
+        let what = match (to_off, row.ask, &row.item.command) {
+            (true, _, _) => Do::Off(seen),
+            (false, None, _) => Do::On(seen, None),
             (false, Some(ask), Some(command)) => {
                 let enabling = Enabling {
                     seen,
                     ask,
-                    name: name(row),
+                    name: row.item.name.clone(),
                     command: command.clone(),
                 };
-                self.ask(Question::Enable(Box::new(enabling)), window, cx);
+                return self.ask(Question::Enable(Box::new(enabling)), window, cx);
             }
-            (false, Some(_), None) => {}
-        }
+            (false, Some(_), None) => return,
+        };
+        let row = row.clone();
+        self.startup_does(what, move || name(&row), cx);
     }
 
     /// Windows asks the person, and a program of its own does it.
@@ -369,7 +378,7 @@ impl Shell {
         &mut self,
         seen: &Seen,
         to_off: bool,
-        name: String,
+        row: &Row,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -379,8 +388,12 @@ impl Shell {
                 return self.say(why_locked(Locked::NotRead(None)), cx);
             }
             Err(acts::NoSwitch::TooLong) => {
-                let why = words::SWITCH_WHY_LONG.text();
-                return self.say(words::SWITCH_UNCHANGED.with(&[&name, &why]), cx);
+                let row = row.clone();
+                let word = move || {
+                    let why = words::SWITCH_WHY_LONG.text();
+                    words::SWITCH_UNCHANGED.with(&[&name(&row), &why])
+                };
+                return self.say(Saying::of(word), cx);
             }
         };
         self.startup.acting = true;
@@ -390,7 +403,9 @@ impl Shell {
             let came = acts::have(&acts::Act::Startup(switch), owner);
             mail.send(Letter::StartupDone(key, to_off, came));
         });
-        self.say(words::ACT_ASKS.with(&[&name]), cx);
+        let row = row.clone();
+        let word = move || words::ACT_ASKS.with(&[&name(&row)]);
+        self.say(Saying::of(word), cx);
     }
 
     pub(super) fn startup_acted(
@@ -402,11 +417,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.startup.acting = false;
-        let name = name_of(key, &Outside::new(&key.name, LONG));
-        let word = match why_not_done(came) {
-            Some(why) => words::SWITCH_UNCHANGED.with(&[&name, &why]),
-            None if came == acts::Outcome::Done => self.switched(key, to_off, Outcome::Done),
-            None => words::SWITCH_UNSURE.with(&[&name, &words::LACK_UNKNOWN.text()]),
+        let word = match came {
+            acts::Outcome::Done => self.switched(key, to_off, Outcome::Done),
+            _ => {
+                let key = key.clone();
+                Saying::of(move || {
+                    let name = name_of(&key, &Outside::new(&key.name, LONG));
+                    match why_not_done(came) {
+                        Some(why) => words::SWITCH_UNCHANGED.with(&[&name, &why]),
+                        None => {
+                            let why = words::sentence(&words::LACK_UNKNOWN.text());
+                            words::SWITCH_UNSURE.with(&[&name, &why])
+                        }
+                    }
+                })
+            }
         };
         self.say_on(Page::Startup, word, cx);
         // Whatever came of it, it is looked at once more.
@@ -420,21 +445,31 @@ impl Shell {
 
     /// The question was answered with yes.
     pub(super) fn enable_startup(&mut self, of: Enabling, cx: &mut Context<Self>) {
-        self.startup_does(Do::On(of.seen, Some(of.ask)), of.name, cx);
+        let what = Do::On(of.seen.clone(), Some(of.ask));
+        self.startup_does(what, move || of.name(), cx);
     }
 
     fn begin_records_anew(&mut self, cx: &mut Context<Self>) {
-        self.startup_does(Do::BeginAnew, words::RECORDS_BEGIN.text().to_string(), cx);
+        self.startup_does(
+            Do::BeginAnew,
+            || words::RECORDS_BEGIN.text().to_string(),
+            cx,
+        );
     }
 
-    fn startup_does(&mut self, what: Do, name: String, cx: &mut Context<Self>) {
+    fn startup_does(
+        &mut self,
+        what: Do,
+        name: impl Fn() -> String + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let hub = self.startup.hub.as_mut();
         let is_asked = hub.is_some_and(|hub| hub.ask(what, Instant::now()));
         if !is_asked {
-            return self.say_on(Page::Startup, words::SWITCH_BUSY.text(), cx);
+            return self.say_on(Page::Startup, words::SWITCH_BUSY, cx);
         }
         // What came of it is read out, and comes at once unless somebody else is at it.
-        self.startup.page.word = words::SWITCHING.with(&[&name]);
+        self.startup.page.word = Saying::of(move || words::SWITCHING.with(&[&name()]));
         cx.notify();
     }
 
@@ -448,37 +483,38 @@ impl Shell {
             } => self.switched(&seen.key, to_off, outcome),
             Did::Begun(result) => {
                 self.read_startup_kept();
-                match result {
+                let shown_as = self.shown_as.clone();
+                Saying::of(move || match &result {
                     Ok(Some(kept)) => {
-                        let kept = format!(r"{}\{kept}", self.shown_as);
+                        let kept = format!(r"{shown_as}\{kept}");
                         words::RECORDS_BEGUN.with(&[&kept])
                     }
                     Ok(None) => words::RECORDS_READABLE.text(),
                     Err(NotBegun::NotKept(e)) => words::RECORDS_NOT_KEPT.with(&[&e.why()]),
                     Err(NotBegun::NotSaved(e)) => words::RECORDS_NOT_SAVED.with(&[&e.why()]),
-                }
+                })
             }
         };
         self.say_on(Page::Startup, word, cx);
     }
 
     /// What is said of it (SM-REQ-710, 711, 718).
-    fn switched(&self, key: &Key, to_off: bool, outcome: Outcome) -> SharedString {
-        let name = name_of(key, &Outside::new(&key.name, LONG));
-        let row = self.startup.page.table.find(key);
-        match outcome {
-            Outcome::Done if to_off => words::SWITCHED_OFF.with(&[&name]),
-            Outcome::Done => match row.filter(|row| is_doubtful(row)) {
-                Some(row) => {
-                    let notes = notes(row).into_iter().map(|w| w.text().to_string());
-                    let notes: String = notes.collect();
-                    words::SWITCHED_ON_DOUBTFUL.with(&[&name, &notes])
-                }
-                None => words::SWITCHED_ON.with(&[&name]),
-            },
-            Outcome::Unchanged(of) => words::SWITCH_UNCHANGED.with(&[&name, &why(of)]),
-            Outcome::Unsure(of) => words::SWITCH_UNSURE.with(&[&name, &why(of)]),
-        }
+    fn switched(&self, key: &Key, to_off: bool, outcome: Outcome) -> Saying {
+        // It is doubtful whenever there is anything to be said of it.
+        let notes = self.startup.page.table.find(key).map(notes);
+        let key = key.clone();
+        let name = move || name_of(&key, &Outside::new(&key.name, LONG));
+        let notes = notes.unwrap_or_default();
+        Saying::of(move || match outcome {
+            Outcome::Done if to_off => words::SWITCHED_OFF.with(&[&name()]),
+            Outcome::Done if notes.is_empty() => words::SWITCHED_ON.with(&[&name()]),
+            Outcome::Done => {
+                let notes: Vec<_> = notes.iter().map(|w| w.text().to_string()).collect();
+                words::SWITCHED_ON_DOUBTFUL.with(&[&name(), &notes.join(lang::gap())])
+            }
+            Outcome::Unchanged(of) => words::SWITCH_UNCHANGED.with(&[&name(), &why(of)]),
+            Outcome::Unsure(of) => words::SWITCH_UNSURE.with(&[&name(), &why(of)]),
+        })
     }
 
     /// Which originals of records there are.
@@ -507,12 +543,11 @@ impl Shell {
     }
 
     pub(super) fn startup_kept_cleared(&mut self, result: Result<(), NotCleared>) {
-        self.done = Some(match result {
+        self.is_done(Saying::of(move || match &result {
             Ok(()) => words::RECORDS_KEPT_CLEARED.text(),
             Err((Some(left), e)) => words::KEPT_LEFT.with(&[&left.to_string(), &e.why()]),
             Err((None, e)) => words::KEPT_NOT_CLEARED.with(&[&e.why()]),
-        });
-        self.dismissed.remove("done");
+        }));
         self.read_startup_kept();
     }
 }

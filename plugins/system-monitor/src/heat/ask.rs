@@ -23,6 +23,15 @@ impl Verb {
             Verb::RemoveDriver => "remove-driver",
         }
     }
+
+    /// As it is given to the program. What it puts there has a name that Windows keeps, and that is in the language of whoever
+    /// has it put there: started like this it does not inherit it.
+    fn written(self) -> String {
+        match self {
+            Verb::Install | Verb::Reader => format!("{} {}", self.word(), lang::tag()),
+            Verb::Remove | Verb::RemoveDriver => self.word().to_owned(),
+        }
+    }
 }
 
 /// What became of it. The program that does it says so with the number at its end.
@@ -102,7 +111,7 @@ pub fn have(verb: Verb, owner: Option<isize>) -> Outcome {
         return Outcome::Unknown;
     };
     let program = own.with_file_name(PROGRAM);
-    match sys::run_as_administrator(program.as_os_str(), verb.word(), owner) {
+    match sys::run_as_administrator(program.as_os_str(), &verb.written(), owner) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
         Err(NotRun::Failed | NotRun::Unheard) => Outcome::Unknown,
@@ -121,7 +130,7 @@ pub fn have_own(verb: Verb) -> Outcome {
     let Ok(own) = std::env::current_exe() else {
         return Outcome::Unknown;
     };
-    match sys::run_as_administrator(own.as_os_str(), verb.word(), None) {
+    match sys::run_as_administrator(own.as_os_str(), &verb.written(), None) {
         Ok(code) => Outcome::of(code),
         Err(NotRun::Refused) => Outcome::Refused,
         Err(NotRun::Failed | NotRun::Unheard) => Outcome::Unknown,

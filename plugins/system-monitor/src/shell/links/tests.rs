@@ -5,7 +5,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::super::listed::{fate, Fate, Pane};
 use super::super::processes::tests::{few, open as open_processes, Taken};
-use super::super::tests::{at, key, press, until, Stage};
+use super::super::tests::{at, in_english, key, press, until, Stage};
 use super::*;
 use crate::flows::groups::tests::{link as made, now};
 use crate::links::table::ALL;
@@ -143,7 +143,7 @@ fn an_address_is_copied_only_when_that_is_what_was_asked_for(cx: &mut TestAppCon
     let copied = next_taken(&shell, cx, &taken);
     assert_eq!(copied, ("192.0.2.1".to_owned(), true));
     until(&shell, cx, |s| {
-        s.links.page.word == words::COPIED_REMOTE.text()
+        *s.links.page.word == words::COPIED_REMOTE.text()
     });
 
     // One that listens has no other end.
@@ -501,4 +501,48 @@ fn none_are_said_to_be_there_only_when_that_is_so(cx: &mut TestAppContext) {
     assert_eq!(count(&shell, cx), words::LINKS_NONE.text());
     give(&shell, cx, three());
     assert_eq!(count(&shell, cx), words::LINKS_COUNT.with(&["3"]));
+}
+
+#[gpui::test]
+fn they_are_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx, _) = open(&stage, cx);
+        give(&shell, cx, three());
+        let all = in_english(cx);
+        assert!(all.contains("3 connections"), "{all}");
+        look(&shell, cx, 2);
+        in_english(cx);
+        key(cx, "ctrl-c");
+        in_english(cx);
+    });
+}
+
+#[gpui::test]
+fn how_fast_they_are_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx, _) = open(&stage, cx);
+        let (rows, speeds) = busy();
+        shell.update(cx, |s, _| s.links.speeds = speeds);
+        give(&shell, cx, rows);
+        in_english(cx);
+        let said = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+            shell.update(cx, |s, _| {
+                let rows = s.links.page.table.rows();
+                let all: Vec<_> = rows[0..2].iter().map(|of| &of.row).collect();
+                let joined = OfLinks::joined(&all).unwrap();
+                let (head, remark) = (OfLinks::headline(s), OfLinks::remark(s));
+                [joined, head, remark].map(|word| word.replace('\u{2003}', "  "))
+            })
+        };
+        let all = said(&shell, cx);
+        assert_eq!(all[0], "2 connections  ↓ 7.0 KB/s  ↑ 0 KB/s");
+        assert_eq!(all[1], "↓ 10.0 KB/s  ↑ 0 KB/s");
+        assert!(all[2].starts_with("2 apps, the busiest first. Shows only"));
+        press(&shell, cx, "links-by-address");
+        settle(cx);
+        in_english(cx);
+        assert!(said(&shell, cx)[2].starts_with("4 addresses, the busiest first. "));
+    });
 }

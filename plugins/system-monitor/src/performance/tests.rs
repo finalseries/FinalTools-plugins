@@ -882,3 +882,35 @@ fn many_devices_are_quickly_there() {
         began.elapsed()
     );
 }
+
+#[test]
+fn what_is_read_no_more_is_told_in_either_language() {
+    let mut computer = Computer::usual();
+    computer.names = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
+    computer.read(0, Now::Is(0.5));
+    let first = computer.find("Alpha").id;
+    computer.model.choose(first);
+    let stopped = computer.model.clone();
+    computer.disks.remove(0);
+    computer.read(5, Now::Is(0.5));
+    assert!(computer.find("Alpha").gone.is_some());
+    for model in [&stopped, &computer.model] {
+        let all = || {
+            let each = model.items.iter().flat_map(|i| {
+                let facts = i.facts.iter();
+                let facts = facts.map(|f| format!("{}: {}", f.name, text(&f.cell)));
+                [text(&i.face.title), text(&i.main)]
+                    .into_iter()
+                    .chain(facts)
+            });
+            each.collect::<Vec<_>>()
+        };
+        let (here, there) = (all(), lang::with(Lang::En, all));
+        assert_eq!(here.len(), there.len());
+        assert!(here.iter().any(|line| lang::has_chinese(line)));
+        assert!(
+            !there.iter().any(|line| lang::has_chinese(line)),
+            "{there:#?}"
+        );
+    }
+}

@@ -1391,7 +1391,7 @@ impl Shell {
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(colors.text))
-                .child(words_of("processes-word", processes.word.clone()))
+                .child(words_of("processes-word", processes.word.text()))
         });
         div()
             .flex_none()

@@ -131,7 +131,7 @@ impl Pane for OfStartup {
 
     fn copy_cell(shell: &mut Shell, row: &Row, field: Field, fate: Fate, cx: &mut Context<Shell>) {
         match field {
-            Field::Command => shell.say(words::NOT_COPIED_STARTUP.text(), cx),
+            Field::Command => shell.say(words::NOT_COPIED_STARTUP, cx),
             _ => shell.copy_one::<OfStartup>(row, field, fate),
         }
     }
@@ -408,7 +408,8 @@ impl Shell {
             Told::Broken(will_drop) => {
                 let mut text = words::RECORDS_BROKEN.text().to_string();
                 if let Some(name) = will_drop {
-                    text.push_str(&words::WILL_DROP.with(&[name]));
+                    text += lang::gap();
+                    text += &words::WILL_DROP.with(&[name]);
                 }
                 (text.into(), true)
             }

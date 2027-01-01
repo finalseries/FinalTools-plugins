@@ -8,16 +8,25 @@ use ft_plugin_guest::core::ui::{
     MAX_SMALL_DIALS,
 };
 
+use lang::{tr, trf, Text};
+
 use super::rings::{key, place, small, Extra};
 use super::source::{Entry, Kind, ROOT};
 use super::state::{drive_key, is_drive, Look, Meant, State, Step, Target, View, ROWS};
-use super::words::{self, count, labelled, quoted, size};
+use super::words::{self, files, labelled, quoted, size};
 use crate::desktop::Drive;
 use crate::guard::{Verdict, CLOUD};
 
 /// How wide a drive's name may be on its card, and one in the middle of the rings.
 const CARD: usize = 32;
 const MIDDLE: usize = 32;
+
+const SCAN: Text = Text::new("开始扫描", "Scan");
+const CHOOSE: Text = Text::new("选择文件夹…", "Choose Folder…");
+const AVAILABLE: Text = Text::new("可用", "Available");
+const UP: Text = Text::new("返回上一层", "Up One Level");
+const STOP: Text = Text::new("停止扫描", "Stop Scan");
+const CANCEL: Text = Text::new("取消", "Cancel");
 
 pub fn tree(state: &mut State) -> Tree {
     state.refresh();
@@ -84,7 +93,7 @@ fn start(state: &State) -> Tree {
         let small = |dial: &Dial| Dial {
             buttons: Vec::new(),
             label: String::new(),
-            note: "可用".into(),
+            note: AVAILABLE.into(),
             ..dial.clone()
         };
         let rest = others.iter().take(MAX_SMALL_DIALS).map(small);
@@ -103,44 +112,51 @@ fn start(state: &State) -> Tree {
             children.push(node("more", Part::List { rows: more }));
         }
     }
-    let says = match (state.meant(), &state.drives) {
-        _ if state.said().is_some() => String::new(),
-        (Meant::NoDrive(letter), _) => format!("没有 {letter}: 盘"),
-        (Meant::Unknown, _) => "打一个盘的字母，或文件夹的完整路径".into(),
-        (_, None) => "正在看有哪些盘…".into(),
-        (_, Some(drives)) if drives.is_empty() => "没有找到硬盘，可以选一个文件夹".into(),
+    let plain = || match (state.meant(), &state.drives) {
+        (Meant::NoDrive(letter), _) => trf!("没有 {letter}: 盘", "There’s no {letter}: drive"),
+        (Meant::Unknown, _) => tr!(
+            "打一个盘的字母，或文件夹的完整路径",
+            "Enter a drive letter or the full path of a folder"
+        )
+        .into(),
+        (_, None) => tr!("正在看有哪些盘…", "Looking for drives…").into(),
+        (_, Some(drives)) if drives.is_empty() => tr!(
+            "没有找到硬盘，可以选一个文件夹",
+            "No drives found. Choose a folder instead"
+        )
+        .into(),
         // The cards say it all.
         _ => String::new(),
     };
     let says = match state.said() {
-        Some(said) => said_text("hint", said),
-        None => hint("hint", says),
+        Some(said) => said_text("hint", &said),
+        None => hint("hint", plain()),
     };
     children.push(node(
         "foot",
         Part::Row {
-            children: vec![says, button("choose", "选择文件夹…", !state.choosing)],
+            children: vec![says, button("choose", CHOOSE, !state.choosing)],
         },
     ));
     let go = match state.meant() {
         Meant::Place(root) => {
             let title = state.title(&root);
-            Some(format!("扫描{}", spaced(&title, is_drive(&root))))
+            Some(scan(&title, is_drive(&root)))
         }
         Meant::Nothing => state
             .system_drive()
-            .map(|d| format!("扫描{}", spaced(&state.title(&d.root), true))),
+            .map(|d| scan(&state.title(&d.root), true)),
         Meant::NoDrive(_) | Meant::Unknown => None,
     };
     let actions = vec![
+        action("go", go.clone().unwrap_or(SCAN.into()), "", go.is_some()),
+        action("choose", CHOOSE, "ctrl+o", !state.choosing),
         action(
-            "go",
-            go.clone().unwrap_or("开始扫描".into()),
-            "",
-            go.is_some(),
+            "again",
+            tr!("刷新", "Refresh"),
+            "ctrl+r",
+            state.drives.is_some(),
         ),
-        action("choose", "选择文件夹…", "ctrl+o", !state.choosing),
-        action("again", "刷新", "ctrl+r", state.drives.is_some()),
     ];
     children.push(node("actions", Part::Actions { actions }));
     Tree {
@@ -148,13 +164,15 @@ fn start(state: &State) -> Tree {
     }
 }
 
-/// A folder's name is quoted; a drive's is not, and stands apart where it begins with a letter.
-fn spaced(title: &str, drive: bool) -> String {
-    match title.chars().next() {
-        _ if !drive => quoted(title),
-        Some(c) if c.is_ascii() => format!(" {title}"),
-        _ => title.into(),
-    }
+/// A folder's name is quoted; a drive's is not, and in Chinese stands apart where it begins with a letter.
+fn scan(title: &str, drive: bool) -> String {
+    let name = if drive { title.into() } else { quoted(title) };
+    let apart = if drive && name.starts_with(|c: char| c.is_ascii()) {
+        " "
+    } else {
+        ""
+    };
+    trf!(zh: ("扫描{apart}{name}"), en: ("Scan {name}"))
 }
 
 fn card(state: &State, n: usize, drive: &Drive) -> Dial {
@@ -169,7 +187,7 @@ fn card(state: &State, n: usize, drive: &Drive) -> Dial {
     let (value, unit) = words::parts(drive.free);
     let look = DialButton {
         id: "look".into(),
-        label: "开始扫描".into(),
+        label: SCAN.into(),
         enabled: true,
         strong: false,
         glow: None,
@@ -185,8 +203,8 @@ fn card(state: &State, n: usize, drive: &Drive) -> Dial {
         value,
         unit: unit.into(),
         level,
-        label: "可用".into(),
-        note: format!("共 {}", size(drive.total)),
+        label: AVAILABLE.into(),
+        note: trf!("共 {}", "{} total", size(drive.total)),
         buttons: vec![look],
         ..Dial::default()
     }
@@ -199,7 +217,7 @@ fn row_of(dial: &Dial) -> ListRow {
         icon: None,
         title: dial.title.clone(),
         subtitle: dial.note.clone(),
-        right: format!("{} {} 可用", dial.value, dial.unit),
+        right: trf!("{} {} 可用", "{} {} available", dial.value, dial.unit),
         buttons: Vec::new(),
     }
 }
@@ -261,7 +279,7 @@ fn middle(state: &State, look: &Look) -> Vec<Node> {
             parts.push(node("busy", Part::Progress { value: None }));
         }
         if back {
-            let up = button("up", "返回上一层", true);
+            let up = button("up", UP, true);
             parts.push(node("above", Part::Row { children: vec![up] }));
         }
         return parts;
@@ -289,34 +307,34 @@ fn chosen(state: &State, look: &Look) -> Option<String> {
 /// How much was found, in few words: they are in the middle of the rings. That it goes on is seen by their light.
 fn note(state: &State, look: &Look) -> String {
     let (Some(_), Some(entry)) = (&look.reading, &look.shot.entry) else {
-        return "正在打开…".into();
+        return tr!("正在打开…", "Opening…").into();
     };
     if look.scanning() {
         let drive = state.drive(&look.root).filter(|_| look.open == ROOT);
         let used = drive.map_or(0, |d| d.total.saturating_sub(d.free));
         if entry.size > 0 && entry.size <= used {
-            return format!("已扫描 {}", words::found(entry.size, used));
+            return words::found(entry.size, used);
         }
     } else if look.stopped {
-        return "没有扫完".into();
+        return tr!("没有扫完", "Scan incomplete").into();
     }
-    count(entry.files, "个文件")
+    files(entry.files)
 }
 
 /// One line under the rings. There is always a button in it, for the rings to have the same room.
 fn line(state: &State, look: &Look) -> Node {
     let aimed = state.aimed();
     let says = match state.said() {
-        Some(said) => said_text("about", said),
+        Some(said) => said_text("about", &said),
         None => hint("about", about(state, look, aimed.is_some())),
     };
     let button = match aimed {
         Some(target) => {
-            let label = format!("把{}移到回收站", labelled(&target.name));
+            let label = bin(&labelled(&target.name));
             button("move", label, may_go(look))
         }
-        None if look.scanning() => button("stop", "停止扫描", true),
-        None => button("drives", "换一个盘", true),
+        None if look.scanning() => button("stop", STOP, true),
+        None => button("drives", tr!("换一个盘", "Change Drive"), true),
     };
     node(
         "line",
@@ -324,6 +342,10 @@ fn line(state: &State, look: &Look) -> Node {
             children: vec![says, button],
         },
     )
+}
+
+fn bin(name: &str) -> String {
+    trf!("把{name}移到回收站", "Move {name} to Recycle Bin")
 }
 
 fn may_go(look: &Look) -> bool {
@@ -337,12 +359,12 @@ fn about(state: &State, look: &Look, aimed: bool) -> String {
     match look.verdict {
         _ if look.reading.is_none() => String::new(),
         _ if !typed.is_empty() && state.listed(look).is_empty() => {
-            format!("没有名字里有{}的", quoted(typed))
+            trf!("没有名字里有{}的", "No names with {}", quoted(typed))
         }
         Some(Verdict::Never(why)) if aimed => why.into(),
         _ if entry.is_some_and(|e| e.denied) => denied(entry.is_some_and(|e| e.files > 0)).into(),
         _ if entry.is_some_and(|e| e.files == 0 && e.size == 0) && !look.scanning() => {
-            "里面没有文件".into()
+            tr!("里面没有文件", "No files here").into()
         }
         _ => String::new(),
     }
@@ -351,9 +373,12 @@ fn about(state: &State, look: &Look, aimed: bool) -> String {
 /// Of a folder that could not be read, or not all of it. Nearly always the person may not, but that is not known for sure.
 fn denied(some: bool) -> &'static str {
     if some {
-        "有些内容没能查看"
+        tr!("有些内容没能查看", "Some items couldn’t be read")
     } else {
-        "没能查看，可能没有权限"
+        tr!(
+            "没能查看，可能没有权限",
+            "Couldn’t read this. You might not have permission"
+        )
     }
 }
 
@@ -361,20 +386,28 @@ fn denied(some: bool) -> &'static str {
 fn actions(state: &State, look: &Look) -> Vec<Action> {
     let first = match state.first() {
         Some(first) => {
-            let verb = match first.kind {
-                Kind::Folder => "打开",
-                _ if look.marked == Some(first.id) => "取消选中",
-                _ => "选中",
-            };
             let name = quoted(&state.name(look, first));
-            action("first", format!("{verb}{name}"), "", true)
+            let label = match first.kind {
+                Kind::Folder => trf!("打开{name}", "Open {name}"),
+                _ if look.marked == Some(first.id) => trf!("取消选中{name}", "Deselect {name}"),
+                _ => trf!("选中{name}", "Select {name}"),
+            };
+            action("first", label, "", true)
         }
-        None => action("first", "打开", "", false),
+        None => action("first", tr!("打开", "Open"), "", false),
     };
     let open = look.reading.is_some();
-    let mut all = vec![first, action("where", "打开所在位置", "ctrl+e", open)];
+    let mut all = vec![
+        first,
+        action(
+            "where",
+            tr!("打开所在位置", "Show in File Explorer"),
+            "ctrl+e",
+            open,
+        ),
+    ];
     if let Some(target) = state.aimed() {
-        let label = format!("把{}移到回收站", quoted(&target.name));
+        let label = bin(&quoted(&target.name));
         let mut bin = action("move", label, "ctrl+d", may_go(look));
         bin.danger = true;
         all.push(bin);
@@ -382,25 +415,39 @@ fn actions(state: &State, look: &Look) -> Vec<Action> {
     if look.open != ROOT {
         // An older FinalTools has Esc for itself.
         let keys = if state.rings { "esc" } else { "ctrl+u" };
-        all.push(action("up", "返回上一层", keys, true));
+        all.push(action("up", UP, keys, true));
     }
     if look.scanning() {
-        all.push(action("stop", "停止扫描", "ctrl+s", true));
+        all.push(action("stop", STOP, "ctrl+s", true));
     }
-    all.push(action("rescan", "重新扫描", "ctrl+r", open));
-    all.push(action("drives", "换一个盘或文件夹", "ctrl+o", true));
+    all.push(action(
+        "rescan",
+        tr!("重新扫描", "Scan Again"),
+        "ctrl+r",
+        open,
+    ));
+    all.push(action(
+        "drives",
+        tr!("换一个盘或文件夹", "Change Drive or Folder"),
+        "ctrl+o",
+        true,
+    ));
     all
 }
 
 fn question(state: &State, look: &Look, target: &Target) -> Vec<Node> {
     let mut facts = size(target.size);
     if target.folder {
-        facts = format!("{facts} · {}", count(target.files, "个文件"));
+        facts = format!("{facts} · {}", files(target.files));
         if look.scanning() {
-            facts.push_str("，还在扫描");
+            facts.push_str(tr!("，还在扫描", ", still scanning"));
         }
     }
-    let title = format!("把{}移到回收站？", quoted(&target.name));
+    let title = trf!(
+        "把{}移到回收站？",
+        "Move {} to the Recycle Bin?",
+        quoted(&target.name)
+    );
     let mut parts = vec![
         text("question", title, TextStyle::Title),
         text("facts", facts, TextStyle::Body),
@@ -411,28 +458,38 @@ fn question(state: &State, look: &Look, target: &Target) -> Vec<Node> {
     }
     // Of what a cloud drive syncs the reason says that it may not come back.
     let after = if target.careful == Some(CLOUD) {
-        "清空回收站之后，空间才会腾出来。"
+        tr!(
+            "清空回收站之后，空间才会腾出来。",
+            "The space is freed only after you empty the Recycle Bin."
+        )
     } else {
-        "清空回收站之前都可以还原；清空之后，空间才会腾出来。"
+        tr!(
+            "清空回收站之前都可以还原；清空之后，空间才会腾出来。",
+            "You can restore it until you empty the Recycle Bin to free the space."
+        )
     };
     // Where the button was that asked, for a press too many to change nothing.
     let no = Part::Button {
-        label: "取消".into(),
+        label: CANCEL.into(),
         enabled: true,
         strong: true,
     };
-    let yes = button("yes", "移到回收站", true);
+    let yes = button("yes", tr!("移到回收站", "Move to Recycle Bin"), true);
     let children = vec![hint("after", after), yes, node("no", no)];
     parts.push(node("answers", Part::Row { children }));
     if state.rings {
-        let actions = vec![action("no", "取消", "esc", true)];
+        let actions = vec![action("no", CANCEL, "esc", true)];
         parts.push(node("actions", Part::Actions { actions }));
     }
     parts
 }
 
 fn moving(target: &Target) -> Vec<Node> {
-    let says = format!("正在把{}移到回收站…", quoted(&target.name));
+    let says = trf!(
+        "正在把{}移到回收站…",
+        "Moving {} to the Recycle Bin…",
+        quoted(&target.name)
+    );
     vec![
         text("question", says, TextStyle::Body),
         node("wait", Part::Progress { value: None }),
@@ -458,8 +515,11 @@ fn rows(state: &State, look: &Look) -> Vec<ListRow> {
         rows.push(ListRow {
             id: "fewer".into(),
             icon: None,
-            title: format!("只列出最大的 {ROWS} 项"),
-            subtitle: "打名字可以找别的".into(),
+            title: trf!(
+                "只列出最大的 {ROWS} 项",
+                "Only the largest {ROWS} are listed"
+            ),
+            subtitle: tr!("打名字可以找别的", "Type a name to find others").into(),
             right: String::new(),
             buttons: Vec::new(),
         });
@@ -472,8 +532,8 @@ fn row(state: &State, look: &Look, entry: &Entry, marked: bool) -> ListRow {
     let share = words::share(entry.size, look.shot.whole);
     let subtitle = match entry.kind {
         _ if entry.denied => denied(entry.files > 0).into(),
-        Kind::Folder => format!("{share} · {}", count(entry.files, "个文件")),
-        _ if marked => format!("已选中 · {share}"),
+        Kind::Folder => format!("{share} · {}", files(entry.files)),
+        _ if marked => trf!("已选中 · {share}", "{share} · Selected"),
         _ => share,
     };
     ListRow {

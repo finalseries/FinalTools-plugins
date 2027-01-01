@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use super::super::controls::{faced, switched_off, Kind as Face, Region};
+use super::super::saying::Saying;
 use super::super::values::{named_quietly, spoken};
 use super::super::{Does, Down, End as ToEnd, Home, PageDown, PageUp, Question, Shell, Up};
 use super::{Key, Of};
@@ -163,11 +164,19 @@ enum Now {
 
 /// What is told at the top of the last operation.
 struct Told {
+    what: What,
     text: SharedString,
     each: Option<Lines>,
     /// An administrator might be let.
     may_be_let: bool,
-    report: Option<Report>,
+}
+
+enum What {
+    Report(Report),
+    /// With whether it is read as an administrator.
+    NoPlan(NoPlan, bool),
+    /// Something else was being asked.
+    AskedOther,
 }
 
 pub struct Ends {
@@ -189,7 +198,7 @@ pub struct Ends {
     pub confirmed: usize,
 }
 
-fn name(of: &Outside, id: &Identity) -> String {
+pub(super) fn name(of: &Outside, id: &Identity) -> String {
     let pid = words::NUMBER_IS.with(&[&id.pid.to_string()]);
     format!("{}{pid}", of.within())
 }
@@ -229,7 +238,7 @@ fn why_so(of: End) -> Option<SharedString> {
     Some(match of {
         End::Ended | End::Before | End::Gone => return None,
         End::Refused(Lack::Denied) => clause(&words::REFUSED_ALWAYS.text()),
-        End::Refused(lack) => why(lack).text(),
+        End::Refused(lack) => words::sentence(&why(lack).text()).into(),
         End::NotYet => words::END_NOT_YET_WHY.text(),
         End::Unsaid => words::END_UNSAID_WHY.text(),
         End::NotDone(NotDone::Kept(of)) => kept(of),
@@ -253,50 +262,50 @@ fn is_for_administrator(of: End) -> bool {
 
 /// A sentence of this program's own as a part of another, which has a stop itself.
 fn clause(text: &str) -> SharedString {
-    text.trim_end_matches('\u{3002}').to_owned().into()
+    // One language: the stop of either is taken off.
+    text.trim_end_matches(['\u{3002}', '.']).to_owned().into()
 }
 
-/// `can_act`: it is read as an administrator already, and only that has not come yet.
-fn refused(all: Vec<Refusal>, can_act: bool) -> Told {
-    let may_be_let = all
-        .iter()
-        .any(|r| r.why == Why::Unsure(Lack::Administrator));
-    let mut text = match &all[..] {
+/// The next sentence after those that are there.
+fn push(text: &mut String, sentence: &str) {
+    if !text.is_empty() {
+        text.push_str(lang::gap());
+    }
+    text.push_str(sentence);
+}
+
+/// What is said of those nobody was asked about. `can_act`: it is read as an administrator already, and only that has not
+/// come yet.
+fn text_of_refused(all: &[Refusal], can_act: bool) -> String {
+    let mut text = match all {
         [one] => words::NOT_ENDED.with(&[&name(&one.name, &one.id), &why_refused(one.why)]),
         all => words::NOT_ENDED_MANY.with(&[&all.len().to_string()]),
     }
     .to_string();
-    if may_be_let {
-        text.push_str(&match can_act {
-            true => words::MAY_BE_LATE.text(),
-            false => words::MAY_BE_REFUSED.text(),
-        });
+    if all.iter().any(may_be_let) {
+        let more = match can_act {
+            true => words::MAY_BE_LATE,
+            false => words::MAY_BE_REFUSED,
+        };
+        push(&mut text, &more.text());
     }
-    let lines = all.iter().map(|r| Line {
-        cell: vec![
-            Part::Outside(r.name.clone()),
-            Part::Own(words::NUMBER_IS.with(&[&r.id.pid.to_string()])),
-            Part::Own(words::AND.text()),
-            Part::Own(why_refused(r.why)),
-        ],
-        level: 0,
-    });
-    let each = (all.len() > 1).then(|| Lines::new(lines.collect()));
-    Told {
-        text: text.into(),
-        each,
-        may_be_let,
-        report: None,
-    }
+    text
 }
 
-fn plain(text: SharedString) -> Told {
-    Told {
-        text,
-        each: None,
-        may_be_let: false,
-        report: None,
+fn may_be_let(of: &Refusal) -> bool {
+    of.why == Why::Unsure(Lack::Administrator)
+}
+
+fn text_of_no_plan(why: &NoPlan, can_act: bool) -> String {
+    match why {
+        NoPlan::Refused(all) => return text_of_refused(all, can_act),
+        NoPlan::Gone => words::NOT_ENDED_GONE.text(),
+        NoPlan::Still => words::NOT_ENDED_STILL.text(),
+        NoPlan::Alone => words::NOT_ENDED_ALONE.text(),
+        NoPlan::NoSequence => words::END_NO_NUMBERS.text(),
+        NoPlan::Unread(lack) => words::NOT_ENDED_UNREAD.with(&[&why_text(*lack)]),
     }
+    .to_string()
 }
 
 /// What is said of a whole operation. That it went well is said only when all have ended.
@@ -312,7 +321,7 @@ fn text_of(report: &Report) -> String {
     };
     let mut text = String::new();
     if let [_] = ends[..] {
-        text.push_str(&one(0));
+        push(&mut text, &one(0));
     } else {
         let kinds = [
             End::Ended,
@@ -332,9 +341,9 @@ fn text_of(report: &Report) -> String {
         let counts: Vec<_> = counts.collect();
         let counts = counts.join(&words::LIST.text());
         let kind = Kind::of(&plan.op).name().text();
-        text.push_str(&words::END_IS.with(&[&kind, &counts]));
+        push(&mut text, &words::END_IS.with(&[&kind, &counts]));
         if ends.iter().all(|e| *e == End::Before) {
-            text.push_str(&words::END_NOTHING.text());
+            push(&mut text, &words::END_NOTHING.text());
         }
         // Those that are the reason, and not those that only had to wait for them.
         let own = |e: &End| {
@@ -342,55 +351,83 @@ fn text_of(report: &Report) -> String {
             is_cause && !e.has_ended()
         };
         let causes = (0..ends.len()).filter(|n| own(&ends[*n]));
-        causes.take(NAMED).for_each(|n| text.push_str(&one(n)));
+        causes.take(NAMED).for_each(|n| push(&mut text, &one(n)));
     }
     let has_ended = ends.iter().any(|e| matches!(e, End::Ended | End::Gone));
     if has_ended && ends.iter().any(|e| matches!(e, End::NotDone(_))) {
-        text.push_str(&words::END_LASTS.text());
+        push(&mut text, &words::END_LASTS.text());
     }
     if ends.iter().any(|e| is_for_administrator(*e)) {
-        text.push_str(&words::MAY_BE_REFUSED.text());
+        push(&mut text, &words::MAY_BE_REFUSED.text());
     }
     if report.new > 0 {
-        text.push_str(&words::END_NEW.with(&[&report.new.to_string()]));
+        let new = words::END_NEW.with(&[&report.new.to_string()]);
+        push(&mut text, &new);
     }
     text
 }
 
-fn told_of(report: Report) -> Told {
-    let mut told = Told {
-        text: SharedString::default(),
-        each: None,
-        may_be_let: false,
-        report: Some(report),
-    };
-    told.again();
-    told
-}
-
 impl Told {
-    /// As the report is now.
-    fn again(&mut self) {
-        let Some(report) = &self.report else { return };
-        self.text = text_of(report).into();
-        self.may_be_let = report.ends.iter().any(|e| is_for_administrator(*e));
-        let targets = &report.plan.targets;
-        let line = |(of, end): (&Target, &End)| {
-            let mut cell = vec![
-                Part::Outside(of.name.clone()),
-                Part::Own(words::NUMBER_IS.with(&[&of.id.pid.to_string()])),
-                Part::Own(words::AND.text()),
-                Part::Own(result(*end).text()),
-            ];
-            if let Some(why) = why_so(*end) {
-                cell.push(Part::Own(words::AND.text()));
-                cell.push(Part::Own(why));
-            }
-            let level = of.level;
-            Line { cell, level }
+    fn new(what: What) -> Told {
+        let mut told = Told {
+            what,
+            text: SharedString::default(),
+            each: None,
+            may_be_let: false,
         };
-        if targets.len() > 1 {
-            let lines = targets.iter().zip(&report.ends).map(line).collect();
+        told.again();
+        told
+    }
+
+    /// As it is now, and in the language that is shown.
+    fn again(&mut self) {
+        let lines: Vec<Line> = match &self.what {
+            What::Report(report) => {
+                self.text = text_of(report).into();
+                self.may_be_let = report.ends.iter().any(|e| is_for_administrator(*e));
+                let line = |(of, end): (&Target, &End)| {
+                    let mut cell = vec![
+                        Part::Outside(of.name.clone()),
+                        Part::Own(words::NUMBER_IS.with(&[&of.id.pid.to_string()])),
+                        Part::Own(words::SAYS.text()),
+                        Part::Own(result(*end).text()),
+                    ];
+                    if let Some(why) = why_so(*end) {
+                        cell.push(Part::Own(words::BECAUSE.text()));
+                        cell.push(Part::Own(why));
+                    }
+                    let level = of.level;
+                    Line { cell, level }
+                };
+                let all = report.plan.targets.iter().zip(&report.ends);
+                all.filter(|_| report.ends.len() > 1).map(line).collect()
+            }
+            What::NoPlan(why, can_act) => {
+                self.text = text_of_no_plan(why, *can_act).into();
+                let all = match why {
+                    NoPlan::Refused(all) => &all[..],
+                    _ => &[],
+                };
+                self.may_be_let = all.iter().any(may_be_let);
+                let line = |r: &Refusal| Line {
+                    cell: vec![
+                        Part::Outside(r.name.clone()),
+                        Part::Own(words::NUMBER_IS.with(&[&r.id.pid.to_string()])),
+                        Part::Own(words::SAYS.text()),
+                        Part::Own(why_refused(r.why)),
+                    ],
+                    level: 0,
+                };
+                let all = all.iter().filter(|_| all.len() > 1);
+                all.map(line).collect()
+            }
+            What::AskedOther => {
+                self.text = words::END_ASKED_OTHER.text();
+                Vec::new()
+            }
+        };
+        // One alone is in the text.
+        if !lines.is_empty() {
             match &mut self.each {
                 Some(each) => each.change(lines),
                 None => self.each = Some(Lines::new(lines)),
@@ -521,6 +558,16 @@ impl Ends {
         }
     }
 
+    pub fn in_another_language(&mut self) {
+        if let Some(told) = &mut self.told {
+            told.again();
+        }
+        if let Now::Asking(asked) = &mut self.now {
+            let lines = asked.lines();
+            asked.lines.change(lines);
+        }
+    }
+
     pub fn notices(&self) -> Vec<(&'static str, SharedString, Vec<Does>)> {
         let mut all = Vec::new();
         if let Some(told) = &self.told {
@@ -561,8 +608,7 @@ impl Ends {
 
     /// What was told goes. Of those that have not stopped it is still told.
     fn make_room(&mut self) {
-        let report = self.told.take().and_then(|told| told.report);
-        if let Some(report) = report {
+        if let Some(What::Report(report)) = self.told.take().map(|told| told.what) {
             let all = report.plan.targets.iter().zip(&report.ends);
             let still = all.filter(|(_, end)| **end == End::NotYet);
             self.earlier.extend(still.map(|(of, _)| of.clone()));
@@ -572,7 +618,7 @@ impl Ends {
     fn stopped(&mut self, id: Identity) {
         self.still.remove(&id);
         if let Some(told) = &mut self.told {
-            if let Some(report) = &mut told.report {
+            if let What::Report(report) = &mut told.what {
                 let of = report.plan.targets.iter().position(|t| t.id == id);
                 if let Some(end) = of.map(|n| &mut report.ends[n]) {
                     *end = End::Ended;
@@ -685,7 +731,7 @@ impl Shell {
                 cx,
                 move |this, _, cx| match &of {
                     Some(of) => this.end(kind, of, false, cx),
-                    None => this.say(words::NOTHING_CHOSEN.text(), cx),
+                    None => this.say(words::NOTHING_CHOSEN, cx),
                 },
             )
             .flex_none()
@@ -709,7 +755,7 @@ impl Shell {
         ends.make_room();
         ends.number += 1;
         ends.now = Now::Planning;
-        self.processes.word = words::END_LOOKING.text();
+        self.processes.word = words::END_LOOKING.into();
         cx.notify();
         let may_ask = self.can_act();
         let ends = &mut self.processes.ends;
@@ -744,7 +790,7 @@ impl Shell {
                     return;
                 }
                 ends.now = Now::Nothing;
-                self.processes.word = SharedString::default();
+                self.processes.word = Saying::default();
                 self.planned(planned, window, cx);
             }
             News::Seen(seen) => {
@@ -759,7 +805,7 @@ impl Shell {
                 let all = report.plan.targets.iter().zip(&report.ends);
                 let still = all.filter(|(_, end)| **end == End::NotYet);
                 ends.still.extend(still.map(|(of, _)| of.id));
-                ends.told = Some(told_of(report));
+                ends.told = Some(Told::new(What::Report(report)));
             }
             News::Stopped(_) => {}
         }
@@ -774,20 +820,13 @@ impl Shell {
         let plan = match planned {
             Ok(_) if self.closing => return,
             Ok(_) if self.asking.is_some() => {
-                self.processes.ends.told = Some(plain(words::END_ASKED_OTHER.text()));
+                self.processes.ends.told = Some(Told::new(What::AskedOther));
                 return;
             }
             Ok(plan) => Arc::new(plan),
             Err(why) => {
-                let told = match why {
-                    NoPlan::Refused(all) => refused(all, self.can_act()),
-                    NoPlan::Gone => plain(words::NOT_ENDED_GONE.text()),
-                    NoPlan::Still => plain(words::NOT_ENDED_STILL.text()),
-                    NoPlan::Alone => plain(words::NOT_ENDED_ALONE.text()),
-                    NoPlan::NoSequence => plain(words::END_NO_NUMBERS.text()),
-                    NoPlan::Unread(lack) => plain(words::NOT_ENDED_UNREAD.with(&[&why_text(lack)])),
-                };
-                self.processes.ends.told = Some(told);
+                let can_act = self.can_act();
+                self.processes.ends.told = Some(Told::new(What::NoPlan(why, can_act)));
                 return;
             }
         };

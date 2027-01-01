@@ -96,6 +96,7 @@ impl Plugin for Guest {
 
     fn started(&mut self, host: &mut Host) {
         note_panics();
+        lang::told(&host.language());
         self.first(First::Started(host.remote()));
     }
 
@@ -105,6 +106,11 @@ impl Plugin for Guest {
 
     fn stays(&mut self, on: bool, _: &mut Host) {
         self.says(life::Event::Stays(on));
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        self.says(life::Event::Language);
     }
 
     /// The process ends when this returns.
@@ -135,6 +141,7 @@ pub fn run() {
         std::thread::sleep(Duration::from_millis(10));
     }
     if std::env::args_os().nth(1).is_some_and(|a| a == WINDOW) {
+        lang::inherit();
         return window::run();
     }
     let (first, said) = channel();

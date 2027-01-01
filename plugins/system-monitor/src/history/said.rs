@@ -9,6 +9,7 @@ use super::{Charging, Gap, Key, Kind, Name, Program, Time};
 use crate::metrics::computer::Charge;
 use crate::performance::units::bits_a_second;
 use crate::performance::Axis;
+use crate::processes::copy::in_words;
 use crate::processes::field::{Cell, Part};
 use crate::system::local;
 use crate::time;
@@ -165,7 +166,7 @@ pub fn title(key: Key, name: &Name) -> Cell {
     match (key.kind, name) {
         (Kind::Disk | Kind::Network | Kind::Card, Some(name)) => vec![
             Part::Own(words::IS.with(&[&kind_of, ""])),
-            Part::Outside((**name).clone()),
+            Part::Outside(in_words(name)),
         ],
         (Kind::Disk | Kind::Network | Kind::Card, None) => {
             vec![Part::Own(
@@ -330,7 +331,7 @@ pub fn program(of: &Program, index: &Index) -> (Part, SharedString, SharedString
         words::BUSY_BOOT.with(&[&(n + 1).to_string()])
     });
     let name = match &of.name {
-        Some(name) => Part::Outside((**name).clone()),
+        Some(name) => Part::Outside(in_words(name)),
         None => Part::Own(words::NO_NAME.text()),
     };
     let rest = [of.pid.to_string().into(), created(of.created), boot];

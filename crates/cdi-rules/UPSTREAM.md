@@ -6,7 +6,8 @@ Copyright (c) 2008-2023 hiyohiyo, under the MIT License (`upstream/LICENSE.txt`)
 - `rules.inc`: whole functions of `AtaSmart.cpp`, as they are there. They say which maker's SSD it is and what its attributes
   mean. Nothing of how CrystalDiskInfo asks a disk is taken, and nothing of its verdict.
 - `AtaSmart.h` and the headers it needs.
-- `names.txt`: what the attributes are called, from `Language/Simplified Chinese.lang`.
+- `names.txt` and `names-en.txt`: what the attributes are called, from `Language/Simplified Chinese.lang` and
+  `Language/English.lang`.
 
 `src/mfc.h` stands in for the little of MFC they use, and `src/shim.cpp` calls them.
 

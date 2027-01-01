@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use lang::{tr, trf, Lang, Text};
+
 /// How wide a name may be in a sentence, where a Chinese character is 2 and a letter 1.
 const NAME: usize = 32;
 /// And on the button under the rings, beside which there may be a reason to read.
@@ -18,7 +20,12 @@ pub fn parts(bytes: u64) -> (String, &'static str) {
         return if bytes == 0 {
             ("0".into(), "KB")
         } else {
-            (bytes.to_string(), "字节")
+            let one = bytes == 1;
+            let unit = tr!("字节", "bytes");
+            (
+                bytes.to_string(),
+                if one { tr!("字节", "byte") } else { unit },
+            )
         };
     }
     let mut unit = 0;
@@ -36,8 +43,14 @@ pub fn size(bytes: u64) -> String {
     format!("{number} {unit}")
 }
 
-/// So many of `what`: exact below ten thousand, and of three digits at most from there on, as one says it.
-pub fn count(n: u64, what: &str) -> String {
+/// So many of them: exact below ten thousand, and of three digits at most from there on, as one says it. In English always
+/// exact, and `one` of them has a name of its own.
+pub fn count(n: u64, many: Text, one: &str) -> String {
+    let [what, many] = many.both();
+    if lang::current() == Lang::En {
+        return lang::count(n, one, many);
+    }
+    // One language: the units of Chinese, where each is ten thousand times the one before.
     let (of, unit) = match n {
         0..=999 => return format!("{n} {what}"),
         1_000..=9_999 => return format!("{},{:03} {what}", n / 1000, n % 1000),
@@ -45,6 +58,10 @@ pub fn count(n: u64, what: &str) -> String {
         _ => (100_000_000, "亿"),
     };
     format!("{} {unit}{what}", digits(n.into(), of))
+}
+
+pub fn files(n: u64) -> String {
+    count(n, Text::new("个文件", "files"), "file")
 }
 
 /// `n` of `of`, cut off after three digits.
@@ -59,20 +76,26 @@ fn digits(n: u128, of: u128) -> String {
     number.trim_end_matches('0').trim_end_matches('.').into()
 }
 
-/// How much of `whole` was found.
+/// How much of `whole` was found, in the middle of the rings.
 pub fn found(part: u64, whole: u64) -> String {
     let ((part, small), (whole, unit)) = (parts(part), parts(whole));
     if small == unit {
-        format!("{part} / {whole} {unit}")
+        trf!(
+            "已扫描 {part} / {whole} {unit}",
+            "Scanned {part} of {whole} {unit}"
+        )
     } else {
-        format!("{part} {small} / {whole} {unit}")
+        trf!(
+            "已扫描 {part} {small} / {whole} {unit}",
+            "Scanned {part} {small} of {whole} {unit}"
+        )
     }
 }
 
 pub fn share(part: u64, whole: u64) -> String {
     match u128::from(part) * 100 / u128::from(whole.max(1)) {
         0 if part == 0 => "0%".into(),
-        0 => "不到 1%".into(),
+        0 => tr!("不到 1%", "Less than 1%").into(),
         n => format!("{}%", n.min(100)),
     }
 }
@@ -92,6 +115,7 @@ fn clean(name: &str) -> String {
 
 /// How wide it is, near enough.
 fn wide(c: char) -> usize {
+    // One language: where the wide characters begin.
     if c < '\u{1100}' || ('\u{2000}'..'\u{2e80}').contains(&c) {
         1
     } else {
@@ -192,14 +216,29 @@ mod tests {
             (99_999_999, "9999 万个文件"),
             (123_456_789, "1.23 亿个文件"),
         ] {
-            assert_eq!(count(files, "个文件"), said);
+            assert_eq!(super::files(files), said);
         }
         assert_eq!(share(32, 100), "32%");
         assert_eq!(share(1, 1000), "不到 1%");
         assert_eq!(share(0, 0), "0%");
         assert_eq!(share(u64::MAX, u64::MAX), "100%");
-        assert_eq!(found(515 << 30, 894 << 30), "515 / 894 GB");
-        assert_eq!(found(3 << 20, 894 << 30), "3 MB / 894 GB");
+        assert_eq!(found(515 << 30, 894 << 30), "已扫描 515 / 894 GB");
+        assert_eq!(found(3 << 20, 894 << 30), "已扫描 3 MB / 894 GB");
+    }
+
+    #[test]
+    fn sizes_and_counts_in_english() {
+        lang::with(Lang::En, || {
+            assert_eq!(
+                [size(0), size(1), size(512)],
+                ["0 KB", "1 byte", "512 bytes"]
+            );
+            let of = [files(0), files(1), files(14_300_000)];
+            assert_eq!(of, ["0 files", "1 file", "14,300,000 files"]);
+            assert_eq!(found(515 << 30, 894 << 30), "Scanned 515 of 894 GB");
+            assert_eq!(found(3 << 20, 894 << 30), "Scanned 3 MB of 894 GB");
+            assert_eq!(share(1, 1000), "Less than 1%");
+        });
     }
 
     #[test]

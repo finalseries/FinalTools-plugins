@@ -2,7 +2,9 @@
 
 use gpui::{Entity, KeyDownEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
 
-use super::super::super::tests::{asks, at, key, press, tab_to, until, wait, Stage};
+use super::super::super::tests::{
+    asks, at, goes_over, in_english, key, press, tab_to, until, wait, Stage,
+};
 use super::super::super::{controls, Duration, Letter, READY};
 use super::super::tests::{few, give, in_order, open, word};
 use super::super::{LIST, SEARCH, VIEW};
@@ -638,4 +640,100 @@ fn the_answers_are_in_sight_whatever_there_is_to_read(cx: &mut TestAppContext) {
     }
     // It is not for the list of what became of them to be any different.
     tab_to(&shell, cx, SEARCH);
+}
+
+#[gpui::test]
+fn it_is_asked_and_told_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx) = start(&stage, cx);
+        ask(&shell, cx, one(1, "top.exe"));
+        let all = in_english(cx);
+        assert!(all.contains("End Process?"), "{all}");
+        assert!(all.contains("End 1 Process"), "{all}");
+        let mut done = |plan: Plan, ends: Vec<End>, new| {
+            if asks(&shell, cx).is_none() {
+                ask(&shell, cx, plan.clone());
+            }
+            wait(&shell, cx);
+            press(&shell, cx, controls::CONFIRM);
+            let plan = Arc::new(plan);
+            news(&shell, cx, News::Done(Report { plan, ends, new }));
+            let told = told(&shell, cx).remove(0);
+            in_english(cx);
+            told.replace(['\u{2068}', '\u{2069}'], "")
+        };
+        let plan = || one(1, "top.exe");
+        assert_eq!(done(plan(), vec![End::Ended], 0), "top.exe (1): Ended.");
+        assert_eq!(
+            done(plan(), vec![End::Refused(Lack::Administrator)], 1),
+            "top.exe (1): Denied by Windows. Needs administrator rights. It may work once you turn on “Read as \
+             Administrator” in Settings, but could still be denied. See About for details. 1 new related process appeared after the question opened and wasn’t \
+             included. To end it, start again."
+        );
+        assert_eq!(
+            done(plan(), vec![End::Refused(Lack::Denied)], 0),
+            "top.exe (1): Denied by Windows. Windows denied it even to an administrator."
+        );
+        for (end, says) in [
+            (End::Gone, "No longer there."),
+            (End::Unsaid, "Result unknown. The helper "),
+            (
+                End::NotDone(NotDone::Declined),
+                "Not carried out. It wasn’t allowed when Windows asked.",
+            ),
+            (
+                End::NotDone(NotDone::NotRun),
+                "Not carried out. The helper ",
+            ),
+        ] {
+            let said = done(plan(), vec![end], 0);
+            assert!(said.starts_with(&format!("top.exe (1): {says}")), "{said}");
+        }
+        let two = Plan::given(
+            Op::Group([1][..].into()),
+            vec![target(2, "a.exe", 0), target(3, "a.exe", 0)],
+            0,
+            0,
+        );
+        let ends = vec![End::Ended, End::NotDone(NotDone::Kept(Kept::Critical))];
+        assert_eq!(
+            done(two, ends, 0),
+            "End Group: Ended (1), Not carried out (1). a.exe (3): Not carried out. It’s a critical system process, and \
+             ending it could crash the whole PC right away. What has ended can’t be brought back."
+        );
+    });
+}
+
+#[gpui::test]
+fn why_it_was_refused_goes_over_to_another_language(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx);
+    let refusal = |pid| Refusal {
+        id: id(pid),
+        name: outside("x.exe"),
+        why: Why::Unsure(Lack::Administrator),
+    };
+    let all = vec![
+        NoPlan::Refused(vec![refusal(7)]),
+        NoPlan::Refused(vec![refusal(7), refusal(8)]),
+        NoPlan::Unread(Lack::Denied),
+        NoPlan::Gone,
+    ];
+    for why in all {
+        press(&shell, cx, "processes-end");
+        planned(&shell, cx, Err(why));
+        assert!(lang::has_chinese(&told(&shell, cx)[0]));
+        lang::with(lang::Lang::En, || {
+            goes_over(&shell, cx);
+            assert!(!lang::has_chinese(&told(&shell, cx)[0]));
+            shell.update(cx, |s, _| {
+                let each = s.processes.ends.told.as_ref().unwrap().each.as_ref();
+                let all = each.map_or(&[][..], |each| &each.all);
+                let said = all.iter().map(|line| spoken(&line.cell));
+                said.for_each(|line| assert!(!lang::has_chinese(&line), "{line}"));
+            });
+        });
+        goes_over(&shell, cx);
+    }
 }

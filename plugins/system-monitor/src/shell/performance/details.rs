@@ -64,7 +64,7 @@ impl Shell {
         });
         let word = &self.performance.word;
         let word = (!word.is_empty()).then(|| {
-            let word = words_of("performance-word", word.clone());
+            let word = words_of("performance-word", word.text());
             div().text_color(faint).child(word)
         });
         let has_curves = item.key != Key::Battery;

@@ -26,6 +26,8 @@ pub enum ToWindow {
     Keys(u64, Result<(), NotKeys>),
     /// What came of the history (10).
     History(Told),
+    /// Another language was chosen in FinalTools. The one at the start comes with the process ([`lang::VARIABLE`]).
+    Language(String),
     /// The person ends all of the program: the same as closing the window, and nothing is to stay (SM-REQ-911).
     End,
     /// FinalTools ends it. Nobody is asked anything.
@@ -162,6 +164,7 @@ mod tests {
             },
             ToWindow::Now(now),
             ToWindow::Keys(1, Err(NotKeys::Refused(5))),
+            ToWindow::Language("en".into()),
             ToWindow::End,
             ToWindow::Quit,
         ];

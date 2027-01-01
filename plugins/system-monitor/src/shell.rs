@@ -17,6 +17,7 @@ mod pages;
 mod performance;
 mod processes;
 mod reading;
+mod saying;
 mod served;
 mod services;
 mod startup;
@@ -66,6 +67,7 @@ use links::{order_of_links, Links};
 use performance::Performance;
 use processes::{CommandLine, Copied, NotCopied, Processes};
 use reading::Reader;
+use saying::Saying;
 use services::{order_of_services, Services};
 
 actions!(
@@ -87,8 +89,8 @@ pub enum Letter {
     /// How much there is in the log.
     Log(Option<Summary>),
     LogCleared(Result<(), NotCleared>),
-    /// The text for [`Question::CopyInfo`].
-    Info(String),
+    /// The text for [`Question::CopyInfo`], what it is for, and the language it is in.
+    Info(InfoFor, lang::Lang, String),
     /// Something may have come of what is read.
     Read,
     /// The same of what is started when the person signs in.
@@ -124,6 +126,16 @@ pub enum Letter {
     ServiceDone(services::Came),
     #[cfg(feature = "trial")]
     Trial,
+}
+
+/// What the information for a report is put together for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoFor {
+    /// The person wants it, for the so many-th time: the question comes up with it.
+    Person(u64),
+    /// The question of that number, which is there and has it in another language. Once that is answered it is for nobody.
+    /// It was `wanted` for the so many-th time as well: of two that are put together, the later one counts.
+    Question { asked: u64, wanted: u64 },
 }
 
 /// What the window is opened with.
@@ -253,6 +265,8 @@ struct Asking {
     question: Question,
     /// An answer other than the one that changes nothing counts from then on. None until it has been drawn.
     ready: Option<Instant>,
+    /// What it asks about is still to come in the language that is shown now. Until then only the other answer counts.
+    waits: bool,
     armed: Armed,
     /// The control that brought it up.
     back: Option<SharedString>,
@@ -324,7 +338,7 @@ fn presses(keystroke: &Keystroke) -> bool {
 
 impl Asking {
     fn is_ready(&self) -> bool {
-        self.ready.is_some_and(|ready| Instant::now() >= ready)
+        !self.waits && self.ready.is_some_and(|ready| Instant::now() >= ready)
     }
 }
 
@@ -381,9 +395,11 @@ pub struct Shell {
     asking: Option<Asking>,
     /// How many questions there have been.
     asked: u64,
+    /// How often the information for a report was wanted, by the person or for a question that is there.
+    info_wanted: u64,
     log: Shown<Summary>,
     /// The word on what was just done.
-    done: Option<SharedString>,
+    done: Option<Saying>,
     /// Notices the person has read.
     dismissed: HashSet<&'static str>,
     /// The notices that were read out.
@@ -527,6 +543,7 @@ impl Shell {
             broken: HashSet::new(),
             asking: None,
             asked: 0,
+            info_wanted: 0,
             log: Shown::Reading,
             done: None,
             dismissed: HashSet::new(),
@@ -604,7 +621,7 @@ impl Shell {
             self.went_elsewhere();
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
-            self.performance.word = SharedString::default();
+            self.performance.word = Saying::default();
             self.placed(window);
             if page == Page::Settings {
                 self.read_log();
@@ -688,18 +705,14 @@ impl Shell {
                 self.log = summary.ok_or(Lack::Unknown).into();
             }
             Letter::LogCleared(result) => {
-                self.done = Some(match result {
+                self.done = Some(Saying::of(move || match &result {
                     Ok(()) => words::LOG_CLEARED.text(),
                     Err((Some(left), e)) => words::LOG_LEFT.with(&[&left.to_string(), &e.why()]),
                     Err((None, e)) => words::LOG_NOT_CLEARED.with(&[&e.why()]),
-                });
+                }));
                 self.read_log();
             }
-            Letter::Info(text) => {
-                if self.asking.is_none() {
-                    self.ask(Question::CopyInfo(text.into()), window, cx);
-                }
-            }
+            Letter::Info(of, language, text) => self.info_came(of, language, text, window, cx),
             Letter::Kept(result) => self.kept(result, window, cx),
             Letter::Heat => self.offer_reader(window, cx),
             Letter::HeatDone(verb, outcome) => self.heat_done(verb, outcome, window, cx),
@@ -715,20 +728,26 @@ impl Shell {
         cx.notify();
     }
 
-    fn is_done(&mut self, word: SharedString) {
-        self.done = Some(word);
+    fn is_done(&mut self, word: impl Into<Saying>) {
+        self.done = Some(word.into());
         self.dismissed.remove("done");
     }
 
     /// The word on what the person had done to the settings.
     fn tell(&mut self, tell: Tell) {
-        self.done = Some(match tell {
+        match tell {
             Tell::Nothing | Tell::NotSaved | Tell::Firm(_) => return,
+            Tell::Reset(Ok(())) if !self.reset_background() => return,
+            _ => {}
+        }
+        let shown_as = self.shown_as.clone();
+        self.is_done(Saying::of(move || match &tell {
+            Tell::Nothing | Tell::NotSaved | Tell::Firm(_) => SharedString::default(),
             Tell::Saved => words::SAVED.text(),
             Tell::Back => words::SETTINGS_BACK.text(),
             Tell::Chosen(Ok(None)) => words::CHOICE_DONE.text(),
             Tell::Chosen(Ok(Some(kept))) => {
-                words::CHOICE_DONE_KEPT.with(&[&format!(r"{}\{kept}", self.shown_as)])
+                words::CHOICE_DONE_KEPT.with(&[&format!(r"{shown_as}\{kept}")])
             }
             Tell::Chosen(Err(ChoiceFailure::NotKept(e))) => {
                 words::CHOICE_NOT_KEPT.with(&[&e.why()])
@@ -736,7 +755,6 @@ impl Shell {
             Tell::Chosen(Err(ChoiceFailure::NotSaved(e))) => {
                 words::CHOICE_NOT_SAVED.with(&[&e.why()])
             }
-            Tell::Reset(Ok(())) if !self.reset_background() => return,
             Tell::Reset(Ok(())) => words::RESET_DONE.text(),
             Tell::Reset(Err(e)) => words::RESET_FAILED.with(&[&e.why()]),
             Tell::KeptCleared(Ok(())) => words::KEPT_CLEARED.text(),
@@ -744,8 +762,7 @@ impl Shell {
                 words::KEPT_LEFT.with(&[&left.to_string(), &e.why()])
             }
             Tell::KeptCleared(Err((None, e))) => words::KEPT_NOT_CLEARED.with(&[&e.why()]),
-        });
-        self.dismissed.remove("done");
+        }));
     }
 
     /// What there is to be told now, the most pressing first.
@@ -771,10 +788,12 @@ impl Shell {
                 };
                 let mut text = what.text().to_string();
                 if broken.previous == Offer::Busy {
-                    text.push_str(&words::PREVIOUS_BUSY.text());
+                    text += lang::gap();
+                    text += &words::PREVIOUS_BUSY.text();
                 }
                 if let Some(name) = &broken.will_drop {
-                    text.push_str(&words::WILL_DROP.with(&[name]));
+                    text += lang::gap();
+                    text += &words::WILL_DROP.with(&[name]);
                 }
                 let both = [Does::Choose(Pick::Previous), Does::Choose(Pick::Defaults)];
                 let from = usize::from(!matches!(broken.previous, Offer::From(_)));
@@ -813,7 +832,7 @@ impl Shell {
             }
         }
         if let Some(done) = &self.done {
-            add("done", done.clone(), &[Does::Dismiss]);
+            add("done", done.text(), &[Does::Dismiss]);
         }
         for (key, text, does) in self.processes.ends.notices() {
             add(key, text, &does);
@@ -932,6 +951,7 @@ impl Shell {
         self.asking = Some(Asking {
             question,
             ready: None,
+            waits: false,
             armed: Armed::default(),
             back,
         });
@@ -1015,12 +1035,11 @@ impl Shell {
             Some(Question::Enable(of)) => self.enable_startup(*of, cx),
             Some(Question::History(asked)) => self.history_confirmed(asked, cx),
             Some(Question::CopyInfo(text)) => {
-                self.done = Some(
-                    match crate::clipboard::copy(&text.encode_utf16().collect::<Vec<_>>()) {
-                        Ok(()) => words::INFO_COPIED.text(),
-                        Err(_) => words::INFO_NOT_COPIED.text(),
-                    },
-                );
+                let word = match crate::clipboard::copy(&text.encode_utf16().collect::<Vec<_>>()) {
+                    Ok(()) => words::INFO_COPIED,
+                    Err(_) => words::INFO_NOT_COPIED,
+                };
+                self.done = Some(word.into());
                 self.read_out(cx);
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
@@ -1038,8 +1057,62 @@ impl Shell {
         }
     }
 
+    /// The person wants to copy what a report needs.
+    fn wants_info(&mut self) {
+        self.info_wanted += 1;
+        self.collect_info(InfoFor::Person(self.info_wanted));
+    }
+
+    /// What is asked about is put together again in the language that is shown now.
+    fn info_in_another_language(&mut self) {
+        let asking = self.asking.as_mut();
+        if let Some(asking) = asking.filter(|a| matches!(a.question, Question::CopyInfo(_))) {
+            asking.waits = true;
+            self.info_wanted += 1;
+            self.collect_info(InfoFor::Question {
+                asked: self.asked,
+                wanted: self.info_wanted,
+            });
+        }
+    }
+
+    fn info_came(
+        &mut self,
+        of: InfoFor,
+        language: lang::Lang,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let last = (self.asked, self.info_wanted);
+        let asking = self.asking.as_mut().map(|a| &mut a.question);
+        let shown = match (of, asking) {
+            (InfoFor::Person(number), None) if number == self.info_wanted => None,
+            (InfoFor::Question { asked, wanted }, Some(Question::CopyInfo(shown)))
+                if (asked, wanted) == last =>
+            {
+                Some(shown)
+            }
+            // It was answered meanwhile, there is another question, or it is put together once more.
+            _ => return,
+        };
+        match shown {
+            // Another language was chosen while it was put together. For a question that is done again already.
+            Some(_) if language != lang::current() => {}
+            None if language != lang::current() => self.wants_info(),
+            Some(shown) => {
+                *shown = text.into();
+                if let Some(asking) = &mut self.asking {
+                    asking.waits = false;
+                }
+                self.wait_again();
+            }
+            None => self.ask(Question::CopyInfo(text.into()), window, cx),
+        }
+    }
+
     /// Everything a report of a mistake needs, and nothing that is of the person or this computer (SM-REQ-127).
-    fn collect_info(&self) {
+    fn collect_info(&self, of: InfoFor) {
         let rights = match self.elevated {
             true => words::ADMINISTRATOR,
             false => words::RIGHTS_NORMAL,
@@ -1074,32 +1147,34 @@ impl Shell {
             let count = self.settings.unsaved().len().to_string();
             lines.push(words::INFO_UNSAVED.with(&[&count]));
         }
-        let mail = self.mail.clone();
+        let (language, mail) = (lang::current(), self.mail.clone());
         std::thread::spawn(move || {
-            match diagnostics::summary().zip(diagnostics::last()) {
-                Some((log, last)) => {
-                    let (files, bytes) = (log.files.to_string(), length(log.bytes));
-                    lines.push(words::INFO_LOG.with(&[&files, &bytes]));
-                    lines.push(last.into());
+            // All of it is in the one it is said to be in, whatever is chosen meanwhile.
+            lang::with(language, || {
+                match diagnostics::summary().zip(diagnostics::last()) {
+                    Some((log, last)) => {
+                        let (files, bytes) = (log.files.to_string(), length(log.bytes));
+                        lines.push(words::INFO_LOG.with(&[&files, &bytes]));
+                        lines.push(last.into());
+                    }
+                    None => lines.push(words::INFO_NO_LOG.text()),
                 }
-                None => lines.push(words::INFO_NO_LOG.text()),
-            }
-            mail.send(Letter::Info(lines.join("\n")));
+            });
+            mail.send(Letter::Info(of, language, lines.join("\n")));
         });
     }
 
     fn open_log(&mut self, cx: &mut Context<Self>) {
         let place = format!(r"{}\{}", self.shown_as, diagnostics::FOLDER);
         // What is opened by an administrator's program would be one too (SM-REQ-120).
-        self.done = if self.elevated {
-            Some(words::OPEN_FOLDER_ADMINISTRATOR.with(&[&place]))
+        let word = if self.elevated {
+            Some(words::OPEN_FOLDER_ADMINISTRATOR)
         } else {
             let folder = self.ending.folder.path().join(diagnostics::FOLDER);
             let opened = system::show_folder(&folder);
-            opened
-                .err()
-                .map(|_| words::OPEN_FOLDER_FAILED.with(&[&place]))
+            opened.err().map(|_| words::OPEN_FOLDER_FAILED)
         };
+        self.done = word.map(|word| Saying::of(move || word.with(&[&place])));
         self.read_out(cx);
         cx.notify();
     }
@@ -1175,7 +1250,7 @@ impl Shell {
         self.broken.insert(page);
         let text = words::PAGE_FAILED.with(&[&page.name().text()]);
         let why = words::PAGE_FAILED_WHY.text();
-        self.read_news(&words::SAID_WITH_MARK.with(&[&text, &why]));
+        self.read_news(&format!("{text}{}{why}", words::BECAUSE.text()));
     }
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {

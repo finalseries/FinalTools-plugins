@@ -115,6 +115,17 @@ impl Instead {
             Instead::Folder => words::INSTEAD_FOLDER.text(),
         }
     }
+
+    /// The same for what goes to the disk: it is not of the language that is shown at the time.
+    fn stored(self) -> &'static str {
+        match self {
+            Instead::Computer => words::INSTEAD_COMPUTER.stored(),
+            Instead::Account => words::INSTEAD_ACCOUNT.stored(),
+            Instead::Address => words::INSTEAD_ADDRESS.stored(),
+            Instead::OwnFolder => "%USERPROFILE%",
+            Instead::Folder => words::INSTEAD_FOLDER.stored(),
+        }
+    }
 }
 
 type Letters = [char];
@@ -188,31 +199,102 @@ fn found(text: &Letters, names: &Names) -> Vec<Replaced> {
     found
 }
 
-/// The text with other words for the names in it and otherwise as it came, to be kept (SM-REQ-1011).
+/// Behind the first letter of what reads like one of the words in the place of a name and was in the name itself: one more than
+/// it had there. It is seen in no name, and a version from before shows it as any other mark.
+const MEANT: char = '\u{2060}';
+
+/// What reads like one of those words where they are [`kept`]: which one, how many [`MEANT`] are in it, and how long it is.
+fn reads_as(text: &Letters, at: usize) -> Option<(Instead, usize, usize)> {
+    let rest = text[at..].strip_prefix(&['<'])?;
+    let marks = rest.iter().take_while(|c| **c == MEANT).count();
+    let all = [
+        Instead::Computer,
+        Instead::Account,
+        Instead::Address,
+        Instead::Folder,
+    ];
+    all.into_iter().find_map(|instead| {
+        let word = letters(instead.stored());
+        rest[marks..]
+            .starts_with(&word[1..])
+            .then(|| (instead, marks, marks + word.len()))
+    })
+}
+
+fn push_as_it_came(units: &mut Vec<u16>, of: (char, Option<u32>)) {
+    match of {
+        // Half of a character.
+        (_, Some(unit @ 0xd800..0xe000)) => units.push(unit as u16),
+        (c, _) => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+    }
+}
+
+/// The text with other words for the names in it and otherwise as it came, to be kept (SM-REQ-1011). What only reads like one
+/// of these words is marked as not being one ([`MEANT`]).
 pub fn kept(of: &Outside, names: &Names) -> Outside {
     let all = of.letters();
     let text: Vec<char> = all.iter().map(|(c, _)| *c).collect();
     let mut next = found(&text, names).into_iter().peekable();
-    if next.peek().is_none() {
+    let mut units = Vec::with_capacity(of.kept().len());
+    let (mut at, mut is_cut) = (0, of.is_cut());
+    while at < all.len() {
+        let (word, end) = if let Some((range, instead)) = next.next_if(|(r, _)| r.start == at) {
+            (instead.stored().to_owned(), range.end)
+        } else {
+            let own = reads_as(&text, at).map(|(.., long)| at + long);
+            // Where a name is within it, it does not read so afterwards.
+            match own.filter(|end| next.peek().is_none_or(|(r, _)| *end <= r.start)) {
+                Some(end) => (['<', MEANT].iter().chain(&text[at + 1..end]).collect(), end),
+                None => {
+                    push_as_it_came(&mut units, all[at]);
+                    at += 1;
+                    continue;
+                }
+            }
+        };
+        let word: Vec<u16> = word.encode_utf16().collect();
+        // A part of one would say neither.
+        if units.len() + word.len() > LONG {
+            is_cut = true;
+            break;
+        }
+        units.extend(word);
+        at = end;
+    }
+    let new = Outside::new(&units, LONG);
+    Outside::again(new.kept(), is_cut || new.is_cut())
+}
+
+/// What was [`kept`], with the words in the place of names in the language that is shown, and the name's own as it came. In a
+/// record from before [`MEANT`] the two are the same, and both are taken for the words.
+pub fn in_words(of: &Outside) -> Outside {
+    if !of.kept().contains(&u16::from(b'<')) {
         return of.clone();
     }
+    let all = of.letters();
+    let text: Vec<char> = all.iter().map(|(c, _)| *c).collect();
     let mut units = Vec::with_capacity(of.kept().len());
     let mut at = 0;
     while at < all.len() {
-        if let Some((range, instead)) = next.next_if(|(range, _)| range.start == at) {
-            units.extend(instead.text().encode_utf16());
-            at = range.end;
-            continue;
+        match reads_as(&text, at) {
+            Some((instead, 0, long)) => {
+                units.extend(instead.text().encode_utf16());
+                at += long;
+            }
+            Some((_, _, long)) => {
+                // Without the one that was put there.
+                push_as_it_came(&mut units, all[at]);
+                let rest = &all[at + 2..at + long];
+                rest.iter().for_each(|c| push_as_it_came(&mut units, *c));
+                at += long;
+            }
+            None => {
+                push_as_it_came(&mut units, all[at]);
+                at += 1;
+            }
         }
-        match all[at] {
-            // Half of a character.
-            (_, Some(unit @ 0xd800..0xe000)) => units.push(unit as u16),
-            (c, _) => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
-        }
-        at += 1;
     }
-    let new = Outside::new(&units, LONG);
-    Outside::again(new.kept(), of.is_cut() || new.is_cut())
+    Outside::again(&units, of.is_cut())
 }
 
 /// The text as it is shown, with other words for the names in it, and how many there were. It is looked for them in what
@@ -489,6 +571,70 @@ mod tests {
         let text = [0xdc00, u16::from(b'x')];
         assert_eq!(of(&text, false), Outside::again(&text, false));
         assert_eq!(of(&units("PC"), false).shown(), "<电脑名称>");
+    }
+
+    #[test]
+    fn a_name_that_reads_like_a_word_in_the_place_of_one_stays_as_it_is() {
+        let shown = |lang, text: &str| {
+            let kept = super::kept(&outside(text), &names());
+            lang::with(lang, || in_words(&kept).kept().to_vec())
+        };
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        for own in [
+            "<账号名称>",
+            "a <电脑名称><IP 地址>",
+            "<\u{2060}账号名称> <\u{2060}\u{2060}用户文件夹>",
+            "<<账号名称",
+            "<account name>",
+            "<\u{2060}",
+        ] {
+            for lang in [lang::Lang::Zh, lang::Lang::En] {
+                assert_eq!(shown(lang, own), units(own), "{own}");
+            }
+        }
+        // Beside one that is in the place of a name, and around one.
+        let text = "<账号名称> of mia, <mia>";
+        assert_eq!(
+            shown(lang::Lang::En, text),
+            units("<账号名称> of <account name>, <<account name>>")
+        );
+        assert_eq!(
+            shown(lang::Lang::Zh, text),
+            units("<账号名称> of <账号名称>, <<账号名称>>")
+        );
+        // Of a computer that is called as a part of it.
+        let names = Names {
+            computers: vec!["IP".into()],
+            ..Names::default()
+        };
+        let kept = super::kept(&outside("<IP 地址>"), &names);
+        assert_eq!(kept, outside("<<电脑名称> 地址>"));
+    }
+
+    #[test]
+    fn what_was_kept_before_is_read_as_it_was() {
+        let old = outside("Net of <电脑名称>, <账号名称>");
+        assert_eq!(in_words(&old), old);
+        let english = lang::with(lang::Lang::En, || in_words(&old));
+        assert_eq!(english, outside("Net of <PC name>, <account name>"));
+        // And nothing else is in what is kept now than was then, but for a name that reads so.
+        assert_eq!(
+            kept(&outside("Net of PC"), &names()),
+            outside("Net of <电脑名称>")
+        );
+    }
+
+    #[test]
+    fn a_word_in_the_place_of_a_name_is_kept_whole_or_not_at_all() {
+        for last in ["mia", "<账号名称>"] {
+            let long = "x".repeat(LONG - 4) + " " + last;
+            let kept = kept(
+                &Outside::again(&long.encode_utf16().collect::<Vec<_>>(), false),
+                &names(),
+            );
+            assert_eq!(kept.kept().len(), LONG - 3, "{last}");
+            assert!(kept.is_cut());
+        }
     }
 
     #[test]

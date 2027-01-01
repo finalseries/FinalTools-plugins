@@ -6,7 +6,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use super::super::going;
 use super::super::listed::{Fate, Pane, TYPED};
 use super::super::processes::tests::{few, give as give_processes, open as open_processes, Taken};
-use super::super::tests::{at, key, press, tab_to, until, wait, Stage};
+use super::super::tests::{at, goes_over, in_english, key, press, tab_to, until, wait, Stage};
 use super::*;
 use crate::metrics::identity::Sequence;
 use crate::processes::field::Part;
@@ -264,7 +264,7 @@ fn one_is_started_or_stopped_only_when_it_can_be(cx: &mut TestAppContext) {
         assert_eq!(word(&shell, cx), refused.to_string());
     }
     // The same with a right click or the key for the menu. What was said before is not taken for it.
-    shell.update(cx, |s, _| s.services.page.word = "".into());
+    shell.update(cx, |s, _| s.services.page.word = Saying::default());
     key(cx, "shift-f10");
     key(cx, "enter");
     until(&shell, cx, |s| !s.services.acting);
@@ -278,7 +278,7 @@ fn what_became_of_it_is_said_by_what_windows_says(cx: &mut TestAppContext) {
     give(&shell, cx, four());
     let mut said = |stops: bool, how: How| {
         shell.update_in(cx, |s, window, cx| {
-            let name = "The alpha".to_owned();
+            let name = Outside::of("The alpha", 64);
             s.service_done(Came { name, stops, how }, window, cx);
             s.services.page.word.to_string()
         })
@@ -290,9 +290,10 @@ fn what_became_of_it_is_said_by_what_windows_says(cx: &mut TestAppContext) {
     assert!(said(true, did(Outcome::StillAtIt)).contains("还没有完成"));
     assert!(said(true, did(Outcome::Failed(1234))).contains("1234"));
     assert!(said(true, did(Outcome::Failed(5))).contains(&*words::ACT_DENIED.text()));
-    let few = said(true, How::Needed(vec!["x".into(), "y".into()]));
+    let named = |name: &str| Outside::of(name, 64);
+    let few = said(true, How::Needed(vec![named("x"), named("y")]));
     assert!(few.contains("x") && few.contains("y") && !few.contains('2'));
-    let many = (0..30).map(|n| format!("s{n}")).collect();
+    let many = (0..30).map(|n| named(&format!("s{n}"))).collect();
     let many = said(true, How::Needed(many));
     assert!(
         many.contains("s7") && !many.contains("s8") && many.contains("30"),
@@ -443,7 +444,7 @@ fn one_goes_to_its_process_and_nowhere_else(cx: &mut TestAppContext) {
     // Whoever went somewhere else meanwhile stays there.
     press(&shell, cx, "page-services");
     let number = shell.update(cx, |s, _| {
-        s.services.page.word = words::GOING_TO_PROCESS.text();
+        s.services.page.word = words::GOING_TO_PROCESS.into();
         s.going.expects()
     });
     press(&shell, cx, "page-about");
@@ -630,4 +631,87 @@ fn what_is_not_known_of_a_process_is_said(cx: &mut TestAppContext) {
     let why = shell.update(cx, |s, _| s.why_no_services(&s.processes.hosted));
     assert!(why.unwrap().contains("拒绝"));
     wait(&shell, cx);
+}
+
+#[gpui::test]
+fn they_are_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx, _) = open(&stage, cx);
+        give(&shell, cx, four());
+        let all = in_english(cx);
+        assert!(all.contains("3 services are running"), "{all}");
+        tab_to(&shell, cx, LIST);
+        key(cx, "home");
+        key(cx, "enter");
+        in_english(cx);
+        give_as(
+            &shell,
+            cx,
+            Vec::new(),
+            Shown::Unavailable(Lack::Administrator),
+        );
+        let all = in_english(cx);
+        let why = "Service list: Unavailable (needs administrator rights)";
+        assert!(all.contains(why), "{all}");
+    });
+}
+
+#[gpui::test]
+fn what_became_of_it_goes_over_to_another_language(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    give(&shell, cx, four());
+    let outcomes = [
+        Outcome::Done,
+        Outcome::Ended,
+        Outcome::StillAtIt,
+        Outcome::Unknown,
+        Outcome::Refused,
+        Outcome::NotDone,
+        Outcome::Failed(1053),
+        Outcome::Failed(1234),
+    ];
+    let needed = (0..30).map(|n| Outside::of(&format!("s{n}"), 64)).collect();
+    let hows = outcomes.map(How::Did).into_iter();
+    for how in hows.chain([How::Needed(needed)]) {
+        shell.update_in(cx, |s, window, cx| {
+            let name = Outside::of("The alpha", 64);
+            let stops = true;
+            s.service_done(Came { name, stops, how }, window, cx);
+        });
+        assert!(lang::has_chinese(&word(&shell, cx)));
+        lang::with(lang::Lang::En, || {
+            goes_over(&shell, cx);
+            let word = word(&shell, cx);
+            assert!(word.contains("The alpha"), "{word}");
+            assert!(!lang::has_chinese(&word), "{word}");
+        });
+    }
+}
+
+#[gpui::test]
+fn what_can_be_done_to_them_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx, _) = open(&stage, cx);
+        give(&shell, cx, four());
+        to(&shell, cx, "alpha");
+        press(&shell, cx, "services-act");
+        let said = word(&shell, cx).replace(['\u{2068}', '\u{2069}'], "");
+        let why = "The alpha wasn’t stopped. Turn on “Read as Administrator” in Settings first";
+        assert_eq!(said, why);
+        shell.update(cx, |s, cx| {
+            s.has_acts = true;
+            cx.notify();
+        });
+        settle(cx);
+        let all = in_english(cx);
+        assert!(all.contains("Windows asks you again"), "{all}");
+        press(&shell, cx, "services-act");
+        until(&shell, cx, |s| !s.services.acting);
+        let said = word(&shell, cx).replace(['\u{2068}', '\u{2069}'], "");
+        let why = "The alpha wasn’t stopped. It wasn’t allowed when Windows asked";
+        assert_eq!(said, why);
+    });
 }

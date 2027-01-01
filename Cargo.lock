@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "disk-health"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cdi-rules",
  "disk-smart",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "disk-space"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "disk-scan",
  "ft-plugin-guest",
@@ -5217,7 +5217,7 @@ dependencies = [
 
 [[package]]
 name = "system-monitor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "ft-plugin-guest",

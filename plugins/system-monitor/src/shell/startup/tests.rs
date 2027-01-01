@@ -4,7 +4,9 @@
 use gpui::{px, Entity, TestAppContext, VisualTestContext};
 
 use super::super::processes::tests::{few, open as open_processes, Taken};
-use super::super::tests::{asks, at, key, next_frame, press, tab_to, until, wait, Stage};
+use super::super::tests::{
+    asks, at, goes_over, in_english, key, next_frame, press, tab_to, until, wait, Stage,
+};
 use super::super::{controls, Question};
 use super::*;
 use crate::shell::listed::{Pane, TYPED};
@@ -481,4 +483,72 @@ fn the_smallest_window_with_the_largest_text_has_room_for_all(cx: &mut TestAppCo
     assert!(page.max_offset().y > px(0.), "it is longer than the window");
     assert!(list.size.height > px(16. * 2.25 * 4.), "{list:?}");
     assert!(list.size.width <= px(640.), "nothing is aside: {list:?}");
+}
+
+#[gpui::test]
+fn they_are_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx, _) = open(&stage, cx, None);
+        give(&shell, cx, three(), KNOWN);
+        let all = in_english(cx);
+        assert!(all.contains("1 app starts when you sign in"), "{all}");
+        tab_to(&shell, cx, LIST);
+        key(cx, "home");
+        key(cx, "enter");
+        in_english(cx);
+        give(&shell, cx, three(), Some(Told::Broken(Some("old".into()))));
+        let all = in_english(cx);
+        let both = "asked each time. After you choose, the oldest saved original is deleted: old";
+        assert!(all.contains(both), "{all}");
+    });
+}
+
+#[gpui::test]
+fn what_came_of_it_goes_over_to_another_language(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, None);
+    give(&shell, cx, three(), KNOWN);
+    for outcome in [
+        Outcome::Done,
+        Outcome::Unchanged(Why::Gone),
+        Outcome::Unsure(Why::NoRecords),
+    ] {
+        shell.update(cx, |s, cx| {
+            let word = s.switched(&a(), false, outcome);
+            s.say(word, cx);
+        });
+        assert!(lang::has_chinese(&word(&shell, cx)));
+        lang::with(lang::Lang::En, || {
+            goes_over(&shell, cx);
+            let word = word(&shell, cx);
+            assert!(!word.is_empty() && !lang::has_chinese(&word), "{word}");
+        });
+    }
+}
+
+/// The same of one that is for every account.
+#[gpui::test]
+fn what_an_administrator_did_goes_over_to_another_language(cx: &mut TestAppContext) {
+    use crate::acts::Outcome;
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, None);
+    give(&shell, cx, three(), KNOWN);
+    for (came, says) in [
+        (Outcome::Done, "is off"),
+        (Outcome::Refused, "It wasn’t allowed when Windows asked."),
+        (Outcome::Failed(5), "Windows doesn’t allow it even"),
+        (Outcome::Unknown, "Unknown reason. Check it"),
+    ] {
+        let key = Key::new(Origin::MachineRun, &[u16::from(b'b')]);
+        shell.update_in(cx, |s, window, cx| {
+            s.startup_acted(&key, true, came, window, cx);
+        });
+        assert!(lang::has_chinese(&word(&shell, cx)));
+        lang::with(lang::Lang::En, || {
+            goes_over(&shell, cx);
+            let word = word(&shell, cx);
+            assert!(word.contains(says) && !lang::has_chinese(&word), "{word}");
+        });
+    }
 }

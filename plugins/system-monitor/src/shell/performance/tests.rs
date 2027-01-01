@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{px, size, Entity, Modifiers, TestAppContext, VisualTestContext};
 
-use super::super::tests::{at, key, next_frame, press, tab_to, until, Stage};
+use super::super::tests::{at, in_english, key, next_frame, press, tab_to, until, Stage};
 use super::*;
 use crate::performance::items::Key;
 use crate::performance::series::tests::earliest;
@@ -523,4 +523,35 @@ fn wherever_the_keyboard_goes_the_beginning_of_that_can_be_seen(cx: &mut TestApp
             assert!(seen > 10, "{seen}");
         }
     }
+}
+
+#[gpui::test]
+fn it_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let mut desk = Desk::new(&stage, cx);
+        desk.tab_to(list::ITEMS);
+        desk.key("home");
+        loop {
+            in_english(desk.cx);
+            let before = desk.chosen();
+            desk.key("down");
+            if desk.chosen() == before {
+                break;
+            }
+        }
+        desk.key("home");
+        desk.with(|c| {
+            c.read(4, Now::None(Lack::Asleep));
+            c.read(5, Now::Is(0.25));
+        });
+        desk.tab_to("curve-0");
+        desk.key("left");
+        assert_eq!(desk.said().trim_end(), "Now: 25%");
+        desk.key("left");
+        assert_eq!(
+            desk.said().trim_end(),
+            "2 sec to 1 sec ago: No value: Unavailable (the device is asleep)"
+        );
+    });
 }

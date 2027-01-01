@@ -1,8 +1,10 @@
 //! One thing that can be chosen on the page, and what it is called.
 
+use std::ops::Deref;
 use std::time::Instant;
 
 use gpui::SharedString;
+use lang::Lang;
 
 use super::series::{Series, Why};
 use crate::metrics::outside::Outside;
@@ -69,6 +71,23 @@ pub struct Fact {
     pub place: Place,
 }
 
+/// All that is said of an item, in one language. An [`Item`] has that of the one that is shown.
+#[derive(Clone)]
+pub struct Told {
+    pub face: Face,
+    /// What the list says of it.
+    pub main: Cell,
+    pub facts: Vec<Fact>,
+}
+
+/// Which of two that is.
+pub(super) fn language() -> usize {
+    match lang::current() {
+        Lang::Zh => 0,
+        Lang::En => 1,
+    }
+}
+
 #[derive(Clone)]
 pub struct Item {
     pub id: u32,
@@ -78,16 +97,14 @@ pub struct Item {
     /// Which one of that name it was. 0 while its name is not known, or if it is this program's.
     pub number: u32,
     pub gone: Option<Instant>,
-    pub face: Face,
+    /// In each language: what is stopped is read no more, and nor is what is gone.
+    pub(super) told: [Told; 2],
     /// Of a card: how much memory of its own and of the computer's there is for it at most, in bytes.
     pub most: [Option<f64>; 2],
     /// And its place among the cards, by which it is numbered.
     pub card: Option<usize>,
     /// What its engines are for, as it said when it last answered: what is kept of them can be seen all the same.
     pub engines: Vec<Engine>,
-    /// What the list says of it.
-    pub main: Cell,
-    pub facts: Vec<Fact>,
     /// Of each line, why there is no value now.
     pub now: Vec<Option<Why>>,
     pub series: Series,
@@ -178,6 +195,14 @@ impl Fact {
     }
 }
 
+impl Deref for Item {
+    type Target = Told;
+
+    fn deref(&self) -> &Told {
+        &self.told[language()]
+    }
+}
+
 impl Item {
     pub fn class(&self) -> Class {
         match self.key {
@@ -218,8 +243,9 @@ impl Item {
     /// Its values are of the past, and nothing is said in their place but that (SM-EDGE-601).
     pub(super) fn is_gone_now(&mut self) {
         let gone = || vec![Part::State(State::Gone)];
-        self.main = gone();
-        let of_now = self.facts.iter_mut().filter(|f| !f.stays);
+        let told = &mut self.told[language()];
+        told.main = gone();
+        let of_now = told.facts.iter_mut().filter(|f| !f.stays);
         of_now.for_each(|f| f.cell = gone());
         self.now.iter_mut().for_each(|now| *now = Some(Why::Gone));
     }

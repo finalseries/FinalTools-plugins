@@ -12,6 +12,7 @@ use gpui::prelude::*;
 use gpui::{div, AnyElement, Context, Role, SharedString, Window};
 
 use super::controls::{switch, Kind, Region};
+use super::saying::Saying;
 use super::view::words_of;
 use super::{Page, Question, Shell};
 use crate::between::{KeysNow, Now, ToResident, ToWindow, Tray, Way};
@@ -50,8 +51,8 @@ pub struct Background {
     /// How often it was asked whether it is to stay, and what for last.
     stays_asked: (u64, bool),
     /// The word on what was done last with the keys, and with the background.
-    of_keys: SharedString,
-    of_stay: SharedString,
+    of_keys: Saying,
+    of_stay: Saying,
     /// The settings were begun anew, and FinalTools has not said yet that nothing stays.
     is_reset: bool,
     /// The keyboard is in the field, and which choosing it is for.
@@ -86,8 +87,8 @@ impl Background {
             next: None,
             count: 0,
             stays_asked: (now.heard, false),
-            of_keys: SharedString::default(),
-            of_stay: SharedString::default(),
+            of_keys: Saying::default(),
+            of_stay: Saying::default(),
             is_reset: false,
             listens: Rc::default(),
             // It goes by the one that is kept while there is no window.
@@ -165,10 +166,35 @@ impl Shell {
             ToWindow::Now(now) => self.is_now(now),
             ToWindow::Keys(number, done) => self.keys_asked(number, done, window, cx),
             ToWindow::History(told) => self.heard_history(told, window, cx),
+            ToWindow::Language(language) => {
+                lang::told(&language);
+                self.is_in_another_language(window, cx);
+            }
             ToWindow::End => self.end_all(window, cx),
             // Both come to nobody here.
             ToWindow::Hello(_) | ToWindow::Quit => {}
         }
+    }
+
+    /// What is put together as it is drawn, or each time something is read, follows by itself. Here is what would not.
+    pub(super) fn is_in_another_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&super::title(self.elevated));
+        for word in [
+            self.done.as_mut(),
+            Some(&mut self.background.of_keys),
+            Some(&mut self.background.of_stay),
+            Some(&mut self.performance.word),
+        ] {
+            word.into_iter().for_each(Saying::in_another_language);
+        }
+        self.history.in_another_language();
+        self.processes_in_another_language(cx);
+        self.info_in_another_language();
+        if self.heard {
+            // The same news in other words are none.
+            self.told = self.notices().into_iter().map(|n| n.text).collect();
+        }
+        cx.notify();
     }
 
     pub(super) fn comes_forward(&mut self, window: &Window) {
@@ -207,14 +233,14 @@ impl Shell {
                 Some(true) => words::RESET_BUT_BACKGROUND,
                 _ => words::RESET_DONE,
             };
-            self.is_done(word.text());
+            self.is_done(word);
         }
         let was_asked = before.asked.filter(|_| now.asked.is_none());
         if was_asked.is_some_and(|on| now.stays != Some(on)) {
-            self.background.of_stay = words::BACKGROUND_NOT_DONE.text();
+            self.background.of_stay = words::BACKGROUND_NOT_DONE.into();
             self.read_news(&words::BACKGROUND_NOT_DONE.text());
         } else if now.asked.is_some() || before.stays != now.stays {
-            self.background.of_stay = SharedString::default();
+            self.background.of_stay = Saying::default();
         }
     }
 
@@ -268,7 +294,7 @@ impl Shell {
         done: Result<(), NotKeys>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<SharedString> {
+    ) -> Option<Saying> {
         Some(match (asked, done) {
             (Asked::Chosen(keys), Ok(())) => {
                 self.background.now.keys = KeysNow {
@@ -279,19 +305,21 @@ impl Shell {
                 match keys {
                     Some(keys) => {
                         self.background.is_choosing = false;
-                        words::SHORTCUT_DONE.with(&[&keys.word().text()])
+                        Saying::of(move || words::SHORTCUT_DONE.with(&[&keys.word().text()]))
                     }
                     // Whoever chooses now began after that.
-                    None => words::SHORTCUT_OFF.text(),
+                    None => words::SHORTCUT_OFF.into(),
                 }
             }
-            (Asked::Again(keys), Ok(())) => words::SHORTCUT_USABLE.with(&[&keys.word().text()]),
+            (Asked::Again(keys), Ok(())) => {
+                Saying::of(move || words::SHORTCUT_USABLE.with(&[&keys.word().text()]))
+            }
             (Asked::Chosen(Some(keys)), Err(why)) => {
-                words::KEYS_NOT.with(&[&keys.word().text(), &why.why()])
+                Saying::of(move || words::KEYS_NOT.with(&[&keys.word().text(), &why.why()]))
             }
-            (Asked::Again(keys), Err(why)) => {
+            (Asked::Again(keys), Err(why)) => Saying::of(move || {
                 words::SHORTCUT_UNUSABLE.with(&[&keys.word().text(), &why.why()])
-            }
+            }),
             (Asked::Kept(keys), done) => {
                 self.background.now.keys = KeysNow {
                     wanted: keys,
@@ -309,8 +337,8 @@ impl Shell {
         })
     }
 
-    fn say_of_keys(&mut self, word: SharedString) {
-        self.read_news(&word);
+    fn say_of_keys(&mut self, word: Saying) {
+        self.read_news(&word.text());
         self.background.of_keys = word;
     }
 
@@ -330,7 +358,9 @@ impl Shell {
             false => Keys::of(with, key),
         };
         match keys {
-            Err(no) => self.say_of_keys(words::KEYS_NOT_THESE.with(&[&no.word().text()])),
+            Err(no) => self.say_of_keys(Saying::of(move || {
+                words::KEYS_NOT_THESE.with(&[&no.word().text()])
+            })),
             Ok(keys) => {
                 let why = match layouts::writes(keys) {
                     Ok(None) => None,
@@ -339,10 +369,9 @@ impl Shell {
                 };
                 match why {
                     None => self.background.ask(Asked::Chosen(Some(keys))),
-                    Some(why) => {
-                        let why = why.why();
-                        self.say_of_keys(words::KEYS_NOT.with(&[&keys.word().text(), &why]));
-                    }
+                    Some(why) => self.say_of_keys(Saying::of(move || {
+                        words::KEYS_NOT.with(&[&keys.word().text(), &why.why()])
+                    })),
                 }
             }
         }
@@ -353,7 +382,7 @@ impl Shell {
         if self.closing {
             return;
         }
-        self.background.of_keys = SharedString::default();
+        self.background.of_keys = Saying::default();
         if self.background.now.keys.wanted.is_some() {
             // Nor is another one chosen any more.
             self.choose_keys(false, window, cx);
@@ -372,7 +401,7 @@ impl Shell {
         self.background.choosings += u64::from(is);
         // Nothing is filled in beforehand (SM-REQ-927).
         self.background.with = [false; 3];
-        self.background.of_keys = SharedString::default();
+        self.background.of_keys = Saying::default();
         if is {
             let controls = self.controls.get_mut();
             controls.brings();
@@ -389,9 +418,9 @@ impl Shell {
         let on = !self.background.stays();
         if std::mem::take(&mut self.background.is_reset) {
             // Whatever becomes of it now is what was pressed since.
-            self.is_done(words::RESET_DONE.text());
+            self.is_done(words::RESET_DONE);
         }
-        self.background.of_stay = SharedString::default();
+        self.background.of_stay = Saying::default();
         self.background.ask_to_stay(on);
         cx.notify();
     }
@@ -400,7 +429,7 @@ impl Shell {
     /// FinalTools has answered.
     pub(super) fn reset_background(&mut self) -> bool {
         self.background.is_choosing = false;
-        self.background.of_keys = SharedString::default();
+        self.background.of_keys = Saying::default();
         // What was chosen before is not to come back with its answer.
         self.background.next = None;
         if let Some((_, asked)) = &mut self.background.asked {
@@ -581,7 +610,7 @@ impl Shell {
                 Region::Page,
                 cx,
                 move |this, _, cx| {
-                    this.background.of_keys = SharedString::default();
+                    this.background.of_keys = Saying::default();
                     this.background.ask(Asked::Again(keys));
                     cx.notify();
                 },
@@ -719,8 +748,8 @@ impl Shell {
             .child(self.sides(about, what.text(), control))
     }
 
-    fn word_on(&self, name: &'static str, said: &SharedString) -> Option<AnyElement> {
+    fn word_on(&self, name: &'static str, said: &Saying) -> Option<AnyElement> {
         let is = !said.is_empty();
-        is.then(|| div().child(words_of(name, said.clone())).into_any_element())
+        is.then(|| div().child(words_of(name, said.text())).into_any_element())
     }
 }

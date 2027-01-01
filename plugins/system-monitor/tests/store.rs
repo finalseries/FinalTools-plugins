@@ -2,7 +2,14 @@
 //! all made up, so that nobody's are in them. On a desktop nobody uses, at 1280 by 760:
 //!
 //!   set SM_SHOTS=plugins/system-monitor/store
-//!   cargo test -p system-monitor --features trial --test store -- --ignored
+//!   cargo test -p system-monitor --features trial --test store -- --ignored the_pages_are_shown
+//!
+//! The pictures of the English interface are `<page>-en.png`. For them, before the same command:
+//!
+//!   set FT_PLUGIN_LANGUAGE=en
+//!
+//! The windows come up where the command is run. To keep them off the screen in use, it is started on another desktop
+//! (`STARTUPINFO.lpDesktop`).
 #![cfg(all(windows, feature = "trial"))]
 
 mod made;
@@ -13,6 +20,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lang::{Lang, Text};
 use made::seen::{data, opened, t};
 use made::{Computer, HOUR};
 use person::{pause, Person, Place};
@@ -28,8 +36,8 @@ use system_monitor::words;
 
 struct Program {
     file: &'static str,
-    title: &'static str,
-    said: &'static str,
+    title: Text,
+    said: Text,
     /// How many of it there are, and what they take together: of all processors, in MB, in MB a second, of the card,
     /// in MB a second of the network, and in MB of the card's memory.
     count: u32,
@@ -38,8 +46,8 @@ struct Program {
 
 const fn program(
     file: &'static str,
-    title: &'static str,
-    said: &'static str,
+    title: Text,
+    said: Text,
     count: u32,
     takes: [f64; 6],
 ) -> Program {
@@ -55,109 +63,109 @@ const fn program(
 const PROGRAMS: [Program; 14] = [
     program(
         r"Cutter\Cutter.exe",
-        "海边的一天.cut",
-        "剪辑台",
+        Text::new("海边的一天.cut", "A Day by the Sea.cut"),
+        Text::new("剪辑台", "Cutting Room"),
         1,
         [0.164, 2860., 48., 0.34, 0.2, 2150.],
     ),
     program(
         r"Harbor\Harbor.exe",
-        "旅行攻略 - 港湾浏览器",
-        "港湾浏览器",
+        Text::new("旅行攻略 - 港湾浏览器", "Travel Guide - Harbor Browser"),
+        Text::new("港湾浏览器", "Harbor Browser"),
         6,
         [0.068, 1940., 3.2, 0.07, 4.6, 420.],
     ),
     program(
         r"Forge\Forge.exe",
-        "",
-        "编译工具",
+        Text::same(""),
+        Text::new("编译工具", "Forge Build Tools"),
         3,
         [0.051, 760., 21., 0., 0., 0.],
     ),
     program(
         r"Studio\Studio.exe",
-        "main.rs - 码坊",
-        "码坊",
+        Text::new("main.rs - 码坊", "main.rs - Code Studio"),
+        Text::new("码坊", "Code Studio"),
         4,
         [0.023, 1180., 0.8, 0.02, 0.4, 186.],
     ),
     program(
         r"Tune\Tune.exe",
-        "正在播放：远山",
-        "小调音乐",
+        Text::new("正在播放：远山", "Now Playing: Far Hills"),
+        Text::new("小调音乐", "Tune Music"),
         1,
         [0.009, 312., 0.3, 0.01, 0.32, 58.],
     ),
     program(
         r"Chat\Chat.exe",
-        "周末小组",
-        "聊聊",
+        Text::new("周末小组", "Weekend Group"),
+        Text::new("聊聊", "Chat"),
         2,
         [0.006, 486., 0.1, 0., 0.06, 44.],
     ),
     program(
         r"Cloudbox\Cloudbox.exe",
-        "",
-        "云盒同步",
+        Text::same(""),
+        Text::new("云盒同步", "Cloudbox Sync"),
         1,
         [0.005, 148., 1.6, 0., 2.1, 0.],
     ),
     program(
         r"Notes\Notes.exe",
-        "读书笔记",
-        "随手记",
+        Text::new("读书笔记", "Reading Notes"),
+        Text::new("随手记", "Quick Notes"),
         1,
         [0.003, 96., 0., 0., 0., 22.],
     ),
     program(
         r"Mail\Mail.exe",
-        "收件箱",
-        "信鸽邮件",
+        Text::new("收件箱", "Inbox"),
+        Text::new("信鸽邮件", "Pigeon Mail"),
         1,
         [0.002, 224., 0.05, 0., 0.03, 0.],
     ),
     program(
         r"Photo\Photo.exe",
-        "",
-        "相片整理",
+        Text::same(""),
+        Text::new("相片整理", "Photo Organizer"),
         1,
         [0.001, 410., 0., 0., 0., 96.],
     ),
     program(
         r"Backup\Backup.exe",
-        "",
-        "定时备份",
+        Text::same(""),
+        Text::new("定时备份", "Scheduled Backup"),
         1,
         [0.001, 62., 0.4, 0., 0., 0.],
     ),
     program(
         r"Reader\Reader.exe",
-        "说明书.pdf",
-        "阅读器",
+        Text::new("说明书.pdf", "User Guide.pdf"),
+        Text::new("阅读器", "Reader"),
         1,
         [0., 176., 0., 0., 0., 38.],
     ),
     program(
         r"Dock\Dock.exe",
-        "",
-        "桌面小组件",
+        Text::same(""),
+        Text::new("桌面小组件", "Desktop Widgets"),
         1,
         [0., 58., 0., 0., 0., 31.],
     ),
     program(
         r"Weather\Weather.exe",
-        "",
-        "天气",
+        Text::same(""),
+        Text::new("天气", "Weather"),
         1,
         [0., 44., 0., 0., 0.01, 0.],
     ),
 ];
 
-const COMPANY: &str = "示例软件";
-const DISK: &str = "示例固态硬盘 1 TB";
-const NETWORK: &str = "示例有线网卡";
-const BUILT_IN: &str = "示例内置显卡";
-const CARD: &str = "示例独立显卡";
+const COMPANY: Text = Text::new("示例软件", "Example Software");
+const DISK: Text = Text::new("示例固态硬盘 1 TB", "Example SSD 1 TB");
+const NETWORK: Text = Text::new("示例有线网卡", "Example Ethernet Adapter");
+const BUILT_IN: Text = Text::new("示例内置显卡", "Example Integrated GPU");
+const CARD: Text = Text::new("示例独立显卡", "Example Discrete GPU");
 const MB: f64 = 1048576.;
 const GB: f64 = 1024. * MB;
 
@@ -192,9 +200,9 @@ fn processes() -> Value {
                 "pid": first(place) + n * 28,
                 "parent": if n == 0 { 0 } else { first(place) },
                 "path": path(of),
-                "title": if n == 0 { of.title } else { "" },
-                "description": of.said,
-                "company": COMPANY,
+                "title": if n == 0 { of.title.s() } else { "" },
+                "description": of.said.s(),
+                "company": COMPANY.s(),
                 "share": share,
                 "memory": memory,
                 "moved": moved,
@@ -224,7 +232,7 @@ fn startup(place: &Place) {
     for (origin, name, is_on) in all {
         let of = |of: &&Program| of.file.starts_with(&format!(r"{name}\"));
         let of = PROGRAMS.iter().find(of).unwrap();
-        let key = Key::new(origin, &of.said.encode_utf16().collect::<Vec<_>>());
+        let key = Key::new(origin, &of.said.s().encode_utf16().collect::<Vec<_>>());
         let command = format!("\"{}\"\0", path(of));
         let command: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
         roots.plant(&key, Some((TEXT, &command)));
@@ -255,7 +263,7 @@ fn computer() -> Value {
         "processors": [processors],
         "memory": times(&|s| vec![0.61 + 0.03 * wave(s, 3)]),
         "disks": [{
-            "name": units(DISK),
+            "name": units(DISK.s()),
             "now": times(&|s| {
                 let busy = wave(s, 5).powi(2);
                 vec![busy * 0.6, busy * 90. * MB, wave(s, 6).powi(2) * 40. * MB]
@@ -263,15 +271,15 @@ fn computer() -> Value {
         }],
         "volumes": [{"letter": "C", "on": [0]}],
         "networks": [{
-            "name": units(NETWORK),
+            "name": units(NETWORK.s()),
             "hardware": true,
             "now": times(&|s| vec![wave(s, 7).powi(2) * 9. * MB, wave(s, 8).powi(2) * 2. * MB]),
         }],
         "cards": [{
-            "name": units(BUILT_IN),
+            "name": units(BUILT_IN.s()),
             "now": times(&|s| vec![0.03 + 0.12 * wave(s, 4), 0.1 * GB, 0.9 * GB]),
         }, {
-            "name": units(CARD),
+            "name": units(CARD.s()),
             "now": times(&|s| vec![0.2 + 0.5 * wave(s, 9), 3.4 * GB, 0.3 * GB]),
         }],
     })
@@ -441,9 +449,9 @@ fn history(folder: &Path) {
             let mut minute = made::minute(place, COMPUTER);
             for item in &mut minute.items {
                 (item.key, item.name) = match item.key.kind {
-                    Kind::Disk => (disk, called(&format!("{DISK} (C:)"))),
-                    Kind::Network => (network, called(NETWORK)),
-                    Kind::Card => (card, called(CARD)),
+                    Kind::Disk => (disk, called(&format!("{} (C:)", DISK.s()))),
+                    Kind::Network => (network, called(NETWORK.s())),
+                    Kind::Card => (card, called(CARD.s())),
                     _ => (item.key, None),
                 };
                 if item.key.kind == Kind::Processors {
@@ -472,14 +480,19 @@ fn history(folder: &Path) {
 #[test]
 #[ignore = "for the store"]
 fn the_pages_are_shown() {
+    lang::inherit();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let to = std::env::var_os("SM_SHOTS").expect("the folder for the pictures");
     let to = root.join(PathBuf::from(to));
+    let end = match lang::current() {
+        Lang::Zh => "",
+        Lang::En => "-en",
+    };
     let shoot = |person: &Person, name: &str| {
         let mut of = Command::new("python");
         of.arg(root.join("tools/shots/window.py"));
         of.arg(person.pid.to_string())
-            .arg(to.join(format!("{name}.png")));
+            .arg(to.join(format!("{name}{end}.png")));
         assert!(of.args(["1280", "760"]).status().unwrap().success());
     };
     std::fs::create_dir_all(&to).unwrap();
@@ -531,6 +544,7 @@ fn the_pages_are_shown() {
 #[test]
 #[ignore = "to be looked at"]
 fn pages_are_looked_at() {
+    lang::inherit();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let to = PathBuf::from(std::env::var_os("SM_SHOTS").expect("the folder for the pictures"));
     let wanted = std::env::var("SM_LOOK").expect("what is to be looked at");
@@ -549,7 +563,10 @@ fn pages_are_looked_at() {
                 let place = Place::new(&format!("look-{n}"));
                 // As it is before anybody has switched it on.
                 let is_new = parts.contains(&"new");
-                let items = json!({"history": true, "history_hours": 720});
+                let mut items = json!({"history": true, "history_hours": 720});
+                for (name, value) in parts.iter().filter_map(|p| p.split_once(':')) {
+                    items[name] = serde_json::from_str(value).unwrap();
+                }
                 let settings = json!({"format": 1, "saved": 1, "items": items});
                 if !is_new {
                     place.put("settings.json", settings.to_string().as_bytes());
@@ -568,7 +585,10 @@ fn pages_are_looked_at() {
                 }
                 let mut made = computer();
                 if parts.contains(&"asleep") {
-                    let name: Vec<u16> = "示例移动硬盘 2 TB".encode_utf16().collect();
+                    let name = units(lang::tr!(
+                        "示例移动硬盘 2 TB",
+                        "Example Portable Drive 2 TB"
+                    ));
                     let disks = made["disks"].as_array_mut().unwrap();
                     disks.push(json!({"name": name, "now": [[0, "asleep"]]}));
                     let volumes = made["volumes"].as_array_mut().unwrap();
@@ -609,7 +629,10 @@ fn pages_are_looked_at() {
                 let mut of = Command::new("python");
                 of.arg(root.join("tools/shots/window.py"))
                     .arg(person.pid.to_string());
-                of.arg(to.join(format!("{}.png", one.replace([',', '+', '=', ':'], "-"))));
+                // What Windows has in no name is a line there; the number keeps two apart that are the same then.
+                let called = parts.join("-");
+                let called = called.replace(|c: char| "+=:\"<>|?*/\\".contains(c), "-");
+                of.arg(to.join(format!("{n}-{called}.png")));
                 assert!(of.args([wide, high]).status().unwrap().success());
             });
         }

@@ -13,6 +13,7 @@ use ft_plugin_guest::core::ui::{
     Action, Dial, Event, Kind as Part, ListRow, Rings, Slice, Tree, HUES, WHOLE,
 };
 use ft_plugin_guest::{deliver, sent};
+use lang::{has_chinese, Lang, Text};
 
 use super::order::{Inside, Orders, LOOK};
 use super::rings::{colour, slices, Extra, Open, DEEP, MOST, THIN};
@@ -238,7 +239,7 @@ impl Desktop for Fake {
         there.then(|| Seen::made(folder, size))
     }
 
-    fn recycle(&self, path: &Path, _: &Seen, told: Option<&'static str>) -> Binned {
+    fn recycle(&self, path: &Path, _: &Seen, told: Option<Text>) -> Binned {
         std::thread::sleep(self.takes);
         if let Verdict::Careful(why) = *self.verdict.lock().unwrap() {
             assert_eq!(told, Some(why));
@@ -538,6 +539,105 @@ fn it_opens_with_the_drives() {
     let said = "打不开“Data (D:)”，它可能不在了，或没有权限";
     assert_eq!(shown.says("hint"), said);
     assert_eq!(dials(&shown.tree).0.len(), 2);
+}
+
+/// From the drives to what came of a move, with nothing left in Chinese.
+#[test]
+fn all_of_it_is_in_english_too() {
+    lang::with(Lang::En, || {
+        let clean = |shown: &Shown| {
+            let all = format!("{:?}", shown.tree);
+            assert!(!has_chinese(&all), "{all}");
+        };
+        let mut shown = Shown::new(None);
+        clean(&shown);
+        let (all, _) = dials(&shown.tree);
+        assert_eq!(all[0].title, "System Drive (C:)");
+        assert_eq!(
+            (all[0].label.as_str(), all[0].note.as_str()),
+            ("Available", "0.97 TB total")
+        );
+        assert_eq!(shown.labels()[0], "Scan System Drive (C:)");
+        for (typed, says) in [
+            ("x", "There’s no X: drive"),
+            ("films", "Enter a drive letter or the full path of a folder"),
+        ] {
+            shown.typed(typed);
+            assert_eq!(shown.says("hint"), says);
+        }
+        shown.typed(r"D:\films");
+        assert_eq!(shown.labels()[0], "Scan “films”");
+        shown.act("go");
+        clean(&shown);
+        let said = "Couldn’t open “films”. It might be gone, or you might not have permission";
+        assert_eq!(shown.says("hint"), said);
+
+        let f = films(r"D:\");
+        f.scan.folder(f.films, "$Recycle.Bin");
+        let mut shown = looking(&f, "d");
+        clean(&shown);
+        assert_eq!(shown.rings().note, "Scanned 100 GB of 0.97 TB");
+        assert_eq!(shown.rows()[0].subtitle, "80% · 2 files");
+        assert_eq!(shown.titles()[2], "12,304 small files");
+        f.scan.end();
+        shown.beat();
+        clean(&shown);
+        assert_eq!(shown.titles()[0], "Other");
+        shown.typed("nothing");
+        assert_eq!(shown.says("about"), "No names with “nothing”");
+        shown.typed("");
+        shown.row(f.films);
+        *shown.fake.verdict.lock().unwrap() = Verdict::Careful(CLOUD);
+        shown.click("move");
+        clean(&shown);
+        assert_eq!(shown.says("question"), "Move “films” to the Recycle Bin?");
+        assert_eq!(shown.says("facts"), "80 GB · 2 files");
+        shown.answer("no");
+        for binned in [
+            Binned::WouldDelete,
+            Binned::Changed,
+            Binned::Refused,
+            Binned::Warned,
+            Binned::Done,
+        ] {
+            *shown.fake.binned.lock().unwrap() = binned;
+            shown.click("move");
+            shown.answer("yes");
+            clean(&shown);
+        }
+        let said = "“films” is in the Recycle Bin. Empty it to free 80 GB";
+        assert_eq!(shown.says("about"), said);
+    });
+}
+
+/// What is open is said again, also what a scan is kept with, and a question is still the one that was put.
+#[test]
+fn another_language_is_taken_up_by_what_is_open() {
+    let f = films(r"D:\");
+    f.scan.end();
+    let mut shown = looking(&f, "d");
+    shown.beat();
+    *shown.fake.verdict.lock().unwrap() = Verdict::Careful(CLOUD);
+    shown.row(f.films);
+    shown.click("move");
+    lang::with(Lang::En, || {
+        // `told` is for the whole process: here only what it is followed by.
+        shown.plugin.change(|s| {
+            s.language();
+            None
+        });
+        shown.take();
+        let all = format!("{:?}", shown.tree);
+        assert!(!has_chinese(&all), "{all}");
+        shown.answer("yes");
+        assert!(shown.says("about").starts_with("“films” is in the"));
+    });
+    shown.plugin.change(|s| {
+        s.language();
+        None
+    });
+    shown.take();
+    assert!(shown.says("about").starts_with("“films”已移到回收站"));
 }
 
 #[test]
@@ -930,7 +1030,7 @@ fn a_question_comes_before_anything_is_moved() {
 fn only_what_may_be_moved_can_be() {
     let f = films(r"D:\stuff");
     let mut shown = looking(&f, r"D:\stuff");
-    *shown.fake.verdict.lock().unwrap() = Verdict::Never("Windows 要用它");
+    *shown.fake.verdict.lock().unwrap() = Verdict::Never(Text::same("Windows 要用它"));
     shown.row(f.films);
     assert!(!shown.enabled("move") && !shown.action("move").enabled);
     assert_eq!(shown.says("about"), "Windows 要用它");
@@ -942,7 +1042,7 @@ fn only_what_may_be_moved_can_be() {
     shown.click("move");
     assert_eq!(shown.says("about"), "Windows 要用它");
     assert_eq!(shown.says("question"), "");
-    *shown.fake.verdict.lock().unwrap() = Verdict::Careful("有程序可能打不开");
+    *shown.fake.verdict.lock().unwrap() = Verdict::Careful(Text::same("有程序可能打不开"));
     shown.row(f.old);
     assert!(shown.enabled("move"));
     shown.click("move");
@@ -1708,20 +1808,90 @@ const KEPT: [(&str, &[(&str, f64)]); 24] = [
     (r"文档", &[("笔记", 1.4)]),
 ];
 
+/// What those are called in the English pictures.
+const NAMES: &[Text] = &[
+    Text::new("视频", "Videos"),
+    Text::new("旅行", "Travel"),
+    Text::new("海边 4K.mp4", "Beach 4K.mp4"),
+    Text::new("山里的早晨.mp4", "Morning in the Mountains.mp4"),
+    Text::new("夜市.mov", "Night Market.mov"),
+    Text::new("生日", "Birthdays"),
+    Text::new("吹蜡烛.mov", "Blowing Out Candles.mov"),
+    Text::new("合唱.mov", "Singing.mov"),
+    Text::new("录屏", "Screen Recordings"),
+    Text::new("教程合集.mkv", "Tutorials.mkv"),
+    Text::new("会议回放.mkv", "Meeting Recording.mkv"),
+    Text::new("电影", "Movies"),
+    Text::new("纪录片.mkv", "Documentary.mkv"),
+    Text::new("动画短片.mkv", "Animated Short.mkv"),
+    Text::new("待剪辑.mov", "To Edit.mov"),
+    Text::new("游戏", "Games"),
+    Text::new("赛车", "Racing"),
+    Text::new("太空探索", "Space Explorer"),
+    Text::new("像素农场", "Pixel Farm"),
+    Text::new("照片", "Photos"),
+    Text::new("春天", "Spring"),
+    Text::new("夏天", "Summer"),
+    Text::new("秋天", "Fall"),
+    Text::new("海岛", "Island"),
+    Text::new("原片", "Originals"),
+    Text::new("虚拟机", "Virtual Machines"),
+    Text::new("测试机", "Test Machine"),
+    Text::new("备份", "Backups"),
+    Text::new("旧笔记本", "Old Laptop"),
+    Text::new("系统镜像.wim", "System Image.wim"),
+    Text::new("文件.zip", "Files.zip"),
+    Text::new("手机", "Phone"),
+    Text::new("2024 年.zip", "2024.zip"),
+    Text::new("2025 年.zip", "2025.zip"),
+    Text::new("下载", "Downloads"),
+    Text::new("安装包", "Installers"),
+    Text::new("开发工具.iso", "Developer Tools.iso"),
+    Text::new("办公软件.iso", "Office Software.iso"),
+    Text::new("数据集", "Datasets"),
+    Text::new("街景.zip", "Street Views.zip"),
+    Text::new("语音.zip", "Speech.zip"),
+    Text::new("旧电脑的备份.zip", "Old PC Backup.zip"),
+    Text::new("音乐", "Music"),
+    Text::new("无损", "Lossless"),
+    Text::new("钢琴", "Piano"),
+    Text::new("爵士", "Jazz"),
+    Text::new("民谣", "Folk"),
+    Text::new("现场", "Live"),
+    Text::new("音乐节.flac", "Festival.flac"),
+    Text::new("项目", "Projects"),
+    Text::new("动画", "Animation"),
+    Text::new("渲染", "Renders"),
+    Text::new("素材", "Footage"),
+    Text::new("网站", "Website"),
+    Text::new("构建", "Build"),
+    Text::new("图片", "Images"),
+    Text::new("文档", "Documents"),
+    Text::new("扫描件", "Scans"),
+    Text::new("合同.pdf", "Contract.pdf"),
+    Text::new("说明书.pdf", "Manual.pdf"),
+    Text::new("笔记", "Notes"),
+];
+
+fn called(name: &'static str) -> &'static str {
+    let text = NAMES.iter().find(|t| t.both()[0] == name);
+    text.map_or(name, |t| t.s())
+}
+
 fn kept() -> Arc<Made> {
     let scan = Arc::new(Made::new(r"D:\"));
     let mut folders = HashMap::from([(String::new(), ROOT)]);
     for (path, files) in KEPT {
         let mut at = String::new();
         let mut folder = ROOT;
-        for name in path.split('\\') {
+        for name in path.split('\\').map(called) {
             at = format!(r"{at}\{name}");
             folder = *folders
                 .entry(at.clone())
                 .or_insert_with(|| scan.folder(folder, name));
         }
         for (name, size) in files {
-            let size = (size * GB as f64) as u64;
+            let (name, size) = (called(name), (size * GB as f64) as u64);
             match name.contains('.') {
                 true => scan.file(folder, name, size),
                 false => scan.put(Some(folder), Kind::Folder, name, size, size >> 23),
@@ -1730,6 +1900,25 @@ fn kept() -> Arc<Made> {
     }
     scan.put(Some(ROOT), Kind::Small, "", 2 * GB, 8_126);
     scan
+}
+
+#[test]
+fn the_english_pictures_have_no_chinese_in_them() {
+    lang::with(Lang::En, || {
+        let scan = kept();
+        scan.end();
+        let mut shown = Shown::new(Some(scan.clone()));
+        shown.typed("d");
+        shown.act("go");
+        let downloads = scan.at(Path::new(r"D:\Downloads")).unwrap().id;
+        for folder in [None, Some(downloads)] {
+            if let Some(folder) = folder {
+                shown.row(folder);
+            }
+            let all = format!("{:?}", shown.tree);
+            assert!(!has_chinese(&all), "{all}");
+        }
+    });
 }
 
 #[test]
@@ -1748,8 +1937,13 @@ fn store_shots() {
     let mut shown = Shown::new(Some(scan.clone()));
     *shown.fake.drives.lock().unwrap() = vec![
         drive('C', "", 476 * GB, 31 * GB),
-        drive('D', "资料", 1863 * GB, 1863 * GB - used),
-        drive('E', "移动硬盘", 931 * GB, 604 * GB),
+        drive('D', lang::tr!("资料", "Data"), 1863 * GB, 1863 * GB - used),
+        drive(
+            'E',
+            lang::tr!("移动硬盘", "Portable Drive"),
+            931 * GB,
+            604 * GB,
+        ),
     ];
     shown.tell(ToPlugin::Close);
     shown.tell(ToPlugin::Open {
@@ -1768,8 +1962,9 @@ fn store_shots() {
     shoot(&shown, "rings", "");
 
     let find = |path: &str| scan.at(Path::new(path)).unwrap().id;
-    shown.row(find(r"D:\下载"));
-    let backup = find(r"D:\下载\旧电脑的备份.zip");
+    let downloads = format!(r"D:\{}", called("下载"));
+    shown.row(find(&downloads));
+    let backup = find(&format!(r"{downloads}\{}", called("旧电脑的备份.zip")));
     shown.row(backup);
     shown.click("move");
     shoot(&shown, "ask", "");

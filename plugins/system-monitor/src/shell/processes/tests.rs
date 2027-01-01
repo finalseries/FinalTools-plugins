@@ -5,7 +5,9 @@ use std::sync::Mutex;
 
 use gpui::{EntityInputHandler, Modifiers, TestAppContext, VisualTestContext};
 
-use super::super::tests::{asks, at, in_time, key, next_frame, press, tab_to, until, wait, Stage};
+use super::super::tests::{
+    asks, at, goes_over, in_english, in_time, key, next_frame, press, tab_to, until, wait, Stage,
+};
 use super::super::{controls, Question};
 use super::*;
 use crate::frame::Frame;
@@ -847,4 +849,50 @@ fn why_there_is_no_answer_is_said_as_a_sentence_after_it() {
     ];
     let said = crate::shell::values::spoken(&answer);
     assert_eq!(said, "无法确认，无法取得：Windows 拒绝");
+}
+
+#[gpui::test]
+fn they_are_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx, _) = open(&stage, cx, few());
+        let all = in_english(cx);
+        assert!(all.contains("4 processes"), "{all}");
+        in_order(&shell, cx);
+        tab_to(&shell, cx, LIST);
+        key(cx, "home");
+        key(cx, "enter");
+        let all = in_english(cx);
+        assert!(all.contains("PID: 1"), "{all}");
+        key(cx, "escape");
+        for opens in ["processes-more", "processes-columns"] {
+            press(&shell, cx, opens);
+            in_english(cx);
+            key(cx, "escape");
+        }
+        key(cx, "ctrl-f");
+        cx.simulate_input("a.exe");
+        cx.run_until_parked();
+        assert!(in_english(cx).contains("2 of 4 processes"));
+    });
+}
+
+/// What keeps its words is told of another language, and keeps what was typed.
+#[gpui::test]
+fn the_window_goes_over_to_another_language(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    press(&shell, cx, "page-processes");
+    key(cx, "ctrl-f");
+    cx.simulate_input("abc");
+    key(cx, "shift-left");
+    let before = at(&shell, cx);
+    lang::with(lang::Lang::En, || {
+        goes_over(&shell, cx);
+        assert_eq!(at(&shell, cx), before);
+        cx.simulate_input("d");
+        let typed = shell.update(cx, |s, cx| s.processes.search.read(cx).text().to_owned());
+        assert_eq!(typed, "abd", "what was selected still is");
+        assert!(in_english(cx).contains("Search names, paths, window titles"));
+    });
 }

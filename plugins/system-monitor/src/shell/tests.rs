@@ -217,6 +217,207 @@ pub fn drawn(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update(cx, |s, _| s.is_drawn(s.asked));
 }
 
+/// All that a screen reader has of the window in English, of which nothing may be Chinese.
+pub fn in_english(cx: &mut VisualTestContext) -> String {
+    in_english_but(cx, &[])
+}
+
+/// The same, where others gave these names.
+pub fn in_english_but(cx: &mut VisualTestContext, names: &[&str]) -> String {
+    cx.simulate_accessibility_activation();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json());
+    let tree = tree.expect("somebody listens");
+    let tree = names.iter().fold(tree, |t, name| t.replace(name, "others"));
+    let chinese: Vec<_> = tree.lines().filter(|l| lang::has_chinese(l)).collect();
+    assert!(chinese.is_empty(), "{chinese:#?}");
+    tree
+}
+
+#[gpui::test]
+fn the_pages_of_words_are_in_english(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let stage = Stage::new();
+        let (shell, cx) = stage.start(cx);
+        let settings = in_english(cx);
+        let appearance = "it’s used instead. Default: System";
+        assert!(settings.contains(appearance), "{settings}");
+        let columns = "The command line appears only in the details. Default: ";
+        assert!(settings.contains(columns), "{settings}");
+        for (page, says) in [
+            ("page-privacy", "Nothing is sent"),
+            ("page-about", "(Windows build 26100)"),
+        ] {
+            press(&shell, cx, page);
+            let all = in_english(cx);
+            assert!(all.contains(says), "{all}");
+        }
+        press(&shell, cx, "page-settings");
+        press(&shell, cx, "reset");
+        assert!(in_english(cx).contains("Reset All Settings?"));
+    });
+}
+
+/// What is there goes over to English while it is used.
+pub fn goes_over(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update_in(cx, |s, window, cx| s.is_in_another_language(window, cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn what_was_said_of_something_goes_over_to_another_language(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    let failed = Failure::Full;
+    shell.update_in(cx, |s, window, cx| {
+        s.tell(Tell::Reset(Err(failed)));
+        s.ask(Question::CopyInfo("中文".into()), window, cx);
+    });
+    lang::with(lang::Lang::En, || {
+        goes_over(&shell, cx);
+        let done = shell.update(cx, |s, _| s.done.as_ref().map(|d| d.text()));
+        assert_eq!(done, Some(words::RESET_FAILED.with(&[&failed.why()])));
+        let is_other = |s: &Shell| {
+            let asking = s.asking.as_ref().map(|a| &a.question);
+            matches!(asking, Some(Question::CopyInfo(text)) if text != "中文")
+        };
+        until(&shell, cx, is_other);
+        // One that was put together before is put together once more.
+        shell.update_in(cx, |s, window, cx| {
+            s.asking = None;
+            s.info_wanted = 1;
+            let of = InfoFor::Person(1);
+            s.take(Letter::Info(of, lang::Lang::Zh, "中文".into()), window, cx);
+            assert!(s.asking.is_none());
+        });
+        until(&shell, cx, is_other);
+    });
+}
+
+/// What reads as an administrator: what is asked first, the settings, and what became of it.
+#[gpui::test]
+fn what_is_said_of_the_reader_goes_over_to_another_language(cx: &mut TestAppContext) {
+    use crate::heat::ask::{Outcome, Verb};
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    press(&shell, cx, "page-settings");
+    for (verb, outcome, says) in [
+        (
+            Verb::Install,
+            Outcome::Done,
+            "CPU temperature is installed.",
+        ),
+        (
+            Verb::Remove,
+            Outcome::Service,
+            "completely removed. Windows",
+        ),
+        (Verb::Install, Outcome::Unknown, "Unknown reason."),
+        (
+            Verb::Install,
+            Outcome::NotRestored,
+            "remove “System Monitor Reading Service” under",
+        ),
+    ] {
+        shell.update_in(cx, |s, window, cx| {
+            s.heat_done(verb, outcome, window, cx);
+            let heat = Some(true);
+            let is_there = false;
+            s.ask(Question::Reader { heat, is_there }, window, cx);
+        });
+        lang::with(lang::Lang::En, || {
+            goes_over(&shell, cx);
+            let done = shell.update(cx, |s, _| s.done.as_ref().unwrap().to_string());
+            assert!(done.contains(says), "{done}");
+            let all = in_english(cx);
+            assert!(all.contains("System Monitor Reads as Administrator"));
+            shell.update(cx, |s, _| s.asking = None);
+            assert!(in_english(cx).contains("Read as Administrator"));
+        });
+    }
+}
+
+/// What is put together again is for the question that is there, and never brings one up.
+#[gpui::test]
+fn information_in_another_language_is_only_for_the_question_it_was_wanted_for(
+    cx: &mut TestAppContext,
+) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    let now = lang::current();
+    let text = |s: &Shell| match s.asking.as_ref().map(|a| &a.question) {
+        Some(Question::CopyInfo(text)) => Some(text.to_string()),
+        _ => None,
+    };
+    shell.update_in(cx, |s, window, cx| {
+        let came = |of, to: &str| Letter::Info(of, now, to.into());
+        s.info_wanted = 2;
+        // The one before the last time it was wanted.
+        s.take(came(InfoFor::Person(1), "1"), window, cx);
+        assert_eq!(text(s), None);
+        s.take(came(InfoFor::Person(2), "2"), window, cx);
+        assert_eq!(text(s).as_deref(), Some("2"));
+        let question = |s: &Shell| InfoFor::Question {
+            asked: s.asked,
+            wanted: s.info_wanted,
+        };
+        let first = question(s);
+        s.take(came(first, "3"), window, cx);
+        assert_eq!(text(s).as_deref(), Some("3"));
+        // To another language and back again: what was put together first is the older, though it comes last.
+        s.info_wanted += 1;
+        let second = question(s);
+        s.take(came(second, "3b"), window, cx);
+        s.take(came(first, "3a"), window, cx);
+        assert_eq!(text(s).as_deref(), Some("3b"));
+        // Nothing is copied before it is there in the language that was chosen, and not right after that either.
+        let could_be_seen = |s: &mut Shell| {
+            let asking = s.asking.as_mut().unwrap();
+            asking.ready = Instant::now().checked_sub(READY);
+            asking.is_ready()
+        };
+        assert!(could_be_seen(s));
+        s.info_in_another_language();
+        assert!(!could_be_seen(s));
+        s.take(came(question(s), "3c"), window, cx);
+        assert!(!s.asking.as_ref().unwrap().is_ready() && could_be_seen(s));
+        assert_eq!(text(s).as_deref(), Some("3c"));
+        // It is answered before the text comes.
+        s.settle(window, cx);
+        s.take(came(second, "4"), window, cx);
+        assert_eq!(text(s), None);
+        // Nor is it for one that came up after that, whatever it asks.
+        s.ask(Question::CopyInfo("5".into()), window, cx);
+        s.take(came(second, "6"), window, cx);
+        assert_eq!(text(s).as_deref(), Some("5"));
+        s.settle(window, cx);
+        s.ask(Question::Reset, window, cx);
+        s.take(came(question(s), "7"), window, cx);
+        s.take(came(InfoFor::Person(s.info_wanted), "8"), window, cx);
+        assert!(s
+            .asking
+            .as_ref()
+            .is_some_and(|a| a.question == Question::Reset));
+    });
+}
+
+/// The thread has no language of its own.
+#[gpui::test]
+fn information_is_all_in_the_language_it_is_said_to_be_in(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    lang::with(lang::Lang::En, || {
+        shell.update(cx, |s, _| s.wants_info());
+        until(&shell, cx, |s| s.asking.is_some());
+        let text = shell.update(cx, |s, _| match s.asking.as_ref().map(|a| &a.question) {
+            Some(Question::CopyInfo(text)) => text.to_string(),
+            _ => String::new(),
+        });
+        assert!(!text.is_empty() && !lang::has_chinese(&text), "{text}");
+    });
+}
+
 #[gpui::test]
 fn the_keyboard_comes_to_everything_and_back(cx: &mut TestAppContext) {
     let stage = Stage::new();
@@ -529,7 +730,9 @@ fn settings_that_cannot_be_read_lock_until_there_is_a_choice(cx: &mut TestAppCon
         .join(KEPT)
         .join("settings-000001.json")
         .exists());
-    let done = shell.update(cx, |s, _| s.done.clone()).unwrap();
+    let done = shell
+        .update(cx, |s, _| s.done.as_ref().map(|d| d.text()))
+        .unwrap();
     assert!(done.contains(r"data\kept\settings-000001.json"), "{done}");
 }
 
@@ -549,7 +752,7 @@ fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestApp
         shell.update(cx, |s, cx| {
             s.done = None;
             s.read_out(cx);
-            s.done = Some("twice".into());
+            s.done = Some(SharedString::from("twice").into());
             s.read_out(cx);
         });
         cx.run_until_parked();
@@ -566,7 +769,7 @@ fn an_administrator_opens_no_folder(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start_with(cx, |s| s.elevated = true);
     press(&shell, cx, "log-open");
-    let done = shell.update(cx, |s, _| s.done.clone());
+    let done = shell.update(cx, |s, _| s.done.as_ref().map(|d| d.text()));
     let told = words::OPEN_FOLDER_ADMINISTRATOR.with(&[r"data\log"]);
     assert_eq!(done.as_ref(), Some(&told));
 
@@ -616,7 +819,9 @@ fn what_is_not_known_is_not_said_to_be_nothing(cx: &mut TestAppContext) {
     key(cx, "tab");
     key(cx, "enter");
     until(&shell, cx, |s| s.done.is_some());
-    let done = shell.update(cx, |s, _| s.done.clone()).unwrap();
+    let done = shell
+        .update(cx, |s, _| s.done.as_ref().map(|d| d.text()))
+        .unwrap();
     let late = words::LOG_NOT_CLEARED.with(&[&words::WHY_LATE.text()]);
     assert_eq!(done, late, "it is not said to be cleared");
 }
@@ -659,7 +864,7 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
     let say = |all: &[&str], cx: &mut VisualTestContext| {
         shell.update(cx, |s, cx| {
             for word in all {
-                s.say(word.to_string().into(), cx);
+                s.say(SharedString::from(word.to_string()), cx);
             }
         });
         let said = shell.update(cx, |s, _| s.aloud.said().to_string());
@@ -685,7 +890,7 @@ fn trying_a_page_again_takes_no_other_news_away(cx: &mut TestAppContext) {
     let (shell, cx) = stage.start(cx);
     cx.run_until_parked();
     shell.update(cx, |s, cx| {
-        s.say("done".into(), cx);
+        s.say(SharedString::from("done"), cx);
         s.broke(Page::About);
     });
     cx.run_until_parked();
@@ -715,7 +920,7 @@ fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
     let (shell, cx) = stage.start(cx);
     cx.run_until_parked();
     let say = |word: &str, cx: &mut VisualTestContext| {
-        shell.update(cx, |s, cx| s.say(word.to_owned().into(), cx));
+        shell.update(cx, |s, cx| s.say(SharedString::from(word.to_owned()), cx));
         cx.run_until_parked();
         shell.update(cx, |s, _| s.aloud.said().to_string())
     };

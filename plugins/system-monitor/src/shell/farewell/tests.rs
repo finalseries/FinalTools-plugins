@@ -7,7 +7,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use super::*;
 use crate::disk::tests::Temp;
 use crate::disk::Step as Doing;
-use crate::shell::tests::in_time;
+use crate::shell::tests::{in_english, in_time};
 use crate::startup::Origin;
 
 type Said = Rc<Cell<Option<bool>>>;
@@ -268,4 +268,27 @@ fn what_is_said_of_one_is_what_is_known() {
     assert_eq!(words(&one), [words::REMOVE_GONE]);
     (one.is_there, one.is_unsure) = (None, true);
     assert_eq!(words(&one), [words::REMOVE_UNKNOWN, words::REMOVE_UNSURE]);
+}
+
+/// What is said of the service, too.
+#[gpui::test]
+fn it_is_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let temp = Temp::new();
+        let (this, cx, _) = open(Folder::new(temp.0.join("data")), None, cx);
+        in_english(cx);
+        this.update(cx, |t, _| {
+            t.mail.send(Letter::Found(All::default(), true));
+        });
+        cx.run_until_parked();
+        let all = in_english(cx);
+        assert!(all.contains("along with the PawnIO driver"), "{all}");
+        this.update_in(cx, |t, window, cx| {
+            t.take(Letter::HeatDone(Outcome::KeptDriver), window, cx);
+        });
+        let all = in_english(cx);
+        let name = "“System Monitor Reading Service”";
+        assert_eq!(all.matches(name).count() % 2, 0, "{all}");
+        assert!(all.contains(name) && !all.contains("{}"), "{all}");
+    });
 }

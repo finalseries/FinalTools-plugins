@@ -3,6 +3,7 @@
 
 use gpui::{Context, SharedString, Window};
 
+use super::super::saying::Saying;
 use super::super::{Question, Shell};
 use crate::history::said::{self, hours, size};
 use crate::history::shelf::{Aside, Original};
@@ -169,8 +170,9 @@ impl Shell {
         self.history.flow.doing.is_some() || self.closing
     }
 
-    fn word_of_history(&mut self, word: SharedString, cx: &mut Context<Self>) {
-        self.read_news(&word);
+    fn word_of_history(&mut self, word: impl Into<Saying>, cx: &mut Context<Self>) {
+        let word = word.into();
+        self.read_news(&word.text());
         self.history.word = word;
         cx.notify();
     }
@@ -189,7 +191,7 @@ impl Shell {
         if self.history_is_busy() || self.settings.is_locked() {
             return;
         }
-        self.history.word = SharedString::default();
+        self.history.word = Saying::default();
         let now = self.settings.plan().keep;
         let can_ask = self.may_read_history()
             && self
@@ -216,7 +218,7 @@ impl Shell {
             if then.is_some() {
                 self.asks_history(Ask::Release);
             }
-            return self.word_of_history(words::LOCKED.text(), cx);
+            return self.word_of_history(words::LOCKED, cx);
         }
         self.history.flow.doing = Some(Doing::Keeps { choice, then });
         self.keep(ask);
@@ -239,14 +241,16 @@ impl Shell {
                 self.asks_history(Ask::Delete(number, Some(MINUTES[choice])));
             }
             (Ok(()), None) => {
-                let name = ITEMS[KEEP].choices[choice].name.text();
-                self.word_of_history(words::KEEP_SAVED.with(&[&name]), cx);
+                let name = ITEMS[KEEP].choices[choice].name;
+                let word = move || words::KEEP_SAVED.with(&[&name.text()]);
+                self.word_of_history(Saying::of(word), cx);
             }
             (Err(why), then) => {
                 if then.is_some() {
                     self.asks_history(Ask::Release);
                 }
-                self.word_of_history(words::KEEP_NOT_SAVED.with(&[&why.why()]), cx);
+                let word = move || words::KEEP_NOT_SAVED.with(&[&why.why()]);
+                self.word_of_history(Saying::of(word), cx);
             }
         }
     }
@@ -268,14 +272,14 @@ impl Shell {
 
     pub(super) fn look_at_what_is_over(&mut self) {
         if !self.history_is_busy() && !self.settings.is_locked() {
-            self.history.word = SharedString::default();
+            self.history.word = Saying::default();
             self.hold_history(Why::Over, false);
         }
     }
 
     pub(super) fn clear_history(&mut self) {
         if !self.history_is_busy() {
-            self.history.word = SharedString::default();
+            self.history.word = Saying::default();
             self.hold_history(Why::All, false);
         }
     }
@@ -324,9 +328,9 @@ impl Shell {
             }
             // There is none to ask about, or it cannot be told: those stay (SM-REQ-1029).
             (_, Why::Narrower(choice)) => self.keep_range(choice, None, cx),
-            (Ok(None), Why::Over) => self.word_of_history(words::HISTORY_NOTHING_OVER.text(), cx),
-            (Ok(None), Why::All) => self.word_of_history(words::HISTORY_NOTHING.text(), cx),
-            (Err(fault), _) => self.word_of_history(fault_text(fault), cx),
+            (Ok(None), Why::Over) => self.word_of_history(words::HISTORY_NOTHING_OVER, cx),
+            (Ok(None), Why::All) => self.word_of_history(words::HISTORY_NOTHING, cx),
+            (Err(fault), _) => self.word_of_history(Saying::of(move || fault_text(fault)), cx),
         }
     }
 
@@ -371,7 +375,7 @@ impl Shell {
         let asking = self.asking.as_ref().map(|a| &a.question);
         if let Some(Question::History(Asked::Delete { .. })) = asking {
             self.settle(window, cx);
-            self.word_of_history(words::HISTORY_NOT_LOCKED.text(), cx);
+            self.word_of_history(words::HISTORY_NOT_LOCKED, cx);
         }
     }
 
@@ -431,28 +435,30 @@ impl Shell {
                     Why::All => Why::All,
                     _ => Why::Over,
                 };
-                self.word_of_history(words::HISTORY_CHANGED.text(), cx);
+                self.word_of_history(words::HISTORY_CHANGED, cx);
                 return self.hold_history(again, true);
             }
             (Err(Fault::Changed), Doing::Restarts(_)) => {
                 // There are other originals than before.
                 self.asks_history(Ask::Look { again: true });
-                words::HISTORY_CHANGED_ORIGINALS.text()
+                words::HISTORY_CHANGED_ORIGINALS.into()
             }
             (Ok(Done::Deleted { .. }), Doing::Deletes(_, Why::All)) => {
-                words::HISTORY_CLEARED.text()
+                words::HISTORY_CLEARED.into()
             }
             (Ok(Done::Deleted { gone, stay }), _) => {
-                words::HISTORY_DELETED.with(&[&hours(gone), &hours(stay)])
+                Saying::of(move || words::HISTORY_DELETED.with(&[&hours(gone), &hours(stay)]))
             }
             (Ok(Done::Restarted(original, left)), _) => {
                 let place = format!(r"{}\{KEPT}\{}", self.shown_as, original.name);
-                let done = words::HISTORY_RESTARTED.with(&[&place, &size(original.bytes)]);
-                let left = left.map(|why| words::HISTORY_RESTARTED_LEFT.with(&[&why.why()]));
-                left.map_or(done.clone(), |left| said::join(&[done, left], words::NEXT))
+                Saying::of(move || {
+                    let done = words::HISTORY_RESTARTED.with(&[&place, &size(original.bytes)]);
+                    let left = left.map(|why| words::HISTORY_RESTARTED_LEFT.with(&[&why.why()]));
+                    left.map_or(done.clone(), |left| said::join(&[done, left], words::NEXT))
+                })
             }
-            (Ok(Done::Cleared), _) => words::HISTORY_ORIGINALS_CLEARED.text(),
-            (Err(fault), _) => fault_text(fault),
+            (Ok(Done::Cleared), _) => words::HISTORY_ORIGINALS_CLEARED.into(),
+            (Err(fault), _) => Saying::of(move || fault_text(fault)),
         };
         let _ = window;
         self.word_of_history(word, cx);

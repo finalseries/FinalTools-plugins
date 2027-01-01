@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use lang::Text;
+
 pub(crate) use native::real_path;
 
 /// Only its thread for the shell's objects. Its `recycle` is for small files: Windows deletes a file that is too large for
@@ -103,7 +105,7 @@ pub trait Desktop: Send + Sync {
     fn seen(&self, path: &Path) -> Option<Seen>;
     /// Asks [`crate::guard`] again, then moves it, if it is still what was `seen` and there is no other reason to think twice
     /// than the one the person was `told`. Blocks: for a thread.
-    fn recycle(&self, path: &Path, seen: &Seen, told: Option<&'static str>) -> Binned;
+    fn recycle(&self, path: &Path, seen: &Seen, told: Option<Text>) -> Binned;
 }
 
 pub struct Windows;

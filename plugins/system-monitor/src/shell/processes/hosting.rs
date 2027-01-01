@@ -134,14 +134,14 @@ impl Shell {
         let key: Option<Key> = self.service_of_closer().map(|of| of.key.clone());
         match key {
             Some(key) => self.go_to_service(key, window, cx),
-            None => self.say(words::GO_TO_SERVICE_GONE.text(), cx),
+            None => self.say(words::GO_TO_SERVICE_GONE, cx),
         }
     }
 
     /// Its names, without what is the person's own in them (SM-REQ-837).
     pub(super) fn copy_service(&mut self, cx: &mut Context<Self>) {
         let Some(of) = self.service_of_closer() else {
-            return self.say(words::NOT_COPIED_SERVICE_GONE.text(), cx);
+            return self.say(words::NOT_COPIED_SERVICE_GONE, cx);
         };
         let cell = parts_of(of);
         self.copy(move |names| copy::cell(&cell, names));

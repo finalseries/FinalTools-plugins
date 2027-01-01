@@ -340,7 +340,7 @@ impl Shell {
                     .flex()
                     .items_baseline()
                     .justify_between()
-                    .gap_2()
+                    .gap_1()
                     .child(number)
                     .children(tile.beside.clone().filter(|_| !is_low).map(|beside| {
                         div()

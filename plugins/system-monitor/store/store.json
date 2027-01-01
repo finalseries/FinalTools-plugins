@@ -1,5 +1,5 @@
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "released": "2027-01-01",
   "summary": "看看电脑在忙什么，也能回头查之前在忙什么",
   "category": "system",
@@ -15,14 +15,7 @@
     "读不到就写明原因，不写成 0；不会为了读数唤醒休眠的硬盘或显卡"
   ],
   "changes": [
-    "默认用管理员身份读取：看得到所有程序，网络用量也准确。第一次打开时先告诉你，不想要可以关掉",
-    "连接页看得到每条连接正在下载和上传多少，可以按程序或按地址排在一起",
-    "服务可以启动和停止，所有用户的启动项可以开关，也能结束系统的进程；每次 Windows 都会再问你",
-    "整个界面重新设计：分类移到顶部，程序带图标，效能页左边就有小曲线",
-    "进程页多了网络、显卡和显存；在标题上按右键，可以再打开 GPU 引擎、每张显卡和共享显存",
-    "效能页多了处理器型号、频率和温度、硬盘温度、显卡温度和功耗，以及哪个程序用得最多",
-    "历史页多了“最忙的时刻”，按一下就跳到最高的那一分钟",
-    "启动项多了开关，连接按程序排在一起"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -50,5 +43,32 @@
     { "file": "performance.png", "title": "处理器、内存、磁盘、网络和显卡" },
     { "file": "history.png", "title": "回头看昨天什么时候在忙" },
     { "file": "links.png", "title": "哪个程序连到哪里" }
-  ]
+  ],
+  "en": {
+    "summary": "See what your PC is busy with, now and earlier",
+    "features": [
+      "Processes: as groups, a list, or a tree, with the CPU, memory, network, GPU, and GPU memory each one uses",
+      "End a process, a whole group, or a process tree. You always see what will end and confirm first. Critical Windows processes can’t be ended",
+      "Performance: graphs for CPU, memory, every disk, network, and GPU, with the temperatures of the CPU, disks, and GPU, and which apps use the most",
+      "Startup apps: see what runs when you sign in. Turn apps off, and back on",
+      "Services and network connections: see the process each one belongs to and the speed of each connection. Services can be started and stopped",
+      "History: one record a minute, so you can look back at any time and see the busiest processes. Off by default",
+      "Can stay in the background and open from a taskbar icon or a shortcut. Off by default",
+      "When something can’t be read, it says why instead of showing 0. It never wakes a sleeping disk or GPU to read it"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "64-bit Windows 11 24H2 or later. Reads as administrator by default. Windows asks once at first, and it works without too. Staying in the background needs FinalTools 0.18.0 or later",
+    "network": "Never goes online and accepts no connections",
+    "running": "Quits completely when you close the window. It stays in the taskbar only if you turn on running in the background",
+    "cost": "Free",
+    "note": "Ending a process loses anything not saved. Every account signed in to this PC can read the reading service’s data, unless you turn it off. CPU temperature needs the PawnIO driver, which is optional",
+    "shots": [
+      { "file": "processes-en.png", "title": "See at a glance which app is busiest" },
+      { "file": "performance-en.png", "title": "CPU, memory, disks, network, and GPU" },
+      { "file": "history-en.png", "title": "Look back at when it was busy yesterday" },
+      { "file": "links-en.png", "title": "Which app connects where" }
+    ]
+  }
 }
