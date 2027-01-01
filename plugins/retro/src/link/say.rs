@@ -49,6 +49,8 @@ pub struct Meet {
     pub has: u16,
     /// What time it is where the sender is, in milliseconds. Only that of the room counts.
     pub clock: i64,
+    /// How many seconds the clock of its cartridge is behind that.
+    pub late: i64,
     /// How many pictures later buttons are felt. The room says it when all is there: then it begins.
     pub delay: u8,
 }
@@ -124,6 +126,7 @@ impl Packet {
                 to.extend(m.sum);
                 to.extend(m.has.to_le_bytes());
                 to.extend(m.clock.to_le_bytes());
+                to.extend(m.late.to_le_bytes());
                 to.push(m.delay);
             }
             Say::Part(at, bytes) => {
@@ -161,6 +164,7 @@ impl Packet {
                 sum: r.take()?,
                 has: r.u16()?,
                 clock: r.u64()? as i64,
+                late: r.u64()? as i64,
                 delay: r.u8()?,
             }),
             1 => {
@@ -269,6 +273,7 @@ mod tests {
                 sum: [5; 8],
                 has: 12,
                 clock: -5,
+                late: -7,
                 delay: 4,
             }),
             Say::Part(7, vec![9; PART]),

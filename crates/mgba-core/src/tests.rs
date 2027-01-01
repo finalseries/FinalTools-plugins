@@ -225,7 +225,7 @@ fn talks() -> Vec<u8> {
 
 fn pair() -> Pair {
     let game = || Game::open(talks(), &[]).unwrap();
-    Pair::new([game(), game()], 1_800_000_000_000).unwrap()
+    Pair::new([game(), game()], Default::default()).unwrap()
 }
 
 /// Other buttons all the time, the same for the same `at`.
@@ -278,7 +278,7 @@ fn whoever_is_left_goes_on_without_the_cable() {
 #[test]
 fn each_of_a_pair_keeps_its_own_save() {
     let game = |save| Game::open(gba(), &[save; 0x8000]).unwrap();
-    let mut pair = Pair::new([game(10), game(20)], 0).unwrap();
+    let mut pair = Pair::new([game(10), game(20)], Default::default()).unwrap();
     (0..90).for_each(|_| assert!(pair.frame([0; 2])));
     assert_eq!([0, 1].map(|n| pair.game(n).saved()[0]), [11, 21]);
     assert_eq!(pair.part(1).end()[0], 21);
@@ -287,5 +287,100 @@ fn each_of_a_pair_keeps_its_own_save() {
 #[test]
 fn only_two_for_the_gba_have_a_cable() {
     let games = [gba(), gb()].map(|rom| Game::open(rom, &[]).unwrap());
-    assert!(Pair::new(games, 0).is_none());
+    assert!(Pair::new(games, Default::default()).is_none());
+}
+
+/// Asks the clock of its cartridge for the date and the time, and shows each half of a byte in a point. It is called as one that has
+/// such a clock.
+fn clock() -> Vec<u8> {
+    let mut code: Vec<u32> = vec![
+        0xe3a00301, 0xe3a01b01, 0xe2811003, 0xe1c010b0, // the screen on
+        0xe3a04406, // r4: what is seen
+        0xe3a00302, 0xe28000c0, // r0: beside the pins
+        0xe3a03000,
+    ];
+    let put = |code: &mut Vec<u32>, at: u32, value: u32| {
+        code.extend([0xe3a0_1000 | value, 0xe1c0_10b0 | at]);
+    };
+    put(&mut code, 8, 1); // they can be read
+    put(&mut code, 6, 7);
+    put(&mut code, 4, 1);
+    put(&mut code, 4, 5);
+    for bit in (0..8).map(|n| 0xa6 >> n & 1) {
+        put(&mut code, 4, 4 | bit << 1);
+        put(&mut code, 4, 5 | bit << 1);
+    }
+    put(&mut code, 6, 5);
+    for half in 0..14 {
+        for bit in 0..4 {
+            put(&mut code, 4, 4);
+            let to = match bit {
+                0 => 0xe183_30a2,
+                n => 0xe183_3002 | (n - 1) << 7,
+            };
+            code.extend([0xe1d0_20b4, 0xe202_2002, to]);
+            put(&mut code, 4, 5);
+        }
+        let at = half * 2;
+        code.extend([0xe1c4_30b0 | (at >> 4) << 8 | at & 15, 0xe3a0_3000]);
+    }
+    code.push(0xeaff_fffe);
+    let mut rom = vec![0; 0x1000];
+    rom[..4].copy_from_slice(&0xea00_003e_u32.to_le_bytes());
+    rom[0xac..0xb0].copy_from_slice(b"BPEE");
+    rom[0xb2] = 0x96;
+    for (at, word) in code.iter().enumerate() {
+        rom[0x100 + at * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    rom
+}
+
+/// The same pair in several time zones, each in a program of its own: what the C library takes for one is the program's.
+#[test]
+fn a_clock_says_the_same_in_every_time_zone() {
+    const ZONE: &str = "MGBA_CORE_ZONE";
+    let name = "tests::a_clock_says_the_same_in_every_time_zone";
+    let Ok(zone) = std::env::var(ZONE) else {
+        for (zone, called) in [("8", "UTC-8"), ("9", "UTC-9"), ("-5", "UTC5")] {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ZONE, zone)
+                .env("TZ", called)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        }
+        return;
+    };
+    // Written eight hours east of Greenwich, when the cartridge said 2027-01-15 16:00:00 and was 2:03:04 behind.
+    const LATE: i64 = 7384;
+    let mut save = vec![0xff; 0x2_0000];
+    save.extend([0x27, 0x01, 0x15, 0x05, 0x16, 0x00, 0x00, 0x40]);
+    save.extend((1_800_000_000 + LATE).to_le_bytes());
+    let games = [&save[..], &[]].map(|save| Game::open(clock(), save).unwrap());
+    let hours: i64 = zone.parse().unwrap();
+    assert_eq!(games[0].late() == LATE, hours == 8);
+    assert_eq!(games[1].late(), 0);
+    // It is 2027-01-20 10:00:00 on the wall, wherever that is.
+    let wall = 1_800_000_000 + 5 * 86_400 + 2 * 3600 - hours * 3600;
+    let clocks = [LATE, 0].map(|late| Clock {
+        says: (wall - late) * 1000,
+        late,
+    });
+    let mut pair = Pair::new(games, clocks).unwrap();
+    (0..10).for_each(|_| assert!(pair.frame([0; 2])));
+    let says = |game: &Game| -> String {
+        let half = |n| (point(game, n) & 0xff) >> 3;
+        (0..7)
+            .map(|n| format!("{:x}{:x} ", half(n * 2 + 1), half(n * 2)))
+            .collect()
+    };
+    assert_eq!(says(pair.peek(0)), "27 01 20 03 07 56 56 ");
+    assert_eq!(says(pair.peek(1)), "27 01 20 03 10 00 00 ");
+    // What the person had set is kept with the save.
+    if hours == 8 {
+        let save = pair.part(0).end();
+        assert_eq!(Game::open(clock(), &save).unwrap().late(), LATE);
+    }
 }

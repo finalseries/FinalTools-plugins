@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use lang::Text;
-use mgba_core::{Game, Pair};
+use mgba_core::{Clock, Game, Pair};
 
 use super::{find, fresh, lock, Next, Table, Tell};
 use crate::hands::Held;
@@ -126,12 +126,17 @@ impl Linked {
             "这个文件不是能玩的游戏",
             "This file isn’t a game that can be played",
         ))?;
-        let games = match deal.seat {
-            0 => [own, other],
-            _ => [other, own],
+        // By what each found where its save is from: the same on both computers, wherever they are.
+        let clock = |late: i64| Clock {
+            says: when::to_unix(deal.clock.wrapping_sub(late.wrapping_mul(1000))),
+            late,
         };
-        let clock = when::to_unix(deal.clock);
-        let pair = Pair::new(games, clock).ok_or(Text::new(
+        let clocks = [clock(own.late()), clock(deal.late)];
+        let (games, clocks) = match deal.seat {
+            0 => ([own, other], clocks),
+            _ => ([other, own], [clocks[1], clocks[0]]),
+        };
+        let pair = Pair::new(games, clocks).ok_or(Text::new(
             "只有 GBA 的游戏能联机",
             "Only GBA games can be played together",
         ))?;

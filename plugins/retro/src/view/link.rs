@@ -118,23 +118,19 @@ impl Board {
     /// What this computer brings to a game for two. An error says why it cannot.
     fn offer(&self) -> Result<Offer, Text> {
         let linking = self.linking.as_ref();
-        let game = linking.and_then(|l| self.games.iter().find(|g| g.id == l.game));
-        let game = game.ok_or(NOT_HERE)?;
-        let save = saved(&game.found.path, &game.id, &self.folder);
+        let game = linking.and_then(|l| self.games.iter().position(|g| g.id == l.game));
+        let order = self.order(game.ok_or(NOT_HERE)?, From::Start);
+        let (save, late) = saved(&order)?;
         let known = self.kept.known.iter().filter(|(_, k)| k.gba);
         let files: BTreeMap<_, _> = known
             .filter_map(|(path, k)| Some((k.id.clone()?, path.clone())))
             .collect();
         Ok(Offer {
-            game: game.id.to_string(),
-            save: save.map_err(|_| {
-                Text::new(
-                    "读不出这个游戏的存档。为了不弄丢它，先不开始",
-                    "Couldn’t read this game’s save. The game didn’t start, so the save stays safe",
-                )
-            })?,
+            game: order.id,
+            save,
             files,
             clock: when::on_the_wall(when::now()),
+            late,
         })
     }
 

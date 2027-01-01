@@ -57,8 +57,9 @@ pub struct Offer {
     pub save: Vec<u8>,
     /// Every game that could be the other's.
     pub files: BTreeMap<String, PathBuf>,
-    /// What the clock on the wall says, in milliseconds.
+    /// What the clock on the wall says, in milliseconds, and how many seconds that of the cartridge is behind it.
     pub clock: i64,
+    pub late: i64,
 }
 
 /// What both have agreed on when a game begins.
@@ -70,6 +71,8 @@ pub struct Deal {
     pub id: String,
     pub path: PathBuf,
     pub save: Vec<u8>,
+    pub late: i64,
+    /// For both.
     pub clock: i64,
     pub delay: u32,
 }
@@ -346,6 +349,7 @@ impl Link {
             id: to_id(&met.meet.game),
             path: met.path.clone(),
             save: met.save.clone()?,
+            late: met.meet.late,
             clock,
             delay: state.delay.into(),
         })
@@ -539,6 +543,7 @@ impl Inside {
             sum: self.sum,
             has: state.met.as_ref().map_or(0, |m| m.has as u16),
             clock: self.offer.clock,
+            late: self.offer.late,
             delay: state.delay,
         };
         self.say(state, Say::Meet(meet));

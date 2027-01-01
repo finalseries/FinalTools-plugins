@@ -1044,11 +1044,12 @@ impl Board {
                 }
             }
         }
-        if let Some(words) = trouble {
-            self.say(move || words.s(), cx);
-        }
         if let Some(why) = apart {
             self.went_apart(why, cx);
+        }
+        // After that: what could not be written down is what has to be read.
+        if let Some(words) = trouble {
+            self.say(move || words.s(), cx);
         }
     }
 

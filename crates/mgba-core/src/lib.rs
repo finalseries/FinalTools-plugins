@@ -66,7 +66,13 @@ extern "C" {
         context: *mut c_void,
     ) -> i32;
     fn game_go_to(game: *mut Raw, moment: *const u8, size: usize, with_save: i32) -> i32;
-    fn cable_open(first: *mut Raw, second: *mut Raw, clock: i64) -> *mut RawCable;
+    fn game_late(game: *mut Raw) -> i64;
+    fn cable_open(
+        first: *mut Raw,
+        second: *mut Raw,
+        clocks: *const i64,
+        late: *const i64,
+    ) -> *mut RawCable;
     fn cable_close(cable: *mut RawCable);
     fn cable_frame(cable: *mut RawCable, first: u32, second: u32) -> i32;
     fn cable_mark(cable: *mut RawCable) -> u64;
@@ -146,6 +152,13 @@ impl Game {
         unsafe { game_is_gba(self.raw) != 0 }
     }
 
+    /// How many seconds the clock of the cartridge is behind this computer's, by what came with the save. Another computer finds
+    /// something else when it is in another time zone.
+    pub fn late(&self) -> i64 {
+        // SAFETY: only asks.
+        unsafe { game_late(self.raw) }
+    }
+
     /// How many samples of sound a second has now. A game for the GBA sets it, mostly as it begins: ask after each picture.
     pub fn sound_rate(&self) -> u32 {
         // SAFETY: only asks.
@@ -207,6 +220,15 @@ impl Drop for Game {
     }
 }
 
+/// The clock of a cartridge as a pair begins. It goes on with the pictures.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Clock {
+    /// What it says, as milliseconds since 1970 where this computer is.
+    pub says: i64,
+    /// [`Game::late`] on the computer that the save is from, so that it is the same after this.
+    pub late: i64,
+}
+
 /// Two games for the GBA in two consoles with a cable between them. With the same games, saves, clock and buttons it goes the same
 /// way on every computer, so each of two people has both, and only the buttons travel.
 pub struct Pair {
@@ -219,13 +241,16 @@ unsafe impl Send for Pair {}
 
 impl Pair {
     /// Puts the cable in and switches both on. The first is the one that leads on the cable. None when one of them is not for the
-    /// GBA. `clock`: what the clock of a cartridge says, in milliseconds since 1970; it goes on with the pictures.
-    pub fn new(games: [Game; 2], clock: i64) -> Option<Pair> {
+    /// GBA.
+    pub fn new(games: [Game; 2], clocks: [Clock; 2]) -> Option<Pair> {
         if !games.iter().all(Game::is_gba) {
             return None;
         }
-        // SAFETY: both live as long as the cable: `Drop` and `part` take that out first.
-        let cable = unsafe { cable_open(games[0].raw, games[1].raw, clock) };
+        let late = clocks.map(|c| c.late);
+        let clocks = clocks.map(|c| c.says.wrapping_add(c.late.wrapping_mul(1000)));
+        // SAFETY: both live as long as the cable: `Drop` and `part` take that out first. The numbers are read during the call.
+        let cable =
+            unsafe { cable_open(games[0].raw, games[1].raw, clocks.as_ptr(), late.as_ptr()) };
         (!cable.is_null()).then_some(Pair { cable, games })
     }
 

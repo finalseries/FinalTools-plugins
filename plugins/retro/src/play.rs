@@ -42,6 +42,10 @@ const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_millis(150);
 
 const UNREAD: Text = Text::new("读不出这个存档", "Couldn’t read this save");
+const UNREADABLE: Text = Text::new(
+    "读不出这个游戏的存档。为了不弄丢它，先不开始",
+    "Couldn’t read this game’s save. The game didn’t start, to keep the save safe",
+);
 const LOST: Text = Text::new(
     "读不出上次停下的地方。为了不弄丢它，先不开始。可以在「···」里选「从头开始」",
     "Couldn’t read where you left off. The game didn’t start, to keep your progress safe. To play from the beginning, choose Start Over in the “···” menu"
@@ -305,13 +309,14 @@ enum Next {
     End,
 }
 
-/// What the game saved until now: here, or with another emulator. An error when it is there and cannot be read.
-pub fn saved(path: &Path, id: &str, folder: &Folder) -> io::Result<Vec<u8>> {
-    let kept = folder.save(id)?;
-    match kept.is_empty() {
-        true => beside(path),
-        false => Ok(kept),
-    }
+/// What the game saved until now, here or with another emulator, and [`Game::late`] with it.
+pub fn saved(order: &Order) -> Result<(Vec<u8>, i64), Text> {
+    let (game, asked) = open(order)?;
+    let save = match asked.is_empty() {
+        true => beside(&order.path).map_err(|_| UNREADABLE)?,
+        false => asked,
+    };
+    Ok((save, game.late()))
 }
 
 /// The game with what it saved, and how much of that is written down here.
@@ -330,14 +335,10 @@ fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
             "This file is a different game now, so it didn’t start",
         ));
     }
-    let unreadable = Text::new(
-        "读不出这个游戏的存档。为了不弄丢它，先不开始",
-        "Couldn’t read this game’s save. The game didn’t start, to keep the save safe",
-    );
-    let kept = folder.save(id).map_err(|_| unreadable)?;
+    let kept = folder.save(id).map_err(|_| UNREADABLE)?;
     // One of another emulator is not written down here yet: nothing was asked for it.
     let (saved, asked) = match kept.is_empty() {
-        true => (beside(path).map_err(|_| unreadable)?, Vec::new()),
+        true => (beside(path).map_err(|_| UNREADABLE)?, Vec::new()),
         false => (kept.clone(), kept),
     };
     let game = Game::open(rom, &saved).ok_or(Text::new(

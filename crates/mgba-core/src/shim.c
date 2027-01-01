@@ -3,6 +3,7 @@
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
 #include <mgba/gba/interface.h>
+#include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/sio/lockstep.h>
 #include <mgba-util/audio-buffer.h>
 #include <mgba-util/memory.h>
@@ -177,9 +178,16 @@ static int seat_number(struct mLockstepUser* user) {
 	return ((struct Seat*) user)->number;
 }
 
-/* Switches both off and on again, with the cable in. Both have the clock at `clock` then, in milliseconds since 1970, and it goes
- * on with their pictures. They outlive the cable. */
-struct Cable* cable_open(struct Game* first, struct Game* second, int64_t clock) {
+/* How many seconds the clock of the cartridge is behind the computer's, by what came with the save. mGBA takes that for a time
+ * where this computer is, so it is right only where it was written. */
+int64_t game_late(struct Game* game) {
+	struct mCore* core = game->core;
+	return core->platform(core) == mPLATFORM_GBA ? ((struct GBA*) core->board)->memory.hw.rtc.offset : 0;
+}
+
+/* Switches both off and on again, with the cable in. `clocks` are then the computer's for each, in milliseconds since 1970, and go
+ * on with the pictures; `late` is how many seconds each cartridge is behind that. They outlive the cable. */
+struct Cable* cable_open(struct Game* first, struct Game* second, const int64_t* clocks, const int64_t* late) {
 	struct Cable* cable = calloc(1, sizeof(*cable));
 	if (!cable) {
 		return NULL;
@@ -196,9 +204,10 @@ struct Cable* cable_open(struct Game* first, struct Game* second, int64_t clock)
 		GBASIOLockstepDriverCreate(&seat->driver, &seat->user);
 		GBASIOLockstepCoordinatorAttach(&cable->middle, &seat->driver);
 		core->rtc.override = RTC_FAKE_EPOCH;
-		core->rtc.value = clock;
+		core->rtc.value = clocks[i];
 		core->setPeripheral(core, mPERIPH_GBA_LINK_PORT, &seat->driver.d);
 		core->reset(core);
+		((struct GBA*) core->board)->memory.hw.rtc.offset = late[i];
 		seat->to = core->frameCounter(core);
 	}
 	return cable;

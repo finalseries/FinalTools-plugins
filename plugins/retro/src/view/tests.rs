@@ -1435,3 +1435,35 @@ fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui::test]
+fn what_was_not_written_is_said_before_why_it_ended(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (mut person, id) = for_two(&own, cx);
+    let room = Link::open(friends_offer(&own)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    person.until(|b| b.page == Page::Play);
+    let other = friend(&own, room);
+    person.until(|b| {
+        let play = b.session.as_ref().unwrap().play.as_ref().unwrap();
+        play.now().number > 20
+    });
+    // Nothing can be written there from now on.
+    let left = own.0.join("own/games").join(id).join("left.moment");
+    fs::remove_file(&left).unwrap();
+    fs::create_dir_all(left.join("in the way")).unwrap();
+    other.end();
+    // Nobody looks until both are known.
+    let began = Instant::now();
+    while person.is(|b| {
+        let now = b.session.as_ref().unwrap().play.as_ref().unwrap().now();
+        now.apart.is_none() || now.state != crate::play::State::Stands
+    }) {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| reads(b, "没能写下进度")));
+}

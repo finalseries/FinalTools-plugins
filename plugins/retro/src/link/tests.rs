@@ -9,6 +9,7 @@ pub fn offer(game: &[u8], save: Vec<u8>, files: &[(&[u8], &str)]) -> Offer {
         save,
         files: files.collect(),
         clock: 1_800_000_000_000,
+        late: 0,
     }
 }
 
