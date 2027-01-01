@@ -95,14 +95,15 @@ fn a_connection_has_the_speed_it_has() {
     let place = real("acts-speed");
     let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = here.local_addr().unwrap().port();
+    let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut from = here.accept().unwrap().0;
+    let of_sender = to.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        let mut from = here.accept().unwrap().0;
         let mut some = vec![0; 1 << 16];
         while from.read(&mut some).is_ok_and(|n| n > 0) {}
     });
     std::thread::spawn(move || {
-        let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        // About 5 MB each second.
+        // Some megabytes each second.
         while to.write_all(&[7; 50_000]).is_ok() {
             pause(10);
         }
@@ -111,11 +112,36 @@ fn a_connection_has_the_speed_it_has() {
     person.is_the_active_one();
     person.presses(&t(words::LINKS));
     person.searches(&t(words::LINKS_SEARCH), &port.to_string());
-    let row = until("a speed", LONG, || {
-        let all = person.rows().into_iter().map(|row| row.name);
-        all.into_iter().find(|name| name.contains(" MB/s"))
+    // Both as they are drawn at one time: what the one sends the other receives, and nothing goes the other way.
+    let way = |rows: &[String], to: u16, of: words::Word| {
+        let far = format!("{} 127.0.0.1:{to}，", t(words::LINK_REMOTE));
+        let row = rows.iter().find(|row| row.contains(&far))?;
+        let of = format!("，{} ", t(of));
+        let (number, unit) = row
+            .split_once(&of)?
+            .1
+            .split_once("B/s")?
+            .0
+            .split_once(' ')?;
+        let times = match unit {
+            "" => 1.,
+            "K" => 1024.,
+            "M" => 1024. * 1024.,
+            _ => return None,
+        };
+        Some(number.parse::<f64>().ok()? * times)
+    };
+    let (sent, received) = until("both speeds", LONG, || {
+        let rows: Vec<_> = person.rows().into_iter().map(|row| row.name).collect();
+        let sent = way(&rows, port, words::LINK_SENT)?;
+        let received = way(&rows, of_sender, words::LINK_RECEIVED)?;
+        let back =
+            way(&rows, port, words::LINK_RECEIVED)? + way(&rows, of_sender, words::LINK_SENT)?;
+        (sent.min(received) > 500_000.).then(|| assert!(back < 1024., "{rows:#?}"))?;
+        Some((sent, received))
     });
-    println!("its row: {row}");
+    println!("sent {sent}, received {received}");
+    assert!((sent / received - 1.).abs() < 0.2);
     shows(&person, "the connections");
     person.closes();
 }
@@ -162,7 +188,8 @@ fn one_of_all_accounts_is_switched_off_and_on() {
         Saved::None => false,
         Saved::Value(_, bytes) => bytes[0] & 1 == 1,
     };
-    assert!(roots.value(&key).unwrap().is_some() && !is_off());
+    let runs = roots.value(&key).unwrap();
+    assert!(runs.is_some() && !is_off());
     let person = place.open(exe());
     person.is_the_active_one();
     person.presses(&t(words::STARTUP));
@@ -179,8 +206,8 @@ fn one_of_all_accounts_is_switched_off_and_on() {
         person.presses(&t(button));
         person.waits_to_hear(done, LONG);
         assert_eq!(is_off(), off, "{:?}", roots.saved(&key));
+        assert!(roots.value(&key).unwrap() == runs, "what it runs stays");
     }
-    assert!(roots.value(&key).unwrap().is_some(), "what it runs stays");
     person.closes();
 }
 
@@ -219,6 +246,8 @@ fn it_is_taken_away_again() {
             .any(|word| person.finds(&t(word)))
             .then_some(())
     });
-    assert!(!service(SERVICE).contains(SERVICE), "{}", service(SERVICE));
+    // ERROR_SERVICE_DOES_NOT_EXIST, and not that it could not be asked.
+    let asked = Command::new("sc.exe").args(["query", SERVICE]).status();
+    assert_eq!(asked.expect("sc.exe").code(), Some(1060));
     person.closes();
 }
