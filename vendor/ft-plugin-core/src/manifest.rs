@@ -152,7 +152,7 @@ impl English {
     /// The English of what has one, for an interface in `language`, a tag such as `zh-CN`. Not for one in Chinese, which a text
     /// without English is taken to be in.
     pub fn of<'a>(en: &'a Option<English>, language: &str) -> Option<&'a English> {
-        let chinese = language.split('-').next().is_some_and(|first| first.eq_ignore_ascii_case("zh"));
+        let chinese = language.split(['-', '_']).next().is_some_and(|first| first.eq_ignore_ascii_case("zh"));
         en.as_ref().filter(|_| !chinese)
     }
 }
@@ -662,7 +662,7 @@ mod tests {
     #[test]
     fn its_texts_are_in_english_where_the_interface_is_not_in_chinese() {
         let p = check(&good()).unwrap();
-        for (language, name) in [("zh-CN", "Echo"), ("ZH", "Echo"), ("en", "Echo Tool"), ("ja", "Echo Tool"), ("", "Echo Tool")] {
+        for (language, name) in [("zh-CN", "Echo"), ("ZH", "Echo"), ("zh_TW", "Echo"), ("en", "Echo Tool"), ("en_US", "Echo Tool"), ("ja", "Echo Tool"), ("", "Echo Tool")] {
             assert_eq!(p.name_in(language), name, "{language}");
         }
         assert_eq!((p.description_in("zh-CN"), p.description_in("en")), ("Shows the files you drop on it.", "Shows what you drop on it."));
