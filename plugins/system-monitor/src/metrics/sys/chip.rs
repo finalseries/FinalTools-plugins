@@ -108,17 +108,48 @@ fn counts(kinds: &[(u8, u32)]) -> Result<Cores, Lack> {
 
 /// Of each core its kind, by a number that is the higher the more it does, and how many threads it has.
 fn cores() -> Result<Vec<(u8, u32)>, Lack> {
+    topology(RelationProcessorCore, parts)
+}
+
+fn topology<T>(
+    kind: LOGICAL_PROCESSOR_RELATIONSHIP,
+    parse: impl FnOnce(&[u8]) -> T,
+) -> Result<T, Lack> {
     let mut long = 0;
     // SAFETY: without a buffer it only says how long that has to be.
-    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut long) };
+    let _ = unsafe { GetLogicalProcessorInformationEx(kind, None, &mut long) };
+    if long == 0 {
+        return Err(Lack::Unreasonable);
+    }
     let mut words = vec![0_u64; (long as usize).div_ceil(8)];
     let buffer = Some(words.as_mut_ptr().cast());
     // SAFETY: the buffer is as long as said, aligned, and outlives the call.
-    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, &mut long) }
+    unsafe { GetLogicalProcessorInformationEx(kind, buffer, &mut long) }
         .map_err(|e| lack(e.code()))?;
     // SAFETY: the same buffer, which has no gaps.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), long as usize) };
-    Ok(parts(bytes))
+    Ok(parse(bytes))
+}
+
+/// Windows returns one relationship per cache, even when different core types share it.
+pub fn caches() -> Option<[u64; 3]> {
+    topology(RelationCache, cache_sizes).ok().flatten()
+}
+
+fn cache_sizes(mut bytes: &[u8]) -> Option<[u64; 3]> {
+    let mut totals = [0u64; 3];
+    while !bytes.is_empty() {
+        let len = u32::from_le_bytes(*bytes.get(4..8)?.first_chunk()?) as usize;
+        let (entry, rest) = bytes.split_at_checked(len)?;
+        // The eight-byte header is followed by CACHE_RELATIONSHIP, including its size in bytes.
+        let level = entry.get(8)?.checked_sub(1)?;
+        let size = u32::from_le_bytes(*entry.get(12..16)?.first_chunk()?);
+        if let Some(total) = totals.get_mut(usize::from(level)) {
+            *total += u64::from(size);
+        }
+        bytes = rest;
+    }
+    Some(totals)
 }
 
 /// Each entry has what it is, its length, and then of a core: flags, its kind, 20 bytes of nothing, in how many groups it is,
@@ -272,6 +303,22 @@ pub fn between(before: Counted, now: Counted) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caches_count_each_relationship_once() {
+        let mut entry = [0u8; 56];
+        entry[4] = 56;
+        entry[8] = 2;
+        entry[12..16].copy_from_slice(&(2u32 << 20).to_le_bytes());
+        let mut bytes = entry.repeat(2);
+        entry[8] = 3;
+        entry[12..16].copy_from_slice(&(25u32 << 20).to_le_bytes());
+        bytes.extend(entry);
+        assert_eq!(super::cache_sizes(&bytes), Some([0, 4 << 20, 25 << 20]));
+        assert_eq!(super::cache_sizes(&bytes[..166]), None);
+        bytes[4] = 0;
+        assert_eq!(super::cache_sizes(&bytes), None);
+    }
 
     #[test]
     fn the_speed_is_what_the_one_grew_by_the_other() {

@@ -62,6 +62,9 @@ pub enum Kind {
 pub struct Disk {
     pub number: Shown<u32>,
     pub name: Shown<Outside>,
+    pub bus: Option<u32>,
+    /// The version of what the disk itself runs.
+    pub revision: Option<Outside>,
     /// The number it has to itself, or nothing. Only to tell it from others: it is neither shown nor kept.
     pub own: Shown<Outside>,
     pub kind: Shown<Kind>,
@@ -79,7 +82,7 @@ pub struct Disk {
 pub trait Asked {
     fn power(&self) -> Power;
     fn number(&self) -> Result<u32, Lack>;
-    fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack>;
+    fn name(&self) -> Result<device::Descriptor, Lack>;
     fn seeks(&self) -> Result<bool, Lack>;
     fn size(&self) -> Result<u64, Lack>;
     fn performance(&self) -> Result<(Performance, Taken), Lack>;
@@ -93,7 +96,7 @@ impl Asked for Device {
     fn number(&self) -> Result<u32, Lack> {
         Device::number(self)
     }
-    fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
+    fn name(&self) -> Result<device::Descriptor, Lack> {
         Device::name(self)
     }
     fn seeks(&self) -> Result<bool, Lack> {
@@ -155,10 +158,18 @@ impl Numbers {
     }
 }
 
+/// What it says of itself, from one answer.
+#[derive(Clone)]
+struct Described {
+    name: Outside,
+    own: Outside,
+    bus: Option<u32>,
+    revision: Option<Outside>,
+}
+
 pub struct DiskReader {
     number: Fixed<u32>,
-    /// Its name, and its own number.
-    name: Fixed<(Outside, Outside)>,
+    name: Fixed<Described>,
     kind: Fixed<Kind>,
     size: Fixed<u64>,
     before: Option<(Performance, Taken)>,
@@ -220,8 +231,14 @@ impl DiskReader {
                 let woke = std::mem::take(&mut self.slept);
                 self.number.ask(woke, || disk.number());
                 self.name.ask(woke, || {
-                    let (name, own) = disk.name()?;
-                    Ok((Outside::new(&name, SHORT), Outside::new(&own, SHORT)))
+                    let info = disk.name()?;
+                    Ok(Described {
+                        name: Outside::new(&info.name, SHORT),
+                        own: Outside::new(&info.number, SHORT),
+                        bus: info.bus,
+                        revision: (!info.revision.is_empty())
+                            .then(|| Outside::new(&info.revision, SHORT)),
+                    })
                 });
                 self.kind.ask(woke, || {
                     Ok(match disk.seeks()? {
@@ -247,11 +264,13 @@ impl DiskReader {
             }
         };
         let [read, written, active] = rates;
-        let (name, own) = (self.name.shown(power), self.name.shown(power));
+        let descriptor = self.name.shown(power);
         Disk {
             number: self.number.shown(power),
-            name: name.map(|(name, _)| name),
-            own: own.map(|(_, own)| own),
+            bus: descriptor.as_ref().value().and_then(|d| d.bus),
+            revision: descriptor.as_ref().value().and_then(|d| d.revision.clone()),
+            name: descriptor.as_ref().map(|d| d.name.clone()),
+            own: descriptor.map(|d| d.own),
             kind: self.kind.shown(power),
             size: self.size.shown(power),
             read,
@@ -309,6 +328,8 @@ impl DiskReader {
 pub struct Space {
     pub size: Shown<u64>,
     pub free: Shown<u64>,
+    /// How files are kept there, such as `NTFS`.
+    pub format: Option<&'static str>,
 }
 
 /// A volume and the disks it may be on: other disks make it another one, whatever it is called.
@@ -423,6 +444,7 @@ pub struct VolumeReader {
     places: Places,
     extents: Fixed<Vec<u32>>,
     size: Option<u64>,
+    format: Fixed<&'static str>,
     slept: bool,
 }
 
@@ -441,6 +463,7 @@ impl VolumeReader {
             places,
             extents: Fixed::Unasked,
             size: None,
+            format: Fixed::Unasked,
             slept: false,
         }
     }
@@ -465,6 +488,7 @@ impl VolumeReader {
                 (None, Ok(_)) => Shown::Unavailable(Lack::Unknown),
             },
             free: free.into(),
+            format: self.format.shown(Power::Unknown).value(),
         })
     }
 
@@ -489,6 +513,9 @@ impl VolumeReader {
         self.places.set(&self.volume, self.number, on);
         let (size, free) = device::space(&self.volume, &disks)?;
         self.size = Some(size);
+        // Its disks have just answered.
+        self.format
+            .ask(false, || device::format(&self.volume, &disks));
         Ok(free)
     }
 }
@@ -570,8 +597,16 @@ mod tests {
         fn number(&self) -> Result<u32, Lack> {
             self.say("number", 3)
         }
-        fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
-            self.say("name", (vec![65], vec![66]))
+        fn name(&self) -> Result<device::Descriptor, Lack> {
+            self.say(
+                "name",
+                device::Descriptor {
+                    name: vec![65],
+                    number: vec![66],
+                    bus: Some(17),
+                    revision: vec![67],
+                },
+            )
         }
         fn seeks(&self) -> Result<bool, Lack> {
             self.say("seeks", true)

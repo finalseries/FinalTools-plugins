@@ -110,12 +110,13 @@ impl Shell {
 
     /// The usual key for it: of a field that is looked at that one, and or else the row that is chosen (SM-REQ-438).
     pub(in super::super) fn copy_usual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asking.is_some() || self.has_popup() {
+        if self.asking.is_some() || (self.has_popup() && !self.is_sharing()) {
             return;
         }
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.copy_item(),
+            Page::Overview => return self.copy_overview(cx),
             Page::History => return self.copy_history(),
             page => return on_pane!(page, P => self.copy_in::<P>(window, cx), _ => {}),
         }

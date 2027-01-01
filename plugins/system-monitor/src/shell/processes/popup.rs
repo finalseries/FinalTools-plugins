@@ -63,6 +63,8 @@ pub enum What {
     Numbers,
     /// What became of each.
     Each,
+    /// What of this computer is handed to others.
+    Share,
 }
 
 pub struct Popup {
@@ -361,6 +363,13 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .child(self.each_view(window, cx))
+                .into_any_element(),
+            What::Share => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.share_view(window, cx))
                 .into_any_element(),
         };
         // A press beside it only takes it away.

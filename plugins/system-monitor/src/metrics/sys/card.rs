@@ -97,6 +97,8 @@ pub struct About {
 /// What the card says of itself, each only if it says it. A 0 is what a card gives that does not measure it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sensors {
+    pub fan: Option<u32>,
+    pub memory_clock: Option<u64>,
     /// In degrees Celsius.
     pub temperature: Option<f64>,
     pub hottest: Option<f64>,
@@ -236,6 +238,8 @@ fn said(
     let degrees = |n: u32| (1..=1500).contains(&n).then(|| f64::from(n) / 10.);
     let hertz = |n: u64| (1..=20_000_000_000).contains(&n).then_some(n);
     Sensors {
+        fan: (1..=100_000).contains(&of.FanRPM).then_some(of.FanRPM),
+        memory_clock: hertz(of.MemoryFrequency),
         temperature: degrees(of.Temperature),
         hottest: degrees(caps.TemperatureMax),
         clock: hertz(node.Frequency),
@@ -361,6 +365,8 @@ mod tests {
         (of.Temperature, of.Power, caps.TemperatureMax) = (367, 21, 880);
         (node.Frequency, node.MaxFrequency) = (322_000_000, 3_090_000_000);
         let is = Sensors {
+            fan: None,
+            memory_clock: None,
             temperature: Some(36.7),
             hottest: Some(88.),
             clock: Some(322_000_000),

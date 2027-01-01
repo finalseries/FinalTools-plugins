@@ -405,6 +405,14 @@ fn reader(of: Origin) -> Reads {
     Box::new(move |roots, awake| reader.read(roots, awake))
 }
 
+/// All there is now, for whoever does not look for longer. What cannot be read is left out.
+pub fn once(awake: &Awake) -> Vec<Item> {
+    let roots = Roots::of_windows();
+    let patient = patient(awake.clone(), Instant::now() + PATIENCE);
+    let of = |of| reader(of)(&roots, &patient).ok()?.ok();
+    Origin::ALL.into_iter().filter_map(of).flatten().collect()
+}
+
 /// The records are read after the switches: of one that is switched off meanwhile the record is there before.
 fn together(of: Origin, found: Found, with: &With) -> Read {
     let records = of.is_own().then(|| Records::read(&with.folder));

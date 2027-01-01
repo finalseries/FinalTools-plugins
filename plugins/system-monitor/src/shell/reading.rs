@@ -64,12 +64,17 @@ impl Shell {
         }
         Pace {
             // Above the processes is what the computer does.
-            computer: Some(match self.is_looking_at_computer() || self.is_looking() {
-                true => interval,
-                false => UNSEEN,
-            }),
+            computer: Some(
+                match self.is_looking_at_computer()
+                    || self.is_looking()
+                    || (self.page == Page::Overview && !self.minimized)
+                {
+                    true => interval,
+                    false => UNSEEN,
+                },
+            ),
             // And beside the computer, which programs do the most.
-            processes: if self.is_looking() || self.is_looking_at_programs() {
+            processes: if self.is_looking() || self.is_looking_at_programs() || self.is_sharing() {
                 Some(interval)
             } else {
                 // The connections have the icons of their programs, and those change seldom.
@@ -157,6 +162,12 @@ impl Shell {
         }
         if news != News::default() && self.is_looking_at_computer() {
             self.show_computer(now, cx);
+        }
+        if news.computer && self.page == Page::Overview {
+            self.update_overview(cx);
+        }
+        if news.processes {
+            self.share_programs(now, cx);
         }
         #[cfg(feature = "trial")]
         if self.page == Page::All && !self.minimized {

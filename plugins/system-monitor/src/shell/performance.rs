@@ -104,7 +104,7 @@ impl Shell {
 
     /// Whether the list stays where it is while the rest is scrolled.
     pub(super) fn is_split(&self, window: &Window) -> bool {
-        self.page == Page::Performance
+        matches!(self.page, Page::Performance | Page::Overview)
             && !self.broken.contains(&self.page)
             && window.viewport_size().width / window.rem_size() >= SPLIT
     }

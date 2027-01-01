@@ -17,6 +17,7 @@ macro_rules! icons {
 }
 
 icons! {
+    overview r##"<rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M12 17v3M8 20h8M7 13V9m5 4V7m5 6v-2"/>"##
     processes r##"<path d="M3 12h4l2.5-7 5 14L17 12h4"/>"##
     performance r##"<path d="M4 18a9 9 0 1 1 16 0"/><path d="M12 14l4-5"/>"##
     history r##"<circle cx="12" cy="12" r="8.500"/><path d="M12 7.500V12l3 2"/>"##
@@ -48,6 +49,18 @@ icons! {
     copy r##"<rect x="8.500" y="8.500" width="11" height="11" rx="2.500"/><path d="M15.500 8.500V7A2.500 2.500 0 0 0 13 4.500H7A2.500 2.500 0 0 0 4.500 7v6A2.500 2.500 0 0 0 7 15.500h1.500"/>"##
     info r##"<circle cx="12" cy="12" r="8.500"/><path d="M12 11v5M12 7.900h.01" stroke-width="2"/>"##
     program r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500"/><path d="M3.500 9h17"/>"##
+    chip r##"<rect x="6" y="6" width="12" height="12" rx="2.500"/><path d="M9.500 3v3M14.500 3v3M9.500 18v3M14.500 18v3M3 9.500h3M3 14.500h3M18 9.500h3M18 14.500h3"/>"##
+    memory r##"<path d="M3 7.500h18v8.500H3zM7 10.500v2.500M12 10.500v2.500M17 10.500v2.500M6 16v2M10 16v2M14 16v2M18 16v2"/>"##
+    card r##"<rect x="4" y="7" width="17" height="10" rx="2"/><path d="M4 5v15"/><circle cx="12.500" cy="12" r="2.800"/>"##
+    display r##"<rect x="2.500" y="4" width="19" height="13" rx="2.500"/><path d="M12 17v3M8 20h8"/>"##
+    drive r##"<rect x="3.500" y="5" width="17" height="14" rx="3"/><path d="M3.500 13.500h17M16.500 16.300h.01"/>"##
+    system r##"<path d="M4.500 4.500h6.200v6.200H4.500zM13.300 4.500h6.200v6.200h-6.200zM4.500 13.300h6.200v6.200H4.500zM13.300 13.300h6.200v6.200h-6.200z"/>"##
+    board r##"<rect x="4" y="3.500" width="16" height="17" rx="2"/><path d="M8 7.500h5v5H8zM16.500 7.500v5M8 16.500h8"/>"##
+    mouse r##"<rect x="7" y="3.500" width="10" height="17" rx="5"/><path d="M12 7v3.500"/>"##
+    film r##"<rect x="3" y="5" width="18" height="14" rx="2.500"/><path d="M10 9l5 3-5 3z"/>"##
+    heat r##"<path d="M10 13.500V6a2 2 0 0 1 4 0v7.500a4 4 0 1 1-4 0z"/>"##
+    share r##"<path d="M12 14V3.500M8.500 7L12 3.500 15.500 7M7 10.500H5.500v9h13v-9H17"/>"##
+    again r##"<path d="M19.500 12a7.500 7.500 0 1 1-2.200-5.300L19.500 9M19.500 4.500V9H15"/>"##
     close r##"<path d="M5 5l14 14M19 5L5 19"/>"##
 }
 

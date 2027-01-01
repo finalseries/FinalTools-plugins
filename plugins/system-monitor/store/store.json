@@ -5,6 +5,7 @@
   "category": "system",
   "online": false,
   "features": [
+    "系统概览：一页看完这台电脑的配置，也能逐项看硬件、系统、已安装的程序和驱动",
     "进程：分组、列表和树状三种看法，看得到每个程序用了多少处理器、内存、网络、显卡和显存",
     "结束进程、整个分组或进程树：每次都先列出会结束哪些，再问一次；Windows 的关键进程不能结束",
     "效能：处理器、内存、每个磁盘、网络和显卡的曲线，加上处理器、硬盘和显卡的温度，还有哪个程序用得最多",
@@ -15,6 +16,7 @@
     "读不到就写明原因，不写成 0；不会为了读数唤醒休眠的硬盘或显卡"
   ],
   "changes": [
+    "新增系统概览：一页看完电脑配置，还能把全部资料整理成 Markdown 复制给别人或 AI，或把重点存成一张图片，不含账号、计算机名和 IP",
     "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
@@ -47,6 +49,7 @@
   "en": {
     "summary": "See what your PC is busy with, now and earlier",
     "features": [
+      "Overview: your PC’s specs on one page, with more on its hardware, Windows, installed apps, and drivers",
       "Processes: as groups, a list, or a tree, with the CPU, memory, network, GPU, and GPU memory each one uses",
       "End a process, a whole group, or a process tree. You always see what will end and confirm first. Critical Windows processes can’t be ended",
       "Performance: graphs for CPU, memory, every disk, network, and GPU, with the temperatures of the CPU, disks, and GPU, and which apps use the most",

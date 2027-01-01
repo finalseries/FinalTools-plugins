@@ -270,6 +270,21 @@ pub fn host_now(key: &Key) -> Host {
     of.map_or(Host::Unsure(0, Doubt::Unread), |of| of.host.clone())
 }
 
+/// One of them, with how it is set where that is known.
+pub type Known = (Arc<Service>, Option<Arc<Config>>);
+
+/// All of them as they are now, each with how it is set. For whoever does not look at them for longer.
+pub fn once() -> Result<Vec<Known>, Lack> {
+    let mut manager = None;
+    let all = states(&mut manager)?;
+    let configs = configs(&mut manager)?;
+    let with = |of: Arc<Service>| {
+        let config = configs.get(&of.key).cloned();
+        (of, config)
+    };
+    Ok(all.all.into_iter().map(with).collect())
+}
+
 /// What is written of each that is there now.
 pub type Configs = HashMap<Key, Arc<Config>>;
 
