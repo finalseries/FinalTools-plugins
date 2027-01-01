@@ -242,14 +242,14 @@ impl Book {
     /// Takes away the copies that are on no canvas any more. Not while there is a canvas that cannot be read: nobody knows what
     /// is on that.
     pub fn sweep(&self) {
-        let mut used = Vec::new();
+        let mut used = std::collections::HashSet::new();
         for path in self.paths() {
             let Ok(board) = read(&path) else { return };
-            used.extend(board.files().map(String::from));
+            used.extend(board.files().map(std::ffi::OsString::from));
         }
         let all = fs::read_dir(self.folder.join("pictures"));
         for file in all.into_iter().flatten().flatten() {
-            if !used.iter().any(|u| file.file_name() == u.as_str()) {
+            if !used.contains(&file.file_name()) {
                 let _ = fs::remove_file(file.path());
             }
         }
@@ -576,8 +576,33 @@ pub mod tests {
         assert!(there(&extra));
         fs::write(&other, "{").unwrap();
         assert_eq!(read(&other), Err(Closed::Unreadable));
+        book.sweep();
+        assert!(there(&extra));
         *board.graph.text_mut(to).unwrap() = "别的".into();
         assert!(!board.right(to), "it says something else now");
+    }
+
+    #[test]
+    fn sweep_keeps_shared_and_older_pictures_by_exact_name() {
+        let folder = Folder::new();
+        let book = Book::new(&folder.0);
+        for name in ["猫.png", "é.png", "e\u{301}.png", "other.png"] {
+            fs::write(book.picture(name), b"picture").unwrap();
+        }
+        for older in ["é.png", "other.png"] {
+            let mut board = Board::new(Graph::default());
+            let id = board.graph.add(0., 0., draw("猫"));
+            let results = board.results.entry(id).or_default();
+            results.add(made(older, ""), false);
+            results.add(made("猫.png", ""), true);
+            book.save(&book.fresh(), &board).unwrap();
+        }
+
+        book.sweep();
+        for name in ["猫.png", "é.png", "other.png"] {
+            assert!(book.picture(name).exists());
+        }
+        assert!(!book.picture("e\u{301}.png").exists());
     }
 
     #[test]
