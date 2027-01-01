@@ -511,6 +511,19 @@ fn what_was_only_copied_can_be_had_again(cx: &mut TestAppContext) {
     assert!(look(&desk, cx).marks.is_empty());
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(look(&desk, cx), was);
+    // And the other way, with what was done to the next one.
+    cx.simulate_keystrokes("ctrl-z ctrl-y ctrl-y");
+    assert!(look(&desk, cx).marks.is_empty());
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(look(&desk, cx).marks.len(), 1);
+    assert!(desk.update(cx, |d, _| d.is_new()));
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(look(&desk, cx), was);
+    // What was done to the first one meanwhile is not lost by it.
+    pick(&desk, Tool::Pen, cx);
+    drag(&desk, (30., 200.), (120., 260.), cx);
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(look(&desk, cx).marks.len(), 2);
 }
 
 #[gpui::test]

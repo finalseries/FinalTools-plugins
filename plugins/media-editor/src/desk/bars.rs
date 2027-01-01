@@ -228,6 +228,7 @@ impl Desk {
             );
         let (can_undo, can_redo) = work.steps.can();
         let can_undo = can_undo || self.typing.is_some() || self.can_go_back();
+        let can_redo = can_redo || self.can_go_on();
         let free = self.saving.is_none();
         // One button is the one to press, and while something is chosen below that is there.
         let busy = matches!(self.tool, Some(Tool::Cut | Tool::Size));

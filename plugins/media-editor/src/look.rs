@@ -246,16 +246,24 @@ impl Look {
 
     /// The part that is seen, turned.
     fn part(&self) -> (u32, u32) {
+        self.turned(self.crop)
+    }
+
+    fn turned(&self, of: Area) -> (u32, u32) {
         match self.turns % 2 {
-            0 => (self.crop.w, self.crop.h),
-            _ => (self.crop.h, self.crop.w),
+            0 => (of.w, of.h),
+            _ => (of.h, of.w),
         }
     }
 
     /// How large the picture is that comes of it.
     pub fn size(&self) -> (u32, u32) {
+        self.sized(self.crop)
+    }
+
+    fn sized(&self, of: Area) -> (u32, u32) {
         let side = |n: u32| ((f64::from(n) * self.scale).round() as u32).max(1);
-        let (w, h) = self.part();
+        let (w, h) = self.turned(of);
         (side(w), side(h))
     }
 
@@ -339,6 +347,11 @@ impl Look {
 
     /// Leaves only this part of what comes of it.
     pub fn cut(&mut self, to: Rect) {
+        self.crop = self.left_by(to);
+    }
+
+    /// What would be left of the picture.
+    fn left_by(&self, to: Rect) -> Area {
         let (a, b) = (
             self.back((to.left, to.top)),
             self.back((to.right, to.bottom)),
@@ -351,30 +364,25 @@ impl Look {
         };
         let (x, w) = within(r.left, r.right, was.x, was.w);
         let (y, h) = within(r.top, r.bottom, was.y, was.h);
-        self.crop = Area { x, y, w, h };
+        Area { x, y, w, h }
     }
 
     /// A frame around the dots of the picture that are left by it: only whole ones can be.
     pub fn snapped(&self, to: Rect) -> Rect {
-        let mut cut = self.clone();
-        cut.cut(to);
-        let (a, size) = (cut.crop, (cut.crop.w as f32, cut.crop.h as f32));
-        let from = (a.x as f32, a.y as f32);
-        Rect::of(from, (from.0 + size.0, from.1 + size.1)).through(self.transform())
+        let left = self.left_by(to);
+        let from = (left.x as f32, left.y as f32);
+        let to = (from.0 + left.w as f32, from.1 + left.h as f32);
+        Rect::of(from, to).through(self.transform())
     }
 
     /// How large it is once it is cut so.
     pub fn size_of(&self, to: Rect) -> (u32, u32) {
-        let mut cut = self.clone();
-        cut.cut(to);
-        cut.size()
+        self.sized(self.left_by(to))
     }
 
     /// Whether such a frame leaves all of it.
     pub fn is_all(&self, to: Rect) -> bool {
-        let mut cut = self.clone();
-        cut.cut(to);
-        cut.crop == self.crop
+        self.left_by(to) == self.crop
     }
 
     pub fn turn(&mut self) {

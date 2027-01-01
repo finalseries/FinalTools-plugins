@@ -132,6 +132,8 @@ pub struct Desk {
     /// The one before, if that was only copied. It can be had again until the next one is replaced. Who closes the window is not
     /// asked about it: it was said when it was replaced, and is in the chat it was copied for.
     before: Option<Work>,
+    /// The next one, once the one before is there again.
+    after: Option<Work>,
     opening: Option<Task<()>>,
     saving: Option<Task<()>>,
     /// The window is to be closed once that is done.
@@ -187,6 +189,7 @@ impl Desk {
             pictures,
             work: None,
             before: None,
+            after: None,
             opening: None,
             saving: None,
             closes: false,
@@ -311,6 +314,7 @@ impl Desk {
                         if count > 1 {
                             desk.say(format!("这个文件里有 {count} 张图，打开的是第一张"), cx);
                         }
+                        desk.after = None;
                         // Something else may be on the clipboard by now, such as this picture.
                         if let Some(was) = was.filter(|w| w.is_copied() && !w.is_filed()) {
                             desk.before = Some(was);
@@ -423,6 +427,12 @@ impl Desk {
         }
     }
 
+    /// Nothing is left to be done again to this one, and then comes the next. Not if this one would be lost by it.
+    fn can_go_on(&self) -> bool {
+        let done = |w: &Work| !w.steps.can().1;
+        self.after.is_some() && !self.is_new() && self.work.as_ref().is_some_and(done)
+    }
+
     /// The frame is around all of it.
     fn cuts_nothing(&self) -> bool {
         let both = self.cut.zip(self.look());
@@ -455,8 +465,17 @@ impl Desk {
             window.focus(&self.focus, cx);
             return cx.notify();
         }
-        if !on && self.opening.is_none() && self.can_go_back() {
-            self.work = self.before.take();
+        let goes = if on {
+            self.can_go_on()
+        } else {
+            self.can_go_back()
+        };
+        if goes && self.opening.is_none() {
+            let (next, last) = match on {
+                true => (self.after.take(), &mut self.before),
+                false => (self.before.take(), &mut self.after),
+            };
+            *last = std::mem::replace(&mut self.work, next);
             self.view = View::default();
             self.note = None;
             return self.pick(None, window, cx);
@@ -718,7 +737,8 @@ impl Desk {
 
     /// What is done to this picture: another one may be there meanwhile.
     fn of(&mut self, source: &Arc<Source>) -> Option<&mut Work> {
-        let mut all = self.work.iter_mut().chain(&mut self.before);
+        let all = [&mut self.work, &mut self.before, &mut self.after];
+        let mut all = all.into_iter().flatten();
         all.find(|w| Arc::ptr_eq(&w.source, source))
     }
 
