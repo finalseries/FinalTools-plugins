@@ -25,8 +25,10 @@ impl Shell {
     pub(super) fn begin_or_end_served(&mut self) {
         let is_looking =
             self.is_looking() || self.is_looking_at_links() || self.is_looking_at_programs();
-        // What the tests find is not to depend on the computer, and the trial shows what was made up.
+        // What the tests find is not to depend on the computer, and the trial shows what was made up, unless it is for that.
         let is_real = cfg!(not(any(test, feature = "trial")));
+        #[cfg(all(feature = "trial", not(test)))]
+        let is_real = is_real || crate::trial::wants("heat-real");
         if !(is_real && is_looking && self.is_reading_as_administrator()) {
             self.served = Served::default();
             return;

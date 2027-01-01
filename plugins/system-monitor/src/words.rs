@@ -534,6 +534,8 @@ words! {
     NOT_ENDED_ALONE = "没有打开确认框：这个进程已经没有下层进程。";
     /// Without an administrator's rights.
     MAY_BE_REFUSED = "在设置里打开“用管理员身份读取”后也许可以，但仍可能被拒绝；说明在“关于”页。";
+    /// With them, when what the service reads has not come yet.
+    MAY_BE_LATE = "管理员读取已经打开，可能还没有读到它，请稍后再试一次。";
     REFUSED_ALWAYS = "已经是管理员身份，但 Windows 仍然拒绝。";
 
     // What came of it.

@@ -311,7 +311,9 @@ fn why_it_is_refused_is_told_and_nothing_is_asked(cx: &mut TestAppContext) {
         name: outside("x.exe"),
         why,
     };
+    let can_act = std::cell::Cell::new(false);
     let mut refused = |all: Vec<Refusal>| {
+        shell.update(cx, |s, _| s.has_acts = can_act.get());
         press(&shell, cx, "processes-end");
         planned(&shell, cx, Err(NoPlan::Refused(all)));
         assert_eq!(asks(&shell, cx), None);
@@ -334,6 +336,12 @@ fn why_it_is_refused_is_told_and_nothing_is_asked(cx: &mut TestAppContext) {
     assert!(text.contains("无法确认它是否受保护") && !text.contains("关键"));
     assert!(text.contains(words::MAY_BE_REFUSED.text().as_str()));
     assert_eq!(does, [Does::About, Does::Dismiss]);
+    // Nobody is told to turn on what is on.
+    can_act.set(true);
+    let (text, _) = refused(vec![refusal(7, Why::Unsure(Lack::Administrator))]);
+    assert!(text.contains(words::MAY_BE_LATE.text().as_str()));
+    assert!(!text.contains(words::MAY_BE_REFUSED.text().as_str()));
+    can_act.set(false);
     let many = vec![
         refusal(7, Why::Kept(Kept::Critical)),
         refusal(8, Why::Unknown),

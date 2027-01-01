@@ -256,7 +256,8 @@ fn clause(text: &str) -> SharedString {
     text.trim_end_matches('\u{3002}').to_owned().into()
 }
 
-fn refused(all: Vec<Refusal>) -> Told {
+/// `can_act`: it is read as an administrator already, and only that has not come yet.
+fn refused(all: Vec<Refusal>, can_act: bool) -> Told {
     let may_be_let = all
         .iter()
         .any(|r| r.why == Why::Unsure(Lack::Administrator));
@@ -266,7 +267,10 @@ fn refused(all: Vec<Refusal>) -> Told {
     }
     .to_string();
     if may_be_let {
-        text.push_str(&words::MAY_BE_REFUSED.text());
+        text.push_str(&match can_act {
+            true => words::MAY_BE_LATE.text(),
+            false => words::MAY_BE_REFUSED.text(),
+        });
     }
     let lines = all.iter().map(|r| Line {
         cell: vec![
@@ -776,7 +780,7 @@ impl Shell {
             Ok(plan) => Arc::new(plan),
             Err(why) => {
                 let told = match why {
-                    NoPlan::Refused(all) => refused(all),
+                    NoPlan::Refused(all) => refused(all, self.can_act()),
                     NoPlan::Gone => plain(words::NOT_ENDED_GONE.text()),
                     NoPlan::Still => plain(words::NOT_ENDED_STILL.text()),
                     NoPlan::Alone => plain(words::NOT_ENDED_ALONE.text()),
