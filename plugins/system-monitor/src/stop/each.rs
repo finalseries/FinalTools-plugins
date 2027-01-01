@@ -118,10 +118,11 @@ mod tests {
         let all = many(100);
         let done = each(&all, began + WHOLE, |n| {
             if n % 20 == 0 {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(30));
             }
         });
-        assert!(began.elapsed() < Duration::from_millis(4800));
+        // Well before any of them would have ended, and with room for a computer that is busy.
+        assert!(began.elapsed() < Duration::from_secs(9));
         for (n, is) in done.iter().enumerate() {
             assert_eq!(is.is_none(), n % 20 == 0, "{n}");
         }
@@ -136,8 +137,8 @@ mod tests {
         assert!(each(&many(50), Instant::now(), |n| *n)
             .iter()
             .all(Option::is_none));
-        let until = Instant::now() + Duration::from_millis(200);
-        let done = each(&many(4000), until, |_| {
+        let until = Instant::now() + Duration::from_secs(1);
+        let done = each(&many(8000), until, |_| {
             std::thread::sleep(Duration::from_millis(1));
             Instant::now()
         });

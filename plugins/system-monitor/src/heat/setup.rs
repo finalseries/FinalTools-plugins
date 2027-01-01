@@ -94,13 +94,14 @@ pub fn driver() -> Option<(bool, bool)> {
     Some((is, number(PAWNIO_KEY, OURS).ok()? == Some(1)))
 }
 
-/// Whether the service was put there by a program before this one. Anybody may see that. None when it cannot be told.
-pub fn is_older() -> Option<bool> {
-    Some(is_before(number(OWN_KEY, w!("Edition")).ok()?))
+/// Whether the service was put there by a program before this one. Anybody may see that. One that cannot be told is taken for
+/// older: nothing is said to be read that may not be, and putting it there anew does no harm.
+pub fn is_older() -> bool {
+    is_before(number(OWN_KEY, w!("Edition")))
 }
 
-fn is_before(edition: Option<u32>) -> bool {
-    edition.is_none_or(|of| of < EDITION)
+fn is_before(edition: windows::core::Result<Option<u32>>) -> bool {
+    !edition.is_ok_and(|of| of.is_some_and(|of| of >= EDITION))
 }
 
 fn go(does: impl FnOnce(&Windows, &Path, &Path) -> Outcome) -> Outcome {
@@ -576,10 +577,14 @@ mod tests {
     /// They are given on unchanged: the driver's setup as its maker published it, and the modules as they were signed.
     #[test]
     fn what_has_no_number_or_a_lower_one_is_older() {
-        assert!(is_before(None), "0.2.0");
-        assert!(is_before(Some(EDITION - 1)));
-        assert!(!is_before(Some(EDITION)));
-        assert!(!is_before(Some(EDITION + 1)), "of a later program");
+        assert!(is_before(Ok(None)), "0.2.0");
+        assert!(is_before(Ok(Some(EDITION - 1))));
+        assert!(!is_before(Ok(Some(EDITION))));
+        assert!(!is_before(Ok(Some(EDITION + 1))), "of a later program");
+        assert!(
+            is_before(Err(ERROR_SERVICE_REQUEST_TIMEOUT.into())),
+            "not told"
+        );
     }
 
     #[test]

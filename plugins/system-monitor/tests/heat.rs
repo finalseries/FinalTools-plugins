@@ -76,11 +76,21 @@ fn it_is_offered_once_and_no_is_an_answer() {
     person.closes();
 }
 
+/// As when another account has put it there: this person is told what it is for, and Windows has nothing to ask.
 #[test]
-fn it_is_not_offered_where_it_is() {
+fn where_it_is_already_the_person_is_told_all_the_same() {
     let place = Place::new("heat-there");
     place.wish("heat-offer");
     place.wish_with("heat-tenths", "515");
+    let person = place.open(exe());
+    person.waits_for(&t(words::READER_THERE), LONG);
+    assert!(!has_button(&person, words::HEAT));
+    person.answers(words::READER_ASK, words::READER_GO);
+    person.waits_for(&t(words::READER_INSTALLED), LONG);
+    until("it is kept", LONG, || was_asked(&place).then_some(()));
+    person.closes();
+    assert!(place.said("heat-asked.txt").is_empty());
+
     let person = place.open(exe());
     pause(3000);
     assert!(!person.finds(&t(words::READER_ASK)));

@@ -1275,7 +1275,7 @@ words! {
     READER_IS_OFF = "已关闭。只看得到你自己账号的程序，网络是估算";
     READER_IS_OFF_THERE = "已关闭，服务还在这台电脑上，但不会运行";
     READER_MISSING = "读取服务还没有安装，现在用一般权限读取";
-    READER_OLDER = "读取服务是旧版，更新前用一般权限读取";
+    READER_OLDER = "读取服务是旧版，或无法确认版本。更新前用一般权限读取";
     READER_INSTALLING = "正在安装读取服务。请在 Windows 的询问里选择是否允许";
     READER_REMOVING = "正在移除读取服务。请在 Windows 的询问里选择是否允许";
     READER_INSTALLED = "已打开管理员。";
@@ -1297,6 +1297,7 @@ words! {
     READER_ONLY_WHAT = "由一个小服务读取，只在系统监控开着时运行，不接受任何指令";
     READER_HEAT_WHAT = "会另外装上开源的 PawnIO 驱动，可以不装";
     READER_ONCE = "接下来 Windows 会问一次，发布者显示为“未知”。之后打开不再问，设置里随时可以关掉。";
+    READER_THERE = "读取服务已经在这台电脑上，Windows 不会再问。设置里随时可以关掉。";
     READER_GO = "继续";
     READER_LATER = "先不用";
     READER_OFF = "关闭";

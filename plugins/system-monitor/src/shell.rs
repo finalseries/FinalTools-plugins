@@ -242,8 +242,11 @@ enum Question {
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
     /// To read as an administrator, and whether with the temperature of the processor, where there is any use in that. The only
-    /// one that comes by itself, and once.
-    Reader(Option<bool>),
+    /// one that comes by itself, and once: also where another account has put the service there, as `is_there` says.
+    Reader {
+        heat: Option<bool>,
+        is_there: bool,
+    },
 }
 
 struct Asking {
@@ -920,7 +923,7 @@ impl Shell {
         let back = controls.focused(window);
         // Nothing is lost by this one, and Windows asks again.
         let first = match question {
-            Question::Reader(_) => controls::CONFIRM,
+            Question::Reader { .. } => controls::CONFIRM,
             _ => controls::CANCEL,
         };
         let first = controls.handle(first, cx);
@@ -964,7 +967,7 @@ impl Shell {
         if let Some(Question::History(asked)) = &question {
             self.history_not_confirmed(asked);
         }
-        if matches!(question, Some(Question::Reader(_))) {
+        if matches!(question, Some(Question::Reader { .. })) {
             self.reader_refused(window, cx);
         }
         question
@@ -1022,8 +1025,8 @@ impl Shell {
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
-            Some(Question::Reader(with_heat)) => {
-                self.reader_agreed(with_heat == Some(true), window, cx);
+            Some(Question::Reader { heat, .. }) => {
+                self.reader_agreed(heat == Some(true), window, cx);
             }
             Some(Question::Leave(_)) => {
                 self.answered_before_the_end(true);

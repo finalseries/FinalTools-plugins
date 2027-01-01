@@ -681,7 +681,7 @@ impl Shell {
                 Some(words::END_CONFIRM),
                 words::CANCEL,
             ),
-            Question::Reader(_) => (
+            Question::Reader { .. } => (
                 words::READER_ASK,
                 words::READER_ASK_WHAT.text(),
                 Some(words::READER_GO),
@@ -745,7 +745,7 @@ impl Shell {
         });
         // The one the keyboard is at is the one that stands out.
         let reader = match &asking.question {
-            Question::Reader(with_heat) => Some(self.reader_lines(*with_heat, cx)),
+            Question::Reader { heat, is_there } => Some(self.reader_lines(*heat, *is_there, cx)),
             _ => None,
         };
         let is_offer = reader.is_some();
@@ -824,7 +824,10 @@ impl Shell {
                     words::READER_LINKS_WHAT,
                     words::READER_ONLY,
                     words::READER_ONLY_WHAT,
-                    words::READER_ONCE,
+                    super::heat::once(matches!(
+                        asking.question,
+                        Question::Reader { is_there: true, .. }
+                    )),
                 ];
                 let all: Vec<_> = all.iter().map(|w| w.text().to_string()).collect();
                 format!("{title} {what} {}", all.join(" "))

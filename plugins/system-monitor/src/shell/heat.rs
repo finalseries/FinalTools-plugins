@@ -46,6 +46,14 @@ pub(super) fn why_not(of: Outcome) -> Option<Word> {
     })
 }
 
+/// What comes after the person agrees.
+pub(super) fn once(is_there: bool) -> Word {
+    match is_there {
+        true => words::READER_THERE,
+        false => words::READER_ONCE,
+    }
+}
+
 /// `opens`: it was so that the service comes.
 fn said(verb: Verb, opens: bool, outcome: Outcome) -> SharedString {
     let failed = match verb {
@@ -109,8 +117,9 @@ impl Shell {
         self.begin_or_end_served();
     }
 
-    /// Once, when it is not there or is an older one, and only to somebody who can see it. Whoever has answered is not asked again: it is in the
-    /// settings.
+    /// Once for each person, and only to somebody who can see it: where there is no service, or an older one, it is to be put
+    /// there; where another account has done that, this one is told all the same. Whoever has answered is not asked again: it
+    /// is in the settings.
     pub(super) fn offer_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_open = !self.settings.is_locked() && self.settings.value(READER_ASKED) == 0;
         let is_free = self.asking.is_none() && !self.closing && !self.minimized;
@@ -118,9 +127,12 @@ impl Shell {
         // The tests are not to be stopped by it.
         #[cfg(feature = "trial")]
         let is_wanted = is_wanted && crate::trial::wants("heat-offer");
-        if is_wanted && self.has_reader() == Some(false) && self.is_reading_as_administrator() {
-            let with_heat = client::is_possible().then_some(true);
-            self.ask(Question::Reader(with_heat), window, cx);
+        if !is_wanted || !self.is_reading_as_administrator() {
+            return;
+        }
+        if let Some(is_there) = self.has_reader() {
+            let heat = (!is_there && client::is_possible()).then_some(true);
+            self.ask(Question::Reader { heat, is_there }, window, cx);
         }
     }
 
@@ -138,6 +150,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.change(READER_ASKED, 1, window, cx);
+        // Nothing is to be put there, and Windows has nothing to ask.
+        if client::is_of_now() {
+            return self.is_done(words::READER_INSTALLED.text());
+        }
         let verb = match with_heat {
             true => Verb::Install,
             false => Verb::Reader,
@@ -303,6 +319,7 @@ impl Shell {
     pub(super) fn reader_lines(
         &self,
         with_heat: Option<bool>,
+        is_there: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let faint = color(self.colors().faint);
@@ -334,7 +351,7 @@ impl Shell {
         all.extend(with_heat.map(|is| {
             let does = |this: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
                 if let Some(asking) = &mut this.asking {
-                    if let Question::Reader(Some(is)) = &mut asking.question {
+                    if let Question::Reader { heat: Some(is), .. } = &mut asking.question {
                         *is = !*is;
                     }
                 }
@@ -352,7 +369,7 @@ impl Shell {
         let once = div()
             .text_xs()
             .text_color(faint)
-            .child(words_of("reader-once", words::READER_ONCE.text()));
+            .child(words_of("reader-once", once(is_there).text()));
         div()
             .pt_2()
             .flex()

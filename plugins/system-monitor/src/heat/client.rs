@@ -182,12 +182,7 @@ pub fn is_of_now() -> bool {
     if let Some(now) = made_up() {
         return now != Now::Missing;
     }
-    is_in_place() && !is_older()
-}
-
-/// What cannot be told is not held against it.
-fn is_older() -> bool {
-    super::setup::is_older() == Some(true)
+    is_in_place() && !super::setup::is_older()
 }
 
 /// In degrees.
@@ -311,7 +306,7 @@ fn listen(found: &mut dyn FnMut()) -> Option<()> {
         Ok(None) => return None,
         Err(_) => return Some(()),
     };
-    if is_older() {
+    if super::setup::is_older() {
         return None;
     }
     let Some(process) = service.runs(BEGINS) else {
