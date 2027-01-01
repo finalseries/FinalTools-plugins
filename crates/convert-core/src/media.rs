@@ -50,8 +50,10 @@ struct About {
     format: String,
     seconds: Option<f64>,
     pictures: Option<Stream>,
-    /// They lie on their side, and whoever shows them turns them.
+    /// They are not kept as they are seen: whoever shows them turns them.
     is_turned: bool,
+    /// Onto another side, so that the width is the height.
+    is_on_side: bool,
     sounds: Vec<Stream>,
     /// The picture that goes with sound.
     cover: Option<Stream>,
@@ -110,7 +112,8 @@ impl About {
                 is_film = about.add(rest);
             } else if let Some(rest) = FACT[3..].iter().find_map(|f| line.strip_prefix(f)) {
                 let degrees = rest.split(' ').next()?.parse::<f64>().unwrap_or(0.);
-                about.is_turned |= is_film && (degrees.abs() - 90.).abs() < 45.;
+                about.is_turned |= is_film;
+                about.is_on_side |= is_film && (degrees.abs() - 90.).abs() < 45.;
             }
         }
         is_there.then_some(about)
@@ -147,7 +150,7 @@ impl About {
     fn size(&self) -> Option<(u32, u32)> {
         let ((wide, high), dot) = self.pictures.as_ref()?.size()?;
         let wide = (f64::from(wide) * dot).round().max(1.) as u32;
-        Some(if self.is_turned {
+        Some(if self.is_on_side {
             (high, wide)
         } else {
             (wide, high)
@@ -410,7 +413,10 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
                 To::Flac if from.is(&["flac"]) => "-c:a copy",
                 To::Flac if is_fine => "-c:a flac -sample_fmt s32",
                 To::Flac => "-c:a flac -sample_fmt s16",
-                To::Aac if from.is(&["aac"]) => "-c:a copy",
+                // Of the others that kind of file has no way to say what they are.
+                To::Aac if ["aac (LC)", "aac (HE-AAC"].iter().any(|k| from.said.starts_with(k)) => {
+                    "-c:a copy"
+                }
                 To::Aac => "-c:a aac -b:a 256k",
                 To::Ogg if from.is(&["vorbis"]) => "-c:a copy",
                 To::Ogg => "-c:a libvorbis -q:a 6",
@@ -446,7 +452,10 @@ fn film(all: &mut Words, about: &About, from: &Stream, to: To, look: Option<&str
         .any(|p| from.said.contains(p));
     let is_usual = is_plain && from.is(&["h264"]) && !about.is_hdr();
     let is_right = match to {
-        To::Mp4 | To::Flv => is_usual,
+        To::Mp4 => is_usual,
+        // Neither says to all who show it that it is to be turned.
+        To::Flv | To::Mkv if about.is_turned => false,
+        To::Flv => is_usual,
         // Both are for those who go on with it.
         To::Mov => is_usual || from.is(&["hevc", "prores"]),
         To::Mkv => from.is(&[
@@ -520,23 +529,8 @@ fn film(all: &mut Words, about: &About, from: &Stream, to: To, look: Option<&str
         all.say(&format!("-c:a{one} {how}"));
     }
     if to == To::Mkv {
-        let known = [
-            "mov_text",
-            "subrip",
-            "ass",
-            "webvtt",
-            "dvd_subtitle",
-            "hdmv_pgs_subtitle",
-            "dvb_subtitle",
-        ];
-        let texts = about.texts.iter().filter(|t| t.is(&known));
-        for (n, text) in texts.enumerate() {
+        for (n, (text, how)) in about.texts.iter().filter_map(subtitle).enumerate() {
             all.map(text);
-            let how = if text.is(&["mov_text"]) {
-                "srt"
-            } else {
-                "copy"
-            };
             all.say(&format!("-c:s:{n} {how}"));
         }
     }
@@ -548,6 +542,38 @@ fn film(all: &mut Words, about: &About, from: &Stream, to: To, look: Option<&str
         To::Flv => "-f flv",
         _ => "-f matroska",
     });
+}
+
+/// How one goes into an MKV, if FFmpeg can read it or there is a place for it as it is.
+fn subtitle(text: &Stream) -> Option<(&Stream, &'static str)> {
+    let as_it_is = [
+        "subrip",
+        "ass",
+        "webvtt",
+        "dvd_subtitle",
+        "hdmv_pgs_subtitle",
+        "dvb_subtitle",
+    ];
+    let as_words = [
+        "mov_text",
+        "eia_608",
+        "text",
+        "microdvd",
+        "subviewer",
+        "subviewer1",
+        "sami",
+        "realtext",
+        "jacosub",
+        "mpl2",
+        "stl",
+        "pjs",
+        "vplayer",
+    ];
+    match (text.is(&as_it_is), text.is(&as_words)) {
+        (true, _) => Some((text, "copy")),
+        (_, true) => Some((text, "srt")),
+        _ => None,
+    }
 }
 
 /// Neither of the two kinds takes a side of an odd number of dots.
@@ -744,7 +770,7 @@ At least one output file must be specified";
         let about = About::read(PHONE).unwrap();
         assert!(about.has("mov") && about.is_hdr());
         assert_eq!(about.seconds, Some(64.5));
-        assert!(about.is_turned);
+        assert!(about.is_turned && about.is_on_side);
         assert_eq!(about.size(), Some((1080, 1920)));
         let (pictures, sound) = (about.pictures.unwrap(), &about.sounds[0]);
         assert_eq!((pictures.number, &*pictures.codec), (0, "hevc"));
@@ -803,6 +829,10 @@ At least one output file must be specified";
              Stream #0:4[0x5](und): Subtitle: mov_text (tx3g)\n  Stream #0:2",
         );
         let mkv = told(&said, To::Mkv).remove(0);
+        // It lies on its side.
+        assert!(mkv.contains("libx264") && mkv.contains("tonemap"), "{mkv}");
+        let straight = said.replace("Display Matrix", "Something");
+        let mkv = told(&straight, To::Mkv).remove(0);
         let all = "-map 0:0 -c:v copy -map 0:1 -c:a:0 copy -map 0:3 -c:a:1 aac -b:a 192k \
             -map 0:4 -c:s:0 srt -f matroska";
         assert_eq!(mkv, all);
@@ -810,6 +840,47 @@ At least one output file must be specified";
         assert!(mov.contains("-c:v copy -tag:v hvc1") && !mov.contains("0:3"));
         let flv = told(&said, To::Flv).remove(0);
         assert!(flv.contains("tonemap") && flv.ends_with("-f flv"));
+    }
+
+    #[test]
+    fn what_has_to_be_turned_is_turned_where_nobody_would_be_told() {
+        let usual = "h264 (High), yuv420p(tv, bt709)";
+        let phone = PHONE.replace(
+            "hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67)",
+            usual,
+        );
+        assert!(phone.contains(usual));
+        for (to, is_copied) in [
+            (To::Flv, false),
+            (To::Mkv, false),
+            (To::Mp4, true),
+            (To::Mov, true),
+        ] {
+            for degrees in ["-90.00", "180.00"] {
+                let said = phone.replace("-90.00", degrees);
+                assert_eq!(
+                    told(&said, to)[0].contains("-c:v copy"),
+                    is_copied,
+                    "{to:?}"
+                );
+            }
+            let straight = phone.replace("Display Matrix", "Something");
+            assert!(told(&straight, to)[0].contains("-c:v copy"));
+        }
+    }
+
+    #[test]
+    fn only_what_an_aac_file_can_name_is_taken_over_into_one() {
+        for (kind, is_copied) in [
+            ("LC", true),
+            ("HE-AACv2", true),
+            ("ELD", false),
+            ("LD", false),
+        ] {
+            let said = PHONE.replace("aac (LC)", &format!("aac ({kind})"));
+            let aac = told(&said, To::Aac).remove(0);
+            assert_eq!(aac.contains("-c:a copy"), is_copied, "{kind}");
+        }
     }
 
     #[test]

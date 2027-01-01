@@ -268,6 +268,8 @@ fn a_film_gets_another_size_or_is_turned() {
     has(&room.made(&film, To::Turned(45)), &[", 176x17"]);
     let same = room.all(&film, To::Sized(160, 90, false)).0.unwrap();
     assert_eq!(same, film);
+    let none = room.all(&film, To::Sized(1, 1, false)).0;
+    assert!(matches!(none, Err(Failed::Unfit)));
     let far = To::Sized(20_000, 20_000, true);
     assert!(matches!(room.all(&film, far).0, Err(Failed::TooLarge)));
     let names = ["a-180°", "a-320×180", "a-45°", "a-50%", "a-90°", "a"];
@@ -282,6 +284,11 @@ fn a_film_gets_another_size_or_is_turned() {
         .output()
         .unwrap();
     assert!(done.status.success(), "{done:?}");
+    for to in [To::Flv, To::Mkv] {
+        let made = room.made(&phone, to);
+        has(&made, &[", 90x160"]);
+        assert!(!made.contains("rotation of"), "{made}");
+    }
     let half = room.made(&phone, To::Scaled(50));
     has(&half, &["Input #0, mov", ", 44x80"]);
     assert!(!half.contains("rotation of"), "{half}");

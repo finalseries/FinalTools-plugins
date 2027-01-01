@@ -142,6 +142,9 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             let (Some(wide), Some(high)) = (whole(wide), whole(high)) else {
                 return Err("填宽和高，单位是像素".into());
             };
+            if about.is_film && wide.min(high) < 2 {
+                return Err("视频每边至少 2 像素".into());
+            }
             if let Some(why) = &about.unread {
                 return Err(why.clone());
             }
@@ -160,7 +163,7 @@ pub fn will(typed: &Typed, about: &About) -> Result<Will, String> {
             };
             let made = within(size, (wide, high));
             fits(made)?;
-            if about.made(made) == about.made(size) {
+            if about.made(made) == size {
                 return Err("和原来一样大".into());
             }
             Ok(Will {
@@ -227,7 +230,13 @@ mod tests {
         assert_eq!((made.to, &*made.size), (to, "1000 × 562"));
         assert!(will(&Typed::Percent("400"), &film).is_ok());
         assert!(will(&Typed::Sides("9000", "9000"), &film).is_err());
+        let odd = will(&Typed::Sides("1918", "1078"), &film).unwrap();
+        assert_eq!(odd.size, "1918 × 1078");
+        film.size = Some((1920, 1080));
+        assert!(will(&Typed::Sides("1920", "1080"), &film).is_err());
+        assert!(will(&Typed::Sides("1", "1"), &film).is_err());
         (film.size, film.is_unknown) = (None, true);
+        assert!(will(&Typed::Sides("1", "720"), &film).is_err());
         let made = will(&Typed::Sides("1280", "720"), &film).unwrap();
         assert_eq!(made.to, To::Sized(1280, 720, false));
         assert_eq!(made.says + &made.size, "不超过1280 × 720");

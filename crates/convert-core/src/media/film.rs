@@ -31,6 +31,10 @@ pub fn change(program: &Path, from: &Path, to: To, go: &Go, tell: &dyn Fn(f32)) 
             )
         }
         To::Sized(wide, high, grows) => {
+            // There is none of so few dots.
+            if wide.min(high) < 2 {
+                return Err(Failed::Unfit);
+            }
             if !grows && size.0 <= wide && size.1 <= high {
                 return Ok(from.into());
             }
@@ -38,6 +42,10 @@ pub fn change(program: &Path, from: &Path, to: To, go: &Go, tell: &dyn Fn(f32)) 
             (format!("-{}×{}", size.0, size.1), scale(size)?)
         }
         To::Turned(degrees) => {
+            let turned = turned(size, degrees);
+            if turned.0.max(turned.1) > SIDE {
+                return Err(Failed::TooLarge);
+            }
             let turn = match degrees {
                 90 => "transpose=clock".into(),
                 180 => "hflip,vflip".into(),
@@ -101,6 +109,14 @@ pub fn even(size: (u32, u32)) -> (u32, u32) {
     (even(size.0), even(size.1))
 }
 
+/// The size of what has it in it, turned.
+fn turned(size: (u32, u32), degrees: u16) -> (u32, u32) {
+    let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+    let (wide, high) = (f64::from(size.0), f64::from(size.1));
+    let side = |a: f64, b: f64| (a.abs() + b.abs()).round() as u32;
+    even((side(wide * cos, high * sin), side(wide * sin, high * cos)))
+}
+
 /// To this size, and dots that are as wide as high.
 fn scale((wide, high): (u32, u32)) -> Result<String> {
     if wide.max(high) > SIDE {
@@ -123,8 +139,7 @@ struct Plan {
 impl Plan {
     fn new(about: &About, size: (u32, u32), seconds: f64, bytes: u64) -> Option<Plan> {
         let all = bytes as f64 * 8. / 1000. / seconds;
-        // What says where everything is in the file.
-        // And it is not always kept to exactly.
+        // Part of it says where everything is in the file, and it is not always kept to exactly.
         let all = all - (all * 0.03).max(8.);
         let sound = match about.sounds.is_empty() {
             true => 0,
@@ -340,6 +355,15 @@ mod tests {
         about.add(&format!("0: Video: h264, yuv420p, {said}"));
         about.add("1: Audio: aac, 48000 Hz, stereo");
         Plan::new(&about, size, seconds, mega << 20)
+    }
+
+    #[test]
+    fn what_is_turned_may_need_more_room() {
+        assert_eq!(turned((1920, 1080), 90), (1080, 1920));
+        assert_eq!(turned((1920, 1080), 180), (1920, 1080));
+        assert_eq!(turned((1920, 1080), 270), (1080, 1920));
+        let (wide, high) = turned((7680, 4320), 45);
+        assert!(wide > SIDE && high > SIDE);
     }
 
     #[test]
