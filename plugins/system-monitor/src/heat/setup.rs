@@ -5,8 +5,11 @@
 //! person's can write to; and what stays is in a folder only administrators can write to. A driver that somebody else has
 //! put there before is used and stays when ours goes.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,14 +17,13 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::Win32::Storage::FileSystem::{
-    GetFinalPathNameByHandleW, MoveFileExW, FILE_NAME_NORMALIZED, FILE_NAME_OPENED,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, MOVEFILE_DELAY_UNTIL_REBOOT, VOLUME_NAME_NT,
+    FileIdInfo, GetFileInformationByHandleEx, MoveFileExW, FILE_ID_INFO, FILE_SHARE_READ,
+    MOVEFILE_DELAY_UNTIL_REBOOT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -151,30 +153,42 @@ impl Hands for Windows {
 }
 
 /// Whether this is the file that was loaded there. Windows has the name that one is called by now, also after it was renamed
-/// and another one put in its place. As it may have been loaded by a short name, the one the file was opened by counts too.
-fn is_mapped(module: HMODULE, file: &File) -> windows::core::Result<bool> {
-    let mut loaded = vec![0; 32768];
-    // SAFETY: the place outlives the call.
-    let long = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), module.0, &mut loaded) };
-    if long == 0 {
-        return Err(windows::core::Error::from_thread());
-    }
-    loaded.truncate(long as usize);
-    for form in [FILE_NAME_NORMALIZED, FILE_NAME_OPENED] {
-        let form = GETFINALPATHNAMEBYHANDLE_FLAGS(form.0 | VOLUME_NAME_NT.0);
-        let mut opened = vec![0; 32768];
-        let handle = HANDLE(file.as_raw_handle());
-        // SAFETY: the file is open, and the place outlives the call.
-        let long = unsafe { GetFinalPathNameByHandleW(handle, &mut opened, form) } as usize;
-        if long == 0 || long > opened.len() {
-            return Err(windows::core::Error::from_thread());
+/// and another one put in its place. That may be a short name or have other capitals, so the files are compared and not their
+/// names. This one is to be open in a way that nobody can rename it.
+fn is_mapped(module: HMODULE, file: &File) -> io::Result<bool> {
+    let name = || {
+        let mut name = vec![0; 32768];
+        // SAFETY: the place outlives the call.
+        let long = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), module.0, &mut name) };
+        match long {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(OsString::from_wide(&name[..long as usize])),
         }
-        // SAFETY: both outlive the call.
-        if unsafe { CompareStringOrdinal(&loaded, &opened[..long], true) } == CSTR_EQUAL {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    };
+    let loaded = name()?;
+    let mut path = OsString::from(r"\\?\GLOBALROOT");
+    path.push(&loaded);
+    let there = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)?;
+    // Another one may have been put there meanwhile; from now on none can.
+    Ok(name()? == loaded && number_of(&there)? == number_of(file)?)
+}
+
+/// No two files that are there at the same time have the same.
+fn number_of(file: &File) -> io::Result<(u64, [u8; 16])> {
+    let mut is = FILE_ID_INFO::default();
+    // SAFETY: the file is open, and the structure is as long as said and outlives the call.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&raw mut is).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }?;
+    Ok((is.VolumeSerialNumber, is.FileId.Identifier))
 }
 
 /// Runs its own setup, from where nobody can put anything beside it, and waits however long it takes: until it has ended it
@@ -527,9 +541,9 @@ mod tests {
     #[test]
     fn what_was_loaded_is_known_whatever_it_is_called() {
         use std::fs;
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows::Win32::Storage::FileSystem::*;
         use windows::Win32::System::LibraryLoader::*;
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
         let temp = crate::disk::tests::Temp::new();
         let at = |name: &str| temp.0.join(name);
         let open = |path: &Path| File::options().read(true).share_mode(1).open(path).unwrap();
@@ -543,7 +557,11 @@ mod tests {
         let this = open(&std::env::current_exe().unwrap());
         assert!(Windows.is_running(&this).is_ok_and(|is| is));
         let (own, other) = (at("the program.dll"), at("another one.dll"));
-        fs::copy(r"C:\Windows\System32\version.dll", &own).unwrap();
+        let mut system = [0; 1024];
+        // SAFETY: the place outlives the call.
+        let long = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
+        let system = PathBuf::from(String::from_utf16_lossy(&system[..long]));
+        fs::copy(system.join("version.dll"), &own).unwrap();
         fs::copy(&own, &other).unwrap();
         let (module, place) = load(&own);
         assert!(is_mapped(place, &open(&own)).unwrap());
@@ -558,10 +576,46 @@ mod tests {
         let short = PathBuf::from(String::from_utf16_lossy(&short[..long as usize]));
         let (by_short, place) = load(&short);
         assert!(is_mapped(place, &open(&short)).unwrap(), "{short:?}");
-        // SAFETY: loaded above, and let go of once.
-        unsafe {
-            FreeLibrary(module).unwrap();
-            FreeLibrary(by_short).unwrap();
+        let capitals = at("THE PROGRAM.DLL");
+        let (by_capitals, place) = load(&capitals);
+        assert!(is_mapped(place, &open(&capitals)).unwrap());
+
+        // A folder where such names are those of two files. Not every Windows can have one.
+        let folder = at("exact");
+        fs::create_dir(&folder).unwrap();
+        let exact = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
+        let set = File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&folder)
+            .unwrap();
+        // SAFETY: the folder is open, and the structure is as long as said and outlives the call.
+        let is_exact = unsafe {
+            SetFileInformationByHandle(
+                HANDLE(set.as_raw_handle()),
+                FileCaseSensitiveInfo,
+                (&raw const exact).cast(),
+                size_of_val(&exact) as u32,
+            )
+        };
+        drop(set);
+        let mut modules = vec![module, by_short, by_capitals];
+        match is_exact {
+            Ok(()) => {
+                let (small, large) = (folder.join("own.dll"), folder.join("OWN.dll"));
+                fs::copy(&own, &small).unwrap();
+                let (module, place) = load(&small);
+                modules.push(module);
+                fs::rename(&small, &large).unwrap();
+                fs::copy(&own, &small).unwrap();
+                assert!(!is_mapped(place, &open(&small)).unwrap());
+                assert!(is_mapped(place, &open(&large)).unwrap());
+            }
+            Err(e) => eprintln!("not tried in a folder where capitals count: {e}"),
+        }
+        for module in modules {
+            // SAFETY: loaded above, and let go of once.
+            unsafe { FreeLibrary(module) }.unwrap();
         }
     }
 
