@@ -8,6 +8,8 @@
 //! Started by FinalTools as a plug-in, with a `demo.txt` in its data folder, it is only the strip over the input box, of the
 //! state in that file. `steps` is one whose volume goes by steps. `classic` is the strip as it was up to 0.7. `youtube` is
 //! what plays from there four seconds later, with lists that it can go to.
+//!
+//! With `FT_PLUGIN_LANGUAGE=en` it is in English, and so is what is made up.
 
 #[path = "../tests/core/mod.rs"]
 mod core;
@@ -16,6 +18,7 @@ use core::library::{Library, Song};
 use core::{Core, Guest, ID, TOKEN};
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_run::shots::sample;
+use lang::{tr, Lang};
 use roon::app::{ask, run_alone, Ask};
 use roon::away::Times;
 use roon::here::Standing as Here;
@@ -46,6 +49,22 @@ const WORDS: [&str; 14] = [
     "让这首歌走到天亮之前",
     "月光码头没有终点",
     "只有下一班渡轮的汽笛声，隔着雾慢慢靠近我们的岸边",
+];
+const WORDS_EN: [&str; 14] = [
+    "Moonlight on the wooden pier",
+    "The lighthouse counts the late boats in",
+    "You hung your coat across the rail",
+    "And said the wind was warmer now",
+    "",
+    "The waves keep writing out a name",
+    "I spent all summer learning how to say",
+    "And when the tide goes out so far",
+    "The sand gives back an old photograph",
+    "",
+    "Slower now, a little slower",
+    "Let this song walk until daybreak",
+    "There is no end to Moonlit Pier",
+    "Only the horn of the next ferry, coming slowly through the fog to where we stand",
 ];
 /// The same for who does not read them.
 const FOREIGN: [(&str, &str); 8] = [
@@ -96,6 +115,72 @@ const SONGS: [Song; 10] = [
     ("海阔天空", "白纸合奏团", "纸上建筑", 308, "4"),
     ("同心圆", "陈默 / 弦乐四重奏", "同心圆", 380, "3"),
 ];
+const SONGS_EN: [Song; 10] = [
+    ("Moonlit Pier", "Wren Halloway", "After the Tide", 254, "1"),
+    (
+        "After the Tide",
+        "Wren Halloway",
+        "After the Tide",
+        231,
+        "1",
+    ),
+    (
+        "Tangerine Sea",
+        "The Ferry Street Five",
+        "Sundown Radio",
+        198,
+        "2",
+    ),
+    (
+        "Green Hollow",
+        "Odette Marsh / Linden Quartet",
+        "Concentric",
+        312,
+        "3",
+    ),
+    (
+        "Three Shapes",
+        "White Paper Ensemble",
+        "Paper Buildings",
+        276,
+        "4",
+    ),
+    (
+        "Last Ferry Out",
+        "Wren Halloway",
+        "After the Tide",
+        243,
+        "1",
+    ),
+    (
+        "Tide Table",
+        "The Ferry Street Five",
+        "Sundown Radio",
+        222,
+        "2",
+    ),
+    (
+        "An Afternoon of Open Sky",
+        "Odette Marsh",
+        "Between Two Tides",
+        178,
+        "3",
+    ),
+    (
+        "Open Sky, Folded Twice",
+        "White Paper Ensemble",
+        "Paper Buildings",
+        308,
+        "4",
+    ),
+    (
+        "Concentric",
+        "Odette Marsh / Linden Quartet",
+        "Concentric",
+        380,
+        "3",
+    ),
+];
 
 const OWN: [(&str, &str, &str); 8] = [
     ("赞过的音乐", "自动播放列表", "1"),
@@ -107,6 +192,36 @@ const OWN: [(&str, &str, &str); 8] = [
     ("周末早晨", "35 首", "2"),
     ("跑步 170 拍", "40 首", "4"),
 ];
+const OWN_EN: [(&str, &str, &str); 8] = [
+    ("Liked Music", "Auto playlist", "1"),
+    ("Late Night", "32 songs", "3"),
+    ("Drive to the Coast", "58 songs", "2"),
+    ("Writing Code", "120 songs", "4"),
+    ("Old Favorites", "46 songs", "3"),
+    ("Rainy Days", "21 songs", "1"),
+    ("Weekend Mornings", "35 songs", "2"),
+    ("Running at 170", "40 songs", "4"),
+];
+
+/// What is made up, in the language in use.
+fn words() -> [&'static str; 14] {
+    in_use(WORDS, WORDS_EN)
+}
+
+fn songs() -> [Song; 10] {
+    in_use(SONGS, SONGS_EN)
+}
+
+fn own() -> [(&'static str, &'static str, &'static str); 8] {
+    in_use(OWN, OWN_EN)
+}
+
+fn in_use<T>(zh: T, en: T) -> T {
+    match lang::current() {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+}
 
 fn lines(song: &Song) -> Value {
     json!({"line1": song.0, "line2": song.1, "line3": song.2})
@@ -118,6 +233,20 @@ fn playing(song: &Song, at: u32) -> Value {
     })
 }
 
+/// The speaker of the zone with this number.
+fn speaker(n: usize, zone: &str) -> String {
+    match lang::current() {
+        Lang::Zh => format!("{zone}音箱"),
+        Lang::En => [
+            "Shelf Speakers",
+            "Counter Speaker",
+            "Bedside Speaker",
+            "Desk Speakers",
+        ][n]
+            .into(),
+    }
+}
+
 fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
     let volume = json!({
         "type": "number", "min": 0, "max": 100, "value": 42 - 6 * n, "step": 1, "is_muted": false,
@@ -126,23 +255,30 @@ fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
         "zone_id": format!("z{n}"), "display_name": name, "state": state,
         "is_previous_allowed": song.is_some(), "is_next_allowed": song.is_some(), "is_pause_allowed": state == "playing",
         "is_play_allowed": song.is_some() && state != "playing", "is_seek_allowed": song.is_some(),
-        "queue_items_remaining": if song.is_some() { SONGS.len() } else { 0 },
+        "queue_items_remaining": if song.is_some() { songs().len() } else { 0 },
         "settings": {"shuffle": false, "loop": "disabled", "auto_radio": true},
         "outputs": [{
-            "output_id": format!("o{n}"), "display_name": format!("{name}音箱"), "volume": volume,
+            "output_id": format!("o{n}"), "display_name": speaker(n, name), "volume": volume,
             "can_group_with_output_ids": ["o0", "o1", "o2"],
         }],
     });
-    if let Some(song) = song.map(|s| &SONGS[s]) {
-        zone["now_playing"] = playing(song, 97);
+    if let Some(song) = song.map(|s| songs()[s]) {
+        zone["now_playing"] = playing(&song, 97);
     }
     zone
 }
 
 /// What YouTube says when it plays the first song, of which there is a wide picture or only a cover, here or on a TV.
 fn tube(wide: bool, signed: bool, tv: bool) -> [News; 3] {
-    let tvs = [(1, "小米 电视".to_string()), (2, "卧室 电视".to_string())];
-    let place = if tv { &tvs[0].1 } else { "这台电脑" };
+    let tvs = [
+        (1, tr!("小米 电视", "Living Room TV").to_string()),
+        (2, tr!("卧室 电视", "Bedroom TV").to_string()),
+    ];
+    let place = if tv {
+        &tvs[0].1
+    } else {
+        tr!("这台电脑", "This PC")
+    };
     let mut zone = zone(0, place, "playing", Some(0));
     zone["zone_id"] = json!(OUTPUT);
     zone["outputs"][0]["output_id"] = json!(OUTPUT);
@@ -156,7 +292,7 @@ fn tube(wide: bool, signed: bool, tv: bool) -> [News; 3] {
     let standing = Standing {
         signed,
         who: signed.then(|| Who {
-            name: "林夜".into(),
+            name: tr!("林夜", "Wren Halloway").into(),
             image: Some("4".into()),
             plan: Some(Plan::Lite),
         }),
@@ -175,37 +311,37 @@ fn zones(state: &str) -> Value {
     let others = |first: Value| {
         json!([
             first,
-            zone(1, "厨房", "stopped", None),
-            zone(3, "书房", "playing", Some(3))
+            zone(1, tr!("厨房", "Kitchen"), "stopped", None),
+            zone(3, tr!("书房", "Office"), "playing", Some(3))
         ])
     };
     match state {
-        "paused" => others(zone(0, "客厅", "paused", Some(0))),
-        "nothing" => others(zone(0, "客厅", "stopped", None)),
+        "paused" => others(zone(0, tr!("客厅", "Living Room"), "paused", Some(0))),
+        "nothing" => others(zone(0, tr!("客厅", "Living Room"), "stopped", None)),
         "choose" => json!([
-            zone(0, "客厅", "paused", Some(0)),
-            zone(1, "厨房", "stopped", None),
-            zone(3, "书房", "paused", Some(3))
+            zone(0, tr!("客厅", "Living Room"), "paused", Some(0)),
+            zone(1, tr!("厨房", "Kitchen"), "stopped", None),
+            zone(3, tr!("书房", "Office"), "paused", Some(3))
         ]),
         "steps" => {
-            let mut steps = zone(0, "客厅", "playing", Some(0));
+            let mut steps = zone(0, tr!("客厅", "Living Room"), "playing", Some(0));
             steps["outputs"][0]["volume"] = json!({"type": "incremental", "is_muted": false});
             others(steps)
         }
         "group" => {
-            let mut group = zone(0, "客厅", "playing", Some(0));
-            group["display_name"] = json!("客厅 + 1");
-            let other = zone(2, "卧室", "playing", None)["outputs"][0].clone();
+            let mut group = zone(0, tr!("客厅", "Living Room"), "playing", Some(0));
+            group["display_name"] = json!(tr!("客厅 + 1", "Living Room + 1"));
+            let other = zone(2, tr!("卧室", "Bedroom"), "playing", None)["outputs"][0].clone();
             group["outputs"].as_array_mut().unwrap().push(other);
             others(group)
         }
         "radio" => {
-            let mut radio = zone(0, "客厅", "playing", Some(2));
+            let mut radio = zone(0, tr!("客厅", "Living Room"), "playing", Some(2));
             radio["now_playing"]["length"] = Value::Null;
             (radio["is_pause_allowed"], radio["is_seek_allowed"]) = (json!(false), json!(false));
             others(radio)
         }
-        _ => others(zone(0, "客厅", "playing", Some(0))),
+        _ => others(zone(0, tr!("客厅", "Living Room"), "playing", Some(0))),
     }
 }
 
@@ -270,8 +406,9 @@ impl Server {
                 "subscribe_queue" => {
                     let item = |(n, s): (usize, &Song)| json!({"queue_item_id": n, "length": s.3, "image_key": s.4, "three_line": lines(s)});
                     let empty = self.zones[0].get("now_playing").is_none();
-                    let few = if empty { 0 } else { SONGS.len() };
-                    let items: Vec<Value> = SONGS.iter().take(few).enumerate().map(item).collect();
+                    let few = if empty { 0 } else { songs().len() };
+                    let items: Vec<Value> =
+                        songs().iter().take(few).enumerate().map(item).collect();
                     self.guest
                         .go_on(&request, "Subscribed", json!({"items": items}));
                 }
@@ -297,9 +434,9 @@ impl Server {
                         } else if zone.get("now_playing").is_some() {
                             // The song after the one that plays, or before it.
                             let now = &zone["now_playing"]["three_line"];
-                            let at = SONGS.iter().position(|s| lines(s) == *now).unwrap_or(0);
-                            let by = if what == "next" { 1 } else { SONGS.len() - 1 };
-                            zone["now_playing"] = playing(&SONGS[(at + by) % SONGS.len()], 0);
+                            let at = songs().iter().position(|s| lines(s) == *now).unwrap_or(0);
+                            let by = if what == "next" { 1 } else { songs().len() - 1 };
+                            zone["now_playing"] = playing(&songs()[(at + by) % songs().len()], 0);
                         }
                     });
                 }
@@ -388,7 +525,7 @@ fn timed(state: &str) -> Words {
         // Nobody has said what it means.
         "foreign-alone" => FOREIGN.iter().map(|w| plain(w.0, "")).collect(),
         "foreign" => FOREIGN.iter().map(|w| plain(w.0, w.1)).collect(),
-        _ => WORDS.iter().map(|w| plain(w, "")).collect(),
+        _ => words().iter().map(|w| plain(w, "")).collect(),
     };
     let verse = |(n, verse): (usize, Verse)| {
         let all = verse.text.chars().count() as u32;
@@ -418,8 +555,8 @@ fn serve(core: Core, state: String) {
             continue;
         }
         guest.registered(&register);
-        let mut library = Library::new(&SONGS);
-        library.own = OWN.into();
+        let mut library = Library::new(&songs());
+        library.own = own().into();
         let mut server = Server {
             guest,
             library,
@@ -438,8 +575,8 @@ fn saving(ask: u64) -> Box<Saving> {
         image: Some(cover.to_string()),
         has: n == 1,
     };
-    let lists = Lists::There(Arc::new(OWN.iter().enumerate().map(one).collect()));
-    let title = SONGS[0].0.into();
+    let lists = Lists::There(Arc::new(own().iter().enumerate().map(one).collect()));
+    let title = String::from(songs()[0].0).into();
     let went = Went::No;
     Box::new(Saving {
         ask,
@@ -467,27 +604,34 @@ impl Default for OnStrip {
         kept.look.lyrics = true;
         kept.look.classic = state.starts_with("classic");
         roon::kept::Store::new(folder.clone()).write(&kept);
-        let words = match state.as_str() {
-            "plain" => Words::Plain(vec![WORDS[0].into()].into()),
+        let sung = state.clone();
+        // FinalTools says the language before any of it is asked for.
+        let words = move || match sung.as_str() {
+            "plain" => Words::Plain(vec![words()[0].into()].into()),
             "wordless" => Words::None,
             state => timed(state),
         };
-        let mut tube = (state == "youtube").then(|| tube(true, true, false));
+        let mut plays = state == "youtube";
         serve(core, state);
         let engine = Arc::new(Mutex::new(Engine::new(folder, Times::default())));
         let own = engine.clone();
         std::thread::spawn(move || {
             let began = Instant::now();
+            let mut said = None;
             loop {
                 std::thread::sleep(Duration::from_millis(100));
                 if let Some(player) = own.lock().unwrap().player() {
                     // It goes there from the server, once that is found.
                     if began.elapsed() > Duration::from_secs(4) {
-                        for news in tube.take().into_iter().flatten() {
+                        for news in std::mem::take(&mut plays)
+                            .then(|| tube(true, true, false))
+                            .into_iter()
+                            .flatten()
+                        {
                             player.lock().unwrap().news(news);
                         }
                     }
-                    sing(&player, &words);
+                    sing(&player, said.get_or_insert_with(&words));
                 }
             }
         });
@@ -497,6 +641,7 @@ impl Default for OnStrip {
 
 impl ft_plugin_guest::Plugin for OnStrip {
     fn started(&mut self, host: &mut ft_plugin_guest::Host) {
+        lang::told(&host.language());
         self.0.lock().unwrap().stay(host.remote());
     }
 
@@ -542,6 +687,7 @@ impl ft_plugin_guest::Plugin for OnStrip {
 }
 
 fn main() {
+    lang::inherit();
     if std::path::Path::new("demo.txt").exists() {
         ft_plugin_guest::run::<OnStrip>();
     }
@@ -575,7 +721,7 @@ fn main() {
         | "youtube-wrong" | "youtube-song" | "youtube-nobody" | "foreign" | "foreign-alone"
         | "duet" => Some(timed(&state)),
         "plain" => {
-            let lines = WORDS.iter().map(|l| l.to_string());
+            let lines = words().into_iter().map(String::from);
             Some(Words::Plain(lines.collect::<Vec<_>>().into()))
         }
         _ => None,

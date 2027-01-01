@@ -2,6 +2,7 @@
 //! shows.
 
 use gpui::{AnyElement, ClickEvent, FontWeight};
+use lang::Text;
 
 use super::icons::{self, icon};
 use super::list::faint;
@@ -15,10 +16,16 @@ use crate::tube::{Linking, Standing, HERE};
 use crate::zones::Zone;
 
 /// The steps to the code, as the TV's own menus are called.
-const STEPS: [&str; 3] = [
-    "在电视上打开 YouTube",
-    "进入「设置」，选「通过电视代码关联」",
-    "在这里输入电视上的 12 位数字",
+const STEPS: [Text; 3] = [
+    Text::new("在电视上打开 YouTube", "Open YouTube on your TV"),
+    Text::new(
+        "进入「设置」，选「通过电视代码关联」",
+        "Go to Settings and choose “Link with TV code”",
+    ),
+    Text::new(
+        "在这里输入电视上的 12 位数字",
+        "Type the 12-digit code from the TV here",
+    ),
 ];
 
 impl Board {
@@ -48,20 +55,41 @@ impl Board {
             cx.notify();
         });
         let (words, does): (_, String) = match standing {
-            None => ("让这台电脑也能播放", "不用打开 Roon，也不用另外安装".into()),
-            Some(Where::Asks) => (HERE, "正在连接".into()),
+            None => (
+                tr!("让这台电脑也能播放", "Use this PC as a speaker, too"),
+                tr!(
+                    "不用打开 Roon，也不用另外安装",
+                    "No need to open Roon or install anything else."
+                )
+                .into(),
+            ),
+            Some(Where::Asks) => (HERE.s(), tr!("正在连接", "Connecting…").into()),
             Some(Where::Silent) => (
-                HERE,
-                "先在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」".into(),
+                HERE.s(),
+                tr!(
+                    "先在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」",
+                    "First, turn on “Enable Squeezebox Support” in Roon under Settings → Setup."
+                )
+                .into(),
             ),
             Some(Where::Known) => {
                 let name = crate::here::name();
                 (
-                    HERE,
-                    format!("在 Roon 的「设置 → 音频」里启用「{name}」就能播放"),
+                    HERE.s(),
+                    trf!(
+                        "在 Roon 的「设置 → 音频」里启用「{name}」就能播放",
+                        "Enable “{name}” in Roon under Settings → Audio to play here."
+                    ),
                 )
             }
-            Some(Where::On) => (HERE, "已经是 Roon 的音箱，在清单里选它".into()),
+            Some(Where::On) => (
+                HERE.s(),
+                tr!(
+                    "已经是 Roon 的音箱，在清单里选它",
+                    "This PC is a Roon speaker. Choose it in the list."
+                )
+                .into(),
+            ),
         };
         let of = if on { icons::speaker } else { icons::plus };
         let color = match standing {
@@ -91,7 +119,10 @@ impl Board {
             "here-off",
             icons::close,
             (26., 14.),
-            "这台电脑不再是 Roon 的音箱",
+            tr!(
+                "这台电脑不再是 Roon 的音箱",
+                "Stop using this PC as a Roon speaker"
+            ),
             Some(turn),
         );
         line.child(away).into_any_element()
@@ -137,7 +168,9 @@ impl Board {
             let line = line.flex().items_center().gap(px(8.));
             let line = line.hover(|s| s.bg(theme::fill())).on_click(more);
             let line = line.child(icon(icons::plus, 18., theme::soft()));
-            div().child(rule()).child(line.child("连接电视"))
+            div()
+                .child(rule())
+                .child(line.child(tr!("连接电视", "Connect TV")))
         });
         let high = window.viewport_size().height - px(150.);
         self.places_sheet(window, cx)
@@ -145,7 +178,7 @@ impl Board {
                 div()
                     .px(px(10.))
                     .py(px(4.))
-                    .child(faint("在哪里播放").text_size(px(11.5))),
+                    .child(faint(tr!("在哪里播放", "Play on")).text_size(px(11.5))),
             )
             .child(rule().mt(px(2.)))
             .child(
@@ -172,8 +205,8 @@ impl Board {
     ) -> AnyElement {
         let tint = self.tint();
         let (color, does) = match on {
-            Some(_) => (tint.color, "正在这里播放"),
-            None => (theme::soft(), "转到这里播放"),
+            Some(_) => (tint.color, tr!("正在这里播放", "Playing here")),
+            None => (theme::soft(), tr!("转到这里播放", "Play here")),
         };
         let of = match tv {
             Some(_) => icons::tv,
@@ -190,7 +223,7 @@ impl Board {
                 "unlink",
                 icons::close,
                 (26., 14.),
-                "移除这台电视",
+                tr!("移除这台电视", "Remove This TV"),
                 Some(away),
             );
             div()
@@ -244,22 +277,33 @@ impl Board {
                 "back-to-places",
                 icons::back,
                 (28., 16.),
-                "返回",
+                tr!("返回", "Back"),
                 Some(back),
             ))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("连接电视"));
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr!("连接电视", "Connect TV")),
+            );
         let steps = STEPS.iter().enumerate().map(|(n, words)| {
             let round = div().size(px(18.)).flex_none().rounded_full();
             let round = round.flex().items_center().justify_center();
             let round = round.bg(tint.color.opacity(0.16)).text_color(tint.color);
             let round = round.text_size(px(11.)).font_weight(FontWeight::SEMIBOLD);
             let line = div().flex().items_center().gap(px(10.));
-            line.child(round.child((n + 1).to_string())).child(*words)
+            line.child(round.child((n + 1).to_string()))
+                .child(words.s())
         });
         let wrong = match linking {
             Linking::Wrong(why) => Some(match why {
-                Unlinked::Code => "没有找到这台电视，请核对电视上现在的数字",
-                Unlinked::Silent => "YouTube 没有回应，请按回车再试一次",
+                Unlinked::Code => tr!(
+                    "没有找到这台电视，请核对电视上现在的数字",
+                    "This TV wasn’t found. Check the code it shows now."
+                ),
+                Unlinked::Silent => tr!(
+                    "YouTube 没有回应，请按回车再试一次",
+                    "YouTube didn’t respond. Press Enter to try again."
+                ),
             }),
             _ => None,
         };
@@ -292,8 +336,14 @@ impl Board {
         });
         let (words, color) = match (wrong, asks) {
             (Some(wrong), _) => (wrong, theme::live()),
-            (None, true) => ("正在连接…", theme::soft()),
-            (None, false) => ("只要连接一次，以后直接选这台电视", theme::soft()),
+            (None, true) => (tr!("正在连接…", "Connecting…"), theme::soft()),
+            (None, false) => (
+                tr!(
+                    "只要连接一次，以后直接选这台电视",
+                    "You only need to do this once. After that, choose the TV directly."
+                ),
+                theme::soft(),
+            ),
         };
         self.places_sheet(window, cx)
             .child(title)

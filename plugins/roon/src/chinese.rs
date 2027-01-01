@@ -1,5 +1,7 @@
 //! The same words in the other Chinese script. A library has names in the one its files or the shop had, and Roon finds only
 //! what is written as it was typed, so all ways to write it are searched for.
+//!
+//! One language: the signs of the two scripts.
 
 use crate::win;
 

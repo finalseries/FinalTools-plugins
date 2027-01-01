@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+use lang::{tr, trf};
 use serde_json::{json, Value};
 
 use super::api::{tracks, Client, Found, Kind, Link, List, Wrong};
@@ -29,12 +30,32 @@ pub const GUESS: &str = "\u{0}guess ";
 /// Searched for, it is what is known of what the person likes to hear. See [`Guess::about`].
 pub const TASTE: &str = "\u{0}taste";
 
+/// Searched for, with the id of a list after it, it is what is in that list, wherever it was found. A list is known by it.
+pub const LIST: &str = "\u{0}list ";
+
 /// Of its headings, those with songs that can be put right.
-pub const HEARTS: &str = "喜欢的歌";
-pub const NEVERS: &str = "不再推荐的歌";
+pub const HEARTS: &str = "hearts";
+pub const NEVERS: &str = "nevers";
+const MUSICIANS: &str = "musicians";
+const GENRES: &str = "genres";
 
 /// The heading over what Claude chose.
-pub const CLAUDE: &str = "Claude 为你挑的";
+pub const CLAUDE: &str = "claude";
+
+/// What is shown for a heading. What is under it is told by its name here, which is the same in every language.
+pub fn heading(under: &str) -> &str {
+    match under {
+        HEARTS => tr!("喜欢的歌", "Favorite songs"),
+        NEVERS => tr!("不再推荐的歌", "Songs not recommended"),
+        MUSICIANS => tr!("常听的歌手", "Artists you play often"),
+        GENRES => tr!("常听的曲风", "Genres you play often"),
+        CLAUDE => tr!("Claude 为你挑的", "Picked for you by Claude"),
+        "near" => tr!("合口味", "To your taste"),
+        "bridge" => tr!("跨出一步", "One step further"),
+        "new" => tr!("开新坑", "Something new"),
+        other => other,
+    }
+}
 
 /// What there is to search for, as the server would call it.
 const KINDS: [(&str, Kind); 5] = [
@@ -53,8 +74,8 @@ enum Node {
     /// One that may be liked, with the reason.
     Pick(Pick),
     List(List),
-    /// Songs that are here already, with what to call them.
-    Songs(String, Vec<Track>),
+    /// Songs that are here already, with the id of their genre and what to call it.
+    Songs(String, String, Vec<Track>),
     /// One with a heading over it, which those with the same share.
     Under(&'static str, Box<Node>),
     /// All songs of the list it is in, which is called this.
@@ -64,7 +85,7 @@ enum Node {
 
 impl Node {
     fn told(&self, key: String) -> Value {
-        let count;
+        let (count, own);
         if let Node::Under(words, node) = self {
             let mut told = node.told(key);
             told["under"] = json!(words);
@@ -72,7 +93,7 @@ impl Node {
         }
         if let Node::Pick(pick) = self {
             let mut told = Node::Track(pick.track.clone()).told(key);
-            told["why"] = json!(pick.why);
+            told["why"] = json!(pick.why.text());
             return told;
         }
         let (title, subtitle, image, hint) = match self {
@@ -80,23 +101,19 @@ impl Node {
             Node::Group(name, ..) => (*name, "1 Results", None, "list"),
             Node::Track(track) => {
                 // One with nothing here would be a word of the server's own.
-                let by = match track.artist.as_str() {
+                own = (track.title(), track.artist());
+                let by = match own.1.as_str() {
                     "" => "YouTube",
                     artist => artist,
                 };
-                (
-                    track.title.as_str(),
-                    by,
-                    track.image.as_ref(),
-                    "action_list",
-                )
+                (own.0.as_str(), by, track.image.as_ref(), "action_list")
             }
             Node::List(list) => {
                 let of = (list.title.as_str(), list.subtitle.as_str());
                 (of.0, of.1, list.image.as_ref(), "list")
             }
-            Node::Songs(name, songs) => {
-                count = format!("{} 首", songs.len());
+            Node::Songs(_, name, songs) => {
+                count = format!("{} Tracks", songs.len());
                 let image = songs.iter().find_map(|s| s.image.as_ref());
                 (name.as_str(), count.as_str(), image, "list")
             }
@@ -104,8 +121,15 @@ impl Node {
             Node::Whole(name, _) => (*name, "", None, "action_list"),
             Node::Does(name, ..) => (*name, "", None, "action"),
         };
+        // What these are called is another thing in each language.
+        let same = match self {
+            Node::Track(track) => Some(track.id.clone()),
+            Node::List(list) => Some(format!("{LIST}{}", list.id)),
+            Node::Songs(id, ..) => Some(format!("genre {id}")),
+            _ => None,
+        };
         json!({
-            "title": title, "subtitle": subtitle, "image_key": image, "hint": hint, "item_key": key,
+            "title": title, "subtitle": subtitle, "image_key": image, "hint": hint, "item_key": key, "same": same,
         })
     }
 }
@@ -164,10 +188,10 @@ fn known(about: About) -> Vec<Node> {
     let musician = |m: Musician| {
         let mut words = Vec::new();
         if m.heard > 0 {
-            words.push(format!("听过 {} 首", m.heard));
+            words.push(trf!(zh: ("听过 {} 首", m.heard), en: ("{} played", lang::count(m.heard, "song", "songs"))));
         }
         if m.loved > 0 {
-            words.push(format!("喜欢 {} 首", m.loved));
+            words.push(trf!(zh: ("喜欢 {} 首", m.loved), en: ("{}", lang::count(m.loved, "favorite", "favorites"))));
         }
         Some(Node::List(List {
             kind: Kind::Artist,
@@ -181,11 +205,11 @@ fn known(about: About) -> Vec<Node> {
     let musicians = about.musicians.into_iter().filter_map(musician).collect();
     let genres = about.genres.into_iter();
     let genres = genres
-        .map(|(name, songs)| Node::Songs(name, songs))
+        .map(|(id, name, songs)| Node::Songs(id, name, songs))
         .collect();
     under(HEARTS, songs(about.hearts))
-        .chain(under("常听的歌手", musicians))
-        .chain(under("常听的曲风", genres))
+        .chain(under(MUSICIANS, musicians))
+        .chain(under(GENRES, genres))
         .chain(under(NEVERS, songs(about.nevers)))
         .collect()
 }
@@ -311,7 +335,7 @@ impl Shelf {
                     return Some(json!({"action": "none"}));
                 }
                 Node::Group(_, kind, text) => self.client.search(kind, &text).map(nodes),
-                Node::List(list) => self.list(&list, wanted),
+                Node::List(list) => self.list(&list.id, list.kind, wanted),
                 Node::Track(track) | Node::Pick(Pick { track, .. }) => {
                     let _ = self.back.send(Input::Tube(Heard::Soon(track.clone())));
                     let mut acts = acts(Arc::new(vec![track]));
@@ -324,7 +348,7 @@ impl Shelf {
                     acts.truncate(OF_ALL);
                     Ok(acts)
                 }
-                Node::Songs(_, songs) => {
+                Node::Songs(.., songs) => {
                     let whole = Node::Whole("Play Playlist", Arc::new(songs.clone()));
                     let songs = songs.into_iter().map(Node::Track);
                     Ok(std::iter::once(whole).chain(songs).collect())
@@ -357,14 +381,22 @@ impl Shelf {
             let picks = self.guess.list(number.parse().unwrap_or(0), &self.client)?;
             let whole = Node::Whole("Play Playlist", Arc::new(mixed(&picks)));
             let pick = |p: Pick| {
-                let words = if p.by_claude { CLAUDE } else { p.sort.name() };
+                let words = if p.by_claude {
+                    CLAUDE
+                } else {
+                    p.sort.heading()
+                };
                 Node::Under(words, Box::new(Node::Pick(p)))
             };
             let picks = picks.into_iter().map(pick);
             return Ok(std::iter::once(whole).chain(picks).collect());
         }
         if text == TASTE {
+            self.guess.name_genres(&self.client);
             return Ok(known(self.guess.about()));
+        }
+        if let Some(id) = text.strip_prefix(LIST) {
+            return self.list(id, Kind::of(id), wanted);
         }
         let Some(link) = Link::read(text) else {
             let group = |(name, kind)| Node::Group(name, kind, text.into());
@@ -385,17 +417,17 @@ impl Shelf {
                 kind: Kind::Playlist,
                 id,
                 title,
-                subtitle: format!("{} 首", songs.len()),
+                subtitle: format!("{} Tracks", songs.len()),
                 image,
             }));
         }
         Ok(found)
     }
 
-    fn list(&self, list: &List, wanted: &dyn Fn() -> bool) -> Result<Vec<Node>, Wrong> {
-        let (_, found) = self.client.list_while(&list.id, wanted)?;
+    fn list(&self, id: &str, kind: Kind, wanted: &dyn Fn() -> bool) -> Result<Vec<Node>, Wrong> {
+        let (_, found) = self.client.list_while(id, wanted)?;
         let songs = tracks(found.clone());
-        let name = match list.kind {
+        let name = match kind {
             Kind::Album => "Play Album",
             Kind::Artist => "Play Artist",
             _ => "Play Playlist",
@@ -815,5 +847,150 @@ mod tests {
         assert_eq!(ask("browse", json!({"item_key": "1:0"})), None);
         assert_eq!(ask("browse", json!({"pop_levels": 9})), None);
         assert_eq!(ask("else", json!({})), None);
+    }
+
+    /// A list that is read by its number has the same to play as the one it was opened as.
+    #[test]
+    fn a_number_tells_what_kind_of_list_it_is() {
+        let all = ["MPREb_1", "UC1", "VLPL1"].map(Kind::of);
+        assert_eq!(all, [Kind::Album, Kind::Artist, Kind::Playlist]);
+    }
+
+    /// The language is one for the process, so that here it is two sites: what the second says is what the first does in English.
+    #[test]
+    fn what_is_open_stays_open_and_is_read_in_the_other_language() {
+        use super::super::OUTPUT;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const NIGHT: (&str, &str) = ("VLPL1", "夜里听");
+        const SEA: (&str, &str) = ("VLPL2", "海边");
+        let says = |lists: &'static [(&str, &str)], ask: &Ask| {
+            let list = |(id, title): &(&str, &str)| {
+                json!({"musicTwoRowItemRenderer": {
+                    "title": {"runs": [{"text": title}]}, "subtitle": {"runs": [{"text": format!("of {title}")}]},
+                    "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
+            };
+            if !ask.url.contains("/search") {
+                return site(ask);
+            }
+            let lists: Vec<Value> = lists.iter().map(list).collect();
+            Some((200, json!(lists).to_string().into_bytes()))
+        };
+        let (orders, inputs) = channel();
+        let (say, done) = channel();
+        let fetches: [Fetch; 3] = [
+            Arc::new(move |ask| says(&[NIGHT, SEA], ask)),
+            Arc::new(move |ask| says(&[("VLPL1", "Night")], ask)),
+            Arc::new(|_| None),
+        ];
+        let shelves = fetches.map(|f| Shelf::new(Client::new(f, None), guess(), orders.clone()));
+        let now = Arc::new(AtomicUsize::new(0));
+        let at = now.clone();
+        let shelf = std::thread::spawn(move || {
+            for input in inputs {
+                match input {
+                    Input::Save(_) => break,
+                    Input::Call {
+                        method,
+                        body,
+                        answer,
+                        opening,
+                    } => shelves[at.load(Ordering::SeqCst)].call(method, body, answer, opening),
+                    Input::Tube(Heard::Do(act, tracks)) => say.send((act, tracks.len())).unwrap(),
+                    _ => {}
+                }
+            }
+        });
+        for (id, is, under) in [
+            (NIGHT, "Night", "of Night"),
+            // It is not found in the other language, and is open all the same.
+            (SEA, "海边", "of 海边"),
+        ] {
+            now.store(0, Ordering::SeqCst);
+            let finder = Finder::new(orders.clone(), Arc::new(|| ()));
+            let is_read = |finder: &Finder| {
+                until(|| finder.opened().filter(|o| !o.busy));
+                found(finder);
+            };
+            finder.search("月光", OUTPUT);
+            let before = found(&finder);
+            let lists = before.iter().flat_map(|s| &s.entries);
+            let list = lists.into_iter().find(|e| e.title == id.1).unwrap().clone();
+            finder.open(&list, OUTPUT);
+            let songs = opened(&finder);
+            assert_eq!(songs.len(), 2);
+            let mut old = songs[1].clone();
+            old.anew();
+            // Without an answer all of it stays.
+            now.store(2, Ordering::SeqCst);
+            finder.anew();
+            let still = finder.opened().unwrap().entries;
+            assert!(still.iter().zip(songs.iter()).all(|(a, b)| a.is(b)));
+            is_read(&finder);
+            let same = finder.opened().unwrap();
+            assert_eq!((same.entries, same.failed), (still, false));
+            assert!(!finder.found().unwrap().failed);
+            assert_eq!(finder.found().unwrap().sections, before);
+            now.store(1, Ordering::SeqCst);
+            finder.anew();
+            is_read(&finder);
+            let there = finder.opened().unwrap();
+            let of = there.of.unwrap();
+            assert_eq!((&*of.title, &*of.subtitle, finder.depth()), (is, under, 1));
+            assert!(of.is(&list) && of.title == is);
+            let pairs = there.entries.iter().zip(songs.iter());
+            assert!(pairs.clone().all(|(now, before)| now.is(before)));
+            assert!(!there.entries[0].is(&songs[1]));
+            // One from before is as good as one that was read since.
+            for song in [&old, &there.entries[1]] {
+                finder.act(song, Act::Now, OUTPUT);
+                let soon = Duration::from_secs(10);
+                assert_eq!(done.recv_timeout(soon).unwrap(), (Act::Now, 1));
+                until(|| (!finder.acting()).then_some(()));
+            }
+            assert!(finder.back());
+            let lists = finder.found().unwrap().sections;
+            assert_eq!(lists.len(), 1);
+            assert_eq!(lists[0].entries[0].title, "Night");
+        }
+        orders.send(Input::Save(channel().0)).unwrap();
+        shelf.join().unwrap();
+    }
+
+    #[test]
+    fn what_is_known_is_told_in_english_too() {
+        let musician = |heard, loved| Musician {
+            name: "Miles".into(),
+            id: Some("m".into()),
+            image: None,
+            weight: 1.0,
+            heard,
+            loved,
+            best: Default::default(),
+        };
+        let about = About {
+            hearts: vec![Track::default()],
+            musicians: vec![musician(1, 0), musician(12, 3)],
+            genres: vec![("j".into(), "Jazz".into(), vec![Track::default()])],
+            nevers: vec![Track::default()],
+        };
+        lang::with(lang::Lang::En, || {
+            let all = known(about).into_iter().map(|n| n.told("1:0".into()));
+            let all: Vec<Value> = all.collect();
+            let subtitles = [
+                &all[1]["subtitle"],
+                &all[2]["subtitle"],
+                &all[3]["subtitle"],
+            ];
+            assert_eq!(
+                subtitles,
+                ["1 song played", "12 songs played · 3 favorites", "1 Tracks"]
+            );
+            let own = all.iter().map(|n| n["under"].as_str().unwrap());
+            let sorts = Sort::ALL.map(Sort::heading);
+            for under in own.chain(sorts).chain([CLAUDE]) {
+                let words = heading(under);
+                assert!(words != under && !lang::has_chinese(words), "{under}");
+            }
+        });
     }
 }

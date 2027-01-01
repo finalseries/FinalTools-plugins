@@ -12,13 +12,15 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use lang::{tr, Text};
 use serde_json::Value;
 
 use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
 use crate::link::Input;
-use crate::tube::shelf::{CANCELLED, GUESS, LIBRARY, TASTE};
+use crate::phrase::Phrase;
+use crate::tube::shelf::{CANCELLED, GUESS, LIBRARY, LIST, TASTE};
 use crate::tube::OUTPUT;
 use crate::{lock, Bell};
 
@@ -26,7 +28,7 @@ use crate::{lock, Bell};
 const FIRST: usize = 20;
 
 /// Said once something is at the end of the queue.
-pub const QUEUED: &str = "已加入队列";
+pub const QUEUED: Text = Text::new("已加入队列", "Added to Queue");
 /// Of one list. Who has not seen it by then searches for it better.
 const MOST: usize = 500;
 /// A search asks services on the internet too.
@@ -80,10 +82,14 @@ struct Step {
     image: Option<String>,
     group: Option<Kind>,
     place: usize,
+    same: Option<String>,
 }
 
 impl Step {
     fn is(&self, item: &Item) -> bool {
+        if self.same.is_some() && item.same.is_some() {
+            return self.same == item.same;
+        }
         // How much was found of a kind may be another number each time.
         let kind = self.group.is_some() && self.group == item.group;
         self.title == item.title
@@ -99,8 +105,58 @@ impl From<&Item> for Step {
             image: item.image.clone(),
             group: item.group,
             place: item.place,
+            same: item.same.clone(),
         }
     }
+}
+
+impl Entry {
+    fn same(&self) -> Option<&String> {
+        self.way.steps.last()?.same.as_ref()
+    }
+
+    /// It is the same thing, also where it was read once more in another language.
+    pub fn is(&self, other: &Entry) -> bool {
+        self == other || self.is_again(other)
+    }
+
+    /// The same by what the server calls it in every language.
+    pub fn is_again(&self, other: &Entry) -> bool {
+        let same = self.same().is_some() && self.same() == other.same();
+        same && (self.kind, &self.under) == (other.kind, &other.under)
+    }
+
+    /// What it was found by may not find it in another language: the list it is in does, wherever that was.
+    pub fn anew(&mut self) {
+        let steps = &self.way.steps;
+        let lists = steps.split_last().map_or(&[][..], |(_, lists)| lists);
+        let is_list = |s: &Step| s.same.as_ref().is_some_and(|s| s.starts_with(LIST));
+        if let Some(at) = lists.iter().rposition(is_list) {
+            self.way = Way {
+                slot: 0,
+                text: steps[at].same.clone().unwrap_or_default(),
+                steps: steps[at + 1..].to_vec(),
+            };
+        }
+    }
+
+    /// Writes what the server does not say itself in the language in use now.
+    pub fn relabel(&mut self) {
+        if let Some(step) = self.way.steps.last() {
+            (self.title, self.subtitle) = (titled(&step.title), counted(&step.subtitle));
+        }
+    }
+}
+
+fn titled(title: &str) -> String {
+    match title {
+        "" => tr!("未命名", "Untitled").into(),
+        title => title.into(),
+    }
+}
+
+fn counted(subtitle: &str) -> String {
+    browse::counted(subtitle).unwrap_or_else(|| subtitle.into())
 }
 
 /// What was found of a kind.
@@ -135,13 +191,16 @@ pub struct Opened {
     pub entries: Arc<Vec<Entry>>,
     pub busy: bool,
     pub failed: bool,
+    /// What is there is in the language from before.
+    old: bool,
     number: u64,
+    ways: Vec<Way>,
 }
 
 /// What there is to say of something that was done.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Told {
-    pub text: String,
+    pub text: Phrase,
     pub wrong: bool,
 }
 
@@ -158,6 +217,27 @@ struct State {
     line: VecDeque<(Way, String)>,
     adds: bool,
     told: Vec<Told>,
+}
+
+impl State {
+    /// What was opened is called what it is in the list it is in, which may have been read once more.
+    fn call_opened(&mut self) {
+        for n in 0..self.opened.len() {
+            let (before, rest) = self.opened.split_at_mut(n);
+            let Some(of) = rest[0].of.as_mut().filter(|of| of.same().is_some()) else {
+                continue;
+            };
+            // Not by what is still there from before.
+            let search = self.search.iter().filter(|s| !s.again || s.is_good());
+            let sections = search.flat_map(|s| s.sections.iter());
+            let lists = before.iter().filter(|o| !o.busy && !o.old);
+            let found = sections.flat_map(|s| &s.entries);
+            let found = found.chain(lists.flat_map(|o| o.entries.iter()));
+            if let Some(one) = found.into_iter().find(|e| e.is(of)) {
+                (of.title, of.subtitle) = (one.title.clone(), one.subtitle.clone());
+            }
+        }
+    }
 }
 
 /// A browse of a YouTube list can take many requests. It belongs to this particular
@@ -186,9 +266,18 @@ struct Search {
     /// Those that are not done, and those that went wrong.
     busy: usize,
     failed: usize,
+    /// The sections are those from before until all of it is done.
+    again: bool,
     /// By the way the words are written, and then by kind.
     found: Vec<Vec<Section>>,
     sections: Arc<Vec<Section>>,
+}
+
+impl Search {
+    /// All of it is done, and something came of it.
+    fn is_good(&self) -> bool {
+        self.busy == 0 && self.failed < self.found.len()
+    }
 }
 
 /// A session at the server.
@@ -213,7 +302,7 @@ enum Stop {
     Off,
     /// The server did not do it, or there is none.
     Failed,
-    Said(String),
+    Said(Phrase),
 }
 
 #[derive(Clone)]
@@ -246,7 +335,7 @@ impl Finder {
         state.search.as_ref().map(|s| Found {
             text: s.text.clone(),
             busy: s.busy > 0,
-            failed: s.failed == s.found.len(),
+            failed: s.failed == s.found.len() && s.sections.is_empty(),
             sections: s.sections.clone(),
         })
     }
@@ -278,6 +367,63 @@ impl Finder {
         lock(&self.slots).clear();
     }
 
+    /// The interface is in another language: so is what is there.
+    pub fn relabel(&self) {
+        let all = |sections: &mut [Section]| {
+            let entries = sections.iter_mut().flat_map(|s| &mut s.entries);
+            entries.for_each(Entry::relabel);
+        };
+        let mut state = lock(&self.state);
+        if let Some(search) = &mut state.search {
+            search.found.iter_mut().for_each(|found| all(found));
+            let sections: &mut Vec<Section> = Arc::make_mut(&mut search.sections);
+            all(sections);
+        }
+        for opened in &mut state.opened {
+            opened.of.iter_mut().for_each(Entry::relabel);
+            let entries = Arc::make_mut(&mut opened.entries);
+            entries.iter_mut().for_each(Entry::relabel);
+        }
+    }
+
+    /// The same for what is of YouTube, which has other words for it. What is there, and how many lists were opened, stays:
+    /// each is read once more, and takes the place of itself once it is there.
+    pub fn anew(&self) {
+        let mut state = lock(&self.state);
+        let State {
+            number,
+            search,
+            opened,
+            ..
+        } = &mut *state;
+        for opened in opened.iter_mut() {
+            *number += 1;
+            (opened.number, opened.busy, opened.old) = (*number, true, true);
+            Arc::make_mut(&mut opened.entries)
+                .iter_mut()
+                .for_each(Entry::anew);
+            let same = opened.of.as_ref().and_then(Entry::same).cloned();
+            if let Some(same) = same.filter(|s| s.starts_with(LIST)) {
+                // It may not be among what is found in this language.
+                opened.ways = vec![Way {
+                    slot: 0,
+                    text: same,
+                    steps: vec![],
+                }];
+            }
+            let (finder, number, ways) = (self.clone(), *number, opened.ways.clone());
+            let kind = opened.kind.unwrap_or(Kind::Other);
+            std::thread::spawn(move || finder.read(number, kind, ways, OUTPUT, true));
+        }
+        if let Some(search) = search {
+            *number += 1;
+            (search.number, search.again) = (*number, true);
+            (search.busy, search.failed) = (1, 0);
+            search.found = vec![Vec::new()];
+            self.search_for(search.number, vec![search.text.clone()], OUTPUT);
+        }
+    }
+
     /// Back to the list before; false when there is none.
     pub fn back(&self) -> bool {
         lock(&self.state).opened.pop().is_some()
@@ -307,11 +453,16 @@ impl Finder {
                 text: text.into(),
                 busy: ways.len(),
                 failed: 0,
+                again: false,
                 found: vec![Vec::new(); ways.len()],
                 sections: Arc::default(),
             });
             state.number
         };
+        self.search_for(number, ways, output);
+    }
+
+    fn search_for(&self, number: u64, ways: Vec<String>, output: &str) {
         for (n, text) in ways.into_iter().enumerate() {
             let (finder, output) = (self.clone(), output.to_string());
             std::thread::spawn(move || {
@@ -333,7 +484,10 @@ impl Finder {
         let mut state = lock(&self.state);
         if let Some(search) = state.search.as_mut().filter(|s| s.number == number) {
             how(search);
-            search.sections = Arc::new(together(&search.found));
+            if search.is_good() || !search.again {
+                search.sections = Arc::new(together(&search.found));
+            }
+            state.call_opened();
             drop(state);
             (self.bell)();
         }
@@ -464,14 +618,16 @@ impl Finder {
                 entries: Arc::default(),
                 busy: true,
                 failed: false,
+                old: false,
                 number,
+                ways: ways.clone(),
                 of,
             });
             number
         };
         let (finder, output) = (self.clone(), output.to_string());
         let kind = kind.unwrap_or(Kind::Other);
-        std::thread::spawn(move || finder.read(number, kind, ways, &output));
+        std::thread::spawn(move || finder.read(number, kind, ways, &output, false));
     }
 
     /// The person's own lists may be others by now. Those that are there stay until it is known. Nothing while one of them is
@@ -490,10 +646,11 @@ impl Finder {
         };
         let (finder, output) = (self.clone(), output.to_string());
         let ways = vec![Way::library()];
-        std::thread::spawn(move || finder.read(number, Kind::Playlist, ways, &output));
+        std::thread::spawn(move || finder.read(number, Kind::Playlist, ways, &output, true));
     }
 
-    fn read(&self, number: u64, kind: Kind, ways: Vec<Way>, output: &str) {
+    /// `again` where it was read before, and what the site answered then is not wanted.
+    fn read(&self, number: u64, kind: Kind, ways: Vec<Way>, output: &str, again: bool) {
         let opening = Opening {
             state: Arc::downgrade(&self.state),
             number,
@@ -503,17 +660,19 @@ impl Finder {
             let mut state = lock(&self.state);
             if let Some(opened) = state.opened.iter_mut().find(|o| o.number == number) {
                 how(opened);
+                state.call_opened();
                 drop(state);
                 (self.bell)();
             }
         };
         let mut found: Vec<Vec<Entry>> = vec![Vec::new(); ways.len()];
         let mut good = false;
+        let mut all = Arc::default();
         for (n, mut way) in ways.into_iter().enumerate() {
             let slot = self.slot(way.slot);
             let mut walk = self.walk(way.slot, &slot, output, true, &wanted);
             walk.opening = Some(&opening);
-            if way.is_library() {
+            if again || way.is_library() {
                 // The ones from last time may be another person's, or fewer than there are.
                 walk.place.text.clear();
             }
@@ -536,8 +695,13 @@ impl Finder {
                 }
                 loop {
                     found[n].extend(entries(&page.items, kind, &way));
-                    let all = Arc::new(mixed(&found));
-                    change(&|o| o.entries = all.clone());
+                    all = Arc::new(mixed(&found));
+                    change(&|o| {
+                        // What is there from before is not to become less and then more.
+                        if all.len() >= o.entries.len() {
+                            o.entries = all.clone();
+                        }
+                    });
                     let Some(next) = page.next.filter(|n| *n < MOST) else {
                         return Ok(());
                     };
@@ -550,7 +714,12 @@ impl Finder {
                 Err(_) => {}
             }
         }
-        change(&|o| (o.busy, o.failed) = (false, !good && o.entries.is_empty()));
+        change(&|o| {
+            if good {
+                (o.entries, o.old) = (all.clone(), false);
+            }
+            (o.busy, o.failed) = (false, !good && o.entries.is_empty());
+        });
     }
 
     /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done, but for one more
@@ -609,21 +778,45 @@ impl Finder {
                 .act(&way, act);
             let (text, wrong) = match (done, act) {
                 // What plays is seen.
-                (Ok(()), Act::Now) => (String::new(), false),
-                (Ok(()), Act::Next) => ("已排到下一首".into(), false),
+                (Ok(()), Act::Now) => (Phrase::default(), false),
+                (Ok(()), Act::Next) => (Text::new("已排到下一首", "Playing next").into(), false),
                 (Ok(()), Act::Queue) => (QUEUED.into(), false),
-                (Ok(()), Act::Shuffle) => ("正在随机播放".into(), false),
-                (Ok(()), Act::Radio) if output == OUTPUT => ("正在放类似的音乐".into(), false),
-                (Ok(()), Act::Radio) => ("已开始 Roon Radio".into(), false),
-                (Ok(()), Act::Love) => ("已记住你喜欢这首".into(), false),
-                (Ok(()), Act::Unlove) => ("已从喜欢的歌里移除".into(), false),
-                (Ok(()), Act::Never) => ("以后不再推荐这首".into(), false),
-                (Ok(()), Act::Allow) => ("以后可以再推荐这首".into(), false),
+                (Ok(()), Act::Shuffle) => (Text::new("正在随机播放", "Shuffling").into(), false),
+                (Ok(()), Act::Radio) if output == OUTPUT => (
+                    Text::new("正在放类似的音乐", "Playing similar music").into(),
+                    false,
+                ),
+                (Ok(()), Act::Radio) => (
+                    Text::new("已开始 Roon Radio", "Roon Radio started").into(),
+                    false,
+                ),
+                (Ok(()), Act::Love) => (
+                    Text::new("已记住你喜欢这首", "Added to Favorites").into(),
+                    false,
+                ),
+                (Ok(()), Act::Unlove) => (
+                    Text::new("已从喜欢的歌里移除", "Removed from Favorites").into(),
+                    false,
+                ),
+                (Ok(()), Act::Never) => (
+                    Text::new("以后不再推荐这首", "This song won’t be recommended again").into(),
+                    false,
+                ),
+                (Ok(()), Act::Allow) => (
+                    Text::new("以后可以再推荐这首", "This song can be recommended again").into(),
+                    false,
+                ),
                 // What is asked next says it.
-                (Ok(()), Act::Save) => (String::new(), false),
+                (Ok(()), Act::Save) => (Phrase::default(), false),
                 (Err(Stop::Said(why)), _) => (why, true),
-                (Err(_), _) if output == OUTPUT => ("没有做到，请再试一次".into(), true),
-                (Err(_), _) => ("Roon 没有执行这个操作".into(), true),
+                (Err(_), _) if output == OUTPUT => (
+                    Text::new("没有做到，请再试一次", "That didn’t work. Try again").into(),
+                    true,
+                ),
+                (Err(_), _) => (
+                    Text::new("Roon 没有执行这个操作", "Roon didn’t do that").into(),
+                    true,
+                ),
             };
             {
                 let mut state = lock(&finder.state);
@@ -731,8 +924,10 @@ impl Walk<'_> {
             Answer::List(level) => Ok(level),
             // It did something instead, and is not to do it once more.
             Answer::Done if self.output == OUTPUT => Err(Stop::Failed),
-            Answer::Done => Err(Stop::Said("Roon 没有打开它".into())),
-            Answer::Said { text, .. } => Err(Stop::Said(text)),
+            Answer::Done => Err(Stop::Said(
+                Text::new("Roon 没有打开它", "Roon couldn’t open it").into(),
+            )),
+            Answer::Said { text, .. } => Err(Stop::Said(text.into())),
         }
     }
 
@@ -796,8 +991,11 @@ impl Walk<'_> {
                 // be any of them.
                 let mut same = self.all()?.into_iter().filter(|i| step.is(i));
                 item = same.next();
-                if same.next().is_some() {
-                    let why = "有几个看起来一样的，请重新搜索后再选";
+                if step.same.is_none() && same.next().is_some() {
+                    let why = Text::new(
+                        "有几个看起来一样的，请重新搜索后再选",
+                        "Several items look the same. Search again, then choose one",
+                    );
                     return Err(Stop::Said(why.into()));
                 }
             }
@@ -829,7 +1027,7 @@ impl Walk<'_> {
                 let key = item.key.as_ref().ok_or(Stop::Failed)?;
                 let done = self.step(browse::open(&self.session, self.output, key))?;
                 return match done {
-                    Answer::Said { text, error: true } => Err(Stop::Said(text)),
+                    Answer::Said { text, error: true } => Err(Stop::Said(text.into())),
                     _ => Ok(()),
                 };
             }
@@ -837,8 +1035,8 @@ impl Walk<'_> {
             self.enter(&on)?;
         }
         let why = match self.output {
-            OUTPUT => "里面没有能播放的歌",
-            _ => "Roon 不能对它这样做",
+            OUTPUT => Text::new("里面没有能播放的歌", "Nothing in it can be played"),
+            _ => Text::new("Roon 不能对它这样做", "Roon can’t do that with this item"),
         };
         Err(Stop::Said(why.into()))
     }
@@ -865,11 +1063,8 @@ fn entry(item: &Item, kind: Kind, list: &Way) -> Entry {
     let mut way = list.clone();
     way.steps.push(item.into());
     Entry {
-        title: match item.title.is_empty() {
-            true => "未命名".into(),
-            false => item.title.clone(),
-        },
-        subtitle: browse::counted(&item.subtitle).unwrap_or_else(|| item.subtitle.clone()),
+        title: titled(&item.title),
+        subtitle: counted(&item.subtitle),
         image: item.image.clone(),
         // A list of an artist's albums has the songs in it that are on none.
         kind: if item.acts { Kind::Track } else { kind },
@@ -1144,10 +1339,7 @@ pub mod tests {
         let songs = ["夜曲", "晴天"].map(|t| entry(&found, Kind::Track, t));
         assert_eq!(act(&finder, &songs[0], Act::Now), []);
         let told = act(&finder, &songs[1], Act::Next);
-        assert_eq!(
-            (told[0].text.as_str(), told[0].wrong),
-            ("已排到下一首", false)
-        );
+        assert_eq!((&*told[0].text, told[0].wrong), ("已排到下一首", false));
         // Its session searched for something else in the meantime.
         search(&finder, "Moon");
         act(&finder, &songs[1], Act::Queue);

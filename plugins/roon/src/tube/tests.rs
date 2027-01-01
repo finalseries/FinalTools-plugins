@@ -143,6 +143,7 @@ fn linked(code: &str) -> Result<Screen, Unlinked> {
             // The third is the first once more.
             key: if code == "2" { "two" } else { "one" }.into(),
             name: "小米 电视".into(),
+            nameless: Some(false),
         }),
         _ => Err(Unlinked::Code),
     }
@@ -489,7 +490,7 @@ fn songs_that_cannot_be_played_are_passed_over_and_all_else_is_told() {
         News::Said { text, wrong: true } => Some(text),
         _ => None,
     });
-    assert_eq!(said, "已跳过「a」：这首歌现在不能播放");
+    assert_eq!(&*said, "已跳过「a」：这首歌现在不能播放");
     assert_eq!(run.started().1, "b");
     // It is the last.
     run.sound(Sound::Wrong(Why::Gone));
@@ -1391,7 +1392,7 @@ fn with_lists(ask: &api::Ask) -> Option<(u32, Vec<u8>)> {
 
 fn said(run: &Run) -> (String, bool) {
     run.news(|news| match news {
-        News::Said { text, wrong } => Some((text, wrong)),
+        News::Said { text, wrong } => Some((text.to_string(), wrong)),
         _ => None,
     })
 }
@@ -1568,4 +1569,28 @@ fn what_plays_goes_on_on_the_tv_that_shows_it_and_is_as_loud_as_that() {
     run.order(Order::Compat(false));
     run.stands(|s| !s.compat && !s.airs);
     run.end();
+}
+
+#[test]
+fn what_went_wrong_is_told_in_english_too() {
+    let all = [
+        Why::NoProgram,
+        Why::Refused,
+        Why::Limited,
+        Why::Offline,
+        Why::Gone,
+        Why::TooLong,
+        Why::Unplayable,
+        Why::NoWeb,
+        Why::NoSound,
+        Why::NoScreen,
+        Why::Unlinked,
+        Why::Silent,
+    ];
+    lang::with(lang::Lang::En, || {
+        for why in all {
+            assert!(!lang::has_chinese(why.text()), "{why:?}");
+        }
+        assert_eq!(HERE, "This PC");
+    });
 }

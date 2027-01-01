@@ -489,7 +489,8 @@ impl Board {
             .relative()
             .size_full()
             .overflow_hidden()
-            .when(alone, |d| d.bg(theme::base()))
+            // FinalTools has a ground behind it; nobody else has.
+            .when(stand.is_none(), |d| d.bg(theme::base()))
             .text_color(theme::text())
             .text_size(px(13.))
             .font_family("Microsoft YaHei UI")
@@ -530,7 +531,10 @@ impl Board {
                 d.child(line.child(names).child(self.more_button(cx)))
             })
             .when(lost, |d| {
-                let words = "和 Roon 的连接断开了，正在重新连接…";
+                let words = tr!(
+                    "和 Roon 的连接断开了，正在重新连接…",
+                    "Lost the connection to Roon. Reconnecting…"
+                );
                 let told = div().px(px(14.)).py(px(7.)).rounded_full();
                 let told = told.bg(theme::raised()).border_1();
                 let told = told.border_color(theme::line()).child(words);
@@ -552,7 +556,11 @@ impl Board {
             cx.notify();
         });
         // Not over the menu that it opens.
-        let words = if self.over.is_none() { "更多" } else { "" };
+        let words = if self.over.is_none() {
+            tr!("更多", "More")
+        } else {
+            ""
+        };
         button("more", icons::more, (32., 18.), words, Some(more))
     }
 
@@ -574,16 +582,19 @@ impl Board {
                 let by = [&lines.line2, &lines.line3].into_iter().flatten();
                 let by: Vec<&str> = by.map(String::as_str).filter(|b| !b.is_empty()).collect();
                 let title = lines.line1.clone();
-                (title.unwrap_or("未知曲目".into()), by.join(" · "))
+                (
+                    title.unwrap_or(tr!("未知曲目", "Unknown Track").into()),
+                    by.join(" · "),
+                )
             }
             None => self.instead(zone),
         };
         let settings = zone.and_then(|z| z.settings);
         let main = zone.filter(|_| live).and_then(Zone::main);
         let (of, words) = match main {
-            Some("pause") => (icons::pause, "暂停"),
-            Some("stop") => (icons::stop, "停止"),
-            _ => (icons::play, "播放"),
+            Some("pause") => (icons::pause, tr!("暂停", "Pause")),
+            Some("stop") => (icons::stop, tr!("停止", "Stop")),
+            _ => (icons::play, tr!("播放", "Play")),
         };
         let control = |what: &'static str| {
             cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
@@ -632,17 +643,25 @@ impl Board {
                 "previous",
                 icons::previous,
                 (40., 24.),
-                "上一首",
+                tr!("上一首", "Previous"),
                 previous,
             ))
             .child(round)
-            .child(button("next", icons::next, (40., 24.), "下一首", next))
+            .child(button(
+                "next",
+                icons::next,
+                (40., 24.),
+                tr!("下一首", "Next"),
+                next,
+            ))
             .child(again.unwrap_or_else(empty));
         let few = |narrow: usize, wide: usize| if film { wide } else { narrow };
         let song = playing.and_then(|p| p.lines.written());
         let tells = |whole: &str, most: usize| match whole.chars().count() > most {
             true => Some(whole.to_string()),
-            false => song.as_ref().map(|_| "复制歌手和歌名".into()),
+            false => song
+                .as_ref()
+                .map(|_| tr!("复制歌手和歌名", "Copy Artist and Title").into()),
         };
         let (title_tip, by_tip) = (tells(&title, few(12, 28)), tells(&by, few(18, 42)));
         // They are no wider than they are written, so that nothing beside them is pressed.
@@ -817,7 +836,7 @@ impl Board {
             let on_air = div().flex().h_full().items_center().gap(px(6.));
             let on_air = on_air.text_size(px(12.)).text_color(theme::live());
             return whole.when(playing.is_some(), |d| {
-                d.child(on_air.child(dot).child("直播"))
+                d.child(on_air.child(dot).child(tr!("直播", "Live")))
             });
         };
         let times = div()
@@ -882,7 +901,7 @@ impl Board {
             _ => line
                 .child(self.mute_button(zone, live, cx))
                 .child(self.all_volumes(None, outputs, live, cx))
-                .child(faint(format!("{} 个音箱", outputs.len()))),
+                .child(faint(speakers(outputs.len()))),
         }
     }
 
@@ -894,8 +913,8 @@ impl Board {
     ) -> impl IntoElement {
         let muted = zone.and_then(Zone::muted).filter(|_| live);
         let (of, words) = match muted {
-            Some(true) => (icons::muted, "取消静音"),
-            _ => (icons::sound, "静音"),
+            Some(true) => (icons::muted, tr!("取消静音", "Unmute")),
+            _ => (icons::sound, tr!("静音", "Mute")),
         };
         let mute = muted.map(|muted| {
             cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
@@ -915,7 +934,7 @@ impl Board {
     ) -> gpui::Stateful<gpui::Div> {
         let tint = self.tint();
         let (name, more) = match zone {
-            None => ("选择音箱".into(), None),
+            None => (tr!("选择音箱", "Choose Speaker").into(), None),
             Some(zone) => (zone.name.clone(), device(zone)),
         };
         let open = matches!(self.over, Some(Over::Devices | Over::Code));
@@ -993,16 +1012,18 @@ impl Board {
             .gap(px(2.))
             .rounded(px(9.))
             .bg(theme::fill())
-            .child(one(Tab::Words, "tab-words", "歌词", cx))
-            .child(one(Tab::Next, "tab-next", "接下来", cx))
-            .when(lists, |d| d.child(one(Tab::Lists, "tab-lists", "歌单", cx)));
+            .child(one(Tab::Words, "tab-words", tr!("歌词", "Lyrics"), cx))
+            .child(one(Tab::Next, "tab-next", tr!("接下来", "Queue"), cx))
+            .when(lists, |d| {
+                d.child(one(Tab::Lists, "tab-lists", tr!("歌单", "Playlists"), cx))
+            });
         // It is about what comes after all that plays next, and said under that too.
         let radio = settings.filter(|_| !lists || tab == Tab::Next);
         let radio = radio.map(|s| self.radio(s, (icons::on_and_on, 32.), live, cx));
         let who = self.who(cx);
         let found = self.is_aside().then(|| {
             let back = cx.listener(|board, _: &ClickEvent, _, cx| board.go_aside(false, cx));
-            let words = "回到搜索结果";
+            let words = tr!("回到搜索结果", "Back to Search Results");
             button("to-found", icons::find, (32., 18.), words, Some(back))
         });
         let top = div()
@@ -1026,7 +1047,11 @@ impl Board {
             (None, Tab::Next) if self.is_guessing() => self.guessed(36., live, cx),
             (None, Tab::Next) => {
                 let (list, count) = self.next_up(live, cx);
-                let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));
+                let line = faint(
+                    trf!(zh: ("{count} 首"), en: ("{}", lang::count(count, "song", "songs"))),
+                )
+                .px(px(36.))
+                .pb(px(4.));
                 let list = div().flex_1().min_h_0().px(px(16.)).flex().child(list);
                 div()
                     .flex_1()
@@ -1056,12 +1081,34 @@ impl Board {
         let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
             board.player().set("auto_radio", (!on).into());
         });
-        let after = "队列播完后，继续放类似的音乐";
+        let after = tr!(
+            "队列播完后，继续放类似的音乐",
+            "Starts when the queue ends."
+        );
         let (title, how, words) = match (on, self.tube().is_some()) {
-            (true, false) => ("之后由 Roon Radio 继续", after, "已开启"),
-            (true, true) => ("之后继续放相似音乐", after, "已开启"),
-            (false, false) => ("播完就停", "打开 Roon Radio，会继续放类似的音乐", "开启"),
-            (false, true) => ("播完就停", "打开后，会继续放类似的音乐", "开启"),
+            (true, false) => (
+                tr!("之后由 Roon Radio 继续", "Roon Radio plays next"),
+                after,
+                tr!("已开启", "On"),
+            ),
+            (true, true) => (
+                tr!("之后继续放相似音乐", "Similar music plays next"),
+                after,
+                tr!("已开启", "On"),
+            ),
+            (false, false) => (
+                tr!("播完就停", "Playback stops after the queue"),
+                tr!(
+                    "打开 Roon Radio，会继续放类似的音乐",
+                    "Turn on Roon Radio to keep playing similar music."
+                ),
+                tr!("开启", "Turn On"),
+            ),
+            (false, true) => (
+                tr!("播完就停", "Stops after the queue"),
+                tr!("打开后，会继续放类似的音乐", "Turn on for similar music."),
+                tr!("开启", "Turn On"),
+            ),
         };
         let (back, front) = match on {
             true => (tint.color.opacity(0.15), tint.color),
@@ -1134,7 +1181,11 @@ impl Board {
                 .text_color(if on { theme::pane() } else { theme::soft() })
                 .when(!on, |d| d.hover(|s| s.text_color(theme::text())))
                 .on_click(choose)
-                .child(if of.is_none() { "全部" } else { kind(of) })
+                .child(if of.is_none() {
+                    tr!("全部", "All")
+                } else {
+                    kind(of)
+                })
         };
         let chips: Vec<_> = [None]
             .into_iter()
@@ -1142,13 +1193,13 @@ impl Board {
             .enumerate()
             .map(chip)
             .collect();
-        let how = "按封面播放，再按一次暂停";
+        let how = tr!("按封面播放，再按一次暂停", "Click a cover to play or pause");
         let back = cx.listener(|board, _: &ClickEvent, _, cx| board.go_aside(true, cx));
         let back = button(
             "to-playing",
             icons::back,
             (32., 18.),
-            "回到播放器",
+            tr!("回到播放器", "Back to Player"),
             Some(back),
         );
         let body = self.found(live, cx);
@@ -1214,7 +1265,11 @@ impl Board {
             let id = output.id.clone();
             let sleeps = output.sleeps();
             let power = sleeps.filter(|_| live).map(|sleeps| {
-                let words = if sleeps { "唤醒" } else { "待机" };
+                let words = if sleeps {
+                    tr!("唤醒", "Wake")
+                } else {
+                    tr!("待机", "Standby")
+                };
                 let switch = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().sleep(&id, !sleeps);
                 });
@@ -1222,11 +1277,16 @@ impl Board {
                 button_in(said, "power", icons::power, (28., 16.), words, Some(switch))
             });
             let does = match sleeps {
-                Some(true) => "待机中",
-                _ if outputs.len() > 1 => "一起播放中",
-                _ => "正在这里播放",
+                Some(true) => tr!("待机中", "On standby"),
+                _ if outputs.len() > 1 => tr!("一起播放中", "Playing in the group"),
+                _ => tr!("正在这里播放", "Playing here"),
             };
-            let own = act(("part", n), "移出", "不再一起播放", part);
+            let own = act(
+                ("part", n),
+                tr!("移出", "Ungroup"),
+                tr!("不再一起播放", "Remove from the group"),
+                part,
+            );
             let own = own.debug_selector(|| format!("part-{n}"));
             let head = head(icons::speaker, &output.name, does, tint.color)
                 .children(power)
@@ -1246,8 +1306,16 @@ impl Board {
             let join = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                 board.player().join(&id);
             });
-            act(("join", n), "一起播放", "和现在的音箱放一样的音乐", join)
-                .debug_selector(|| format!("join-{n}"))
+            act(
+                ("join", n),
+                tr!("一起播放", "Group"),
+                tr!(
+                    "和现在的音箱放一样的音乐",
+                    "Play the same music as the current speaker"
+                ),
+                join,
+            )
+            .debug_selector(|| format!("join-{n}"))
         };
         for (n, other) in others.iter().enumerate() {
             let id = other.id.clone();
@@ -1264,9 +1332,9 @@ impl Board {
             });
             let song = other.playing.as_ref().and_then(|p| p.lines.line1.clone());
             let does = match (other.state, song) {
-                (State::Playing, Some(song)) => format!("正在播放「{song}」"),
-                (State::Playing, None) => "正在播放".into(),
-                _ => device(other).unwrap_or("未在播放".into()),
+                (State::Playing, Some(song)) => trf!("正在播放「{song}」", "Playing “{song}”"),
+                (State::Playing, None) => tr!("正在播放", "Playing").into(),
+                _ => device(other).unwrap_or(tr!("未在播放", "Not playing").into()),
             };
             let can = |o: &&Output| live && joinable.contains(&o.id);
             let one = match other.outputs.as_slice() {
@@ -1274,8 +1342,8 @@ impl Board {
                 _ => None,
             };
             let joins = one.filter(can).map(|one| join(one, cx));
-            let to = "把现在的音乐转到这里";
-            let to = act(("move", n), "转到这里", to, transfer);
+            let to = tr!("把现在的音乐转到这里", "Move the current music here");
+            let to = act(("move", n), tr!("转到这里", "Move Here"), to, transfer);
             let to = to.debug_selector(|| format!("move-{n}"));
             let head = head(icons::speaker, &other.name, &does, theme::soft())
                 .children(joins)
@@ -1311,7 +1379,13 @@ impl Board {
             }
         }
         if lines.is_empty() {
-            lines.push(note("没有播放区域", "Roon 里没有可用的音箱").into_any_element());
+            lines.push(
+                note(
+                    tr!("没有播放区域", "No zones"),
+                    tr!("Roon 里没有可用的音箱", "Roon has no speakers available."),
+                )
+                .into_any_element(),
+            );
         }
         let here = live.then(|| div().child(rule()).child(self.here_line(cx)));
         // Under the list, which is as high as it may be.
@@ -1322,7 +1396,7 @@ impl Board {
                 div()
                     .px(px(10.))
                     .py(px(4.))
-                    .child(faint("在哪里播放").text_size(px(11.5))),
+                    .child(faint(tr!("在哪里播放", "Play on")).text_size(px(11.5))),
             )
             .child(rule().mt(px(2.)))
             .child(
@@ -1344,7 +1418,7 @@ impl Board {
 fn number(output: &Output) -> Option<impl IntoElement> {
     let volume = output.volume.as_ref()?;
     let words = match volume.muted {
-        Some(true) => "静音".into(),
+        Some(true) => tr!("静音", "Muted").into(),
         _ => volume.shown()?,
     };
     let number = div().min_w(px(28.)).flex_none().text_right();
@@ -1354,6 +1428,10 @@ fn number(output: &Output) -> Option<impl IntoElement> {
             .text_color(theme::soft())
             .child(words),
     )
+}
+
+pub(super) fn speakers(count: usize) -> String {
+    trf!(zh: ("{count} 个音箱"), en: ("{}", lang::count(count, "speaker", "speakers")))
 }
 
 /// The device of a zone that has one with a name of its own.

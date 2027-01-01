@@ -103,14 +103,14 @@ impl Board {
                 "unfold",
                 icons::beside,
                 (26., 16.),
-                "展开",
+                tr!("展开", "Expand"),
                 Some(unfold),
             ))
             .child(button(
                 "close",
                 icons::close,
                 (26., 15.),
-                "关闭",
+                tr!("关闭", "Close"),
                 Some(close),
             ))
     }
@@ -131,7 +131,10 @@ impl Board {
                 let by = [line(&lines.line2), line(&lines.line3)];
                 let by: Vec<String> = by.into_iter().filter(|b| !b.is_empty()).collect();
                 let title = lines.line1.clone();
-                (title.unwrap_or("未知曲目".into()), by.join(" — "))
+                (
+                    title.unwrap_or(tr!("未知曲目", "Unknown Track").into()),
+                    by.join(" — "),
+                )
             }
             // The other side says it already.
             None if zone.is_none() && !small => Default::default(),
@@ -191,7 +194,7 @@ impl Board {
                 .text_color(theme::soft())
                 .gap(px(10.))
                 .when(playing.is_some(), |d| {
-                    d.child(no_bar.unwrap_or("直播".into()))
+                    d.child(no_bar.unwrap_or(tr!("直播", "Live").into()))
                 })
                 .children(self.ad_pills(cx)),
         };
@@ -247,23 +250,51 @@ impl Board {
     pub(super) fn instead(&self, zone: Option<&Zone>) -> (String, String) {
         let player = self.player();
         let (title, by) = match (player.view(), zone) {
-            (_, Some(_)) if player.tube().is_some() => {
-                ("想听什么？", "搜索音乐，或粘贴 YouTube 链接".into())
+            (_, Some(_)) if player.tube().is_some() => (
+                tr!("想听什么？", "What do you want to hear?"),
+                tr!(
+                    "搜索音乐，或粘贴 YouTube 链接",
+                    "Search for music or paste a YouTube link"
+                )
+                .into(),
+            ),
+            (_, Some(zone)) if zone.outputs.len() < 2 => {
+                (tr!("未在播放", "Not playing"), zone.name.clone())
             }
-            (_, Some(zone)) if zone.outputs.len() < 2 => ("未在播放", zone.name.clone()),
-            (_, Some(_)) => ("未在播放", String::new()),
-            (View::Zones(zones), None) if zones.all.is_empty() => {
-                ("没有播放区域", "Roon 里没有可用的音箱".into())
-            }
-            (View::Zones(_), None) => ("在哪里播放？", "按下面的「选择音箱」".into()),
-            (View::Looking, _) => ("正在连接…", String::new()),
-            (View::Lost(_), _) => ("正在重新连接…", String::new()),
-            (View::Found { servers, .. }, _) if servers.is_empty() => {
-                ("没有找到 Roon Server", String::new())
-            }
-            (View::Found { .. }, _) => ("选择 Roon Server", String::new()),
-            (View::Waiting(_), _) => ("在 Roon 里启用", "设置 → 扩展 → FinalTools".into()),
-            (View::Refused(_), _) => ("Roon Server 拒绝了连接", String::new()),
+            (_, Some(_)) => (tr!("未在播放", "Not playing"), String::new()),
+            (View::Zones(zones), None) if zones.all.is_empty() => (
+                tr!("没有播放区域", "No zones"),
+                tr!("Roon 里没有可用的音箱", "Roon has no speakers available").into(),
+            ),
+            (View::Zones(_), None) => (
+                tr!("在哪里播放？", "Where do you want to play?"),
+                tr!("按下面的「选择音箱」", "Click Choose Speaker below").into(),
+            ),
+            (View::Looking, _) => (tr!("正在连接…", "Connecting…"), String::new()),
+            (View::Lost(_), _) => (tr!("正在重新连接…", "Reconnecting…"), String::new()),
+            (View::Found { servers, .. }, _) if servers.is_empty() => (
+                tr!("没有找到 Roon Server", "No Roon Server found"),
+                String::new(),
+            ),
+            (View::Found { .. }, _) => (
+                tr!("选择 Roon Server", "Choose a Roon Server"),
+                String::new(),
+            ),
+            (View::Waiting(_), _) => (
+                tr!("在 Roon 里启用", "Enable in Roon"),
+                tr!(
+                    "设置 → 扩展 → FinalTools",
+                    "Settings → Extensions → FinalTools"
+                )
+                .into(),
+            ),
+            (View::Refused(_), _) => (
+                tr!(
+                    "Roon Server 拒绝了连接",
+                    "Roon Server refused the connection"
+                ),
+                String::new(),
+            ),
         };
         (title.into(), by)
     }
@@ -272,9 +303,9 @@ impl Board {
         let zone = zone.filter(|_| live);
         let main = zone.and_then(Zone::main);
         let (of, words) = match main {
-            Some("pause") => (icons::pause, "暂停"),
-            Some("stop") => (icons::stop, "停止"),
-            _ => (icons::play, "播放"),
+            Some("pause") => (icons::pause, tr!("暂停", "Pause")),
+            Some("stop") => (icons::stop, tr!("停止", "Stop")),
+            _ => (icons::play, tr!("播放", "Play")),
         };
         let control = |what: &'static str| {
             cx.listener(move |board: &mut Board, _: &gpui::ClickEvent, _, _| {
@@ -293,7 +324,7 @@ impl Board {
                 "previous",
                 icons::previous,
                 (44., 26.),
-                "上一首",
+                tr!("上一首", "Previous"),
                 back.then(|| control("previous")),
             ))
             .child(button("main", of, (52., 36.), words, main.map(control)))
@@ -301,7 +332,7 @@ impl Board {
                 "next",
                 icons::next,
                 (44., 26.),
-                "下一首",
+                tr!("下一首", "Next"),
                 on.then(|| control("next")),
             ))
     }
@@ -315,9 +346,9 @@ impl Board {
             icons::sound
         };
         let words = if muted == Some(true) {
-            "取消静音"
+            tr!("取消静音", "Unmute")
         } else {
-            "静音"
+            tr!("静音", "Mute")
         };
         let mute = muted.map(|muted| {
             cx.listener(move |board: &mut Board, _: &gpui::ClickEvent, _, _| {
@@ -334,7 +365,7 @@ impl Board {
             _ => self.all_volumes(None, outputs, live, cx).into_any_element(),
         };
         let name = match outputs {
-            [] => "选择音箱".to_string(),
+            [] => tr!("选择音箱", "Choose Speaker").to_string(),
             [_] => zone.map(|z| z.name.clone()).unwrap_or_default(),
             [first, others @ ..] => format!("{} +{}", first.name, others.len()),
         };

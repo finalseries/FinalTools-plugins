@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use lang::{tr, trf, Lang};
 use serde::{Deserialize, Serialize};
 
 use serde_json::{json, Value};
 
 use super::api::{seconds, Client, Wrong};
 use super::deck::Track;
-use super::taste::{called, musician, name, part, short, Musician, Song, Sort, Taste, DAY};
+use super::taste::{called, musician, name, part, short, Call, Musician, Song, Sort, Taste, DAY};
 use crate::zones::clean;
 use crate::{chinese, lock, random, win};
 
@@ -63,10 +64,15 @@ const TOLD: usize = 15;
 const PICKS: usize = 12;
 /// With fewer songs that they like there is nothing to go by, and fewer than this chosen are no list.
 const TOO_FEW: usize = 3;
-/// Letters of a reason. It has two lines.
-const LONGEST: usize = 60;
+/// Letters of a reason. It has two lines, and Chinese ones are twice as wide.
+fn longest() -> usize {
+    match lang::current() {
+        Lang::Zh => 60,
+        Lang::En => 110,
+    }
+}
 
-/// How it is to choose. One line, without quotes: see [`crate::claude::say`].
+/// How it is to choose. One line, without quotes: see [`crate::claude::say`]. `{tongue}` is for [`manner`].
 const MANNER: &str = "You pick songs for one person, like a friend who knows their taste well. The input is JSON: what they like \
     (heard is how often they played it, loved means they gave it a heart), the musicians and genres they play most, songs they \
     refused, and the candidates with a number n and a hint why each is there; new means a musician or genre they never played. \
@@ -74,9 +80,20 @@ const MANNER: &str = "You pick songs for one person, like a friend who knows the
     first: look for what their favourites share in mood, voice, tempo, era, language and lyrics, not only for the same musician. \
     Take at most 2 of one musician, stay away from what is like the refused ones, and make 2 or 3 of the 12 new ones that still \
     fit. Answer with a JSON array and nothing else, each item an object with the keys n and why. why is one sentence in \
-    Simplified Chinese of 24 to 36 characters, said to the person as 你: name one of their own songs or musicians and say \
+    {tongue}: name one of their own songs or musicians and say \
     what this one has in common with it and how it differs. Be concrete, say nothing about a song that you are not sure of, do not repeat the hint \
     or the title, and do not begin two sentences the same way.";
+
+/// The person reads the reasons, so they are to be in the language of the interface.
+fn manner() -> String {
+    // One language: what Claude is told of the language it is to write in.
+    let tongue = match lang::current() {
+        Lang::Zh => "Simplified Chinese of 24 to 36 characters, said to the person as 你",
+        Lang::En => "English of 60 to 90 characters, said to the person as you",
+    };
+
+    MANNER.replace("{tongue}", tongue)
+}
 
 /// Asks the person's own Claude: how it is to answer, and what.
 pub type Asker = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
@@ -116,13 +133,24 @@ struct Page {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 struct Genre {
+    /// What the site calls it in `tongue`, or in Chinese where that is empty.
     name: String,
+    tongue: String,
     id: String,
     /// When it was asked for what is in it, or nothing.
     when: u64,
     songs: Vec<Track>,
     /// All musicians that were in it.
     by: Vec<String>,
+}
+
+impl Genre {
+    fn is_named_in(&self, tongue: &str) -> bool {
+        match self.tongue.as_str() {
+            "" => tongue == Lang::Zh.tag(),
+            own => tongue == own,
+        }
+    }
 }
 
 /// What the site said, from which lists are drawn.
@@ -141,11 +169,103 @@ pub struct Pool {
     genres: Vec<Genre>,
 }
 
+/// What speaks for a song. It is kept with a list, and put into words when that is shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Why {
+    /// Nothing so far.
+    #[default]
+    Nothing,
+    /// The site offers it, to this person or to everybody.
+    Offered {
+        signed: bool,
+    },
+    /// It is like this one.
+    Like {
+        song: String,
+        loved: bool,
+    },
+    /// It is sung by who sings this one.
+    Sings {
+        song: String,
+        call: Call,
+    },
+    Genre {
+        id: String,
+        name: String,
+    },
+    /// They liked it on YouTube, gave it a heart, or heard it so often, and not lately.
+    Liked,
+    Loved,
+    Heard(u32),
+    /// Others hear it with this musician.
+    Fans(String),
+    NewGenre {
+        id: String,
+        name: String,
+    },
+    /// By Claude.
+    Said(String),
+}
+
+impl Why {
+    pub fn text(&self) -> String {
+        match self {
+            Why::Nothing => String::new(),
+            Why::Offered { signed: true } => tr!("YouTube 推荐", "Recommended by YouTube").into(),
+            Why::Offered { signed: false } => tr!("大家在听", "Popular on YouTube").into(),
+            Why::Like { song, loved: true } => {
+                trf!(
+                    "和你喜欢的《{song}》相似",
+                    "Similar to “{song}”, one of your favorites"
+                )
+            }
+            Why::Like { song, .. } => trf!("和《{song}》相似", "Similar to “{song}”"),
+            Why::Sings { song, call } => match call {
+                Call::Loved => trf!(
+                    "也唱了你喜欢的《{song}》",
+                    "By the artist of “{song}”, one of your favorites"
+                ),
+                Call::Heard => trf!(
+                    "也唱了你听过的《{song}》",
+                    "By the artist of “{song}”, which you’ve played"
+                ),
+                Call::Often => trf!(
+                    "也唱了你常听的《{song}》",
+                    "By the artist of “{song}”, which you play often"
+                ),
+                Call::Liked => trf!(
+                    "也唱了你赞过的《{song}》",
+                    "By the artist of “{song}”, which you liked on YouTube"
+                ),
+            },
+            Why::Genre { name, .. } => {
+                trf!("你常听的曲风：{name}", "A genre you play often: {name}")
+            }
+            Why::Liked => tr!("你在 YouTube 赞过", "You liked this on YouTube").into(),
+            Why::Loved => tr!(
+                "你喜欢的，有一阵没听了",
+                "A favorite you haven’t played in a while"
+            )
+            .into(),
+            Why::Heard(times) => trf!(
+                zh: ("你听过 {times} 次，有一阵没听了"),
+                en: ("You’ve played this {}, but not lately", lang::count(*times, "time", "times"))
+            ),
+            Why::Fans(of) => trf!("听{of}的人也喜欢", "Fans of {of} also like this"),
+            Why::NewGenre { name, .. } => trf!(
+                "你没听过的曲风：{name}",
+                "A genre that’s new to you: {name}"
+            ),
+            Why::Said(words) => words.clone(),
+        }
+    }
+}
+
 /// A song that may be liked, and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick {
     pub track: Track,
-    pub why: String,
+    pub why: Why,
     pub sort: Sort,
     /// Claude chose it, and said why.
     pub by_claude: bool,
@@ -157,8 +277,8 @@ pub struct About {
     pub hearts: Vec<Track>,
     /// Those that say most first.
     pub musicians: Vec<Musician>,
-    /// With what is heard most in them.
-    pub genres: Vec<(String, Vec<Track>)>,
+    /// The id of each, its name, and what is heard most in it.
+    pub genres: Vec<(String, String, Vec<Track>)>,
     pub nevers: Vec<Track>,
 }
 
@@ -185,7 +305,7 @@ struct One {
     track: Track,
     points: f64,
     most: f64,
-    why: String,
+    why: Why,
     /// No more than so many share this.
     of: Option<(String, usize)>,
     known: bool,
@@ -197,13 +317,13 @@ impl One {
             track: track.clone(),
             points: 0.0,
             most: 0.0,
-            why: String::new(),
+            why: Why::Nothing,
             of: None,
             known: false,
         }
     }
 
-    fn adds(&mut self, points: f64, why: impl FnOnce() -> String, of: Option<(String, usize)>) {
+    fn adds(&mut self, points: f64, why: impl FnOnce() -> Why, of: Option<(String, usize)>) {
         self.points += points;
         if points > self.most {
             (self.most, self.why, self.of) = (points, why(), of);
@@ -275,10 +395,8 @@ impl<'a> Drawing<'a> {
     /// What is like the songs they like, of the musicians they hear, of their genres, and what the site itself offers them.
     fn near(&self) -> Vec<One> {
         let pool = self.pool();
-        let offered = if pool.signed {
-            "YouTube 推荐"
-        } else {
-            "大家在听"
+        let offered = || Why::Offered {
+            signed: pool.signed,
         };
         let mut all: HashMap<String, One> = HashMap::new();
         let mut one = |track: &Track, add: &mut dyn FnMut(&mut One)| {
@@ -291,10 +409,12 @@ impl<'a> Drawing<'a> {
                 let near = 1.0 - 0.6 * place as f64 / count;
                 let points = 0.4 * near * (0.5 + 0.5 * part(alike.weight));
                 one(track, &mut |one| {
-                    let why = || match self.taste.is_loved(&alike.seed) {
-                        _ if !alike.own => offered.into(),
-                        true => format!("和你喜欢的《{seed}》相似"),
-                        false => format!("和《{seed}》相似"),
+                    let why = || match alike.own {
+                        false => offered(),
+                        true => Why::Like {
+                            song: seed.into(),
+                            loved: self.taste.is_loved(&alike.seed),
+                        },
                     };
                     let of = Some((alike.seed.id.clone(), LIKE_ONE_SONG));
                     if one.points > 0.0 && alike.own {
@@ -308,7 +428,7 @@ impl<'a> Drawing<'a> {
             }
         }
         for track in &pool.home {
-            one(track, &mut |one| one.adds(0.15, || offered.into(), None));
+            one(track, &mut |one| one.adds(0.15, offered, None));
         }
         for page in &pool.pages {
             if self.musicians.get(&page.of).is_some_and(|m| m.weight > 0.0) {
@@ -326,15 +446,21 @@ impl<'a> Drawing<'a> {
             let by = musician(&one.track);
             if let Some(own) = self.musicians.get(&by).filter(|m| m.weight > 0.0) {
                 let (title, _, call) = &own.best;
-                let why = || format!("也唱了你{call}的《{title}》");
+                let why = || Why::Sings {
+                    song: title.clone(),
+                    call: *call,
+                };
                 one.adds(0.3 * part(own.weight), why, None);
             }
             if let Some((genre, own)) = self.genre(&by) {
-                let why = || format!("你常听的曲风：{}", genre.name);
+                let why = || Why::Genre {
+                    id: genre.id.clone(),
+                    name: genre.name.clone(),
+                };
                 one.adds(0.15 * own, why, Some((genre.name.clone(), OF_ONE_GENRE)));
             }
         }
-        all.retain(|_, one| !self.is_known(&one.track) && !one.why.is_empty());
+        all.retain(|_, one| !self.is_known(&one.track) && one.why != Why::Nothing);
         let mut all: Vec<One> = all.into_values().collect();
         all.extend(self.known());
         all
@@ -354,9 +480,9 @@ impl<'a> Drawing<'a> {
                 return None;
             }
             let why = match song {
-                None => "你在 YouTube 赞过".into(),
-                Some(s) if s.loved.is_some() => "你喜欢的，有一阵没听了".into(),
-                Some(s) => format!("你听过 {} 次，有一阵没听了", s.heard),
+                None => Why::Liked,
+                Some(s) if s.loved.is_some() => Why::Loved,
+                Some(s) => Why::Heard(s.heard),
             };
             let mut one = One::new(track);
             (one.points, one.why, one.known) = (0.2 + 0.4 * part(*weight), why, true);
@@ -378,7 +504,7 @@ impl<'a> Drawing<'a> {
                 let own = self.genre(&of).map_or(0.0, |g| g.1);
                 let heard = 1.0 - place as f64 / count;
                 one.points = 0.5 * part(links) + 0.3 * heard + 0.2 * own;
-                one.why = format!("听{first}的人也喜欢");
+                one.why = Why::Fans(first.into());
                 all.push(one);
             }
         }
@@ -424,7 +550,10 @@ impl<'a> Drawing<'a> {
                 let mut one = One::new(track);
                 // The first one of a kind is to be one that most people like.
                 one.points = 0.8 * (1.0 - place as f64 / count);
-                one.why = format!("你没听过的曲风：{}", genre.name);
+                one.why = Why::NewGenre {
+                    id: genre.id.clone(),
+                    name: genre.name.clone(),
+                };
                 one.of = Some((genre.name.clone(), OF_ONE_GENRE));
                 all.push(one);
             }
@@ -535,7 +664,7 @@ impl<'a> Drawing<'a> {
         let nevers = nevers.map(|t| json!({"song": t.title, "by": t.artist}));
         let from = from.iter().enumerate().map(|(n, p)| {
             json!({
-                "n": n + 1, "song": p.track.title, "by": by(&p.track), "hint": p.why,
+                "n": n + 1, "song": p.track.title, "by": by(&p.track), "hint": p.why.text(),
                 "new": p.sort != Sort::Near,
             })
         });
@@ -609,6 +738,8 @@ pub struct Guess {
     /// And while it is asked for the next time, which nobody waits for.
     renews: AtomicBool,
     lists: Mutex<Vec<Drawn>>,
+    /// The language the genres were last given their names in, and when.
+    named: Mutex<(&'static str, u64)>,
     /// Counts who signs in and out: what comes late is of somebody else.
     persons: Mutex<u64>,
 }
@@ -627,6 +758,7 @@ impl Guess {
             asks: Mutex::default(),
             renews: AtomicBool::default(),
             lists: Mutex::default(),
+            named: Mutex::default(),
             persons: Mutex::default(),
         }
     }
@@ -708,15 +840,55 @@ impl Guess {
             hearts: taste.hearts(),
             musicians: drawing.dear().into_iter().take(TOP).cloned().collect(),
             genres: genres
-                .map(|(g, _)| (g.name.clone(), g.songs.clone()))
+                .map(|(g, _)| (g.id.clone(), g.name.clone(), g.songs.clone()))
                 .collect(),
             nevers: taste.nevers(),
+        }
+    }
+
+    /// The names of genres are kept with what is known of them. Once the interface is in another language they are asked for anew,
+    /// and nothing else is. Without an answer they stay as they are until the next time.
+    pub fn name_genres(&self, client: &Client) {
+        let tongue = lang::tag();
+        let is_named = |g: &Genre| g.is_named_in(tongue);
+        if lock(&self.taste).pool.genres.iter().all(is_named) {
+            return;
+        }
+        // One may be gone from the site, or come back.
+        let now = seconds();
+        let (named, when) = *lock(&self.named);
+        if named == tongue && now.saturating_sub(when) < DAY {
+            return;
+        }
+        // One that has no name in this language keeps the one it has, which may be in it already.
+        let Ok((names, true)) = client.genres(tongue) else {
+            return;
+        };
+        let names = names.into_iter().filter(|(.., in_it)| *in_it == tongue);
+        let names: HashMap<String, String> = names.map(|(name, id, _)| (id, name)).collect();
+        *lock(&self.named) = (tongue, now);
+        self.change(|taste| {
+            for genre in &mut taste.pool.genres {
+                if let Some(name) = names.get(&genre.id) {
+                    genre.name.clone_from(name);
+                    genre.tongue = tongue.into();
+                }
+            }
+        });
+        // The lists that are there give them as reasons.
+        for pick in lock(&self.lists).iter_mut().flat_map(|l| &mut l.picks) {
+            if let Why::Genre { id, name } | Why::NewGenre { id, name } = &mut pick.why {
+                if let Some(new) = names.get(id) {
+                    name.clone_from(new);
+                }
+            }
         }
     }
 
     /// The list with this number, which stays the same, or with none the one there is, until that is old.
     pub fn list(self: &Arc<Self>, number: u64, client: &Client) -> Result<Vec<Pick>, Wrong> {
         let _asks = lock(&self.asks);
+        self.name_genres(client);
         let now = seconds();
         let there = |d: &&Drawn| match number {
             0 => now.saturating_sub(d.when) < STAYS,
@@ -837,8 +1009,12 @@ impl Guess {
             let told = drawing.told(&from);
             (from, told)
         };
-        let said = asker(MANNER, &told.to_string()).ok_or(Unpicked::Failed)?;
-        let picks = chosen(&said, from, win::is_traditional());
+        // The language may be another one once it has answered, and how long a reason may be goes by the one it was asked in.
+        let picks = lang::with(lang::current(), || {
+            let said = asker(&manner(), &told.to_string())?;
+            Some(chosen(&said, from, win::is_traditional()))
+        });
+        let picks = picks.ok_or(Unpicked::Failed)?;
         let number = random() as u64 | 1;
         match picks.len() >= TOO_FEW && self.puts(number, &picks, person) {
             true => Ok(number),
@@ -933,7 +1109,9 @@ fn chosen(said: &str, from: Vec<Pick>, traditional: bool) -> Vec<Pick> {
     for one in all {
         let n = one["n"].as_u64().and_then(|n| (n as usize).checked_sub(1));
         let why = clean(one["why"].as_str().unwrap_or_default());
+        // One language: how a sentence ends in each.
         let why = why.trim_end_matches(['。', '.']).to_string();
+
         let Some(own) = n.and_then(|n| from.get_mut(n)).filter(|_| !why.is_empty()) else {
             continue;
         };
@@ -946,10 +1124,10 @@ fn chosen(said: &str, from: Vec<Pick>, traditional: bool) -> Vec<Pick> {
         *count += 1;
         let Some(mut pick) = own.take() else { continue };
         let why = chinese::in_script(&why, traditional);
-        pick.why = match why.chars().count() > LONGEST {
-            true => why.chars().take(LONGEST - 1).chain(['…']).collect(),
+        pick.why = Why::Said(match why.chars().count() > longest() {
+            true => why.chars().take(longest() - 1).chain(['…']).collect(),
             false => why,
-        };
+        });
         pick.by_claude = true;
         picks.push(pick);
         if picks.len() == PICKS {
@@ -1040,10 +1218,12 @@ fn further(taste: &Taste, client: &Client, now: u64) -> (Vec<Page>, Vec<Genre>) 
         return (pages, genres);
     }
     if genres.is_empty() {
-        let all = client.genres().unwrap_or_default().into_iter();
+        let (all, _) = client.genres(lang::tag()).unwrap_or_default();
         genres = all
-            .map(|(name, id)| Genre {
+            .into_iter()
+            .map(|(name, id, in_it)| Genre {
                 name,
+                tongue: in_it.into(),
                 id,
                 ..Genre::default()
             })
@@ -1116,6 +1296,7 @@ mod tests {
     fn genre(name: &str, songs: Vec<Track>) -> Genre {
         Genre {
             name: name.into(),
+            tongue: String::new(),
             id: name.into(),
             when: NOW,
             by: songs.iter().map(musician).collect(),
@@ -1177,7 +1358,8 @@ mod tests {
         // They come one sort after the other.
         assert!(list[..18].iter().all(|p| p.sort == Sort::Near));
         for pick in &near {
-            let (by, why) = (pick.track.artist.as_str(), pick.why.as_str());
+            let (by, why) = (pick.track.artist.as_str(), pick.why.text());
+            let why = why.as_str();
             assert!(!["n1", "n2", "n3", "n4", "bad"].contains(&by), "{pick:?}");
             let known = ["你喜欢的，有一阵没听了", "你听过 3 次，有一阵没听了"];
             let fits = match by {
@@ -1198,10 +1380,10 @@ mod tests {
                 "n2" | "n3" => "听q的人也喜欢",
                 other => panic!("{other}"),
             };
-            assert_eq!(pick.why, expected);
+            assert_eq!(pick.why.text(), expected);
         }
         let genres = ["你没听过的曲风：爵士乐", "你没听过的曲风：古典音乐"];
-        assert!(new.iter().all(|p| genres.contains(&p.why.as_str())));
+        assert!(new.iter().all(|p| genres.contains(&p.why.text().as_str())));
         let mut by = HashMap::new();
         list.iter()
             .for_each(|p| *by.entry(musician(&p.track)).or_insert(0) += 1);
@@ -1352,7 +1534,7 @@ mod tests {
         let guess = new(&folder);
         let (client, asked) = counted();
         let first = guess.list(0, &client).unwrap();
-        assert!(first.iter().all(|p| p.why == "大家在听"));
+        assert!(first.iter().all(|p| p.why.text() == "大家在听"));
         assert_eq!(first.len(), LIST);
         assert_eq!(lock(&asked).len(), 1 + GUESSES);
         // It stays, also by another way, and one more is drawn without asking again.
@@ -1408,6 +1590,85 @@ mod tests {
         assert_eq!(lock(&guess.taste).pool.pages.len(), 8);
     }
 
+    /// What was kept before there was a second language has no word on which its names are in.
+    #[test]
+    fn genres_have_other_names_in_another_language_and_nothing_else_is_lost() {
+        let folder = Folder::new();
+        let guess = new(&folder);
+        guess.love(&paged("a", "a"), true);
+        guess.change(|t| {
+            t.pool = Pool {
+                when: seconds(),
+                home: many("h", 40),
+                genres: vec![
+                    Genre {
+                        id: "Jazz".into(),
+                        ..genre("爵士乐", many("j", 9))
+                    },
+                    genre("早没有了", vec![]),
+                ],
+                ..Pool::default()
+            };
+        });
+        let whole = serde_json::to_value(&*lock(&guess.taste)).unwrap();
+        let (track, sort) = (track("j1", "j"), Sort::New);
+        let why = Why::NewGenre {
+            id: "Jazz".into(),
+            name: "爵士乐".into(),
+        };
+        let pick = Pick {
+            track,
+            why,
+            sort,
+            by_claude: false,
+        };
+        lock(&guess.lists).push(Drawn {
+            number: 7,
+            when: seconds(),
+            picks: vec![pick],
+        });
+        let (client, asked) = counted();
+        let why = |client: &Client| guess.list(7, client).unwrap()[0].why.text();
+        // In the same language nobody is asked.
+        assert_eq!(why(&client), "你没听过的曲风：爵士乐");
+        assert!(lock(&asked).is_empty());
+        lang::with(Lang::En, || {
+            // Without an answer all stays as it is.
+            let silent = Client::new(Arc::new(|_| None), None);
+            assert_eq!(why(&silent), "A genre that’s new to you: 爵士乐");
+            for _ in 0..2 {
+                assert_eq!(why(&client), "A genre that’s new to you: Jazz");
+            }
+        });
+        assert_eq!(*lock(&asked), ["FEmusic_moods_and_genres"; 2]);
+        // The site did not have the second one. It is still to be named, once the site has it.
+        let named = |g: &Genre| g.is_named_in(Lang::En.tag());
+        let all: Vec<_> = lock(&guess.taste).pool.genres.iter().map(named).collect();
+        assert_eq!(all, [true, false]);
+        // Nor does the one that has its name lose it where the site is without it later on.
+        let without: Fetch = Arc::new(|ask| {
+            let (status, body) = site(ask)?;
+            let body = String::from_utf8(body).ok()?;
+            Some((status, body.replace("\"Jazz\"", "\"Other\"").into_bytes()))
+        });
+        let later = new(&folder);
+        lang::with(Lang::En, || later.name_genres(&Client::new(without, None)));
+        assert_eq!(lock(&later.taste).pool.genres[0].name, "Jazz");
+        // All but the names is as it was, also in the file.
+        for guess in [guess.clone(), new(&folder)] {
+            let mut now = serde_json::to_value(&*lock(&guess.taste)).unwrap();
+            let genres = now["pool"]["genres"].as_array_mut().unwrap();
+            assert_eq!(
+                (&genres[0]["name"], &genres[1]["name"]),
+                (&json!("Jazz"), &json!("早没有了"))
+            );
+            for (genre, name) in genres.iter_mut().zip(["爵士乐", "早没有了"]) {
+                (genre["name"], genre["tongue"]) = (json!(name), json!(""));
+            }
+            assert_eq!(now, whole);
+        }
+    }
+
     #[test]
     fn what_was_heard_is_remembered_until_it_is_forgotten() {
         let folder = Folder::new();
@@ -1424,14 +1685,14 @@ mod tests {
         let (client, asked) = counted();
         let list = guess.list(0, &client).unwrap();
         assert_eq!(*lock(&asked), ["FEmusic_home", "aaaaaaaaaaa"]);
-        assert!(list.iter().any(|p| p.why == "和《月光》相似"));
+        assert!(list.iter().any(|p| p.why.text() == "和《月光》相似"));
         guess.never(&list[0].track, true);
         assert!(guess.unwanted(&list[0].track));
         assert_eq!(guess.list(0, &client).unwrap(), list[1..]);
         assert!(guess.forget() && !file.exists());
         assert!(!guess.unwanted(&list[0].track) && guess.about() == About::default());
         let list = guess.list(0, &client).unwrap();
-        assert!(list.iter().all(|p| p.why == "大家在听"));
+        assert!(list.iter().all(|p| p.why.text() == "大家在听"));
     }
 
     /// Regression: a question of a player that was gone already came back after its file was removed, and wrote all of it anew.
@@ -1470,7 +1731,7 @@ mod tests {
         let account = super::super::Account(vec![("SAPISID".into(), "x".into())]);
         let client = Client::new(Arc::new(site), Some(account));
         let list = guess.list(0, &client).unwrap();
-        assert!(list.iter().any(|p| p.why.starts_with("和《liked")));
+        assert!(list.iter().any(|p| p.why.text().starts_with("和《liked")));
         // Whether one that is liked is in a list is chance, unless there is nothing else left.
         let rest = {
             let taste = lock(&guess.taste);
@@ -1482,11 +1743,11 @@ mod tests {
             Drawing::new(&taste, seconds()).list(&others, &mut dice())
         };
         assert_eq!(rest.len(), 5);
-        assert!(rest.iter().all(|p| p.why == "你在 YouTube 赞过"));
+        assert!(rest.iter().all(|p| p.why.text() == "你在 YouTube 赞过"));
         client.sign(None);
         guess.other_person();
         let list = guess.list(0, &client).unwrap();
-        assert!(list.iter().all(|p| p.why == "大家在听"));
+        assert!(list.iter().all(|p| p.why.text() == "大家在听"));
     }
 
     #[test]
@@ -1550,7 +1811,10 @@ mod tests {
         let song = |n: usize| from[n - 1]["song"].as_str().unwrap();
         assert_eq!(songs, [song(3), song(1), song(5)]);
         let traditional = win::is_traditional();
-        assert_eq!(list[2].why, chinese::in_script("木吉他", traditional));
+        assert_eq!(
+            list[2].why.text(),
+            chinese::in_script("木吉他", traditional)
+        );
         // It is what there is by now, and what was chosen is not to be chosen from again.
         assert_eq!(guess.list(0, &client).unwrap(), list);
         guess.pick(&client, &asker).unwrap();
@@ -1629,7 +1893,7 @@ mod tests {
     fn what_claude_says_is_cut_to_what_there_is_room_for() {
         let pick = |id: &str, by: &str| Pick {
             track: track(id, by),
-            why: "x".into(),
+            why: Why::Said("x".into()),
             sort: Sort::Near,
             by_claude: false,
         };
@@ -1645,7 +1909,53 @@ mod tests {
         let picks = chosen(&said.to_string(), from, false);
         let ids: Vec<_> = picks.iter().map(|p| p.track.id.as_str()).collect();
         assert_eq!(ids, ["1", "2", "4"], "not three of one musician");
-        assert_eq!(picks[0].why.chars().count(), LONGEST);
-        assert!(!picks[1].why.contains('\n'));
+        assert_eq!(picks[0].why.text().chars().count(), longest());
+        assert!(!picks[1].why.text().contains('\n'));
+    }
+
+    #[test]
+    fn the_reasons_are_told_in_english_too() {
+        let song = || "Moonlight".to_string();
+        let sings = |call| Why::Sings { song: song(), call };
+        let all = [
+            Why::Offered { signed: true },
+            Why::Offered { signed: false },
+            Why::Like {
+                song: song(),
+                loved: true,
+            },
+            Why::Like {
+                song: song(),
+                loved: false,
+            },
+            sings(Call::Heard),
+            sings(Call::Often),
+            sings(Call::Loved),
+            sings(Call::Liked),
+            Why::Genre {
+                id: "1".into(),
+                name: "Jazz".into(),
+            },
+            Why::Liked,
+            Why::Loved,
+            Why::Heard(1),
+            Why::Fans("Miles".into()),
+            Why::NewGenre {
+                id: "1".into(),
+                name: "Jazz".into(),
+            },
+        ];
+        lang::with(Lang::En, || {
+            for why in all {
+                let text = why.text();
+                assert!(!text.is_empty() && !lang::has_chinese(&text), "{text}");
+                assert!(text.chars().count() <= longest(), "{text}");
+            }
+            let heard = Why::Heard(3).text();
+            assert_eq!(heard, "You’ve played this 3 times, but not lately");
+            assert!(manner().contains("one sentence in English") && !lang::has_chinese(&manner()));
+        });
+        assert!(manner().contains("Simplified Chinese of 24 to 36 characters"));
+        assert!(!manner().contains('{'));
     }
 }

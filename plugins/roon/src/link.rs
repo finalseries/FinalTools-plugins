@@ -15,6 +15,7 @@ use crate::here::{self, Here};
 use crate::kept::{Kept, Look, Source};
 use crate::keys::{Keys, Press};
 use crate::moo::{Body, Message, Verb};
+use crate::phrase::Phrase;
 use crate::queue::{self, Queued};
 use crate::random;
 use crate::socket;
@@ -177,6 +178,8 @@ pub enum Order {
     Look(Look),
     /// The person looks: no longer rest between two attempts.
     Now,
+    /// The interface is in another language: what is named here is called something else.
+    Language,
     Choose(Server),
     /// A server's address as typed.
     Address(String),
@@ -229,7 +232,7 @@ pub enum News {
     Tube(tube::Standing),
     /// There is this to say.
     Said {
-        text: String,
+        text: Phrase,
         wrong: bool,
     },
     Looking,

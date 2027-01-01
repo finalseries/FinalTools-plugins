@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use gpui::{uniform_list, AnyElement, ClickEvent, FontWeight};
+use lang::Text;
 
 use super::icons::{self, icon};
 use super::list::{faint, note, strong, waiting, ROW};
@@ -11,7 +12,7 @@ use super::panel::Tab;
 use super::parts::{button, tip_of};
 use super::tube::pill;
 use super::*;
-use crate::tube::shelf::{CLAUDE, HEARTS, NEVERS};
+use crate::tube::shelf::{heading, CLAUDE, HEARTS, NEVERS};
 use crate::tube::{Picks, Unpicked};
 
 /// A row that has a reason of two lines.
@@ -163,23 +164,47 @@ impl Board {
 
     /// Over the songs: Claude can choose some of them, once the person wants that. What it is told is said before.
     fn claudes(&self, edge: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        const TOLD: &str = "听过的歌名会发给 Anthropic，用你自己的 Claude 额度";
+        const TOLD: Text = Text::new(
+            "听过的歌名会发给 Anthropic，用你自己的 Claude 额度",
+            "Your songs, artists, and genres go to Anthropic. This uses your own Claude usage.",
+        );
         let own = self.is_claudes();
         let (title, does, press) = match self.tube()?.picks {
             Picks::Off => return None,
-            Picks::Waits => ("Claude 正在挑…", "大约要一分钟，可以先听别的", None),
+            Picks::Waits => (
+                tr!("Claude 正在挑…", "Claude is choosing…"),
+                tr!(
+                    "大约要一分钟，可以先听别的",
+                    "This takes about a minute. You can play something else meanwhile."
+                ),
+                None,
+            ),
             Picks::Not(Unpicked::TooFew) => (
-                "Claude 还不够了解你",
-                "先听几首，或者给喜欢的歌按 ♥",
-                Some("再试"),
+                tr!("Claude 还不够了解你", "Claude doesn’t know your taste yet"),
+                tr!(
+                    "先听几首，或者给喜欢的歌按 ♥",
+                    "Play a few songs, or click ♥ for the ones you like."
+                ),
+                Some(tr!("再试", "Try Again")),
             ),
             Picks::Not(Unpicked::Failed) => (
-                "这次没挑成",
-                "可能是 Claude 额度用完了，或者还没有登录 Claude Code",
-                Some("再试"),
+                tr!("这次没挑成", "No songs were chosen this time"),
+                tr!(
+                    "可能是 Claude 额度用完了，或者还没有登录 Claude Code",
+                    "You may have reached your Claude usage limit, or Claude Code isn’t signed in."
+                ),
+                Some(tr!("再试", "Try Again")),
             ),
-            _ if own => ("想换一些？", TOLD, Some("再挑一次")),
-            _ => ("让 Claude 帮你挑", TOLD, Some("开始挑")),
+            _ if own => (
+                tr!("想换一些？", "Want something else?"),
+                TOLD.s(),
+                Some(tr!("再挑一次", "Choose Again")),
+            ),
+            _ => (
+                tr!("让 Claude 帮你挑", "Let Claude choose for you"),
+                TOLD.s(),
+                Some(tr!("开始挑", "Start")),
+            ),
         };
         let color = self.tint().color;
         let order = cx.listener(|board: &mut Board, _: &ClickEvent, _, cx| {
@@ -240,8 +265,19 @@ impl Board {
             cx.notify();
         });
         let (of, color, words) = match loved {
-            true => (icons::heart_full, tint.color, "不再喜欢"),
-            false => (icons::heart, theme::soft(), "喜欢。以后多推荐这样的歌"),
+            true => (
+                icons::heart_full,
+                tint.color,
+                tr!("不再喜欢", "Remove from Favorites"),
+            ),
+            false => (
+                icons::heart,
+                theme::soft(),
+                tr!(
+                    "喜欢。以后多推荐这样的歌",
+                    "Add to Favorites. Songs like this are recommended more often"
+                ),
+            ),
         };
         let heart = div()
             .id("heart")
@@ -271,7 +307,7 @@ impl Board {
             Some(opened) => (opened.busy, opened.entries),
             None => (true, Arc::default()),
         };
-        let gone = |e: &Entry| self.unwanted.contains(e);
+        let gone = |e: &Entry| self.unwanted.iter().any(|u| u.is(e));
         let entries = match all.iter().any(gone) {
             true => Arc::new(all.iter().filter(|e| !gone(e)).cloned().collect()),
             false => all,
@@ -299,31 +335,60 @@ impl Board {
             .gap(px(8.))
             .map(|d| match tastes {
                 true => {
-                    let back = button("back", icons::back, (30., 18.), "返回", Some(taste(false)));
-                    d.child(back.ml(px(-8.))).child(title("tastes", "我的口味"))
+                    let back = button(
+                        "back",
+                        icons::back,
+                        (30., 18.),
+                        tr!("返回", "Back"),
+                        Some(taste(false)),
+                    );
+                    d.child(back.ml(px(-8.)))
+                        .child(title("tastes", tr!("我的口味", "My Taste")))
                 }
                 false => d
-                    .child(title("guessed", "猜你喜欢"))
+                    .child(title("guessed", tr!("猜你喜欢", "For You")))
                     .child(div().flex_1())
                     .when(some, |d| {
-                        d.child(pill("guess-play", "全部播放").on_click(play))
-                            .child(pill("guess-others", "换一批").on_click(others))
+                        d.child(pill("guess-play", tr!("全部播放", "Play All")).on_click(play))
+                            .child(
+                                pill("guess-others", tr!("换一批", "Show Others")).on_click(others),
+                            )
                     })
-                    .child(pill("to-taste", "我的口味").on_click(taste(true))),
+                    .child(pill("to-taste", tr!("我的口味", "My Taste")).on_click(taste(true))),
             });
         let body = match entries.is_empty() {
             true if busy => waiting().into_any_element(),
             true if tastes => {
-                let how = "听过的歌，和按过 ♥ 的歌，会记在这里";
-                note("还不知道你喜欢什么", how).into_any_element()
+                let how = tr!(
+                    "听过的歌，和按过 ♥ 的歌，会记在这里",
+                    "Songs you play and songs you click ♥ for are kept here."
+                );
+                note(
+                    tr!(
+                        "还不知道你喜欢什么",
+                        "Nothing is known about your taste yet"
+                    ),
+                    how,
+                )
+                .into_any_element()
             }
             true => {
                 let again = cx.listener(|board, _: &ClickEvent, _, cx| {
                     board.guess_anew(false, cx);
                 });
-                let what = note("暂时猜不出来", "YouTube 没有回答，也可以直接打字搜索");
-                what.child(pill("guess-again", "重试").mt(px(8.)).on_click(again))
-                    .into_any_element()
+                let what = note(
+                    tr!("暂时猜不出来", "No recommendations right now"),
+                    tr!(
+                        "YouTube 没有回答，也可以直接打字搜索",
+                        "YouTube didn’t respond. You can also type to search."
+                    ),
+                );
+                what.child(
+                    pill("guess-again", tr!("重试", "Try Again"))
+                        .mt(px(8.))
+                        .on_click(again),
+                )
+                .into_any_element()
             }
             false => {
                 let lines = lines(&entries, tastes);
@@ -331,7 +396,9 @@ impl Board {
                 let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
                     let one = |n: usize| match &lines[n] {
                         Line::Row(n) => board.entry(*n, &entries, live, cx),
-                        Line::Head(words, count) => head_of(words, *count, high).into_any_element(),
+                        Line::Head(words, count) => {
+                            head_of(heading(words), *count, high).into_any_element()
+                        }
                     };
                     range.map(one).collect::<Vec<_>>()
                 });

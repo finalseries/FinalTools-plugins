@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::Remote;
+use lang::{tr, Text};
 
 use crate::kept::{Kept, Source, Store};
 use crate::keys::{Keys, Press};
@@ -16,7 +17,7 @@ use crate::sood::Server;
 use crate::zones::Zones;
 use crate::{find, lock, win};
 
-const TOO_LATE: &str = "没有连上 Roon Server";
+const TOO_LATE: Text = Text::new("没有连上 Roon Server", "Couldn’t connect to Roon Server");
 
 pub enum Say {
     /// And when it was pressed, which may be a while ago.
@@ -212,15 +213,21 @@ impl Away {
         }
         self.wait();
         if Instant::now() > by {
-            return self.say(TOO_LATE);
+            return self.say(TOO_LATE.s());
         }
         if self.link.is_none() {
             let Some(kept) = self.store.read() else {
-                return self.say("请先打开「音乐」，连接一次");
+                return self.say(tr!(
+                    "请先打开「音乐」，连接一次",
+                    "Open Music and connect once first"
+                ));
             };
             if kept.source == Source::YouTube {
                 // What is to be played is only known while it plays.
-                return self.say("请先打开播放器，选一首歌");
+                return self.say(tr!(
+                    "请先打开播放器，选一首歌",
+                    "Open the player and choose a song first"
+                ));
             }
             self.link = Some(self.connect(kept));
         }
@@ -242,7 +249,7 @@ impl Away {
         let (now, held) = (Instant::now(), self.held.len());
         self.held.retain(|h| h.1 > now);
         if self.held.len() < held {
-            self.say(TOO_LATE);
+            self.say(TOO_LATE.s());
         }
     }
 
@@ -292,13 +299,13 @@ impl Away {
                 self.work_off();
             }
             News::Lost => link.zones = None,
-            News::Failed => self.say("Roon 没有执行这个操作"),
-            News::Unkept => self.say("本机未能保存 Roon 设置，重新启动后可能需要重新授权"),
-            News::Found { .. } => self.give_up(TOO_LATE),
+            News::Failed => self.say(tr!("Roon 没有执行这个操作", "Roon didn’t do that")),
+            News::Unkept => self.say(tr!("本机未能保存 Roon 设置，重新启动后可能需要重新授权", "Couldn’t save the Roon settings on this PC. Roon may ask you to enable the extension again after a restart")),
+            News::Found { .. } => self.give_up(TOO_LATE.s()),
             News::Waiting { .. } => {
-                self.give_up("要先在 Roon 的「设置 → 扩展」里启用 FinalTools");
+                self.give_up(tr!("要先在 Roon 的「设置 → 扩展」里启用 FinalTools", "Enable FinalTools in Roon first, under Settings → Extensions"));
             }
-            News::Refused(_) => self.give_up("Roon Server 不接受这个扩展"),
+            News::Refused(_) => self.give_up(tr!("Roon Server 不接受这个扩展", "Roon Server doesn’t accept this extension")),
             _ => {}
         }
     }
@@ -324,12 +331,17 @@ impl Away {
                     let _ = link.orders.send(Input::Order(order));
                 }
                 Some((_, Err(why))) => wrong = Some(why),
-                None => wrong = Some("请先打开「音乐」，选择播放区域"),
+                None => {
+                    wrong = Some(Text::new(
+                        "请先打开「音乐」，选择播放区域",
+                        "Open Music and choose a zone first",
+                    ))
+                }
             }
         }
         link.until = Instant::now() + self.times.idle;
         if let Some(why) = wrong {
-            self.say(why);
+            self.say(&why);
         }
     }
 

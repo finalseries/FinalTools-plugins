@@ -1,5 +1,6 @@
 //! What is asked of the server's browser and what it answers. An item's key is good for as long as the list it came with.
 
+use lang::trf;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -104,6 +105,8 @@ pub struct Item {
     pub under: Option<String>,
     /// Why it is offered, where it is one that may be liked.
     pub why: Option<String>,
+    /// What it is known by whatever it is called, where YouTube's list says. A server does not.
+    pub same: Option<String>,
 }
 
 /// What became of a request that is a step.
@@ -169,6 +172,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
         input_prompt: Option<Value>,
         under: Option<String>,
         why: Option<String>,
+        same: Option<String>,
     }
     let all = body["items"].as_array()?;
     let count = body["list"]["count"].as_u64();
@@ -225,6 +229,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             act: act.filter(|_| hint == Some("action")),
             under: told.under,
             why: told.why,
+            same: told.same,
             title,
             subtitle,
         })
@@ -246,13 +251,15 @@ fn counts(text: &str) -> Option<(u32, &str)> {
 /// The server's own words for how much there is, which are English whatever language Roon has. Names are left as they are.
 pub fn counted(text: &str) -> Option<String> {
     let (number, of) = counts(text)?;
-    let of = match of {
-        "Album" | "Albums" => "张专辑",
-        "Composition" | "Compositions" => "首作品",
-        "Track" | "Tracks" => "首",
+    let count = |one, many| lang::count(number, one, many);
+    Some(match of {
+        "Album" | "Albums" => trf!(zh: ("{number} 张专辑"), en: ("{}", count("album", "albums"))),
+        "Composition" | "Compositions" => {
+            trf!(zh: ("{number} 首作品"), en: ("{}", count("composition", "compositions")))
+        }
+        "Track" | "Tracks" => trf!(zh: ("{number} 首"), en: ("{}", count("song", "songs"))),
         _ => return None,
-    };
-    Some(format!("{number} {of}"))
+    })
 }
 
 #[cfg(test)]
@@ -345,5 +352,27 @@ mod tests {
         assert_eq!(counted("1 Album").unwrap(), "1 张专辑");
         assert_eq!(counted("10 Years"), None);
         assert_eq!(counted("Somebody"), None);
+    }
+
+    #[test]
+    fn how_much_there_is_is_told_in_english_too() {
+        let all = [
+            "1 Album",
+            "12 Albums",
+            "1 Composition",
+            "1 Track",
+            "1200 Tracks",
+        ];
+        let told = lang::with(lang::Lang::En, || all.map(|text| counted(text).unwrap()));
+        assert_eq!(
+            told,
+            [
+                "1 album",
+                "12 albums",
+                "1 composition",
+                "1 song",
+                "1,200 songs"
+            ]
+        );
     }
 }

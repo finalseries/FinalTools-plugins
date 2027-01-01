@@ -6,20 +6,33 @@
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::settings::{Group, Kind, Page, Trouble, Value};
 
+use lang::{tr, trf, Text};
+
 use crate::kept::{Kept, Look, Source};
 use crate::keys::{Combo, Keys, Press};
 use crate::lyrics::Sites;
 
 /// The rows with keys, and what each is for.
-const KEYS: [(Press, &str, &str); 3] = [
-    (Press::Play, "key.play", "播放 / 暂停"),
-    (Press::Previous, "key.previous", "上一首"),
-    (Press::Next, "key.next", "下一首"),
+const KEYS: [(Press, &str, Text); 3] = [
+    (
+        Press::Play,
+        "key.play",
+        Text::new("播放 / 暂停", "Play / Pause"),
+    ),
+    (
+        Press::Previous,
+        "key.previous",
+        Text::new("上一首", "Previous"),
+    ),
+    (Press::Next, "key.next", Text::new("下一首", "Next")),
 ];
 pub const FILL: &str = "keys-fill";
 pub const COMPAT: &str = "compat";
 pub const FORGET: &str = "forget";
-const STRIPS: [(&str, &str); 2] = [("words", "三行歌词"), ("classic", "经典")];
+const STRIPS: [(&str, Text); 2] = [
+    ("words", Text::new("三行歌词", "Three lines")),
+    ("classic", Text::new("经典", "Classic")),
+];
 
 /// `taken` are the hotkeys that another program has.
 pub fn page(kept: &Kept, taken: &[Press]) -> Page {
@@ -32,15 +45,20 @@ pub fn page(kept: &Kept, taken: &[Press]) -> Page {
     let of = match (look.lyrics, sites.any()) {
         (false, _) => String::new(),
         (true, true) => sites.names(),
-        (true, false) => "没有来源".into(),
+        (true, false) => tr!("没有来源", "No sources").into(),
     };
-    let words = Group::titled("歌词")
-        .toggle("lyrics", "显示歌词", look.lyrics)
+    let words = Group::titled(tr!("歌词", "Lyrics"))
+        .toggle("lyrics", tr!("显示歌词", "Show lyrics"), look.lyrics)
         .detail(&sites.told())
-        .link("sites", "来源、翻译和特效", "words", &of);
-    let strip = Group::titled("输入框上方的长条").segments(
+        .link(
+            "sites",
+            tr!("来源、翻译和特效", "Sources, translation, and effects"),
+            "words",
+            &of,
+        );
+    let strip = Group::titled(tr!("输入框上方的长条", "Strip above the input box")).segments(
         "strip",
-        "样子",
+        tr!("样子", "Style"),
         &STRIPS,
         if look.classic { "classic" } else { "words" },
     );
@@ -49,44 +67,68 @@ pub fn page(kept: &Kept, taken: &[Press]) -> Page {
         .group(strip)
         .group(keys(&kept.keys))
         .group(source(kept));
-    page = page.page("words", "来源、翻译和特效", self::words(look));
+    page = page.page(
+        "words",
+        tr!("来源、翻译和特效", "Sources, translation, and effects"),
+        self::words(look),
+    );
     let taken = KEYS.iter().find(|k| taken.contains(&k.0));
     page.trouble = taken.map(|(_, row, name)| Trouble {
         row: (*row).into(),
-        text: format!("「{name}」的快捷键别的程序已经在用，换一个"),
+        text: trf!(
+            "「{name}」的快捷键别的程序已经在用，换一个",
+            "Another app is using the shortcut for “{name}”. Choose a different one."
+        ),
     });
     page
 }
 
 fn words(look: &Look) -> Vec<Group> {
-    let from = Group::titled("来源")
+    let from = Group::titled(tr!("来源", "Sources"))
         .toggle("library", "FinalLyrics", look.library)
-        .detail("最先查，有就不再问别的。翻译和注音多半由 AI 补上。歌名、歌手、专辑和时长会发给它")
+        .detail(tr!("最先查，有就不再问别的。翻译和注音多半由 AI 补上。歌名、歌手、专辑和时长会发给它", "Checked first; if it has the lyrics, nothing else is asked. Most translations and phonetic guides are added by AI. It receives the title, artist, album, and length."))
         .toggle("amll", "AMLL", look.amll)
-        .detail("逐字时间和翻译。在本机的清单里找，只下载这首歌的歌词")
+        .detail(tr!("逐字时间和翻译。在本机的清单里找，只下载这首歌的歌词", "Word-by-word timing and translations. Songs are looked up in a list on this PC, and only this song’s lyrics are downloaded."))
         .toggle("lrclib", "lrclib", look.lrclib)
-        .detail("歌曲最多。歌名、歌手、专辑和时长会发给 lrclib.net")
-        .note("歌词只留在这台电脑。按了翻译，才会交给你的 Claude。");
-    let under = Group::titled("外语歌")
-        .toggle("meaning", "显示翻译", look.meaning)
-        .detail("中文意思放在歌词下面")
-        .toggle("ruby", "显示注音", look.ruby)
-        .toggle("roman", "显示罗马拼音", look.roman)
-        .toggle("under_first", "电视上用中文大字", look.under_first)
-        .detail("有翻译时，中文是大字，原文在下面")
+        .detail(tr!("歌曲最多。歌名、歌手、专辑和时长会发给 lrclib.net", "Has the most songs. lrclib.net receives the title, artist, album, and length."))
+        .note(tr!("歌词只留在这台电脑。按了翻译，才会交给你的 Claude。", "Lyrics are kept only on this PC. They go to your Claude only when you choose to translate them."));
+    let under = Group::titled(tr!("外语歌", "Songs in other languages"))
+        .toggle("meaning", tr!("显示翻译", "Show translation"), look.meaning)
+        .detail(tr!(
+            "中文意思放在歌词下面",
+            "Puts the meaning in Chinese under the lyrics"
+        ))
+        .toggle("ruby", tr!("显示注音", "Show phonetic guides"), look.ruby)
+        .toggle(
+            "roman",
+            tr!("显示罗马拼音", "Show romanization"),
+            look.roman,
+        )
+        .toggle(
+            "under_first",
+            tr!("电视上用中文大字", "Large Chinese text on TV"),
+            look.under_first,
+        )
+        .detail(tr!(
+            "有翻译时，中文是大字，原文在下面",
+            "When there is a translation, the Chinese is large and the original is under it"
+        ))
         .enabled(look.meaning)
-        .note("注音和罗马拼音只有部分歌词有，长条上不显示。");
-    let sung = Group::titled("唱的样子")
-        .toggle("duet", "对唱分左右", look.duet)
-        .detail("只有部分歌词有，长条上不显示")
-        .toggle("effects", "歌词特效", look.effects)
-        .detail("长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来");
+        .note(tr!(
+            "注音和罗马拼音只有部分歌词有，长条上不显示。",
+            "Only some lyrics have phonetic guides and romanization. The strip doesn’t show them."
+        ));
+    let sung = Group::titled(tr!("唱的样子", "Singing"))
+        .toggle("duet", tr!("对唱分左右", "Place duets left and right"), look.duet)
+        .detail(tr!("只有部分歌词有，长条上不显示", "Only some lyrics have this. The strip doesn’t show it."))
+        .toggle("effects", tr!("歌词特效", "Lyrics effects"), look.effects)
+        .detail(tr!("长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来", "Held notes glow, each singer has a color, and backing vocals float in, as written in the lyrics"));
     vec![from, under, sung]
 }
 
 fn keys(keys: &Keys) -> Group {
     let rows = KEYS.iter().fold(
-        Group::titled("全局快捷键"),
+        Group::titled(tr!("全局快捷键", "Global shortcuts")),
         |group, (press, id, name)| {
             let combo = Combo::read(keys.of(*press));
             let held = combo.map(|c| c.to_string().to_lowercase());
@@ -95,29 +137,29 @@ fn keys(keys: &Keys) -> Group {
     );
     let rows = match keys.filled() == *keys {
         true => rows,
-        false => rows.button(FILL, "使用推荐按键"),
+        false => rows.button(FILL, tr!("使用推荐按键", "Use Suggested Shortcuts")),
     };
     rows.note(
-        "在别的程序里也能用，要有 Ctrl、Alt、Shift、Win 里的至少两个。控制的是最后显示的播放区域。\
-        键盘和耳机上的媒体键不用设置，在这台电脑上放歌时就能用。",
+        tr!("在别的程序里也能用，要有 Ctrl、Alt、Shift、Win 里的至少两个。控制的是最后显示的播放区域。\
+        键盘和耳机上的媒体键不用设置，在这台电脑上放歌时就能用。", "These work in other apps too and need at least two of Ctrl, Alt, Shift, and Win. They control the zone shown last. Media keys on keyboards and headphones need no setup and work while this PC plays music."),
     )
 }
 
 fn source(kept: &Kept) -> Group {
     match kept.source {
         Source::Roon => Group::titled("Roon")
-            .toggle("afar", "媒体键也管别处的音箱", kept.look.afar)
-            .detail("平常只管这台电脑上放的"),
+            .toggle("afar", tr!("媒体键也管别处的音箱", "Media keys control other speakers too"), kept.look.afar)
+            .detail(tr!("平常只管这台电脑上放的", "Normally, they control only what plays on this PC")),
         Source::YouTube => Group::titled("YouTube")
-            .toggle(COMPAT, "兼容播放模式", kept.tube.compat)
-            .detail("用看不见的网页播放，可能有广告。默认方式放不了时再打开")
+            .toggle(COMPAT, tr!("兼容播放模式", "Compatibility mode"), kept.tube.compat)
+            .detail(tr!("用看不见的网页播放，可能有广告。默认方式放不了时再打开", "Plays through a hidden webpage and may have ads. Turn it on only if songs won’t play the usual way."))
             .danger(
                 FORGET,
-                "清空听歌记录…",
-                "会删掉这台电脑上记住的听过的歌、喜欢和不再推荐，推荐从头开始。YouTube 上的歌单不受影响。",
-                "清空",
+                tr!("清空听歌记录…", "Clear Listening History…"),
+                tr!("会删掉这台电脑上记住的听过的歌、喜欢和不再推荐，推荐从头开始。YouTube 上的歌单不受影响。", "This deletes the songs you’ve played, your favorites, and the songs you don’t want recommended from this PC. Recommendations start over. Your playlists on YouTube aren’t affected."),
+                tr!("清空", "Clear"),
             )
-            .detail("推荐靠它来猜，只留在这台电脑"),
+            .detail(tr!("推荐靠它来猜，只留在这台电脑", "Recommendations are based on it. It’s kept only on this PC.")),
     }
 }
 
@@ -158,15 +200,26 @@ pub fn combos(keys: &Keys, id: &str, value: &Value) -> Option<Result<Keys, Strin
         return Some(Ok(new));
     }
     if typed.split('+').count() < 3 {
-        return Some(Err("要有 Ctrl、Alt、Shift、Win 里的至少两个".into()));
+        return Some(Err(tr!(
+            "要有 Ctrl、Alt、Shift、Win 里的至少两个",
+            "Use at least two of Ctrl, Alt, Shift, and Win."
+        )
+        .into()));
     }
     let Some(combo) = Combo::read(typed) else {
-        return Some(Err("这个键不能用，换一个".into()));
+        return Some(Err(tr!(
+            "这个键不能用，换一个",
+            "This key can’t be used. Choose a different one."
+        )
+        .into()));
     };
     let others = KEYS.iter().filter(|k| k.0 != press);
-    let same = |k: &&(Press, &str, &str)| Combo::read(keys.of(k.0)) == Some(combo);
+    let same = |k: &&(Press, &str, Text)| Combo::read(keys.of(k.0)) == Some(combo);
     if let Some((.., name)) = others.into_iter().find(same) {
-        return Some(Err(format!("这个已经用在「{name}」上了")));
+        return Some(Err(trf!(
+            "这个已经用在「{name}」上了",
+            "“{name}” already uses this shortcut."
+        )));
     }
     new.set(press, combo.to_string());
     Some(Ok(new))
@@ -178,7 +231,14 @@ pub fn unknown() -> Page {
         value: String::new(),
         level: Level::Warning,
     };
-    Page::new().group(Group::new().row("unknown", "现在读不到设置，请关掉这一页再打开", kind))
+    Page::new().group(Group::new().row(
+        "unknown",
+        tr!(
+            "现在读不到设置，请关掉这一页再打开",
+            "Couldn’t read the settings. Close this page and open it again."
+        ),
+        kind,
+    ))
 }
 
 #[cfg(test)]
@@ -238,5 +298,36 @@ mod tests {
         assert!(combos(&keys, "lyrics", &Value::On(true)).is_none());
         let filled = combos(&keys, FILL, &Value::Pressed).unwrap().unwrap();
         assert_eq!(filled.combos().len(), 3);
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            for source in [Source::Roon, Source::YouTube] {
+                let mut kept = Kept {
+                    source,
+                    ..Kept::default()
+                };
+                (kept.look.lyrics, kept.look.lrclib) = (true, true);
+                let page = page(&kept, &[Press::Next]);
+                assert_eq!(page.check(0), Ok(()));
+                let all = format!("{page:?}");
+                assert!(!lang::has_chinese(&all), "{all}");
+                assert!(all.contains("Use Suggested Shortcuts"));
+                let trouble = page.trouble.unwrap().text;
+                assert!(trouble.contains("“Next”"), "{trouble}");
+            }
+            let keys = Keys::default().filled();
+            let wrong = |typed: &str| {
+                let typed = Value::Text(typed.into());
+                combos(&keys, "key.next", &typed).unwrap().unwrap_err()
+            };
+            let same = wrong(&keys.play.to_lowercase());
+            assert_eq!(same, "“Play / Pause” already uses this shortcut.");
+            for why in [wrong("ctrl+a"), wrong("ctrl+alt+nothing")] {
+                assert!(!lang::has_chinese(&why), "{why}");
+            }
+            assert!(!lang::has_chinese(&format!("{:?}", unknown())));
+        });
     }
 }

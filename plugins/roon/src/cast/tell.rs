@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::tr;
 use serde_json::{json, Value};
 
 use crate::kept::Look;
@@ -82,6 +83,8 @@ struct Place {
 /// What the page knows.
 #[derive(Default)]
 pub struct Teller {
+    /// What a song without a name was called.
+    unnamed: &'static str,
     /// The inner one is none while nothing plays.
     song: Option<Option<Song>>,
     sung: Option<Sung>,
@@ -175,12 +178,16 @@ impl Teller {
                 lines: p.lines.clone(),
                 of: p.length.filter(|l| *l > 0.).map(ms),
             });
-            if self.song.as_ref() != Some(&song) {
+            let unnamed = tr!("未知曲目", "Unknown Track");
+            let is_unnamed = song.as_ref().is_some_and(|s| s.lines.line1.is_none());
+            let other = is_unnamed && self.unnamed != unnamed;
+            self.unnamed = unnamed;
+            if other || self.song.as_ref() != Some(&song) {
                 all.push(match &song {
                     Some(song) => json!({
                         "t": "song",
                         "id": song.number,
-                        "title": song.lines.line1.as_deref().unwrap_or("未知曲目"),
+                        "title": song.lines.line1.as_deref().unwrap_or(unnamed),
                         "artist": song.lines.line2,
                         "album": song.lines.line3,
                         "of": song.of,

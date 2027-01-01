@@ -14,6 +14,7 @@ use ft_plugin_guest::core::strip::{
     MAX_LABEL, MAX_LENGTH, MAX_TEXT, STEPS,
 };
 use ft_plugin_guest::Remote;
+use lang::{tr, trf};
 
 use crate::finder::Told;
 use crate::link::{Order, Target};
@@ -22,7 +23,7 @@ use crate::lyrics::sheet::Verse;
 use crate::lyrics::Words;
 use crate::player::Player;
 use crate::rest::{Now, Rest};
-use crate::tube::{Lists, Saving, Went};
+use crate::tube::{went_in, Lists, Saving, Went};
 use crate::zones::{Output, Playing, State, Zone};
 
 /// While a volume is held or on its way it is followed this often.
@@ -77,17 +78,17 @@ fn output(o: &Output, alone: bool) -> Item {
     let amount = part.map(|(v, part)| Amount {
         value: (part * f64::from(STEPS)).round() as u16,
         text: match v.muted {
-            Some(true) => "静音".into(),
+            Some(true) => tr!("静音", "Muted").into(),
             _ => cut(&v.shown().unwrap_or_default(), MAX_LABEL),
         },
     });
     let parts = ItemButton {
         id: "part".into(),
-        label: "移出".into(),
+        label: tr!("移出", "Ungroup").into(),
     };
     Item {
         id: item_id("o", &o.id),
-        title: named(&o.name, "未命名设备"),
+        title: named(&o.name, tr!("未命名设备", "Unnamed Device")),
         on: true,
         amount,
         buttons: if alone { vec![] } else { vec![parts] },
@@ -105,19 +106,19 @@ fn other(z: &Zone, moves: bool, joins: bool) -> Item {
     let song = z.playing.as_ref().and_then(|p| p.lines.line1.as_ref());
     let mut buttons = Vec::new();
     if joins {
-        buttons.push(button("join", "一起播放"));
+        buttons.push(button("join", tr!("一起播放", "Group")));
     }
     if plays {
-        buttons.push(button("show", "切换"));
+        buttons.push(button("show", tr!("切换", "Switch")));
     } else if moves {
-        buttons.push(button("move", "转到这里"));
+        buttons.push(button("move", tr!("转到这里", "Move Here")));
     }
     Item {
         id: item_id("z", &z.id),
-        title: named(&z.name, "未命名区域"),
+        title: named(&z.name, tr!("未命名区域", "Unnamed Zone")),
         detail: match (plays, song) {
-            (true, Some(song)) => cut(&format!("正在播放「{song}」"), MAX_TEXT),
-            (true, None) => "正在播放".into(),
+            (true, Some(song)) => cut(&trf!("正在播放「{song}」", "Playing “{song}”"), MAX_TEXT),
+            (true, None) => tr!("正在播放", "Playing").into(),
             _ => String::new(),
         },
         buttons,
@@ -127,7 +128,11 @@ fn other(z: &Zone, moves: bool, joins: bool) -> Item {
 
 pub(crate) fn title(playing: &Playing) -> String {
     cut(
-        playing.lines.line1.as_deref().unwrap_or("未知曲目"),
+        playing
+            .lines
+            .line1
+            .as_deref()
+            .unwrap_or(tr!("未知曲目", "Unknown Track")),
         MAX_TEXT,
     )
 }
@@ -176,9 +181,9 @@ pub fn of(player: &Player) -> Option<Strip> {
     let moves = zone.state == State::Playing;
     let progress = progress(zone);
     let (main, icon, label) = match zone.main() {
-        Some("pause") => ("pause", Icon::Pause, "暂停"),
-        Some("stop") => ("stop", Icon::Stop, "停止"),
-        _ => ("play", Icon::Play, "播放"),
+        Some("pause") => ("pause", Icon::Pause, tr!("暂停", "Pause")),
+        Some("stop") => ("stop", Icon::Stop, tr!("停止", "Stop")),
+        _ => ("play", Icon::Play, tr!("播放", "Play")),
     };
     let main = Button {
         strong: true,
@@ -200,23 +205,28 @@ pub fn of(player: &Player) -> Option<Strip> {
         text: line(&lines.line3),
         lines: sung(player),
         note: if progress.is_none() && moves {
-            "直播".into()
+            tr!("直播", "Live").into()
         } else {
             String::new()
         },
         progress,
         choice: Some(Choice {
-            label: named(&zone.name, "未命名区域"),
-            title: "在哪里播放".into(),
+            label: named(&zone.name, tr!("未命名区域", "Unnamed Zone")),
+            title: tr!("在哪里播放", "Play On").into(),
             items: items
                 .filter(|item| ids.insert(item.id.clone()))
                 .take(MAX_ITEMS)
                 .collect(),
         }),
         buttons: vec![
-            button("previous", Icon::Previous, "上一首", zone.previous),
+            button(
+                "previous",
+                Icon::Previous,
+                tr!("上一首", "Previous"),
+                zone.previous,
+            ),
             main,
-            button("next", Icon::Next, "下一首", zone.next),
+            button("next", Icon::Next, tr!("下一首", "Next"), zone.next),
         ],
         quiet: true,
         ..Strip::default()
@@ -497,7 +507,7 @@ fn chooses(player: &mut Player, now: Instant) -> Option<Duration> {
 /// Whether the strip of blocks says this itself, where the list was chosen.
 fn says(player: &Player, told: &Told) -> bool {
     match saving(player).map(|s| s.went) {
-        Some(Went::In(name, _)) => !told.wrong && told.text.contains(&format!("歌单「{name}」")),
+        Some(Went::In(name, added)) => *told == went_in(&name, added),
         _ => false,
     }
 }
@@ -578,7 +588,9 @@ mod tests {
     use super::*;
     use crate::core::zone;
     use crate::link::{Input, News, Order, Side};
+    use crate::tube::Added;
     use crate::zones::Zones;
+    use lang::Lang;
     use serde_json::{json, Value};
     use std::sync::mpsc::channel;
 
@@ -736,7 +748,7 @@ mod tests {
         let went = |player: &mut Player, went| {
             let saving = Some(Box::new(Saving {
                 ask: 1,
-                title: "歌".into(),
+                title: String::from("歌").into(),
                 lists: Lists::Asked,
                 went,
             }));
@@ -749,23 +761,27 @@ mod tests {
         player.strip_saves = Some((0, now + CHOOSES));
         went(&mut player, Went::Goes("睡前".into()));
         assert_eq!(chooses(&mut player, now), Some(CHOOSES));
-        went(
-            &mut player,
-            Went::In("睡前".into(), crate::tube::Added::Yes),
-        );
+        went(&mut player, Went::In("睡前".into(), Added::Yes));
         assert_eq!(chooses(&mut player, now), Some(DONE));
         // It is not put off by looking again.
         let later = now + DONE / 2;
         assert_eq!(chooses(&mut player, later), Some(DONE / 2));
         // Told there, it is not told a second time. Once the lists are gone it is.
-        let told = |text: &str, wrong| Told {
-            text: text.into(),
-            wrong,
-        };
-        let done = told("已加到歌单「睡前」", false);
+        let done = went_in("睡前", Added::Yes);
+        assert_eq!(&*done.text, "已加到歌单「睡前」");
         assert!(says(&player, &done));
-        assert!(!says(&player, &told("已加到歌单「开车」", false)));
-        assert!(!says(&player, &told("没能加到歌单「睡前」", true)));
+        assert!(!says(&player, &went_in("开车", Added::Yes)));
+        // A TV that is called the same is something else, and so is what went wrong.
+        for (text, wrong) in [
+            ("已连接电视「睡前」", false),
+            ("Connected to “睡前”", false),
+            ("没能加到歌单「睡前」", true),
+        ] {
+            let text = String::from(text).into();
+            assert!(!says(&player, &Told { text, wrong }));
+        }
+        // It was said in the language from before.
+        assert!(lang::with(Lang::En, || says(&player, &done)));
         assert_eq!(chooses(&mut player, now + DONE), None);
         assert!(!says(&player, &done));
         player.strip_saves = Some((0, now + CHOOSES));

@@ -14,7 +14,7 @@ use super::*;
 use crate::kept::Look;
 use crate::lyrics::sheet::{By, Meant, Sheet, Site, Verse};
 use crate::lyrics::translate::Asked;
-use crate::lyrics::Words;
+use crate::lyrics::{listed, Words};
 use crate::zones::State;
 
 /// A line is shown a moment before it is sung.
@@ -149,6 +149,7 @@ fn blocks<'a>(text: &str, ruby: &'a [(u16, u16, String)]) -> Vec<Vec<Part<'a>>> 
         c.is_alphanumeric()
             && !matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' | '\u{20000}'..='\u{3ffff}')
     };
+    // One language: brackets in what is sung.
     let opens = |c: char| "([{（［｛「『【〔〈《“‘".contains(c);
     let mut blocks: Vec<Vec<Part>> = Vec::new();
     let mut ruby = ruby.iter().peekable();
@@ -248,6 +249,21 @@ fn due(next: u32, at: u32, position: f64) -> Option<u32> {
     (next <= reach).then(|| next.saturating_sub(at))
 }
 
+/// Where the words are from, what of them AMLL added, and whether Claude said what they mean.
+pub(super) fn credits(from: Site, others: &[&str], claude: bool) -> String {
+    let mut told = trf!("歌词来自 {}", "Lyrics from {}", from.name());
+    if from == Site::Lrclib && !others.is_empty() {
+        told += &trf!(
+            zh: ("，{}来自 AMLL", others.join(lang::comma())),
+            en: ("; {} from AMLL", listed(others))
+        );
+    }
+    if claude {
+        told += tr!("，翻译来自你的 Claude", "; translation by your Claude");
+    }
+    told
+}
+
 /// What is there in place of words.
 struct Instead {
     of: &'static str,
@@ -281,38 +297,49 @@ impl Board {
             return self.no_words(
                 Instead {
                     of: icons::note,
-                    title: "没有在播放",
-                    how: "直接打字搜索音乐，或在「接下来」里选一首。".into(),
-                    button: Some(("看接下来放什么", false)),
+                    title: tr!("没有在播放", "Nothing is playing"),
+                    how: tr!(
+                        "直接打字搜索音乐，或在「接下来」里选一首。",
+                        "Type to search for music, or choose a song in Queue."
+                    )
+                    .into(),
+                    button: Some((tr!("看接下来放什么", "See What’s Next"), false)),
                 },
                 cx,
             );
         };
         if !look.lyrics {
-            let how = format!(
+            let how = trf!(
                 "{}。不发送其他资料，歌词只留在这台电脑，也会显示在输入框上方。",
+                "{} Nothing else is sent. Lyrics stay on this PC and also appear above the input box.",
                 sites.told()
             );
             return self.no_words(
                 Instead {
                     of: icons::words,
-                    title: "显示歌词",
+                    title: tr!("显示歌词", "Show lyrics"),
                     how,
-                    button: Some(("打开歌词", true)),
+                    button: Some((tr!("打开歌词", "Turn On Lyrics"), true)),
                 },
                 cx,
             );
         }
         if !sites.any() {
-            let place = match self.player().apart {
-                true => "「管理中心 › 我的扩展 › 音乐」",
-                false => "右上角的「更多」",
+            let how = match self.player().apart {
+                true => tr!(
+                    "歌词的来源都关掉了。在「管理中心 › 我的扩展 › 音乐」里打开一个，就会去查歌词。",
+                    "All lyrics sources are turned off. Turn one on in Management Center › My Extensions › Music to look up lyrics."
+                ),
+                false => tr!(
+                    "歌词的来源都关掉了。在右上角的「更多」里打开一个，就会去查歌词。",
+                    "All lyrics sources are turned off. Turn one on under More in the upper-right corner to look up lyrics."
+                ),
             };
             return self.no_words(
                 Instead {
                     of: icons::words,
-                    title: "没有歌词来源",
-                    how: format!("歌词的来源都关掉了。在{place}里打开一个，就会去查歌词。"),
+                    title: tr!("没有歌词来源", "No lyrics sources"),
+                    how: how.into(),
                     button: None,
                 },
                 cx,
@@ -322,8 +349,8 @@ impl Board {
             return self.no_words(
                 Instead {
                     of: icons::radio,
-                    title: "直播没有歌词",
-                    how: "不知道直播里的歌唱到了哪里，所以不去查。".into(),
+                    title: tr!("直播没有歌词", "No lyrics for live streams"),
+                    how: tr!("不知道直播里的歌唱到了哪里，所以不去查。", "There’s no way to tell which part of a song a live stream is at, so lyrics aren’t looked up.").into(),
                     button: None,
                 },
                 cx,
@@ -340,10 +367,14 @@ impl Board {
             None => {
                 let since = *sung.waits.get_or_insert_with(Instant::now);
                 let (title, how) = match since.elapsed() < COMES {
-                    true => ("正在找歌词…", String::new()),
+                    true => (tr!("正在找歌词…", "Looking for lyrics…"), String::new()),
                     false => {
-                        let how = format!("{} 没有回应，下一首会再试。", sites.names());
-                        ("没能查到歌词", how)
+                        let how = trf!(
+                            "{} 没有回应，下一首会再试。",
+                            "{} didn’t respond. Music tries again with the next song.",
+                            sites.names()
+                        );
+                        (tr!("没能查到歌词", "Couldn’t look up the lyrics"), how)
                     }
                 };
                 self.no_words(
@@ -359,9 +390,13 @@ impl Board {
             Some(Words::None) => self.no_words(
                 Instead {
                     of: icons::note,
-                    title: "没有歌词",
-                    how: format!("{} 上没有这首歌的歌词，也可能是纯音乐。", sites.names()),
-                    button: Some(("看接下来放什么", false)),
+                    title: tr!("没有歌词", "No lyrics"),
+                    how: trf!(
+                        "{} 上没有这首歌的歌词，也可能是纯音乐。",
+                        "This song has no lyrics on {}. It may be instrumental.",
+                        sites.names()
+                    ),
+                    button: Some((tr!("看接下来放什么", "See What’s Next"), false)),
                 },
                 cx,
             ),
@@ -371,7 +406,11 @@ impl Board {
                     let line = line.text_color(theme::text().opacity(0.86));
                     line.min_h(px(18.)).child(text.clone())
                 };
-                let how = faint("歌词来自 lrclib.net，没有时间，不会跟着走").pb(px(12.));
+                let how = faint(tr!(
+                    "歌词来自 lrclib.net，没有时间，不会跟着走",
+                    "Lyrics from lrclib.net. They aren’t synced and don’t follow the song."
+                ))
+                .pb(px(12.));
                 div()
                     .id("plain-words")
                     .debug_selector(|| "plain-words".into())
@@ -642,7 +681,7 @@ impl Board {
                         .text_size(px(12.))
                         .on_click(back)
                         .child(icon(icons::down, 14., theme::text()))
-                        .child("回到正在唱的")
+                        .child(tr!("回到正在唱的", "Back to Current Line"))
                 });
                 let lights = effects.then(|| panel.sung.lights.draw(&singers, tint));
                 let list = div()
@@ -671,27 +710,33 @@ impl Board {
         asked: Option<Asked>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut told = format!("歌词来自 {}", sheet.from.name());
         let meant = sheet.meant.filter(|_| look.meaning);
         let any = |is: fn(&Verse) -> bool| sheet.verses.iter().any(is);
         let others = [
-            ("翻译", meant == Some(Meant::Site)),
-            ("注音", look.ruby && any(|v| !v.ruby.is_empty())),
-            ("罗马拼音", look.roman && any(|v| !v.roman.is_empty())),
+            (tr!("翻译", "translation"), meant == Some(Meant::Site)),
+            (
+                tr!("注音", "phonetic guides"),
+                look.ruby && any(|v| !v.ruby.is_empty()),
+            ),
+            (
+                tr!("罗马拼音", "romanization"),
+                look.roman && any(|v| !v.roman.is_empty()),
+            ),
         ];
         let others: Vec<_> = others.iter().filter(|o| o.1).map(|o| o.0).collect();
-        if sheet.from == Site::Lrclib && !others.is_empty() {
-            told += &format!("，{}来自 AMLL", others.join("、"));
-        }
-        if meant == Some(Meant::Claude) {
-            told += "，翻译来自你的 Claude";
-        }
+        let told = credits(sheet.from, &others, meant == Some(Meant::Claude));
         let may = look.meaning && sheet.meant.is_none() && !sheet.is_chinese();
         let asked = asked.filter(|_| may);
         let how = asked.map(|asked| match asked {
-            Asked::Waits => "正在翻译…",
-            Asked::Nobody => "没找到 Claude Code，装好并登录后再试",
-            Asked::Failed => "没能翻译，可以再试一次",
+            Asked::Waits => tr!("正在翻译…", "Translating…"),
+            Asked::Nobody => tr!(
+                "没找到 Claude Code，装好并登录后再试",
+                "Claude Code wasn’t found. Install it and sign in, then try again."
+            ),
+            Asked::Failed => tr!(
+                "没能翻译，可以再试一次",
+                "Couldn’t translate the lyrics. Try again."
+            ),
         });
         let press = cx.listener(|board, _: &ClickEvent, _, cx| {
             board.player().ask_meaning();
@@ -711,10 +756,10 @@ impl Board {
                 .text_color(theme::text())
                 .hover(|s| s.opacity(0.8))
                 .tooltip(parts::tip(
-                    "把这首歌词发给你的 Claude Code 翻译，用你的额度。译文只存在这台电脑",
+                    tr!("把这首歌词发给你的 Claude Code 翻译，用你的额度。译文只存在这台电脑", "Sends these lyrics to your Claude Code and uses your own usage. The Chinese translation is kept only on this PC"),
                 ))
                 .on_click(press)
-                .child("用 Claude 翻译这首")
+                .child(tr!("用 Claude 翻译这首", "Translate with Claude"))
         });
         div()
             .debug_selector(|| "whose".into())
@@ -728,7 +773,7 @@ impl Board {
             .gap(px(12.))
             .text_size(px(12.))
             .text_color(theme::soft())
-            .child(div().flex_none().child(told))
+            .child(div().min_w_0().truncate().child(told))
             .child(div().flex_1())
             .children(how.map(|how| div().truncate().child(how)))
             .children(button)

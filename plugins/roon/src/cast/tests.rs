@@ -109,7 +109,10 @@ impl Test {
         far.status(&[]);
         far.status(&[(APP, "p1")]);
         assert_eq!(far.next(CONNECTION)["type"], "CONNECT");
-        assert_eq!(far.next(SPACE), json!({"t": "hello", "keys": 1}));
+        assert_eq!(
+            far.next(SPACE),
+            json!({"t": "hello", "keys": 1, "lang": "zh-CN"})
+        );
         far
     }
 
@@ -211,7 +214,10 @@ fn a_tv_opens_the_page_is_told_and_goes_back_when_it_is_over() {
     );
     far.1 = false;
     for _ in 0..2 {
-        assert_eq!(far.next(SPACE), json!({"t": "hello", "keys": 1}));
+        assert_eq!(
+            far.next(SPACE),
+            json!({"t": "hello", "keys": 1, "lang": "zh-CN"})
+        );
         far.say("p1", SPACE, json!({"t": "hello", "id": 2}));
     }
     test.show(false);
@@ -371,6 +377,22 @@ fn the_page_is_told_where_the_song_is_only_when_it_does_not_know() {
     nothing["now_playing"] = Value::Null;
     tell(&mut player, json!([nothing]));
     assert_eq!(kinds(&told(&mut teller, &player, after(16_000))), ["none"]);
+}
+
+#[test]
+fn a_song_without_a_name_is_called_something_else_in_another_language() {
+    let test = test();
+    let mut player = lock(&test.player);
+    let (mut teller, now) = (Teller::default(), Instant::now());
+    let _ = told(&mut teller, &player, now);
+    let mut english = || lang::with(lang::Lang::En, || teller.next(&player, now));
+    assert!(english().is_empty(), "this one has a name");
+    let mut nameless = at("playing", "", 65.);
+    nameless["now_playing"]["three_line"]["line1"] = Value::Null;
+    tell(&mut player, json!([nameless]));
+    assert_eq!(told(&mut teller, &player, now)[0]["title"], "未知曲目");
+    let again = lang::with(lang::Lang::En, || told(&mut teller, &player, now));
+    assert_eq!(again[0]["title"], "Unknown Track");
 }
 
 #[test]
