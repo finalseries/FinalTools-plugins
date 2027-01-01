@@ -3,13 +3,22 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lang::Text;
+
 use crate::address::Address;
 use crate::kept::{Account, Key};
 use crate::link;
 use crate::login::{Failed, Login, Seen, PATIENCE};
 use crate::net::Trouble;
 
-pub const EXAMPLE: &str = "例如 192.168.1.10:8123 或 https://ha.example.com";
+pub const EXAMPLE: Text = Text::new(
+    "例如 192.168.1.10:8123 或 https://ha.example.com",
+    "For example, 192.168.1.10:8123 or https://ha.example.com",
+);
+const UNREAD: Text = Text::new(
+    "看不懂这个地址，例如 192.168.1.10:8123 或 https://ha.example.com",
+    "That isn’t an address. Try one like 192.168.1.10:8123 or https://ha.example.com",
+);
 
 /// What it needs of the computer.
 #[derive(Clone)]
@@ -35,7 +44,7 @@ pub struct State {
     /// None while it looks for them.
     pub seen: Option<Vec<Seen>>,
     pub waits: Waits,
-    pub wrong: Option<String>,
+    pub wrong: Option<Text>,
     came: Option<Account>,
     /// What was given up says nothing any more.
     turn: u64,
@@ -69,7 +78,7 @@ impl Shared {
         true
     }
 
-    fn end(&self, turn: u64, end: Result<Account, String>) {
+    fn end(&self, turn: u64, end: Result<Account, Text>) {
         self.change(turn, |state| {
             state.waits = Waits::Nothing;
             match end {
@@ -125,7 +134,7 @@ impl SignIn {
         });
     }
 
-    pub fn wrong(&self, why: Option<String>) {
+    pub fn wrong(&self, why: Option<Text>) {
         self.state().wrong = why;
     }
 
@@ -154,7 +163,7 @@ impl SignIn {
         std::thread::spawn(move || {
             let login = match Login::new(address) {
                 Ok(login) => login,
-                Err(failed) => return shared.end(turn, Err(failed.says().into())),
+                Err(failed) => return shared.end(turn, Err(failed.says())),
             };
             let page = login.page.clone();
             if !shared.is_on(turn) {
@@ -163,7 +172,10 @@ impl SignIn {
             let shown = browse(&page);
             let on = shared.change(turn, |state| {
                 if !shown {
-                    state.wrong = Some("没能打开浏览器，请复制网址自己打开".into());
+                    state.wrong = Some(Text::new(
+                        "没能打开浏览器，请复制网址自己打开",
+                        "Couldn’t open your browser. Copy the address and open it yourself",
+                    ));
                 }
                 state.waits = Waits::Person(page);
             });
@@ -172,7 +184,7 @@ impl SignIn {
             }
             match login.finish(PATIENCE, || !shared.is_on(turn)) {
                 Err(Failed::Stopped) => {}
-                came => shared.end(turn, came.map_err(|f| f.says().into())),
+                came => shared.end(turn, came.map_err(Failed::says)),
             }
         });
     }
@@ -185,8 +197,10 @@ impl SignIn {
         };
         let token = token.trim().to_owned();
         if !is_token(&token) {
-            let wrong = "这不是一个长期访问令牌，请整段复制再贴上";
-            return self.wrong(Some(wrong.into()));
+            return self.wrong(Some(Text::new(
+                "这不是一个长期访问令牌，请整段复制再贴上",
+                "That isn’t a long-lived access token. Copy all of it and paste it again",
+            )));
         }
         let turn = self.begin();
         let shared = self.shared.clone();
@@ -195,8 +209,11 @@ impl SignIn {
             let account = Account { address, key };
             let came = match link::check(&account) {
                 Ok(()) => Ok(account),
-                Err(Trouble::SignedOut) => Err("Home Assistant 没有接受这个令牌".into()),
-                Err(trouble) => Err(trouble.says().into()),
+                Err(Trouble::SignedOut) => Err(Text::new(
+                    "Home Assistant 没有接受这个令牌",
+                    "Home Assistant didn’t accept this token",
+                )),
+                Err(trouble) => Err(trouble.says()),
             };
             shared.end(turn, came);
         });
@@ -210,8 +227,8 @@ impl Drop for SignIn {
 }
 
 /// The address a person wrote, or what to tell them.
-pub fn read(address: &str) -> Result<Address, String> {
-    Address::read(address).ok_or_else(|| format!("看不懂这个地址，{EXAMPLE}"))
+pub fn read(address: &str) -> Result<Address, Text> {
+    Address::read(address).ok_or(UNREAD)
 }
 
 fn is_token(text: &str) -> bool {
@@ -329,7 +346,7 @@ pub mod tests {
         let wrong = |address: &str, token: &str| {
             sign_in.with_token(address, token);
             until(&sign_in, |s| s.waits == Waits::Nothing);
-            sign_in.state().wrong.clone().unwrap_or_default()
+            sign_in.state().wrong.map_or("", Text::s).to_owned()
         };
         let address = house.address.to_string();
         assert!(wrong("家", "x").contains("看不懂这个地址"));

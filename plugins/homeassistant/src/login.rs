@@ -7,6 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
+use lang::{tr, Text};
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use serde_json::Value;
@@ -44,13 +45,22 @@ pub enum Failed {
 }
 
 impl Failed {
-    pub fn says(self) -> &'static str {
+    pub fn says(self) -> Text {
         match self {
             Failed::To(trouble) => trouble.says(),
-            Failed::Port => "这台电脑没有空的端口可以接收登录结果",
-            Failed::Refused => "Home Assistant 没有接受这次登录，请再试一次",
-            Failed::Late => "等了十分钟没有登录，请再试一次",
-            Failed::Stopped => "已取消",
+            Failed::Port => Text::new(
+                "这台电脑没有空的端口可以接收登录结果",
+                "This PC has no free port to receive the sign-in",
+            ),
+            Failed::Refused => Text::new(
+                "Home Assistant 没有接受这次登录，请再试一次",
+                "Home Assistant didn’t accept this sign-in. Try again",
+            ),
+            Failed::Late => Text::new(
+                "等了十分钟没有登录，请再试一次",
+                "Nobody signed in within 10 minutes. Try again",
+            ),
+            Failed::Stopped => Text::new("已取消", "Canceled"),
         }
     }
 }
@@ -201,8 +211,21 @@ impl Login {
             if let Ok((code, stream)) = came.recv_timeout(LOOK) {
                 let account = self.exchange(&code);
                 match &account {
-                    Ok(_) => tell(stream, 200, "已登录", "可以关掉这一页，回到 FinalTools。"),
-                    Err(e) => tell(stream, 502, "没有登录成功", e.says()),
+                    Ok(_) => tell(
+                        stream,
+                        200,
+                        tr!("已登录", "You’re Signed In"),
+                        tr!(
+                            "可以关掉这一页，回到 FinalTools。",
+                            "You can close this page and return to FinalTools."
+                        ),
+                    ),
+                    Err(e) => tell(
+                        stream,
+                        502,
+                        tr!("没有登录成功", "Couldn’t Sign In"),
+                        &e.says(),
+                    ),
                 }
                 return account;
             }
@@ -259,7 +282,7 @@ fn hear(stream: TcpStream, state: &str, tx: &Sender<(String, TcpStream)>) {
     let (method, target) = (parts.next(), parts.next().unwrap_or_default());
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method != Some("GET") || path != BACK {
-        return tell(stream, 404, "没有这一页", "");
+        return tell(stream, 404, tr!("没有这一页", "Page Not Found"), "");
     }
     match asked(query, "code") {
         Some(code) if asked(query, "state").as_deref() == Some(state) => {
@@ -268,8 +291,11 @@ fn hear(stream: TcpStream, state: &str, tx: &Sender<(String, TcpStream)>) {
         _ => tell(
             stream,
             400,
-            "没有登录成功",
-            "这不是刚才那次登录，请回到 FinalTools 再试一次。",
+            tr!("没有登录成功", "Couldn’t Sign In"),
+            tr!(
+                "这不是刚才那次登录，请回到 FinalTools 再试一次。",
+                "This isn’t the sign-in you just started. Return to FinalTools and try again."
+            ),
         ),
     }
 }
@@ -277,9 +303,10 @@ fn hear(stream: TcpStream, state: &str, tx: &Sender<(String, TcpStream)>) {
 /// A page of this program's own words.
 fn tell(mut stream: TcpStream, status: u16, title: &str, text: &str) {
     let page = format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>{title}</title>\
+        "<!DOCTYPE html><html lang=\"{}\"><meta charset=\"utf-8\"><title>{title}</title>\
          <meta name=\"color-scheme\" content=\"light dark\"><body style=\"font:16px system-ui;\
-         display:grid;place-content:center;height:90vh;text-align:center\"><h1>{title}</h1><p>{text}"
+         display:grid;place-content:center;height:90vh;text-align:center\"><h1>{title}</h1><p>{text}",
+        lang::tag()
     );
     let head = format!(
         "HTTP/1.1 {status} \r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
@@ -385,8 +412,8 @@ pub mod tests {
             let _idle = TcpStream::connect(client[7..].trim_end_matches('/')).unwrap();
             assert!(visit(&format!("{client}favicon.ico")).contains("404"));
             let wrong = back(&house, &page, CODE).replace("state=", "state=x");
-            assert!(visit(&wrong).contains("没有登录成功"));
-            assert!(visit(&back(&house, &page, CODE)).contains("已登录"));
+            assert!(visit(&wrong).contains(tr!("没有登录成功", "Couldn’t Sign In")));
+            assert!(visit(&back(&house, &page, CODE)).contains(tr!("已登录", "You’re Signed In")));
             let account = waiting.join().unwrap().unwrap();
             let token = REFRESH.into();
             assert!(account.key == Key::Refresh { token, client });
@@ -406,7 +433,8 @@ pub mod tests {
         let refused = login();
         let page = refused.page.clone();
         let waiting = std::thread::spawn(move || refused.finish(PATIENCE, || false));
-        assert!(visit(&back(&house, &page, "another")).contains("没有登录成功"));
+        assert!(visit(&back(&house, &page, "another"))
+            .contains(tr!("没有登录成功", "Couldn’t Sign In")));
         assert_eq!(waiting.join().unwrap(), Err(Failed::Refused));
     }
 

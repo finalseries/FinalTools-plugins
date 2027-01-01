@@ -10,6 +10,7 @@ use ft_plugin_guest::core::ui::{
     Event, Kind, ListRow, Node, Picture, RowButton, Spot, TextStyle, Tree,
 };
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 
 use crate::dial::{Seen, Shown};
 use crate::kept::{Kept, Past};
@@ -19,9 +20,15 @@ use crate::paint::{pills, HIGH, MIDDLE, OUTER, WIDE};
 use crate::route::{Fail as NoRoute, Goal, Route};
 use crate::server;
 
-const COST: &str = "约 15 秒，几十 MB 到几 GB";
-const LOST: &str = "关掉面板后，这些结果不会保留";
-const NOT_FORGOTTEN: &str = "没有清空成功，请再试一次";
+const COST: Text = Text::new("约 15 秒，几十 MB 到几 GB", "About 15 sec, up to a few GB");
+const LOST: Text = Text::new(
+    "关掉面板后，这些结果不会保留",
+    "These results aren’t kept after you close the panel",
+);
+const NOT_FORGOTTEN: Text = Text::new(
+    "没有清空成功，请再试一次",
+    "Couldn’t clear the results. Try again",
+);
 
 /// The one picture: each that is sent takes the place of the one before.
 const DIAL: PictureId = PictureId(1);
@@ -52,8 +59,8 @@ enum Rest {
     Opened,
     Stopped,
     Done,
-    /// What went wrong, and what can be done.
-    Failed(&'static str, String),
+    /// What went wrong.
+    Failed(Fail),
 }
 
 struct Forgets {
@@ -322,14 +329,7 @@ impl Panel {
             }
             Err(fail) => {
                 self.report = Report::default();
-                let (what, then) = match fail {
-                    Fail::Later(seconds) => ("测得太频繁了", wait(seconds)),
-                    Fail::Refused(status) => {
-                        ("服务器拒绝了测速", format!("请过一会儿再试（{status}）"))
-                    }
-                    _ => ("连不上测速服务器", "按「检查线路」看看卡在哪".into()),
-                };
-                self.rest = Rest::Failed(what, then);
+                self.rest = Rest::Failed(fail);
             }
         }
         self.draw();
@@ -406,27 +406,36 @@ impl Panel {
         let loaded = |speed: Option<Speed>| speed.and_then(|s| s.loaded);
         let note = match (loaded(report.down), loaded(report.up)) {
             _ if running => String::new(),
-            (Some(down), Some(up)) => format!("忙时 ↓ {}　↑ {}", ms_text(down), ms_text(up)),
+            (Some(down), Some(up)) => trf!(
+                "忙时 ↓ {}　↑ {}",
+                "Busy: ↓ {}  ↑ {}",
+                ms_text(down),
+                ms_text(up)
+            ),
             _ => COST.into(),
         };
         let later = report.later.map(wait);
         let (title, hint) = match &self.rest {
             _ if running => match report.stage {
-                Stage::Down => ("测下载", ""),
-                Stage::Up => ("测上传", ""),
-                Stage::Latency | Stage::Over => ("测延迟", ""),
+                Stage::Down => (tr!("测下载", "Testing download"), String::new()),
+                Stage::Up => (tr!("测上传", "Testing upload"), String::new()),
+                Stage::Latency | Stage::Over => (tr!("测延迟", "Testing latency"), String::new()),
             },
             // The button says it all.
-            Rest::Opened => ("", ""),
-            Rest::Stopped => ("已停止", "这次没有记下来"),
+            Rest::Opened => ("", String::new()),
+            Rest::Stopped => (
+                tr!("已停止", "Stopped"),
+                tr!("这次没有记下来", "This test wasn’t saved").into(),
+            ),
             Rest::Done if report.up.is_none() => {
-                let then = later.as_deref().unwrap_or("可以再测一次");
-                ("上传没有测到", then)
+                let then =
+                    later.unwrap_or_else(|| tr!("可以再测一次", "You can test again").into());
+                (tr!("上传没有测到", "No upload result"), then)
             }
-            Rest::Done => ("", ""),
-            Rest::Failed(what, then) => (*what, then.as_str()),
+            Rest::Done => ("", String::new()),
+            Rest::Failed(fail) => wrong(*fail),
         };
-        let (title, hint) = (title.into(), hint.into());
+        let title = title.into();
         let none = Shown {
             can_check: !running,
             can_past: !running && !self.kept.past.is_empty(),
@@ -443,7 +452,7 @@ impl Panel {
                 up: past.up,
                 latency: past.latency,
                 jitter: past.jitter,
-                server: past.server.clone(),
+                server: called(&past.server),
                 ..none
             };
         }
@@ -459,7 +468,7 @@ impl Panel {
             runs: running.then_some((report.stage, report.part)),
             latency: report.latency.map(|l| l.ms),
             jitter: report.latency.map(|l| l.jitter),
-            server: server(report),
+            server: called(&server(report)),
             ..none
         }
     }
@@ -508,15 +517,20 @@ impl Panel {
             let rows = rows.map(|(n, past)| before(n, past, self.copied));
             let rows = rows.collect();
             let hint = match self {
-                _ if self.not_forgotten => NOT_FORGOTTEN,
-                _ if self.lost => LOST,
+                _ if self.not_forgotten => NOT_FORGOTTEN.s(),
+                _ if self.lost => LOST.s(),
                 _ => "",
             };
             let below = vec![
-                button("back", "返回", true, true),
+                button("back", tr!("返回", "Back"), true, true),
                 // It stretches between the two.
                 text("space", hint, TextStyle::Hint),
-                button("forget", "清空", false, self.forgets.is_none()),
+                button(
+                    "forget",
+                    tr!("清空", "Clear"),
+                    false,
+                    self.forgets.is_none(),
+                ),
             ];
             vec![
                 node("past", Kind::List { rows }),
@@ -537,59 +551,110 @@ impl Panel {
     }
 }
 
+/// What went wrong, and what can be done.
+fn wrong(fail: Fail) -> (&'static str, String) {
+    match fail {
+        Fail::Later(seconds) => (tr!("测得太频繁了", "Too many tests"), wait(seconds)),
+        Fail::Refused(status) => (
+            tr!("服务器拒绝了测速", "Test refused"),
+            trf!("请过一会儿再试（{status}）", "Try again later ({status})"),
+        ),
+        _ => (
+            tr!("连不上测速服务器", "Can’t reach server"),
+            tr!("按「检查线路」看看卡在哪", "Check Connection to see where").into(),
+        ),
+    }
+}
+
 /// What to do about [`Fail::Later`].
 fn wait(seconds: u32) -> String {
     match seconds.div_ceil(60) {
-        0 => "请过一会儿再测".into(),
-        minutes => format!("{minutes} 分钟后才能再测"),
+        0 => tr!("请过一会儿再测", "Try again later").into(),
+        minutes => trf!("{minutes} 分钟后才能再测", "Try again in {minutes} min"),
     }
 }
 
 /// For somebody else to read.
 fn copy(past: &Past) -> String {
-    let up = past.up.map(|up| format!("，上传 {}", mbps_text(up)));
-    let latency = past.latency.map(|ms| format!("，延迟 {}", ms_text(ms)));
-    format!(
+    let up = past
+        .up
+        .map(|up| trf!("，上传 {}", ", upload {}", mbps_text(up)));
+    let latency = past
+        .latency
+        .map(|ms| trf!("，延迟 {}", ", latency {}", ms_text(ms)));
+    trf!(
         "下载 {}{}{}（{}，{}）",
+        "Download {}{}{} ({}, {})",
         mbps_text(past.down),
         up.unwrap_or_default(),
         latency.unwrap_or_default(),
-        past.server,
-        past.at
+        called(&past.server),
+        at(&past.at)
     )
 }
 
-/// `Cloudflare 台北`, or the code of a city that has no name here.
+/// `Cloudflare TPE`, as it is kept: the server and its data centre.
 fn server(report: &Report) -> String {
     match &report.place {
-        Some(place) => {
-            let city = server::city(place).unwrap_or(place);
-            format!("{} {city}", report.server)
-        }
+        Some(place) => format!("{} {place}", report.server),
         None => report.server.clone(),
     }
+}
+
+/// The same as it is shown: `Cloudflare 台北`, or the code of a city that has no name here. What was kept before has the
+/// Chinese name of the city in the place of its code.
+fn called(server: &str) -> String {
+    let Some((name, place)) = server.split_once(' ') else {
+        return server.into();
+    };
+    let city = server::city(place).or_else(|| server::kept_as(place));
+    format!("{name} {}", city.map_or(place, |city| city.s()))
+}
+
+/// When a result was: it is kept as `12-24 17:30`.
+pub fn at(kept: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let english = || {
+        let (date, clock) = kept.split_once(' ')?;
+        let (month, day) = date.split_once('-')?;
+        let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+        Some(format!("{month} {}, {clock}", day.parse::<u8>().ok()?))
+    };
+    match lang::current() {
+        lang::Lang::Zh => None,
+        lang::Lang::En => english(),
+    }
+    .unwrap_or_else(|| kept.into())
 }
 
 /// `↓ 244 Mbps　↑ 367 Mbps　延迟 5 ms`
 fn results(past: &Past) -> String {
     let up = past.up.map_or("–".into(), mbps_text);
-    let latency = past.latency.map(|ms| format!("　延迟 {}", ms_text(ms)));
+    let latency = past
+        .latency
+        .map(|ms| trf!("　延迟 {}", "  Latency {}", ms_text(ms)));
     let latency = latency.unwrap_or_default();
-    format!("↓ {}　↑ {up}{latency}", mbps_text(past.down))
+    trf!(
+        "↓ {}　↑ {up}{latency}",
+        "↓ {}  ↑ {up}{latency}",
+        mbps_text(past.down)
+    )
 }
 
 fn before(n: usize, past: &Past, copied: Option<(usize, bool)>) -> ListRow {
     let label = match copied {
-        Some((row, true)) if row == n => "已复制",
-        Some((row, false)) if row == n => "没有复制成功",
-        _ => "复制",
+        Some((row, true)) if row == n => tr!("已复制", "Copied"),
+        Some((row, false)) if row == n => tr!("没有复制成功", "Couldn’t Copy"),
+        _ => tr!("复制", "Copy"),
     };
     ListRow {
         id: format!("past-{n}"),
         icon: None,
         title: results(past),
-        subtitle: past.server.clone(),
-        right: past.at.clone(),
+        subtitle: called(&past.server),
+        right: at(&past.at),
         buttons: vec![RowButton {
             id: "copy".into(),
             label: label.into(),
@@ -643,6 +708,7 @@ mod tests {
     use super::*;
     use crate::line::tests as line;
     use crate::measure::Latency;
+    use crate::paint::measured;
     use ft_plugin_guest::{sent, Host};
     use std::sync::mpsc::channel;
 
@@ -751,7 +817,7 @@ mod tests {
         let known = [&shown.title, &shown.hint, &shown.note];
         assert_eq!(
             (known, shown.can_past),
-            (["", "", COST].map(String::from).each_ref(), false)
+            (["", "", COST.s()].map(String::from).each_ref(), false)
         );
         assert_eq!(shown.now(), None);
         let kept = Kept {
@@ -1168,6 +1234,133 @@ mod tests {
     }
 
     #[test]
+    fn what_is_kept_is_shown_in_the_language_in_use() {
+        let kept = |at: &str, server: &str| Past {
+            server: server.into(),
+            ..past(at)
+        };
+        let old = kept("12-24 17:42", "Cloudflare 高雄");
+        let new = kept("01-03 09:05", "Cloudflare KHH");
+        let other = kept("", "Cloudflare TST");
+        let all = || [&old, &new, &other].map(|p| [called(&p.server), at(&p.at)]);
+        let city = "Cloudflare 高雄";
+        assert_eq!(
+            all(),
+            [
+                [city, "12-24 17:42"],
+                [city, "01-03 09:05"],
+                ["Cloudflare TST", ""]
+            ]
+        );
+        let city = "Cloudflare Kaohsiung";
+        assert_eq!(
+            lang::with(lang::Lang::En, all),
+            [
+                [city, "Dec 24, 17:42"],
+                [city, "Jan 3, 09:05"],
+                ["Cloudflare TST", ""]
+            ]
+        );
+        // What is kept does not depend on it.
+        assert_eq!(
+            lang::with(lang::Lang::En, || server(&report())),
+            "Cloudflare TPE"
+        );
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let kept = Kept {
+                past: vec![past("12-24 17:42")],
+            };
+            let mut panel = with(kept, false);
+            let seen = |panel: &Panel| {
+                let all = [false, true].map(|past| panel.tree_of(past));
+                let all = format!("{:?} {all:?}", panel.shown());
+                assert!(!lang::has_chinese(&all), "{all}");
+                panel.shown()
+            };
+            assert_eq!(seen(&panel).server, "Cloudflare Kaohsiung");
+            assert_eq!(said(&panel), LOST.both()[1]);
+            for stage in [Stage::Latency, Stage::Down, Stage::Up] {
+                let test = begin(&mut panel);
+                let report = Report { stage, ..report() };
+                panel.told(&test, &report);
+                assert!(seen(&panel).title.starts_with("Testing "));
+                // And stops.
+                act(&mut panel, "go");
+                assert_eq!(seen(&panel).title, "Stopped");
+            }
+            let mut after = |result| {
+                let test = begin(&mut panel);
+                panel.ended(&test, result, "12-24 17:30".into());
+                seen(&panel)
+            };
+            let Shown { title, hint, .. } = after(Err(Fail::Later(3403)));
+            assert_eq!([title, hint], ["Too many tests", "Try again in 57 min"]);
+            after(Err(Fail::Refused(403)));
+            let Shown { title, hint, .. } = after(Err(Fail::Unreachable));
+            let wanted = ["Can’t reach server", "Check Connection to see where"];
+            assert_eq!([title, hint], wanted);
+            let one = Report {
+                up: None,
+                ..report()
+            };
+            after(Ok(one));
+            // Neither the buttons nor what is said under the dial run into it.
+            let shown = after(Err(Fail::Unreachable));
+            let [check, before] = &pills(&shown)[..] else {
+                panic!("no buttons")
+            };
+            for pill in [check, before] {
+                let room = pill.place[2] - measured(pill.label, 12.0, false);
+                assert!(room > 14.0, "{pill:?}: {room}");
+            }
+            let [left, top, _, high] = check.place;
+            let (end, middle) = (left + high / 2.0, top + high / 2.0);
+            let far = (end - MIDDLE.x).hypot(middle - MIDDLE.y) - high / 2.0;
+            assert!(far > OUTER + 4.0, "{far}");
+            let half = measured(&shown.hint, 12.0, false) / 2.0;
+            assert!(half.hypot(116.0) < OUTER, "{half}");
+            assert_eq!(after(Ok(report())).note, "Busy: ↓ 36 ms  ↑ 120 ms");
+            assert_eq!(
+                copy(&past("12-24 17:42")),
+                "Download 244 Mbps, upload 367 Mbps, latency 5 ms (Cloudflare Kaohsiung, Dec 24, 17:42)"
+            );
+        });
+    }
+
+    #[test]
+    fn another_language_loses_nothing_of_a_check() {
+        let english = |panel: &Panel| {
+            lang::with(lang::Lang::En, || {
+                sent();
+                panel.draw();
+                let all = format!("{:?} {:?}", panel.seen(), sent());
+                assert!(!lang::has_chinese(&all), "{all}");
+                pressable(panel)
+            })
+        };
+        let mut panel = panel();
+        let (check, _) = checks(act(&mut panel, "line"));
+        assert_eq!(english(&panel), pressable(&panel));
+        assert!(!check.load(Relaxed));
+        panel.checked(&check, Ok(line::usual([0; 6])), "01-01 15:20".into());
+        act(&mut panel, "hops");
+        act(&mut panel, "hop-1");
+        let before = panel.seen();
+        assert_eq!(english(&panel), pressable(&panel));
+        assert_eq!(panel.seen(), before);
+        // It is copied in the language of the time.
+        let copied = lang::with(lang::Lang::En, || act(&mut panel, "tell"));
+        let Some(Wish::Copy(Copied::Line, text)) = copied else {
+            panic!("nothing to copy")
+        };
+        assert!(text.contains("Jan 1, 15:20") && !lang::has_chinese(&text));
+    }
+
+    #[test]
     fn a_closed_panel_wants_no_more_pictures() {
         let mut panel = panel();
         sent();
@@ -1201,7 +1394,7 @@ mod tests {
             down,
             up: Some(up),
             latency: Some(ms),
-            server: "Cloudflare 香港".into(),
+            server: lang::tr!("Cloudflare 香港", "Cloudflare Hong Kong").into(),
             ..past(at)
         };
         let kept = Kept {

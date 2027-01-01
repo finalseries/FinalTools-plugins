@@ -17,12 +17,13 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::protocol::{Level as Weight, PictureId, RequestId};
 use ft_plugin_guest::core::ui::{Event, Kind, Node, Picture, TextStyle, Tree};
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 use shown_pictures::Pictures;
 
 use crate::desk::{News, Order, Screen};
 use crate::maker;
 use crate::names::{self, Names};
-use crate::place;
+use crate::place::Place;
 use crate::typed::{self, Typed};
 
 /// How far a key moves a slider, and a button all monitors.
@@ -35,6 +36,9 @@ const ROUGH: i32 = 2;
 const MAX_SCREENS: usize = 16;
 /// Refresh rates there is room for.
 const MAX_RATES: usize = 5;
+const TURN_OFF_HDR: Text = Text::new("关闭 HDR", "Turn Off HDR");
+const RESTORE_ALL: Text = Text::new("恢复原来的亮度", "Restore All");
+
 /// How long the person has to say that they see the picture.
 const TRIAL: Duration = Duration::from_secs(15);
 
@@ -208,6 +212,11 @@ impl Panel {
         self.logos();
     }
 
+    /// The language is another: all of it is said again.
+    pub fn language(&mut self) {
+        self.draw();
+    }
+
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) {
         self.back();
@@ -265,7 +274,10 @@ impl Panel {
                     }
                 }
                 if !took {
-                    self.say("HDR 没有切换成功，请在 Windows 设置里试试");
+                    self.say(tr!(
+                        "HDR 没有切换成功，请在 Windows 设置里试试",
+                        "Couldn’t change HDR. Try it in Windows Settings"
+                    ));
                 }
             }
             News::Time(now) => {
@@ -350,7 +362,10 @@ impl Panel {
                 if trial.is_some() {
                     self.trial = None;
                 }
-                self.say(&format!("没有改成 {rate} Hz，请在 Windows 设置里试试"));
+                self.say(&trf!(
+                    "没有改成 {rate} Hz，请在 Windows 设置里试试",
+                    "Couldn’t change to {rate} Hz. Try it in Windows Settings"
+                ));
             }
         }
     }
@@ -398,7 +413,10 @@ impl Panel {
                 self.leave();
             } else {
                 self.off_pending = self.off_pending.map(|_| false);
-                self.say("无法关闭屏幕，请重试");
+                self.say(tr!(
+                    "无法关闭屏幕，请重试",
+                    "Couldn’t turn off the display. Try again"
+                ));
             }
         }
     }
@@ -444,7 +462,7 @@ impl Panel {
             return None;
         }
         let first = &self.first()?.screen;
-        (!first.place.is_empty() && first.place != place::HERE).then_some(first.id)
+        matches!(first.place, Place::There(..) | Place::Any(_)).then_some(first.id)
     }
 
     /// Does what is typed, when enough is known.
@@ -487,7 +505,10 @@ impl Panel {
 
     /// The host could not keep the names.
     pub fn not_saved(&self) {
-        self.say("显示器的名字没有存下来，下次打开就没有了");
+        self.say(tr!(
+            "显示器的名字没有存下来，下次打开就没有了",
+            "The alias couldn’t be saved, so it won’t be here next time"
+        ));
     }
 
     pub fn event(&mut self, event: Event) {
@@ -599,7 +620,7 @@ impl Panel {
         };
         let name = names::clean(&name.now);
         // The maker and the model are what it is called anyway.
-        let plain = screen.model.as_ref() == Some(&name);
+        let plain = screen.called().as_ref() == Some(&name);
         let (Some(path), Some(names)) = (screen.path.clone(), &mut self.names) else {
             return;
         };
@@ -625,32 +646,35 @@ impl Panel {
     /// What it is called: the person's name for it or its model, and where it is. A name of the person's own tells it from
     /// the others, but the one before them is still said to be that.
     fn title(&self, one: &One) -> String {
-        self.with_place(one, one.screen.model.as_deref())
+        self.with_place(one, one.screen.called().as_deref())
     }
 
     /// The same, beside its logo.
     fn beside_logo(&self, one: &One) -> String {
         let short = |name| maker::beside(one.screen.logo, name);
-        self.with_place(one, one.screen.model.as_deref().map(short))
+        self.with_place(one, one.screen.called().as_deref().map(short))
     }
 
     fn with_place(&self, one: &One, model: Option<&str>) -> String {
-        let place = one.screen.place.as_str();
+        let (place, here) = (one.screen.place.text(), one.screen.place == Place::Here);
         match (self.alias(one), model) {
-            (Some(alias), _) if place != place::HERE => alias.into(),
+            (Some(alias), _) if !here => alias.into(),
             (Some(name), _) | (None, Some(name)) if !place.is_empty() => {
                 format!("{name} · {place}")
             }
             (_, Some(name)) => name.into(),
-            (_, None) if !place.is_empty() => place.into(),
-            (_, None) if one.screen.built_in => "自带的屏幕".into(),
-            (_, None) => "外接显示器".into(),
+            (_, None) if !place.is_empty() => place,
+            (_, None) if one.screen.built_in => tr!("自带的屏幕", "Built-in Display").into(),
+            (_, None) => tr!("外接显示器", "External Display").into(),
         }
     }
 
     /// The least that tells it from the others.
     fn short(&self, one: &One) -> String {
-        self.alias(one).unwrap_or(&one.screen.place).into()
+        match self.alias(one) {
+            Some(alias) => alias.into(),
+            None => one.screen.place.text(),
+        }
     }
 
     /// All together, each as far as it goes.
@@ -786,9 +810,12 @@ impl Panel {
         let screens = self.screens.as_deref().unwrap_or_default();
         let mut lines = Vec::new();
         if self.screens.is_none() {
-            lines.push(hint("state", "正在读取显示器的亮度…"));
+            lines.push(hint(
+                "state",
+                tr!("正在读取显示器的亮度…", "Loading display brightness…"),
+            ));
         } else if screens.is_empty() {
-            lines.push(hint("state", "没有找到显示器"));
+            lines.push(hint("state", tr!("没有找到显示器", "No displays found")));
         } else if let Some(trial) = &self.trial {
             self.trial_lines(trial, &mut lines);
         } else {
@@ -804,7 +831,10 @@ impl Panel {
                     Some(one) => self.about(one, &mut lines),
                     None => {
                         self.others(*id, &mut lines);
-                        lines.push(foot("这个显示器已经断开"));
+                        lines.push(foot(tr!(
+                            "这个显示器已经断开",
+                            "This display was disconnected"
+                        )));
                     }
                 },
             }
@@ -817,22 +847,46 @@ impl Panel {
     fn trial_lines(&self, trial: &Trial, lines: &mut Vec<Node>) {
         let Trial { from, to, left, .. } = trial;
         if trial.until.is_none() {
-            lines.push(hint("state", &format!("正在改为 {to} Hz，画面会黑一下…")));
+            lines.push(hint(
+                "state",
+                &trf!(
+                    "正在改为 {to} Hz，画面会黑一下…",
+                    "Changing to {to} Hz. The display goes black briefly…"
+                ),
+            ));
             return;
         }
         let one = self.screens.iter().flatten();
         let mut one = one.filter(|o| o.screen.id == trial.id);
         let who = one.next().map(|o| self.short(o)).unwrap_or_default();
-        let asked = format!("{who}已改为 {to} Hz，画面正常吗？");
+        let asked = if who.is_empty() {
+            trf!(
+                "已改为 {to} Hz，画面正常吗？",
+                "Now at {to} Hz. Does everything look right?"
+            )
+        } else {
+            trf!(
+                "{who}已改为 {to} Hz，画面正常吗？",
+                "{who} is now at {to} Hz. Does everything look right?"
+            )
+        };
         lines.push(title("asked", &asked));
         let part = *left as f32 / TRIAL.as_secs() as f32;
         lines.push(node("left", Kind::Progress { value: Some(part) }));
-        let mut how = format!("{left} 秒后自动恢复 {from} Hz");
-        if trial.can_keep() {
-            how += "，按 Enter 保留";
-        }
-        let back = button("back", &format!("恢复 {from} Hz"));
-        let keep = strong("keep", "保留", true);
+        let seconds = lang::count(*left, "second", "seconds");
+        let how = if trial.can_keep() {
+            trf!(
+                zh: ("{left} 秒后自动恢复 {from} Hz，按 Enter 保留"),
+                en: ("Reverting in {seconds}. Press Enter to keep {to} Hz")
+            )
+        } else {
+            trf!(
+                zh: ("{left} 秒后自动恢复 {from} Hz"),
+                en: ("Reverting to {from} Hz in {seconds}")
+            )
+        };
+        let back = button("back", &trf!("恢复 {from} Hz", "Revert to {from} Hz"));
+        let keep = strong("keep", tr!("保留", "Keep"), true);
         lines.push(row("foot", vec![hint("how", &how), keep, back]));
     }
 
@@ -858,24 +912,20 @@ impl Panel {
             View::Levels => None,
         };
         let mut head = vec![icon("logo", screen)];
+        let model = screen.called();
+        let model = model.as_deref().map(|m| maker::beside(screen.logo, m));
         // The field has the button's id, so that the host hands it the focus.
         if let Some(draft) = draft {
             let field = Kind::TextField {
                 value: draft.from.clone(),
-                placeholder: maker::beside(
-                    screen.logo,
-                    screen.model.as_deref().unwrap_or_default(),
-                )
-                .into(),
+                placeholder: model.unwrap_or_default().into(),
                 masked: false,
             };
             head.push(node("alias", field));
-            head.push(strong("save", "保存", true));
-            head.push(button("cancel", "取消"));
+            head.push(strong("save", tr!("保存", "Save"), true));
+            head.push(button("cancel", tr!("取消", "Cancel")));
         } else {
             // Where it is stands above, where there are several.
-            let model = screen.model.as_deref();
-            let model = model.map(|m| maker::beside(screen.logo, m));
             let alias = self.alias(one);
             let called = match alias.or(model) {
                 Some(name) => name.to_string(),
@@ -884,14 +934,17 @@ impl Panel {
             head.push(title("name", &called));
             // Not 重命名: the monitor and Windows keep their own name for it.
             if can_name {
-                let what = alias.map_or("设置别名", |_| "修改别名");
+                let what = match alias {
+                    Some(_) => tr!("修改别名", "Edit Alias"),
+                    None => tr!("设置别名", "Add Alias"),
+                };
                 head.push(button("alias", what));
             }
         }
         lines.push(row("title", head));
         // What it really is, where the person's name has taken the place of it.
-        let model = self.alias(one).and(screen.model.as_ref());
-        let model = model.map(|m| format!("型号：{m}"));
+        let model = self.alias(one).and_then(|_| screen.called());
+        let model = model.map(|m| trf!("型号：{m}", "Model: {m}"));
         let about = model.into_iter().chain(spec(screen));
         for (at, text) in about.filter(|t| !t.is_empty()).enumerate() {
             lines.push(hint(&format!("spec.{at}"), &text));
@@ -899,12 +952,15 @@ impl Panel {
         lines.push(node("over", Kind::Divider));
         let mut blinks = false;
         if let Some(on) = one.hdr() {
-            let (off, on) = (choice("hdr.off", "关闭", !on), choice("hdr.on", "开启", on));
+            let (off, on) = (
+                choice("hdr.off", tr!("关闭", "Off"), !on),
+                choice("hdr.on", tr!("开启", "On"), on),
+            );
             lines.push(row("hdr", vec![text("hdr-name", "HDR"), off, on]));
             blinks = true;
         }
         if screen.rates.len() > 1 {
-            let mut rates = vec![text("rate-name", "刷新率")];
+            let mut rates = vec![text("rate-name", tr!("刷新率", "Refresh rate"))];
             let few = few(&screen.rates, screen.rate).into_iter();
             rates.extend(few.map(|rate| {
                 let label = format!("{rate} Hz");
@@ -917,8 +973,14 @@ impl Panel {
             lines.push(node("under", Kind::Divider));
         }
         lines.push(foot(match (draft.is_some(), blinks) {
-            (true, _) => "只在这里显示，不改 Windows 里的名称；留空就显示型号",
-            (_, true) => "切换 HDR 或刷新率时，画面会黑一下",
+            (true, _) => tr!(
+                "只在这里显示，不改 Windows 里的名称；留空就显示型号",
+                "Shown only here, not in Windows. Leave empty to show the model"
+            ),
+            (_, true) => tr!(
+                "切换 HDR 或刷新率时，画面会黑一下",
+                "Changing HDR or the refresh rate makes the display go black briefly"
+            ),
             _ => "",
         }));
     }
@@ -932,19 +994,22 @@ impl Panel {
         let value = match one.level {
             Level::At(value) => Some(value),
             Level::NotYet => {
-                head.push(hint(&name, &format!("{called}：正在读取…")));
+                head.push(hint(
+                    &name,
+                    &trf!("{called}：正在读取…", "{called}: Loading…"),
+                ));
                 None
             }
             Level::Silent => {
                 let locked = one.hdr() == Some(true);
                 let why = match screen.built_in {
-                    true => "Windows 没有让它调亮度，更新显卡驱动后再试",
-                    false if locked => "没有回应。HDR 开着时，有的显示器不让改亮度",
-                    false => "没有回应，请在显示器自己的菜单里打开 DDC/CI",
+                    true => tr!("Windows 没有让它调亮度，更新显卡驱动后再试", "Windows can’t adjust its brightness. Update the graphics driver, then try again"),
+                    false if locked => tr!("没有回应。HDR 开着时，有的显示器不让改亮度", "Not responding. Some displays lock brightness while HDR is on"),
+                    false => tr!("没有回应，请在显示器自己的菜单里打开 DDC/CI", "Not responding. Turn on DDC/CI in the display’s own menu"),
                 };
-                head.push(hint(&name, &format!("{called}：{why}")));
+                head.push(hint(&name, &trf!("{called}：{why}", "{called}: {why}")));
                 if locked && !screen.built_in {
-                    head.push(button(&format!("unlock.{id}"), "关闭 HDR"));
+                    head.push(button(&format!("unlock.{id}"), &TURN_OFF_HDR));
                 }
                 None
             }
@@ -966,7 +1031,7 @@ impl Panel {
         let mut under = None;
         if let Some(slider) = slider {
             // One alone has a line for what it is, and its slider the next.
-            if screen.place.is_empty() {
+            if screen.place == Place::Alone {
                 if screen.rate > 1 {
                     called += &format!(" · {} Hz", screen.rate);
                 }
@@ -991,25 +1056,37 @@ impl Panel {
         let changed = |o: &&One| o.before.is_some() && (o.at() != o.before || o.refused);
         let restore = known.iter().any(changed).then(|| {
             let label = match known.first().and_then(|o| o.before) {
-                Some(before) if !several => format!("恢复 {before}%"),
-                _ => "恢复原来的亮度".into(),
+                Some(before) if !several => trf!("恢复 {before}%", "Restore {before}%"),
+                _ => RESTORE_ALL.into(),
             };
             button("restore", &label)
         });
-        let off = button("off", "关闭屏幕");
+        let off = button("off", off_label(alone));
         lines.push(node("over", Kind::Divider));
         let refused = known.iter().filter(|o| o.refused);
         let refused: Vec<String> = refused.map(|o| self.title(o)).collect();
         if !refused.is_empty() {
-            let text = format!("{} 没有接受刚才的调整，请再试一次", refused.join("、"));
+            let text = trf!(
+                "{} 没有接受刚才的调整，请再试一次",
+                "{} didn’t accept the change. Try again",
+                refused.join(lang::comma())
+            );
             lines.push(hint("refused", &text));
         }
         let apply = self.apply_label(several);
         let alternate = self.alternate();
         let how = match (&apply, alternate) {
-            (Some(_), Some(_)) => "此屏幕不可用，点击按钮调整其他屏幕".into(),
-            (None, Some(_)) => "此屏幕不可用，请在「详情」里选择显示器".into(),
-            (Some(_), None) => "按 Enter 生效".into(),
+            (Some(_), Some(_)) => tr!(
+                "此屏幕不可用，点击按钮调整其他屏幕",
+                "This display isn’t available. Click to adjust another one"
+            )
+            .into(),
+            (None, Some(_)) => tr!(
+                "此屏幕不可用，请在「详情」里选择显示器",
+                "This display isn’t available. Choose another one in Details"
+            )
+            .into(),
+            (Some(_), None) => tr!("按 Enter 生效", "Press Enter to apply").into(),
             (None, None) => self.how(&known),
         };
         let mut foot = vec![hint("how", &how)];
@@ -1017,7 +1094,7 @@ impl Panel {
             Some(id) => button(&format!("apply.{id}"), &label),
             None => strong("apply", &label, true),
         });
-        let more = button("more", "详情");
+        let more = button("more", tr!("详情", "Details"));
         // What comes and goes stands before what stays, so that nothing moves under the pointer.
         if alone {
             match apply {
@@ -1025,10 +1102,13 @@ impl Panel {
                 None => foot.extend(restore.into_iter().chain([more, off])),
             }
         } else {
-            let mut all = vec![text("all-name", "全部显示器")];
+            let mut all = vec![text("all-name", tr!("全部显示器", "All displays"))];
             all.extend(restore);
             if several {
-                all.extend([button("down", "调暗"), button("up", "调亮")]);
+                all.extend([
+                    button("down", tr!("调暗", "Dim")),
+                    button("up", tr!("调亮", "Brighten")),
+                ]);
             }
             all.push(off);
             lines.push(row("all", all));
@@ -1041,65 +1121,116 @@ impl Panel {
     fn how(&self, known: &[&One]) -> String {
         let first = self.first();
         match self.typed {
-            Typed::Unclear => return "可以输入 30、-10、144hz、hdr 或 off".into(),
+            Typed::Unclear => {
+                return tr!(
+                    "可以输入 30、-10、144hz、hdr 或 off",
+                    "Type 30, -10, 144hz, hdr, or off"
+                )
+                .into()
+            }
             Typed::Rate(rate) => {
                 let rates = first.map_or(&[][..], |one| &one.screen.rates);
                 let all: Vec<String> = rates.iter().map(u32::to_string).collect();
                 return if first.is_some_and(|one| one.screen.rate == rate) {
-                    format!("已经是 {rate} Hz")
+                    trf!("已经是 {rate} Hz", "Already at {rate} Hz")
                 } else if all.is_empty() {
-                    "这个显示器不能改刷新率".into()
+                    tr!(
+                        "这个显示器不能改刷新率",
+                        "This display’s refresh rate can’t be changed"
+                    )
+                    .into()
                 } else {
-                    format!("没有 {rate} Hz，可以选 {}", all.join("、"))
+                    trf!(
+                        "没有 {rate} Hz，可以选 {}",
+                        "No {rate} Hz. Choose from {}",
+                        all.join(lang::comma())
+                    )
                 };
             }
             Typed::Hdr(_) => {
                 return match first.and_then(One::hdr) {
-                    Some(true) => "HDR 已经开着",
-                    Some(false) => "HDR 已经关着",
-                    None => "这个显示器不支持 HDR",
+                    Some(true) => tr!("HDR 已经开着", "HDR is already on"),
+                    Some(false) => tr!("HDR 已经关着", "HDR is already off"),
+                    None => tr!("这个显示器不支持 HDR", "This display doesn’t support HDR"),
                 }
                 .into()
             }
             Typed::Nothing | Typed::To(_) | Typed::By(_) | Typed::Off => {}
         }
         match known {
-            [] if self.settled() => "没有能调亮度的显示器，其他功能在「详情」里",
+            [] if self.settled() => tr!(
+                "没有能调亮度的显示器，其他功能在「详情」里",
+                "No display has adjustable brightness. See Details for more"
+            ),
             [] => "",
-            [_] => "← → 调整，或输入 30、-10、hdr、off",
+            [_] => tr!(
+                "← → 调整，或输入 30、-10、hdr、off",
+                "← → to adjust, or type 30, -10, hdr, off"
+            ),
             // The arrows move the first slider there is.
-            [one, ..] if one.screen.place == place::HERE => "← → 调整此屏幕，输入 30、-10 调整全部",
-            _ => "← → 调整最上面的滑杆，输入 30、-10 调整全部",
+            [one, ..] if one.screen.place == Place::Here => tr!(
+                "← → 调整此屏幕，输入 30、-10 调整全部",
+                "← → adjusts this display. Type 30 or -10 for all"
+            ),
+            _ => tr!(
+                "← → 调整最上面的滑杆，输入 30、-10 调整全部",
+                "← → adjusts the top slider. Type 30 or -10 for all"
+            ),
         }
         .into()
     }
 
     /// The button for what is typed says what it does. None when it would do nothing.
     fn apply_label(&self, several: bool) -> Option<String> {
-        let all = if several { "全部" } else { "" };
-        let first = self.first()?;
-        // It is another one when the one the person looks at does not answer.
-        let here = first.screen.place.as_str();
+        let screen = &self.first()?.screen;
+        let (is, here) = (self.first()?.hdr(), screen.place.text());
         let some = self.known().next().is_some();
         match self.typed {
             Typed::To(to) if self.known().any(|o| o.at() != Some(to) || o.refused) => {
-                Some(format!("{all}设为 {to}%"))
+                Some(match several {
+                    true => trf!("全部设为 {to}%", "Set All to {to}%"),
+                    false => trf!("设为 {to}%", "Set to {to}%"),
+                })
             }
-            Typed::By(by) if some && by < 0 => Some(format!("{all}调暗 {}%", -by)),
-            Typed::By(by) if some => Some(format!("{all}调亮 {by}%")),
-            Typed::Rate(rate)
-                if rate != first.screen.rate && first.screen.rates.contains(&rate) =>
-            {
-                Some(format!("{here}改为 {rate} Hz"))
+            Typed::By(by) if some => {
+                let much = by.abs();
+                Some(match (several, by < 0) {
+                    (true, true) => trf!("全部调暗 {much}%", "Dim All by {much}%"),
+                    (true, false) => trf!("全部调亮 {much}%", "Brighten All by {much}%"),
+                    (false, true) => trf!("调暗 {much}%", "Dim by {much}%"),
+                    (false, false) => trf!("调亮 {much}%", "Brighten by {much}%"),
+                })
             }
-            Typed::Hdr(to) => match (first.hdr()?, to) {
-                (false, None | Some(true)) => Some(format!("{here}开启 HDR")),
-                (true, None | Some(false)) => Some(format!("{here}关闭 HDR")),
-                _ => None,
-            },
-            Typed::Off => Some("关闭屏幕".into()),
+            // It says which, for it is another one when the one the person looks at does not answer.
+            Typed::Rate(rate) if rate != screen.rate && screen.rates.contains(&rate) => {
+                Some(match screen.place {
+                    Place::Alone => trf!("改为 {rate} Hz", "Change to {rate} Hz"),
+                    _ => trf!("{here}改为 {rate} Hz", "Change {here} to {rate} Hz"),
+                })
+            }
+            Typed::Hdr(to) => {
+                let on = !is?;
+                if to.is_some_and(|to| to != on) {
+                    return None;
+                }
+                Some(match (screen.place, on) {
+                    (Place::Alone, true) => tr!("开启 HDR", "Turn On HDR").into(),
+                    (Place::Alone, false) => TURN_OFF_HDR.into(),
+                    (_, true) => trf!("{here}开启 HDR", "Turn On HDR on {here}"),
+                    (_, false) => trf!("{here}关闭 HDR", "Turn Off HDR on {here}"),
+                })
+            }
+            Typed::Off => Some(off_label(self.screens.iter().flatten().count() == 1).into()),
             _ => None,
         }
+    }
+}
+
+/// Of one monitor alone, or of all there are.
+fn off_label(alone: bool) -> &'static str {
+    match alone {
+        true => tr!("关闭屏幕", "Turn Off Display"),
+        false => tr!("关闭屏幕", "Turn Off Displays"),
     }
 }
 
@@ -1110,19 +1241,25 @@ fn spec(screen: &Screen) -> Vec<String> {
     let now = Some(screen.size).filter(|s| s.0 > 0);
     let own = spec.native.or(now);
     let first = [
-        spec.inches().map(|i| format!("{i} 英寸")),
+        spec.inches().map(|i| trf!("{i} 英寸", "{i}-inch")),
         own.map(size),
         now.filter(|n| Some(*n) != own)
-            .map(|n| format!("现在 {}", size(n))),
-        screen.rates.last().map(|r| format!("最高 {r} Hz")),
-        screen.link.map(str::to_string),
+            .map(|n| trf!("现在 {}", "Now {}", size(n))),
+        screen
+            .rates
+            .last()
+            .map(|r| trf!("最高 {r} Hz", "Up to {r} Hz")),
+        screen.link.map(String::from),
     ];
     let hdr = match (screen.hdr, spec.nits) {
-        (Some(_), Some(nits)) => Some(format!("支持 HDR，最亮约 {nits} 尼特")),
-        (Some(_), None) => Some("支持 HDR".into()),
+        (Some(_), Some(nits)) => Some(trf!(
+            "支持 HDR，最亮约 {nits} 尼特",
+            "HDR, up to about {nits} nits"
+        )),
+        (Some(_), None) => Some(tr!("支持 HDR", "Supports HDR").into()),
         (None, _) => None,
     };
-    let second = [hdr, spec.year.map(|y| format!("{y} 年生产"))];
+    let second = [hdr, spec.year.map(|y| trf!("{y} 年生产", "Made in {y}"))];
     let line = |parts: &[Option<String>]| {
         let there: Vec<&str> = parts.iter().flatten().map(String::as_str).collect();
         there.join(" · ")
@@ -1143,7 +1280,10 @@ fn few(rates: &[u32], now: u32) -> Vec<u32> {
 }
 
 fn foot(how: &str) -> Node {
-    row("foot", vec![hint("how", how), button("return", "返回")])
+    row(
+        "foot",
+        vec![hint("how", how), button("return", tr!("返回", "Back"))],
+    )
 }
 
 fn icon(id: &str, screen: &Screen) -> Node {
@@ -1211,6 +1351,7 @@ fn pressed(id: &str, label: &str, enabled: bool, strong: bool) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place::Side;
     use ft_plugin_guest::core::protocol::FromPlugin;
     use ft_plugin_guest::{sent, Host};
     use std::sync::mpsc::{channel, Receiver};
@@ -1225,9 +1366,9 @@ mod tests {
         let screen = |(at, id): (usize, &u32)| Screen {
             id: *id,
             place: match at {
-                _ if ids.len() == 1 => String::new(),
-                0 => place::HERE.into(),
-                _ => format!("右{at}"),
+                _ if ids.len() == 1 => Place::Alone,
+                0 => Place::Here,
+                _ => Place::There(Side::Right, Some(at)),
             },
             model: Some(format!("s{id}")),
             path: Some(path(*id)),
@@ -1527,7 +1668,7 @@ mod tests {
             shown,
             [
                 "s0 · 此屏幕 10<80%",
-                "s1 · 右1 10<20%",
+                "s1 · 右侧屏幕 1 10<20%",
                 "全部显示器 [调暗] [调亮] [关闭屏幕]",
                 "· [详情]"
             ]
@@ -1611,7 +1752,7 @@ mod tests {
         let shown = drawn().unwrap();
         let expected = [
             "s2 · 此屏幕：正在读取…",
-            "s0 · 右1 10<50%",
+            "s0 · 右侧屏幕 1 10<50%",
             "全部显示器 [恢复 80%] [关闭屏幕]",
             "· [详情]",
         ];
@@ -1687,17 +1828,17 @@ mod tests {
             page.extend(rest.map(String::from));
             page
         };
-        let first = page("(此屏幕) [右1]", "s0");
+        let first = page("(此屏幕) [右侧屏幕 1]", "s0");
         assert_eq!(drawn().unwrap(), first);
         t.click("see.1");
-        assert_eq!(drawn().unwrap(), page("[此屏幕] (右1)", "s1"));
+        assert_eq!(drawn().unwrap(), page("[此屏幕] (右侧屏幕 1)", "s1"));
         t.click("hdr.off");
         t.click("hdr.on");
         t.click("rate.144");
         assert_eq!(t.ordered(), [Order::Hdr { id: 1, on: true }]);
         // It went meanwhile.
         t.panel.news(News::Screens(screens(&[0, 2])));
-        let gone = ["[此屏幕] [右1]", "这个显示器已经断开 [返回]"];
+        let gone = ["[此屏幕] [右侧屏幕 1]", "这个显示器已经断开 [返回]"];
         assert_eq!(drawn().unwrap(), gone);
         // What is typed is answered under the sliders.
         t.panel.typed("30");
@@ -1728,7 +1869,7 @@ mod tests {
         t.panel.event(Event::Submitted { id, value });
         let mut out = sent();
         let shown = lines(out.pop().unwrap().0).unwrap();
-        let named = ["(书桌屏) [右1]", "书桌屏 [修改别名]", "型号：s0"];
+        let named = ["(书桌屏) [右侧屏幕 1]", "书桌屏 [修改别名]", "型号：s0"];
         assert_eq!(shown[..3], named);
         let (save, record) = out.pop().unwrap();
         let request = RequestId(1);
@@ -1812,7 +1953,7 @@ mod tests {
         t.panel.begin();
         t.panel.news(News::Screens(screens(&[0, 1])));
         t.reads(1, Some(50), 99);
-        assert_eq!(drawn().unwrap()[1], "s1 · 右1 10<50%");
+        assert_eq!(drawn().unwrap()[1], "s1 · 右侧屏幕 1 10<50%");
     }
 
     #[test]
@@ -1854,7 +1995,7 @@ mod tests {
         t.panel.begin();
         t.enter("hdr");
         let mut other = screens(&[7]);
-        other[0].place = "右侧屏幕".into();
+        other[0].place = Place::There(Side::Right, None);
         t.panel.news(News::Screens(other.clone()));
         assert_eq!(t.ordered(), [], "Enter before discovery");
         let label = |t: &Test| said(t.panel.drawn.as_ref().unwrap().find("apply.7").unwrap());
@@ -2026,7 +2167,7 @@ mod tests {
         let mut screen = Screen {
             size: (1920, 1080),
             rates: vec![60, 144],
-            link: Some("HDMI"),
+            link: Some(Text::same("HDMI")),
             hdr: Some(true),
             ..Screen::default()
         };
@@ -2092,6 +2233,92 @@ mod tests {
     }
 
     #[test]
+    fn all_of_it_is_in_english_too() {
+        let seen = || {
+            let (mut english, mut shown) = (true, None);
+            for (message, _) in sent() {
+                english &= !lang::has_chinese(&format!("{message:?}"));
+                if matches!(message, FromPlugin::Ui { .. }) {
+                    shown = lines(message);
+                }
+            }
+            assert!(english, "{shown:?}");
+            shown.unwrap_or_default()
+        };
+        let mut t = open(&[80, 50]);
+        // All of it is said again when the language changes.
+        sent();
+        lang::with(lang::Lang::En, || {
+            t.panel.language();
+            assert_eq!(seen()[0], "s0 · This Display 10<80%");
+            t.click("up");
+            let all = "All displays [Restore All] [Dim] [Brighten] [Turn Off Displays]";
+            assert_eq!(seen()[2], all);
+            let apply = |t: &mut Test, text: &str| {
+                t.panel.typed(text);
+                seen()[3].clone()
+            };
+            for (text, foot) in [
+                ("40", "Press Enter to apply [Set All to 40%!]"),
+                ("-10", "Press Enter to apply [Dim All by 10%!]"),
+                ("+5", "Press Enter to apply [Brighten All by 5%!]"),
+                (
+                    "60hz",
+                    "Press Enter to apply [Change This Display to 60 Hz!]",
+                ),
+                ("144hz", "Already at 144 Hz [Details]"),
+                ("165hz", "No 165 Hz. Choose from 60, 100, 144 [Details]"),
+                ("hdr", "Press Enter to apply [Turn On HDR on This Display!]"),
+                ("hdr off", "HDR is already off [Details]"),
+                ("off", "Press Enter to apply [Turn Off Displays!]"),
+                ("what", "Type 30, -10, 144hz, hdr, or off [Details]"),
+            ] {
+                assert_eq!(apply(&mut t, text), foot, "{text}");
+            }
+            t.click("more");
+            assert_eq!(seen()[1], "s0 [Add Alias]");
+            t.click("alias");
+            t.write("Desk");
+            seen();
+            t.click("save");
+            assert_eq!(seen()[1..3], ["Desk [Edit Alias]", "Model: s0"]);
+            t.click("rate.60");
+            seen();
+            let at = t.rate_is(60, true);
+            assert_eq!(
+                seen()[0],
+                "Desk is now at 60 Hz. Does everything look right?"
+            );
+            t.panel.news(News::Time(at + Duration::from_millis(14_500)));
+            let foot =
+                "Reverting in 1 second. Press Enter to keep 60 Hz [Keep!] [Revert to 144 Hz]";
+            assert_eq!(seen()[2], foot);
+            t.click("back");
+            t.rate_is(144, false);
+            seen();
+            t.click("return");
+            refuse(&mut t, 0);
+            assert_eq!(
+                seen()[2],
+                "Desk · This Display didn’t accept the change. Try again"
+            );
+            let mut one = screens(&[5]);
+            one[0].model = None;
+            one[0].spec.maker = Some("BNQ".into());
+            one[0].spec.nits = Some(455);
+            one[0].spec.year = Some(2023);
+            t.panel.news(News::Screens(one));
+            assert_eq!(seen()[0], "BenQ Display: Loading…");
+            t.reads(5, None, 0);
+            seen();
+            t.click("more");
+            assert!(seen().contains(&"HDR, up to about 455 nits · Made in 2023".into()));
+            t.panel.news(News::Screens(Vec::new()));
+            assert_eq!(seen(), ["No displays found"]);
+        });
+    }
+
+    #[test]
     #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
     fn store_shots() {
         let Some(mut shots) = ft_plugin_run::shots::Shots::of("display") else {
@@ -2100,12 +2327,15 @@ mod tests {
         let mut all = screens(&[0, 1]);
         let there: Vec<String> = all.iter().filter_map(|s| s.path.clone()).collect();
         let mut names = Names::default();
-        for (screen, name) in all.iter_mut().zip(["主屏幕", "竖屏"]) {
+        for (screen, name) in all.iter_mut().zip([
+            lang::tr!("主屏幕", "Main Display"),
+            lang::tr!("竖屏", "Portrait Display"),
+        ]) {
             names.give(screen.path.as_ref().unwrap(), &there, name);
             screen.model = None;
         }
         let first = &mut all[0];
-        first.link = Some("DisplayPort");
+        first.link = Some(Text::same("DisplayPort"));
         first.size = (3840, 2160);
         first.hdr = Some(true);
         first.spec = crate::edid::Spec {

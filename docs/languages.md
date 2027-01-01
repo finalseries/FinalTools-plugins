@@ -90,7 +90,7 @@ LANG_CRATE=volume cargo test -q -p lang --test every_text
 | input-check | 键鼠手柄检测 | Input Test |
 | localsend | LocalSend 互传 | LocalSend Transfer |
 | media-editor | 图片与视频编辑 | Image & Video Editor |
-| netspeed | 网速测试 | Speed Test |
+| netspeed | 网络诊断 | Network Diagnostics |
 | preview | 文件预览 | File Preview |
 | quick-ring | 快捷圆环 | Quick Ring |
 | retro | 复古游戏 | Retro Games |

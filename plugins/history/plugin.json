@@ -2,11 +2,15 @@
   "api": 2,
   "id": "history",
   "name": "浏览历史",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "author": "FinalTools",
   "description": "一次搜索所有浏览器的历史记录：Chrome、Edge、Brave、Vivaldi、Opera、Firefox、夸克、ego lite 等，浏览器开着也能读。只读取，不更改记录，不联网。",
   "keywords": ["历史", "浏览记录", "history", "ls"],
   "entry": "history.exe",
   "icon": "icon.png",
-  "large": true
+  "large": true,
+  "en": {
+    "name": "Browser History",
+    "description": "Search the history of all your browsers at once: Chrome, Edge, Brave, Vivaldi, Opera, Firefox, Quark, ego lite, and more, even while they’re open. It only reads, never changes your history, and never goes online."
+  }
 }

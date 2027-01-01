@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "released": "2027-01-01",
   "summary": "测网速和延迟，也查出线路卡在哪一段",
   "category": "system",
@@ -13,8 +13,7 @@
     "最近 10 次测速的结果在「历史」里"
   ],
   "changes": [
-    "新增「检查线路」：约 10 秒，看出哪一段在丢包、哪一段慢，并告诉你先做什么",
-    "名字从「网速测试」改成「网络诊断」，以前的结果都还在"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "feature",
@@ -105,5 +104,31 @@
     { "file": "hops.png", "title": "经过的每一站" },
     { "file": "running.png", "title": "测的时候看指针" },
     { "file": "past.png", "title": "最近 10 次的结果" }
-  ]
+  ],
+  "en": {
+    "summary": "Test your internet speed, and find out which part of your connection fails",
+    "features": [
+      "Click the dial to start a speed test, and click it again to stop. Nothing is measured until you do",
+      "Download, upload, latency, and jitter in one test, and how high latency gets while your network is busy",
+      "Check Connection tells you in one sentence whether packets get lost at home, on your internet line, or on the wider internet",
+      "Hops shows how slow each device on the way is and how many packets it loses. Copy it all for support with one click",
+      "Type a web address or IP address to check the connection to that server",
+      "Your last 10 speed test results are in History"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "FinalTools 0.9.0 or later. In earlier versions, you can only start with Enter",
+    "network": "Connects only after you start it. Speed tests use Cloudflare’s speed test servers. Check Connection asks every device on the way to the server. They see your IP address",
+    "running": "Stops when you close the panel",
+    "cost": "Free. A speed test uses tens of MB to a few GB, more on a faster connection (about 150 MB at 100 Mbps, 800 MB at 1 Gbps). A connection check uses less than 1 MB",
+    "note": "This is the speed to the test data center, not the speed your internet plan promises. With a VPN on, the route checked is the one through the VPN. Not a Cloudflare product",
+    "shots": [
+      { "file": "done-en.png", "title": "Download, upload, and latency" },
+      { "file": "broken-en.png", "title": "See at a glance which part has a problem" },
+      { "file": "hops-en.png", "title": "Every hop on the way" },
+      { "file": "running-en.png", "title": "Watch the needle during a test" },
+      { "file": "past-en.png", "title": "Your last 10 results" }
+    ]
+  }
 }

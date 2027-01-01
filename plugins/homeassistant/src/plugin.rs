@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
+use lang::tr;
 
 use crate::app::{self, Ask};
 use crate::kept::{Account, Folder};
@@ -140,7 +141,11 @@ impl HomeAssistant {
         let folder = Folder::new(host.data_dir());
         let account = folder.account();
         if !folder.forget_account() {
-            return Err("没能删掉登录信息，请再试一次".into());
+            return Err(tr!(
+                "没能删掉登录信息，请再试一次",
+                "Couldn’t delete your sign-in. Try again"
+            )
+            .into());
         }
         // A FinalTools with a page for the settings has a place for the window as well.
         if host.is_hosted() {
@@ -167,6 +172,7 @@ impl HomeAssistant {
 
 impl Plugin for HomeAssistant {
     fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
         if host.is_hosted() {
             app::begin();
         }
@@ -195,6 +201,17 @@ impl Plugin for HomeAssistant {
         if host.is_hosted() {
             app::ask(Ask::Theme(dark));
         }
+    }
+
+    fn language(&mut self, language: &str, host: &mut Host) {
+        lang::told(language);
+        if host.is_hosted() {
+            app::ask(Ask::Language);
+        } else if let Some(panel) = &self.open {
+            held(panel).draw();
+        }
+        let settings = self.settings(host);
+        host.remote().settings(settings);
     }
 
     fn settings_open(&mut self, _: Option<RecordOutcome>, _: &[u8], _: &mut Host) {

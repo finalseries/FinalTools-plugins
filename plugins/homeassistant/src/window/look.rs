@@ -67,6 +67,13 @@ impl Look {
 
     fn draw(&self, into: Option<PathBuf>, cx: &mut AsyncApp) {
         let drawn = AnyWindowHandle::from(self.window).update(cx, |_, window, cx| {
+            // Not under the mouse, wherever that is by now.
+            let away = gpui::MouseMoveEvent {
+                position: gpui::point(gpui::px(-50.), gpui::px(-50.)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseMove(away), cx);
             window.refresh();
             window.draw(cx).clear(cx);
             if let Some(into) = into {
@@ -138,13 +145,18 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
     look.shows("climate", open("climate.living"), cx).await;
     look.shows("cover", open("cover.curtain"), cx).await;
     look.shows("media", open("media_player.speaker"), cx).await;
-    look.shows("find", |b, cx| b.typed("灯", cx), cx).await;
-    look.shows("none", |b, cx| b.typed("把灯都关了", cx), cx)
+    look.shows("find", |b, cx| b.typed(lang::tr!("灯", "light"), cx), cx)
         .await;
+    look.shows(
+        "none",
+        |b, cx| b.typed(lang::tr!("把灯都关了", "turn everything off"), cx),
+        cx,
+    )
+    .await;
     look.shows(
         "sure",
         |b, cx| {
-            b.typed("大门", cx);
+            b.typed(lang::tr!("大门", "front door"), cx);
             b.event(key("enter"), cx);
         },
         cx,
@@ -170,7 +182,7 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
         .await;
     look.shows("menu", |b, _| b.menu = true, cx).await;
     let seen = vec![Seen {
-        name: "我的家".into(),
+        name: lang::tr!("我的家", "My Home").into(),
         address: crate::address::Address::read("192.168.1.10").unwrap(),
     }];
     let look = Look::new(begin(None, &kept, seen), folder, cx).await;
@@ -189,6 +201,7 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
 #[test]
 #[ignore = "writes pictures to the folder in FT_LOOK"]
 fn pictures() {
+    lang::inherit();
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
     Application::with_platform(Rc::new(platform))

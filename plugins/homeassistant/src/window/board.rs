@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::ui::{Event, Kind as Component, Node, Tree};
 use ft_plugin_guest::Remote;
-use gpui::{
-    Context, Image, ScrollHandle, ScrollStrategy, SharedString, Task, UniformListScrollHandle,
-};
+use gpui::{Context, Image, ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle};
+use lang::{tr, Text};
 use own_window::hosted::{self, LARGE};
 
 use super::over::Drag;
@@ -162,7 +161,7 @@ pub struct Board {
     pub apart: bool,
 
     /// What was done, and whether it went wrong.
-    pub said: Option<(SharedString, bool)>,
+    pub said: Option<Said>,
     _unsaid: Task<()>,
     pub pictures: HashMap<&'static str, Arc<Image>>,
     pub tiles: ScrollHandle,
@@ -292,17 +291,14 @@ impl Board {
         };
         let said = link.view().take_said();
         for said in said {
-            match said {
-                Said::Wrong(why) => self.say(why, true, cx),
-                Said::Assist(answer) => self.say(format!("Assist：{answer}"), false, cx),
-            }
+            self.say(said, cx);
         }
         if self.signed_out() {
             self.drop_open();
             // Who is at it already is not disturbed.
             if !self.looked {
                 self.look();
-                self.sign_in.wrong(Some(Trouble::SignedOut.says().into()));
+                self.sign_in.wrong(Some(Trouble::SignedOut.says()));
             }
         }
         if self.entered {
@@ -316,7 +312,13 @@ impl Board {
     pub fn signs(&mut self, cx: &mut Context<Self>) {
         if let Some(account) = self.sign_in.take() {
             if !self.folder.keep_account(&account) {
-                self.say("没能保存登录信息，下次要再登录一次", true, cx);
+                self.say(
+                    Said::Wrong(Text::new(
+                        "没能保存登录信息，下次要再登录一次",
+                        "Couldn’t save your sign-in. You’ll need to sign in again next time",
+                    )),
+                    cx,
+                );
             }
             self.leftover = (std::mem::take(&mut self.address), false);
             (self.token, self.words) = (None, String::new());
@@ -339,8 +341,8 @@ impl Board {
         self.sign_in.look();
     }
 
-    pub fn say(&mut self, text: impl Into<SharedString>, wrong: bool, cx: &mut Context<Self>) {
-        self.said = Some((text.into(), wrong));
+    pub fn say(&mut self, said: Said, cx: &mut Context<Self>) {
+        self.said = Some(said);
         self._unsaid = later(SAID, cx, |board, _| board.said = None);
         cx.notify();
     }
@@ -352,7 +354,13 @@ impl Board {
             None => own.push(id.into()),
         }
         if !self.folder.keep_chosen(&self.chosen) {
-            self.say("没能记住收藏，下次打开会是原来的样子", true, cx);
+            self.say(
+                Said::Wrong(Text::new(
+                    "没能记住收藏，下次打开会是原来的样子",
+                    "Couldn’t save your favorites. They’ll be back to how they were next time",
+                )),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -527,7 +535,10 @@ impl Board {
             let at = all.iter().position(|(_, address)| address == own);
             let own = match at {
                 Some(at) => all.remove(at),
-                None => ("上次登录的 Home Assistant".into(), own.clone()),
+                None => (
+                    tr!("上次登录的 Home Assistant", "Last used Home Assistant").into(),
+                    own.clone(),
+                ),
             };
             all.insert(0, own);
         }
@@ -538,8 +549,11 @@ impl Board {
     /// To the address in FinalTools' box.
     pub fn sign_in_there(&mut self) {
         if sign_in::is_secret(&self.address) {
-            let wrong = "这像是一个令牌。请先清空输入框，再点「用长期访问令牌」贴上";
-            return self.sign_in.wrong(Some(wrong.into()));
+            let wrong = Text::new(
+                "这像是一个令牌。请先清空输入框，再点「用长期访问令牌」贴上",
+                "This looks like a token. Clear the box, then click Use Access Token to paste it",
+            );
+            return self.sign_in.wrong(Some(wrong));
         }
         match sign_in::read(&self.address) {
             Ok(address) => self.sign_in.to(address),
@@ -696,7 +710,13 @@ impl Board {
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         if !self.folder.forget_account() {
-            self.say("没能删掉登录信息，请再试一次", true, cx);
+            self.say(
+                Said::Wrong(Text::new(
+                    "没能删掉登录信息，请再试一次",
+                    "Couldn’t delete your sign-in. Try again",
+                )),
+                cx,
+            );
             return;
         }
         let account = self.account.take();
@@ -710,7 +730,7 @@ impl Board {
             cx.spawn(async move |board, cx| {
                 if told.await.is_err() {
                     let _ = board.update(cx, |board, cx| {
-                        board.sign_in.wrong(Some(page::UNTOLD.into()));
+                        board.sign_in.wrong(Some(page::UNTOLD));
                         cx.notify();
                     });
                 }
@@ -818,7 +838,10 @@ impl Board {
         self.menu = false;
         let address = self.account.as_ref().map(|a| a.address.to_string());
         if address.is_some_and(|a| !(self.tools.ways.browse)(&a)) {
-            self.say("没能打开浏览器", true, cx);
+            self.say(
+                Said::Wrong(Text::new("没能打开浏览器", "Couldn’t open your browser")),
+                cx,
+            );
         }
     }
 

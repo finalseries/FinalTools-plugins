@@ -342,6 +342,11 @@ fn a_sentence_goes_to_assist_and_a_refusal_is_shown() {
     t.act("first");
     t.done();
     assert!(t.seen().contains("没有执行，a b"));
+    // What is still there when the language changes is said again in the other one.
+    lang::with(lang::Lang::En, || {
+        t.panel.draw();
+        assert!(t.seen().contains("Couldn’t control 客厅主灯: a b"));
+    });
 }
 
 /// A panel for who has no account, on a computer with this house around it.
@@ -495,10 +500,129 @@ fn store_shots() {
         shots.save(name, text);
     };
     shoot(&mut panel, "room", "");
-    shoot(&mut panel, "find", "灯");
-    panel.typed("空调");
+    shoot(&mut panel, "find", lang::tr!("灯", "light"));
+    panel.typed(lang::tr!("空调", "air"));
     panel.act_on("climate.living", "more");
     panel.draw();
     shots.take(sent());
-    shots.save("one", "空调");
+    shots.save("one", lang::tr!("空调", "air"));
+}
+
+#[test]
+fn all_of_it_is_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        let mut t = Test::new();
+        t.house.set(
+            "cover.curtain",
+            "open",
+            json!({"friendly_name": "Curtain", "supported_features": 15, "current_position": 60}),
+        );
+        t.house.set(
+            "media_player.a",
+            "playing",
+            json!({"friendly_name": "Speaker", "supported_features": 53, "volume_level": 0.3}),
+        );
+        t.house
+            .set("automation.a", "on", json!({"friendly_name": "At night"}));
+        t.house
+            .set("light.main", "on", json!({"friendly_name": "客厅主灯"}));
+        t.wait(|v| {
+            let on = v.home.get("light.main").is_some_and(Entity::is_on);
+            on && v.home.get("automation.a").is_some()
+        });
+        // What is in the tree without the names of the house, which are the person's own.
+        let seen = |t: &mut Test| {
+            let mut seen = t.seen();
+            let link = t.panel.link.as_ref().unwrap();
+            let view = link.view();
+            for entity in view.home.all() {
+                seen = seen.replace(entity.name(), "x");
+                seen = seen.replace(view.home.name_in_area(entity), "x");
+            }
+            for area in &view.home.areas {
+                seen = seen.replace(&area.name, "x");
+            }
+            assert!(!lang::has_chinese(&seen), "{seen}");
+            seen
+        };
+        let first = seen(&mut t);
+        assert!(
+            first.contains("x · 1 light on") && first.contains("Scenes, Scripts, and Automations")
+        );
+        let ids: Vec<String> = {
+            let link = t.panel.link.as_ref().unwrap();
+            let view = link.view();
+            view.home.all().map(|e| e.id.clone()).collect()
+        };
+        for from in [FAVORITES, NOWHERE, STARTED, SENSORS] {
+            t.panel.event(Event::Chosen {
+                id: "from".into(),
+                option: from.into(),
+            });
+            seen(&mut t);
+        }
+        for id in ids {
+            t.panel.page = Page::One(id);
+            t.panel.draw();
+            seen(&mut t);
+        }
+        for (text, says) in [
+            ("main light", "Ask Home Assistant: “main light”"),
+            ("lights", "Turn Off x"),
+            ("curtain", "Open 60%"),
+        ] {
+            t.panel.typed(text);
+            assert!(seen(&mut t).contains(says), "{text}");
+        }
+        t.panel.typed("locks");
+        t.act("first");
+        let sure = seen(&mut t);
+        assert!(sure.contains("Unlock “x”?") && sure.contains(r#""label":"Unlock""#));
+    });
+}
+
+#[test]
+fn who_is_not_signed_in_reads_it_in_english_too() {
+    lang::with(lang::Lang::En, || {
+        let (house, folder) = (furnished(), Temporary::new());
+        let (mut panel, woken) = nobody(&house, &folder);
+        until_seen(&mut panel, &woken, "我的家");
+        let seen = |panel: &Panel| {
+            let tree = panel.drawn.as_ref().unwrap();
+            tree.check().unwrap();
+            let seen = serde_json::to_string(tree).unwrap();
+            let seen = seen.replace("我的家", "x");
+            assert!(!lang::has_chinese(&seen), "{seen}");
+            seen
+        };
+        assert!(seen(&panel).contains("Sign In to This Address"));
+        panel.act("typed");
+        panel.draw();
+        assert!(seen(&panel).contains("That isn’t an address"));
+        panel.act("token");
+        panel.draw();
+        assert!(seen(&panel).contains("Sign In with an Access Token"));
+    });
+}
+
+#[test]
+fn the_house_in_the_pictures_has_english_names_too() {
+    lang::with(lang::Lang::En, || {
+        let (house, folder) = (crate::house::furnished(), Temporary::new());
+        folder.0.keep_account(&house.account());
+        let remote = ft_plugin_guest::Host::default().remote();
+        let mut panel = Panel::new(remote, fake(), folder.0.clone());
+        until(panel.link.as_ref().unwrap(), |v| {
+            v.known && v.home.areas.len() == 4 && v.home.count() == 22
+        });
+        for (text, says) in [
+            ("", "Main Light"),
+            ("light", "Floor Lamp"),
+            ("air", "Cool 24°"),
+        ] {
+            panel.typed(text);
+            let seen = serde_json::to_string(panel.drawn.as_ref().unwrap()).unwrap();
+            assert!(seen.contains(says) && !lang::has_chinese(&seen), "{seen}");
+        }
+    });
 }

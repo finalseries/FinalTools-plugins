@@ -166,6 +166,17 @@ impl Plugin for Netspeed {
         }
     }
 
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        if let Some(panel) = &self.panel {
+            lock(panel).draw();
+        }
+    }
+
     fn quit(&mut self, _: &mut Host) {
         self.close();
     }

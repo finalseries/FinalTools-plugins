@@ -1,6 +1,8 @@
 //! The makers behind the three letters in an EDID, as they are registered (<https://uefi.org/PNP_ID_List>), and their
 //! logos (`logos/`, `LICENSE-simple-icons`), each drawn for the dark and for the light theme.
 
+use lang::trf;
+
 /// The letters, the name, and the number of the logo in [`LOGOS`], if there is one.
 const MAKERS: &[(&str, &str, Option<u32>)] = &[
     ("ACI", "ASUS", Some(4)),
@@ -122,7 +124,7 @@ pub fn name(code: Option<&str>, model: Option<&str>) -> Option<String> {
         return model.map(str::to_string);
     };
     let Some(model) = model else {
-        return Some(format!("{maker} 显示器"));
+        return Some(trf!("{maker} 显示器", "{maker} Display"));
     };
     let mut rest = model;
     // `PHL 276E8V` begins with the letters and `DELL U2723QE` with the name.

@@ -3,11 +3,16 @@
 
 use ft_plugin_guest::core::ui::{Action, Event, Kind, Node, TextStyle, Tree};
 
+use lang::{tr, Text};
+
 use crate::sign_in::{SignIn, EXAMPLE};
 
 const ADDRESS: &str = "address";
 const TOKEN: &str = "token";
-const HINT: &str = "在 Home Assistant 的「个人资料 › 安全」最下面建一个长期访问令牌，复制后贴在这里。它会加密保存，只存在这台电脑上。";
+const HINT: Text = Text::new(
+    "在 Home Assistant 的「个人资料 › 安全」最下面建一个长期访问令牌，复制后贴在这里。它会加密保存，只存在这台电脑上。",
+    "In Home Assistant, open your profile, select Security, and create a long-lived access token at the bottom. Then paste it here. It’s encrypted and stays on this PC.",
+);
 
 /// What is in the two fields. Neither is told to FinalTools again, which keeps what is typed.
 pub struct Page {
@@ -68,12 +73,29 @@ impl Page {
         let state = sign_in.state();
         let waits = state.waits != Default::default();
         let mut children = vec![
-            text("title", TextStyle::Title, "用长期访问令牌登录"),
-            text("hint", TextStyle::Hint, HINT),
-            text("address-name", TextStyle::Body, "Home Assistant 的地址"),
-            field(ADDRESS, &self.first, EXAMPLE, false),
-            text("token-name", TextStyle::Body, "长期访问令牌"),
-            field(TOKEN, "", "贴在这里，不会显示出来", true),
+            text(
+                "title",
+                TextStyle::Title,
+                tr!("用长期访问令牌登录", "Sign In with an Access Token"),
+            ),
+            text("hint", TextStyle::Hint, &HINT),
+            text(
+                "address-name",
+                TextStyle::Body,
+                tr!("Home Assistant 的地址", "Home Assistant address"),
+            ),
+            field(ADDRESS, &self.first, &EXAMPLE, false),
+            text(
+                "token-name",
+                TextStyle::Body,
+                tr!("长期访问令牌", "Long-lived access token"),
+            ),
+            field(
+                TOKEN,
+                "",
+                tr!("贴在这里，不会显示出来", "Paste it here. It won’t be shown"),
+                true,
+            ),
         ];
         if let Some(wrong) = &state.wrong {
             children.push(text("wrong", TextStyle::Body, wrong));
@@ -88,10 +110,14 @@ impl Page {
             enabled,
             danger: false,
         };
-        let sign_in = if waits { "正在连接…" } else { "登录" };
+        let sign_in = if waits {
+            tr!("正在连接…", "Connecting…")
+        } else {
+            tr!("登录", "Sign In")
+        };
         let actions = vec![
             action("sign-in", sign_in, "", !waits),
-            action("back", "返回", "ctrl+u", true),
+            action("back", tr!("返回", "Back"), "ctrl+u", true),
         ];
         children.push(node("actions", Kind::Actions { actions }));
         Tree {

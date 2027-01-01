@@ -1,6 +1,6 @@
 {
-  "version": "0.2.0",
-  "released": "2026-12-29",
+  "version": "0.3.0",
+  "released": "2027-01-01",
   "summary": "调整亮度、刷新率和 HDR，多个显示器一起调",
   "category": "system",
   "online": false,
@@ -12,7 +12,7 @@
     "一键关闭全部屏幕"
   ],
   "changes": [
-    "笔记本自带的屏幕也能调亮度，和系统设置里的是同一个；也能和外接显示器一起调"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -37,5 +37,26 @@
   "shots": [
     { "file": "levels.png", "title": "每个显示器一条滑杆" },
     { "file": "about.png", "title": "刷新率、HDR 和规格" }
-  ]
+  ],
+  "en": {
+    "summary": "Adjust brightness, refresh rate, and HDR, on several displays at once",
+    "features": [
+      "A slider for each display that works as you drag. You can also just type a number",
+      "Dim or brighten several displays together and keep the difference between them",
+      "Change the refresh rate and HDR. Without your OK, it changes back after 15 seconds",
+      "See the size, resolution, connection, HDR brightness, and year of manufacture",
+      "Turn off all screens with one click"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "External displays need DDC/CI for brightness. For a laptop’s screen, the graphics driver must offer brightness control",
+    "network": "Never goes online",
+    "running": "Ends when you close the panel",
+    "cost": "Free",
+    "shots": [
+      { "file": "levels-en.png", "title": "A slider for each display" },
+      { "file": "about-en.png", "title": "Refresh rate, HDR, and specs" }
+    ]
+  }
 }

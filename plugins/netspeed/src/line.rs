@@ -1,7 +1,9 @@
 //! What a person sees of the way to a server: first one sentence and the way in a few parts, then each device on it.
 
+use lang::{tr, trf, Lang, Text};
+
 use crate::paint::{EDGE, FOOT, WIDE};
-use crate::panel::{ms_text, Stop};
+use crate::panel::{at as when, ms_text, Stop};
 use crate::route::{Blame, Fail, Goal, Hop, Kind, Link, Route, Stretch, ROUNDS};
 
 /// A card to be drawn. Its places are in the panel's units.
@@ -102,13 +104,17 @@ const WAY: (f32, f32) = (62.0, 531.0);
 const NARROW: f32 = 25.0;
 /// So many milliseconds more than the device before are worth a word.
 const JUMP: f64 = 50.0;
+const ROUTER: Text = Text::new("路由器", "Router");
+const PROVIDER: Text = Text::new("运营商", "Internet provider");
+const SILENT: Text = Text::new("不回应", "No reply");
+
 /// The router is slow from here on, where a good one takes one to five.
 const SLOW: f64 = 20.0;
 
 enum State {
     /// With what the last round found.
     Runs(Stop, Option<Route>),
-    /// And when.
+    /// And when, as it is kept: `01-01 15:20`.
     Done(Route, String),
     Failed(Fail),
     /// What was typed is no address.
@@ -219,7 +225,7 @@ impl Line {
         let host = match other {
             // It goes to another one, for want of the name.
             Some(route) => route.at.to_string(),
-            None if self.goal.is_own() => return "测速服务器".into(),
+            None if self.goal.is_own() => return tr!("测速服务器", "Test server").into(),
             None => self.goal.host().into(),
         };
         if host.chars().count() <= most {
@@ -230,18 +236,19 @@ impl Line {
 
     pub fn card(&self) -> Card {
         let mut card = Card::default();
-        let again = ("again", "再查一次", true);
-        let mut low: Vec<(&str, &str, bool)> = Vec::new();
+        let again = ("again", tr!("再查一次", "Check Again"), true);
+        let mut low: Vec<(&'static str, &'static str, bool)> = Vec::new();
         match (&self.state, self.chosen) {
             (State::Done(route, _), Some(chosen)) => return self.devices(route, chosen),
             (State::Runs(_, route), _) => {
                 let (round, rounds) = route.as_ref().map_or((0, ROUNDS), |r| (r.round, r.rounds));
-                card.title = "正在检查线路".into();
-                card.text = format!("第 {} 次，共 {rounds} 次", (round + 1).min(rounds));
-                card.foot = format!("到 {}", self.name(40));
+                card.title = tr!("正在检查线路", "Checking connection…").into();
+                let round = (round + 1).min(rounds);
+                card.text = trf!("第 {round} 次，共 {rounds} 次", "Round {round} of {rounds}");
+                card.foot = trf!("到 {}", "Destination: {}", self.name(40));
                 card.body = self.way(route.as_ref(), true);
                 card.moves = true;
-                low.push(("halt", "停止", false));
+                low.push(("halt", tr!("停止", "Stop"), false));
             }
             (State::Done(route, _), None) => {
                 let said = self.say(route);
@@ -249,39 +256,54 @@ impl Line {
                 card.bad = said.bad;
                 if !route.hops.is_empty() {
                     card.body = self.way(Some(route), false);
-                    low.push(("hops", "每一站", false));
+                    low.push(("hops", tr!("每一站", "Hops"), false));
                 }
                 if said.theirs {
-                    low.push(("tell", self.copy_label("复制给客服"), false));
+                    let label = tr!("复制给客服", "Copy for Support");
+                    low.push(("tell", self.copy_label(label), false));
                 }
                 low.push(again);
             }
             (State::Failed(fail), _) => {
                 let (title, text) = match fail {
                     Fail::Unknown => (
-                        format!("找不到 {}", self.name(24)),
-                        "检查网址有没有打错。没有连上网络时也会这样",
+                        trf!(
+                            zh: ("找不到 {}", self.name(24)),
+                            en: ("Can’t find {}", self.name(20))
+                        ),
+                        tr!(
+                            "检查网址有没有打错。没有连上网络时也会这样",
+                            "Check the address for typos. You also see this when this PC is offline"
+                        ),
                     ),
                     Fail::Proxy => (
-                        "查不到真正的线路".into(),
-                        "代理或加速软件在这台电脑上代为应答。先关掉它再查",
+                        tr!("查不到真正的线路", "Can’t see the real route").into(),
+                        tr!(
+                            "代理或加速软件在这台电脑上代为应答。先关掉它再查",
+                            "A proxy or accelerator app on this PC replies instead. Turn it off, then check again"
+                        ),
                     ),
-                    Fail::Stopped => ("已停止".into(), ""),
+                    Fail::Stopped => (tr!("已停止", "Stopped").into(), ""),
                 };
                 (card.title, card.text) = (title, text.into());
                 card.bad = *fail != Fail::Stopped;
                 low.push(again);
             }
             (State::Wrong, _) => {
-                card.title = "这不像一个网址".into();
-                card.text = "在上面输入，例如 github.com 或 1.1.1.1，再按 Enter".into();
+                card.title = tr!("这不像一个网址", "That doesn’t look like an address").into();
+                card.text = tr!(
+                    "在上面输入，例如 github.com 或 1.1.1.1，再按 Enter",
+                    "Type one above, such as github.com or 1.1.1.1, then press Enter"
+                )
+                .into();
             }
         }
         card.pills = row(&low);
-        let wide = wide("返回测速");
+        let label = tr!("返回测速", "Back to Speed Test");
+        let wide = wide(label);
         card.pills.push(Pill {
             id: "dial",
-            label: "返回测速",
+            label,
             strong: false,
             place: [WIDE - EDGE - wide, TOP, wide, PILL],
         });
@@ -290,8 +312,8 @@ impl Line {
 
     fn copy_label(&self, label: &'static str) -> &'static str {
         match self.copied {
-            Some(true) => "已复制",
-            Some(false) => "没有复制成功",
+            Some(true) => tr!("已复制", "Copied"),
+            Some(false) => tr!("没有复制成功", "Couldn’t Copy"),
             None => label,
         }
     }
@@ -306,56 +328,87 @@ impl Line {
         };
         let Some(end) = route.hops.last() else {
             return said(
-                "没有任何一站回应",
+                tr!("没有任何一站回应", "No hop replied"),
                 if route.open {
-                    "上网是通的，只是这里的网络不让查每一站".into()
+                    tr!(
+                        "上网是通的，只是这里的网络不让查每一站",
+                        "The internet works, but this network doesn’t let hops be checked"
+                    )
                 } else {
-                    "可能没有连上网络。先看看网线或 Wi-Fi".into()
-                },
+                    tr!(
+                        "可能没有连上网络。先看看网线或 Wi-Fi",
+                        "This PC may be offline. Check the network cable or Wi-Fi first"
+                    )
+                }
+                .into(),
                 "",
             );
         };
         let stretches = route.stretches();
         let has = |kind| stretches.iter().any(|s| s.kind == kind);
-        let lost = |hop: &Hop| format!("{} 次丢了 {} 次", hop.asked, hop.lost());
         match route.blame() {
             Blame::Here { stretch, hop } => {
                 return match stretches[stretch].kind {
                     Kind::Home => said(
-                        "家里这一段有问题",
+                        tr!("家里这一段有问题", "Problem on your home network"),
                         match route.link {
-                            Link::Air => "电脑到路由器就开始丢包。靠近路由器，或改插网线再试",
-                            _ => "电脑到路由器就开始丢包。检查网线，或重启路由器再试",
+                            Link::Air => tr!(
+                                "电脑到路由器就开始丢包。靠近路由器，或改插网线再试",
+                                "Packets get lost on the way to the router. Move closer to it or use a cable, then try again"
+                            ),
+                            _ => tr!(
+                                "电脑到路由器就开始丢包。检查网线，或重启路由器再试",
+                                "Packets get lost on the way to the router. Check the cable or restart the router, then try again"
+                            ),
                         }
                         .into(),
-                        "多半不是运营商的问题",
+                        tr!("多半不是运营商的问题", "It’s probably not your internet provider"),
                     ),
                     Kind::Vpn => said(
-                        "到 VPN 的这一段有问题",
-                        "到 VPN 服务器就开始丢包。换一个节点，或关掉 VPN 再查".into(),
+                        tr!("到 VPN 的这一段有问题", "Problem on the way to the VPN"),
+                        tr!(
+                            "到 VPN 服务器就开始丢包。换一个节点，或关掉 VPN 再查",
+                            "Packets get lost before the VPN server. Switch servers, or turn off the VPN and check again"
+                        )
+                        .into(),
                         "",
                     ),
                     Kind::Line => Said {
                         theirs: true,
                         ..said(
-                            "宽带线路有问题",
+                            tr!("宽带线路有问题", "Problem on your internet line"),
                             if has(Kind::Home) {
-                                "家里正常，出了路由器才开始丢包。可以找运营商处理"
+                                tr!(
+                                    "家里正常，出了路由器才开始丢包。可以找运营商处理",
+                                    "Your home network is fine. Packets get lost after the router. Contact your internet provider"
+                                )
                             } else {
-                                "一出电脑就开始丢包。检查网线，不行就找运营商处理"
+                                tr!(
+                                    "一出电脑就开始丢包。检查网线，不行就找运营商处理",
+                                    "Packets get lost right after this PC. Check the cable. If that doesn’t help, contact your provider"
+                                )
                             }
                             .into(),
                             "",
                         )
                     },
                     Kind::Far | Kind::Beyond => said(
-                        "外面的网络有问题",
+                        tr!("外面的网络有问题", "Problem on the wider internet"),
                         if has(Kind::Home) && !has(Kind::Line) {
-                            "家里正常，再往外才丢包。中途的站不回应，看不出是哪里"
+                            tr!(
+                                "家里正常，再往外才丢包。中途的站不回应，看不出是哪里",
+                                "Your home network is fine. Packets get lost farther out, but silent hops hide where"
+                            )
                         } else if hop + 1 == route.hops.len() {
-                            "到最后一站才丢包，可能是对方忙，或不理会太多询问"
+                            tr!(
+                                "到最后一站才丢包，可能是对方忙，或不理会太多询问",
+                                "Only the last hop loses packets. It may be busy, or ignore frequent checks"
+                            )
                         } else {
-                            "前面都正常，再往外才丢包。换个服务器，或过一会儿再试"
+                            tr!(
+                                "前面都正常，再往外才丢包。换个服务器，或过一会儿再试",
+                                "Packets get lost only farther out. Use another server, or try again later"
+                            )
                         }
                         .into(),
                         "",
@@ -363,8 +416,13 @@ impl Line {
                 }
             }
             Blame::Unsure => {
-                let text = format!("{}，还说不准是哪一段。可以再查一次", lost(end));
-                return said("线路在丢包", text, "");
+                let text = trf!(
+                    "{} 次丢了 {} 次，还说不准是哪一段。可以再查一次",
+                    "{1} of {0} packets were lost, but it isn’t clear where yet. You can check again",
+                    end.asked,
+                    end.lost()
+                );
+                return said(tr!("线路在丢包", "Packets are getting lost"), text, "");
             }
             Blame::Nobody => {}
         }
@@ -373,8 +431,12 @@ impl Line {
                 return Said {
                     bad: false,
                     ..said(
-                        "看不到整条线路",
-                        "上网是通的，只是后面的站都不回应检查".into(),
+                        tr!("看不到整条线路", "Can’t see the whole route"),
+                        tr!(
+                            "上网是通的，只是后面的站都不回应检查",
+                            "The internet works, but the hops farther out don’t reply to checks"
+                        )
+                        .into(),
                         "",
                     )
                 };
@@ -384,17 +446,22 @@ impl Line {
                 return Said {
                     theirs: true,
                     ..said(
-                        "出了路由器就不通",
-                        "路由器正常，再往外没有任何回应。重启光猫，还不行就找运营商".into(),
+                        tr!("出了路由器就不通", "No reply past the router"),
+                        tr!(
+                            "路由器正常，再往外没有任何回应。重启光猫，还不行就找运营商",
+                            "The router is fine. Restart the modem. If that doesn’t help, contact your internet provider"
+                        )
+                        .into(),
                         "",
                     )
                 };
             }
-            let text = format!(
+            let text = trf!(
                 "第 {} 站以后没有回应。很多服务器设定成不回应，不一定是断线",
+                "No reply after hop {}. Many servers are set not to reply, so this may not be an outage",
                 route.hops.len()
             );
-            let title = "对方不回应，无法判断";
+            let title = tr!("对方不回应，无法判断", "No reply. Can’t tell why");
             return Said {
                 bad: self.goal.is_own(),
                 ..said(title, text, "")
@@ -402,33 +469,60 @@ impl Line {
         }
         if !route.names {
             return said(
-                "线路正常，但查不到网址",
-                "是 DNS 的问题。重启路由器，或换一个 DNS 再试".into(),
+                tr!("线路正常，但查不到网址", "Can’t look up web addresses"),
+                tr!(
+                    "是 DNS 的问题。重启路由器，或换一个 DNS 再试",
+                    "The connection is fine, but DNS isn’t. Restart the router, or try another DNS server"
+                )
+                .into(),
                 "",
             );
         }
         let whole = ms_text(end.ms().unwrap_or_default());
         let text = match (end.lost(), self.goal.is_own()) {
-            (0, true) => format!("每一段都没有丢包，到服务器来回 {whole}"),
-            (0, false) => format!("每一段都没有丢包，到 {} 来回 {whole}", self.name(32)),
-            _ => format!("{}，属正常，来回 {whole}", lost(end)),
+            (0, true) => trf!(
+                "每一段都没有丢包，到服务器来回 {whole}",
+                "No packet loss anywhere. Round trip to the server: {whole}"
+            ),
+            (0, false) => trf!(
+                "每一段都没有丢包，到 {} 来回 {whole}",
+                "No packet loss anywhere. Round trip to {}: {whole}",
+                self.name(32)
+            ),
+            (lost, _) => trf!(
+                "{} 次丢了 {lost} 次，属正常，来回 {whole}",
+                "{lost} of {} packets lost, which is normal. Round trip: {whole}",
+                end.asked
+            ),
         };
         let slow = |kind, from| {
             let of = |s: &&Stretch| s.kind == kind;
             stretches.iter().find(of).and_then(|s| s.ms) >= Some(from)
         };
         let foot = if route.link == Link::Vpn {
-            "正在用 VPN，查的是经过它的线路"
+            tr!(
+                "正在用 VPN，查的是经过它的线路",
+                "You’re using a VPN, so this is the route through it"
+            )
         } else if slow(Kind::Home, SLOW) {
-            "电脑到路由器有点慢，可能是 Wi-Fi 信号不好"
+            tr!(
+                "电脑到路由器有点慢，可能是 Wi-Fi 信号不好",
+                "The link to the router is a bit slow. The Wi-Fi signal may be weak"
+            )
         } else if slow(Kind::Far, JUMP) {
-            "距离远，延迟高一些是正常的"
+            tr!(
+                "距离远，延迟高一些是正常的",
+                "Higher latency is normal over a long distance"
+            )
         } else {
-            "在上面输入网址，可以查别的服务器"
+            tr!(
+                "在上面输入网址，可以查别的服务器",
+                "To check another server, type its address above"
+            )
         };
         Said {
             bad: false,
-            ..said("线路正常", text, foot)
+            ..said(tr!("线路正常", "Your connection is fine"), text, foot)
         }
     }
 
@@ -444,27 +538,26 @@ impl Line {
             let last = n + 1 == count;
             let end = match stretch.kind {
                 _ if last => self.name(17),
-                Kind::Home => "路由器".into(),
-                Kind::Vpn => "VPN 服务器".into(),
-                Kind::Line => "运营商".into(),
-                Kind::Far | Kind::Beyond => format!("第 {} 站", stretch.hops.end),
+                Kind::Home => ROUTER.into(),
+                Kind::Vpn => tr!("VPN 服务器", "VPN server").into(),
+                Kind::Line => PROVIDER.into(),
+                Kind::Far | Kind::Beyond => trf!("第 {} 站", "Hop {}", stretch.hops.end),
             };
             let (look, text) = match (blame, stretch.kind) {
                 (_, Kind::Beyond) if runs => (Look::Waits, "…".into()),
-                (_, Kind::Beyond) => (Look::Faint, "没有回应".into()),
+                (_, Kind::Beyond) => (Look::Faint, tr!("没有回应", "No reply").into()),
                 (Blame::Here { stretch: bad, hop }, _) if bad == n => {
                     let hop = &route.expect("it has stretches").hops[hop];
-                    let text = format!("{} 次丢了 {} 次", hop.asked, hop.lost());
-                    (Look::Bad, text)
+                    (Look::Bad, lost(hop))
                 }
                 (Blame::Here { stretch: bad, .. }, _) if bad < n => {
-                    (Look::Faint, "跟着丢包".into())
+                    (Look::Faint, tr!("跟着丢包", "Loss continues").into())
                 }
                 _ => {
                     let text = match stretch.ms {
                         Some(ms) if n > 0 && ms >= 1.0 => format!("+{}", ms_text(ms)),
                         Some(ms) => ms_text(ms),
-                        None => "不回应".into(),
+                        None => SILENT.into(),
                     };
                     (Look::Good, text)
                 }
@@ -477,8 +570,8 @@ impl Line {
         }
         if ends.is_empty() {
             let waits = [
-                (Kind::Home, "路由器"),
-                (Kind::Line, "运营商"),
+                (Kind::Home, ROUTER.s()),
+                (Kind::Line, PROVIDER.s()),
                 (Kind::Far, ""),
             ];
             let server = self.name(17);
@@ -503,7 +596,7 @@ impl Line {
         };
         let all: f32 = ends.iter().map(|(kind, ..)| weight(kind)).sum();
         let mut x = WAY.0;
-        let mut nodes = vec![(x, "你的电脑".to_string())];
+        let mut nodes = vec![(x, tr!("你的电脑", "Your PC").to_string())];
         let mut parts = Vec::new();
         for (kind, end, part) in ends {
             x += (WAY.1 - WAY.0) * weight(&kind) / all;
@@ -543,12 +636,19 @@ impl Line {
             }
         };
         let bars = route.hops.iter().enumerate().map(bar).collect();
+        // Below this width there is no room for the whole name of the provider's line, and two names whose middles are
+        // nearer than this touch.
+        let (short, apart) = match lang::current() {
+            Lang::Zh => (50.0, 18.0),
+            Lang::En => (74.0, 30.0),
+        };
         let span = |(n, stretch): (usize, &Stretch)| {
             let from = EDGE + step * stretch.hops.start as f32 + 5.0;
             let to = EDGE + step * stretch.hops.end as f32 - 5.0;
             let name = match (stretch.kind, to - from) {
-                (Kind::Home, wide) if wide < 30.0 => "家",
-                (Kind::Line, wide) if wide < 50.0 => "宽带",
+                (Kind::Home, wide) if wide < 30.0 => tr!("家", "Home"),
+                (Kind::Line, wide) if wide < short => tr!("宽带", "Line"),
+                (Kind::Far, wide) if wide < 80.0 => tr!("外面的网络", "Internet"),
                 (kind, _) => name(kind),
             };
             let is_bad = matches!(blame, Blame::Here { stretch, .. } if stretch == n);
@@ -556,25 +656,33 @@ impl Line {
         };
         let known = stretches.iter().enumerate();
         let known = known.filter(|(_, s)| !s.hops.is_empty());
-        let spans = known.map(span).collect();
+        let mut spans: Vec<_> = known.map(span).collect();
+        for n in 1..spans.len() {
+            let middle = |n: usize| (spans[n].0 + spans[n].1) / 2.0;
+            if middle(n) - middle(n - 1) < apart {
+                // The bad one keeps its name.
+                let gone = if spans[n].3 { n - 1 } else { n };
+                spans[gone].2 = "";
+            }
+        }
         let who = hop.who.map(|at| at.to_string()).unwrap_or_default();
         // An address of the new kind is as long as half the card.
         let long = who.len() > 15;
         let foot = if long {
             who.as_str()
         } else {
-            "柱子越高越慢，单位 ms"
+            tr!("柱子越高越慢，单位 ms", "Taller bars are slower (ms)")
         };
         Card {
             title: self.device(route, &stretches, chosen, 26),
             bad: bad == Some(chosen),
             text: device_says(route, bad, chosen),
-            corner: format!("第 {} 站，共 {count} 站", chosen + 1),
+            corner: trf!("第 {} 站，共 {count} 站", "Hop {} of {count}", chosen + 1),
             foot: foot.into(),
             aside: if long { String::new() } else { who },
             pills: row(&[
-                ("tell", self.copy_label("复制全部"), false),
-                ("shut", "返回", true),
+                ("tell", self.copy_label(tr!("复制全部", "Copy All")), false),
+                ("shut", tr!("返回", "Back"), true),
             ]),
             body: Body::Bars {
                 bars,
@@ -589,12 +697,14 @@ impl Line {
         let stretch = stretches.iter().find(|s| s.hops.contains(&n));
         let last = stretch.is_some_and(|s| s.hops.end == n + 1);
         match stretch.map(|s| s.kind) {
-            _ if route.hops[n].who.is_none() => "这一站不回应".into(),
+            _ if route.hops[n].who.is_none() => {
+                tr!("这一站不回应", "This hop doesn’t reply").into()
+            }
             _ if route.arrived && n + 1 == route.hops.len() => self.name(most),
-            Some(Kind::Home) => "路由器".into(),
-            Some(Kind::Vpn) => "VPN 服务器".into(),
-            Some(Kind::Line) if last => "运营商".into(),
-            _ => "网络设备".into(),
+            Some(Kind::Home) => ROUTER.into(),
+            Some(Kind::Vpn) => tr!("VPN 服务器", "VPN server").into(),
+            Some(Kind::Line) if last => PROVIDER.into(),
+            _ => tr!("网络设备", "Network device").into(),
         }
     }
 
@@ -606,27 +716,31 @@ impl Line {
         let to = match route.at.to_string() {
             _ if !route.names => route.at.to_string(),
             ip if ip == host => ip,
-            ip => format!("{host}（{ip}）"),
+            ip => trf!("{host}（{ip}）", "{host} ({ip})"),
         };
         let mut lines = vec![
-            format!("检查线路 {at}，到 {to}"),
-            format!("{}：{}", said.title, said.text),
+            trf!(
+                "检查线路 {}，到 {to}",
+                "Connection check, {}, to {to}",
+                when(at)
+            ),
+            trf!("{}：{}", "{}. {}", said.title, said.text),
         ];
         let stretches = route.stretches();
+        // Between two things in a line.
+        let gap = tr!("　", "  ");
         for (n, hop) in route.hops.iter().enumerate() {
             let name = self.device(route, &stretches, n, 255);
             lines.push(match (hop.who, hop.ms()) {
-                (Some(who), Some(ms)) => format!(
-                    "{}　{name}　{who}　{}　{}",
-                    n + 1,
-                    ms_text(ms),
-                    answered(hop)
-                ),
-                _ => format!("{}　不回应", n + 1),
+                (Some(who), Some(ms)) => {
+                    let (number, who) = ((n + 1).to_string(), who.to_string());
+                    [number, name, who, ms_text(ms), answered(hop)].join(gap)
+                }
+                _ => format!("{}{gap}{SILENT}", n + 1),
             });
         }
         if !route.arrived {
-            lines.push("再往后没有回应".into());
+            lines.push(tr!("再往后没有回应", "No reply after that").into());
         }
         Some(lines.join("\r\n"))
     }
@@ -643,18 +757,22 @@ struct Said {
 
 fn name(kind: Kind) -> &'static str {
     match kind {
-        Kind::Home => "家里",
+        Kind::Home => tr!("家里", "Home"),
         Kind::Vpn => "VPN",
-        Kind::Line => "宽带线路",
-        Kind::Far => "外面的网络",
-        Kind::Beyond => "再往外",
+        Kind::Line => tr!("宽带线路", "Internet line"),
+        Kind::Far => tr!("外面的网络", "Wider internet"),
+        Kind::Beyond => tr!("再往外", "Farther out"),
     }
+}
+
+fn lost(hop: &Hop) -> String {
+    trf!("{} 次丢了 {} 次", "{1} of {0} lost", hop.asked, hop.lost())
 }
 
 fn answered(hop: &Hop) -> String {
     match hop.lost() {
-        0 => format!("{} 次都有回应", hop.asked),
-        lost => format!("{} 次丢了 {lost} 次", hop.asked),
+        0 => trf!("{0} 次都有回应", "{0} of {0} replied", hop.asked),
+        _ => lost(hop),
     }
 }
 
@@ -662,19 +780,34 @@ fn answered(hop: &Hop) -> String {
 fn device_says(route: &Route, bad: Option<usize>, n: usize) -> String {
     let hop = &route.hops[n];
     let Some(ms) = hop.ms() else {
-        return "很多设备设定成不回应，不影响上网".into();
+        return tr!(
+            "很多设备设定成不回应，不影响上网",
+            "Many devices are set not to reply. Your connection isn’t affected"
+        )
+        .into();
     };
     let (took, answered) = (ms_text(ms), answered(hop));
     match bad {
-        Some(bad) if bad == n => return format!("从这里开始丢包，{answered}，来回 {took}"),
+        Some(bad) if bad == n => {
+            return trf!(
+                "从这里开始丢包，{answered}，来回 {took}",
+                "Packet loss starts here: {answered}. Round trip: {took}"
+            )
+        }
         Some(bad) if bad < n && hop.lost() > 0 => {
-            return format!("跟着前面丢包，{answered}，来回 {took}")
+            return trf!(
+                "跟着前面丢包，{answered}，来回 {took}",
+                "Loss continues from before: {answered}. Round trip: {took}"
+            )
         }
         _ => {}
     }
     let well_after = |hop: &&Hop| hop.ms().is_some() && hop.lost() * 10 <= hop.asked;
     if hop.lost() * 10 > hop.asked && route.hops[n + 1..].iter().any(|h| well_after(&h)) {
-        return format!("{answered}，但后面正常：它只是不常回应，不影响上网");
+        return trf!(
+            "{answered}，但后面正常：它只是不常回应，不影响上网",
+            "{answered}, but later hops are fine. It just doesn’t always reply, which is harmless"
+        );
     }
     let before = route.hops[..n].iter().rev().find_map(Hop::ms);
     // What comes after is as far, or it was only slow to answer.
@@ -685,15 +818,23 @@ fn device_says(route: &Route, bad: Option<usize>, n: usize) -> String {
     match before {
         Some(before) if stays => {
             let more = ms_text(ms - before);
-            format!("来回 {took}，比上一站慢了 {more}，多半是距离远")
+            trf!(
+                "来回 {took}，比上一站慢了 {more}，多半是距离远",
+                "Round trip: {took}, {more} more than the hop before. It’s probably far away"
+            )
         }
-        _ => format!("来回 {took}，{answered}"),
+        _ => trf!("来回 {took}，{answered}", "Round trip: {took}. {answered}"),
     }
 }
 
 /// How wide a button with this on it is.
-fn wide(label: &str) -> f32 {
-    12.0 * label.chars().count() as f32 + 26.0
+pub fn wide(label: &str) -> f32 {
+    let letter = match lang::current() {
+        Lang::Zh => 12.0,
+        // On average.
+        Lang::En => 5.6,
+    };
+    letter * label.chars().count() as f32 + 26.0
 }
 
 /// Buttons in the last line, to its right end.
@@ -721,6 +862,7 @@ fn row(labels: &[(&'static str, &'static str, bool)]) -> Vec<Pill> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::paint::measured;
     use crate::route::ROUNDS;
 
     /// Made up: nobody's addresses.
@@ -784,22 +926,200 @@ pub mod tests {
         }
     }
 
-    /// No text and no button lies on another: the left ones end before the right ones begin.
+    /// No text and no button lies on another or is cut off.
     fn fits(card: &Card) {
-        let long = |text: &str, size: f32| -> f32 {
+        // Chinese is as wide as it is high.
+        let long = |text: &str, size: f32, bold| {
             let of = |c: char| if c.is_ascii() { 0.56 } else { 1.0 };
-            text.chars().map(of).sum::<f32>() * size
+            match lang::has_chinese(text) {
+                true => text.chars().map(of).sum::<f32>() * size,
+                false => measured(text, size, bold),
+            }
         };
-        let room = WIDE - 2.0 * EDGE;
+        let (from, to) = (EDGE, WIDE - EDGE);
         let low = card.pills.iter().filter(|p| p.place[1] > 200.0);
-        let left = low.map(|p| p.place[0]).fold(WIDE - EDGE, f32::min);
-        assert!(EDGE + long(&card.foot, 12.0) < left, "{card:?}");
-        assert!(
-            long(&card.text, 13.0) + long(&card.aside, 12.5) < room,
-            "{card:?}"
+        let left = low.map(|p| p.place[0]).fold(to, f32::min);
+        assert!(from + long(&card.foot, 12.0, false) < left, "{card:?}");
+        let text = long(&card.text, 13.0, false) + long(&card.aside, 12.5, true);
+        assert!(from + text < to, "{card:?}");
+        let high = card.pills.iter().filter(|p| p.place[1] < 200.0);
+        let left = high.map(|p| p.place[0]).fold(to, f32::min);
+        let corner = long(&card.corner, 13.0, false);
+        let title = long(&card.title, 25.0, true);
+        assert!(from + title + 8.0 < left - corner, "{card:?}");
+        for pill in &card.pills {
+            let left = pill.place[2] - long(pill.label, 12.0, false);
+            assert!((14.0..32.0).contains(&left), "{pill:?}: {left}");
+        }
+        // What is written under each other on the way or on the bars: its middle and how wide it is.
+        let row = |texts: Vec<(f32, f32)>| {
+            for pair in texts.windows(2) {
+                let apart = pair[1].0 - pair[0].0 - (pair[0].1 + pair[1].1) / 2.0;
+                assert!(apart > -0.5, "{card:?}: {apart}");
+            }
+            for (x, wide) in texts {
+                assert!(x - wide / 2.0 > 0.0 && x + wide / 2.0 < WIDE, "{card:?}");
+            }
+        };
+        match &card.body {
+            Body::Nothing => {}
+            Body::Way { nodes, parts } => {
+                row(nodes
+                    .iter()
+                    .map(|(x, name)| (*x, long(name, 13.0, false)))
+                    .collect());
+                let middle = |n: usize| (nodes[n].0 + nodes[n + 1].0) / 2.0;
+                let texts = parts.iter().enumerate();
+                let texts = texts.map(|(n, p)| (middle(n), long(&p.text, 13.0, false)));
+                row(texts.collect());
+                let names = parts.iter().enumerate();
+                let names = names.map(|(n, p)| (middle(n), long(p.name, 12.0, false)));
+                row(names.collect());
+            }
+            Body::Bars { spans, .. } => row(spans
+                .iter()
+                .map(|(from, to, name, _)| ((from + to) / 2.0, long(name, 12.0, false)))
+                .collect()),
+        }
+    }
+
+    /// One of every kind there is to see, to `goal`, which is the speed test's server or any other.
+    fn every(goal: &Goal) -> Vec<Line> {
+        let mut routes = vec![usual([0, 0, 0, 0, 0, 1])];
+        for lost in [
+            [0; 6],
+            [3, 3, 4, 0, 3, 3],
+            [0, 4, 4, 0, 4, 4],
+            [0, 0, 0, 0, 4, 4],
+            [0, 0, 0, 0, 0, 5],
+            [1, 2, 1, 0, 2, 2],
+            [6, 0, 0, 0, 0, 0],
+        ] {
+            for link in [Link::Wire, Link::Air, Link::Vpn] {
+                routes.push(Route {
+                    link,
+                    ..usual(lost)
+                });
+            }
+        }
+        for hops in [0, 1, 5] {
+            for open in [false, true] {
+                let mut route = usual([0; 6]);
+                route.hops.truncate(hops);
+                (route.arrived, route.open) = (false, open);
+                routes.push(route);
+            }
+        }
+        let route = |change: fn(&mut Route)| {
+            let mut route = usual([0; 6]);
+            change(&mut route);
+            route
+        };
+        routes.extend([
+            route(|r| r.names = false),
+            route(|r| r.hops[0].took = vec![30.0; 10]),
+            route(|r| r.hops[4].took = vec![1200.0; 10]),
+            route(|r| (r.hops[4].took, r.hops[5].took) = (vec![1200.0; 10], vec![1180.0; 10])),
+            // Without a router, and where the one of the provider's does not answer.
+            route(|r| {
+                r.hops.remove(0);
+                r.hops[0].took.truncate(5);
+                r.hops[1].took.truncate(5);
+                r.hops[3].took.truncate(5);
+                r.hops[4].took.truncate(5);
+            }),
+            route(|r| {
+                for hop in &mut r.hops[1..5] {
+                    (hop.who, hop.took) = (None, Vec::new());
+                }
+                r.hops[5].took.truncate(5);
+            }),
+            // As many as there can be.
+            route(|r| {
+                let more = vec![r.hops[4].clone(); usize::from(crate::route::MOST) - r.hops.len()];
+                r.hops.splice(4..4, more);
+            }),
+        ]);
+        let mut lines = vec![Line::wrong("x"), Line::begin(goal.clone()).0];
+        for fail in [Fail::Unknown, Fail::Proxy, Fail::Stopped] {
+            let (mut line, _) = Line::begin(goal.clone());
+            line.ended(Err(fail), String::new());
+            lines.push(line);
+        }
+        for route in routes {
+            let (mut line, _) = Line::begin(goal.clone());
+            line.told(&route);
+            lines.push(line);
+            for hop in 0..route.hops.len() {
+                let mut line = done(goal.clone(), route.clone());
+                line.unfold();
+                line.choose(hop);
+                lines.push(line);
+            }
+            lines.push(done(goal.clone(), route));
+        }
+        lines
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too_and_has_room() {
+        let long = Goal::Host(format!("{}.example.com", "a".repeat(60)));
+        for goal in [own(), Goal::Host("github.com".into()), long] {
+            for mut line in every(&goal) {
+                for copied in [None, Some(true), Some(false)] {
+                    line.copied = copied;
+                    fits(&line.card());
+                    // The same one goes on in the other language.
+                    lang::with(Lang::En, || {
+                        let said = format!("{:?} {:?}", line.card(), line.copy());
+                        assert!(!lang::has_chinese(&said), "{said}");
+                        fits(&line.card());
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn it_goes_on_in_the_other_language() {
+        let mut line = done(own(), usual([0, 4, 4, 0, 4, 4]));
+        let said = |line: &Line| {
+            let card = line.card();
+            [card.title, card.text, card.corner, card.aside]
+        };
+        let english = |line: &Line| lang::with(Lang::En, || said(line));
+        assert_eq!(
+            english(&line)[..2],
+            [
+                "Problem on your internet line",
+                "Your home network is fine. Packets get lost after the router. Contact your internet provider"
+            ]
         );
-        let corner = long(&card.corner, 13.0).max(if card.corner.is_empty() { 74.0 } else { 0.0 });
-        assert!(long(&card.title, 25.0) + corner < room, "{card:?}");
+        line.unfold();
+        line.choose(4);
+        line.copied(true);
+        let before = line.card();
+        assert_eq!(
+            english(&line),
+            [
+                "Network device",
+                "Loss continues from before: 4 of 10 lost. Round trip: 6 ms",
+                "Hop 5 of 6",
+                "198.51.100.9"
+            ]
+        );
+        assert_eq!(line.card(), before);
+        // While it runs too.
+        let (mut line, _) = Line::begin(own());
+        line.told(&Route {
+            round: 3,
+            ..usual([0; 6])
+        });
+        assert_eq!(
+            english(&line)[..2],
+            ["Checking connection…", "Round 4 of 10"]
+        );
+        assert_eq!(said(&line)[1], "第 4 次，共 10 次");
     }
 
     #[test]
@@ -1020,5 +1340,17 @@ pub mod tests {
         assert_eq!(lines[5], "4　不回应");
         assert_eq!(lines[7], "6　测速服务器　192.0.2.80　5 ms　10 次丢了 4 次");
         assert_eq!(lines.len(), 8);
+        let text = lang::with(Lang::En, || line.copy()).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "Connection check, Jan 1, 15:20, to speed.cloudflare.com (192.0.2.80)",
+                "Problem on your internet line. Your home network is fine. Packets get lost after the router. Contact your internet provider",
+                "1  Router  192.168.1.1  <1 ms  10 of 10 replied",
+            ]
+        );
+        assert_eq!(lines[5], "4  No reply");
+        assert_eq!(lines[7], "6  Test server  192.0.2.80  5 ms  4 of 10 lost");
     }
 }
