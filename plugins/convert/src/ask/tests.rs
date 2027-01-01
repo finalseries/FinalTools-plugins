@@ -68,6 +68,19 @@ fn the_next_key_writes_another_number_and_enter_does_it(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn a_film_that_cannot_be_read_yet_is_not_waited_for(cx: &mut TestAppContext) {
+    let (card, said, cx) = card(Ask::Size, &["a.mp4"], cx);
+    press("by-sides", cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), []);
+    card.update(cx, |card, cx| card.unknown(cx));
+    assert_eq!(said.take(), [Some(To::Sized(1920, 1080, false))]);
+    let (_, said, cx) = self::card(Ask::Bytes, &["a.mp4", "b.mov"], cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said.take(), [Some(To::Smaller(Some(20 << 10)))]);
+}
+
+#[gpui::test]
 fn one_side_goes_with_the_other(cx: &mut TestAppContext) {
     let (card, said, cx) = card(Ask::Size, &["a.jpg"], cx);
     press("by-sides", cx);

@@ -1,4 +1,4 @@
-//! The card at the pointer: a picture's new size, or how many bytes it may have. The number is chosen already, so that the next
+//! The card at the pointer: a picture's or a film's new size, or how many bytes it may have. The number is chosen already, so that the next
 //! key writes another; Enter does it, and Escape takes the card away.
 
 use std::cell::Cell;
@@ -15,7 +15,7 @@ use line_field::{Field, Said};
 
 use super::parts::{button, letters, ring, shadow, tap};
 use super::worth::{self, About, Typed, Will};
-use super::{draw, field, shown, theme, Ask, Shown};
+use super::{draw, field, is_film, shown, theme, Ask, Shown};
 use crate::work::name;
 
 const WIDE: f32 = 300.;
@@ -70,19 +70,22 @@ impl Card {
         let bytes = |f: &PathBuf| std::fs::metadata(f).map_or(0, |m| m.len());
         let about = About {
             count: files.len(),
+            is_film: files.iter().any(|f| is_film(f)),
             size: None,
             unread: None,
+            is_unknown: false,
             largest: files.iter().map(bytes).max().unwrap_or(0),
         };
         let name = match files {
             [one] => name(one),
+            all if about.is_film => format!("{} 个视频", all.len()),
             all => format!("{} 张图片", all.len()),
         };
         let mut number = |text, name| field(text, name, 16., cx);
         let percent = number("60", "百分比");
         let wide = number("1920", "宽");
         let high = number("1080", "高");
-        let most = number("2", "最多多少 MB");
+        let most = number(if about.is_film { "20" } else { "2" }, "最多多少 MB");
         let hears = [&percent, &wide, &high, &most];
         let hears = hears.map(|f| cx.subscribe_in(f, window, Self::heard));
         let card = Card {
@@ -149,6 +152,12 @@ impl Card {
         if self.about.count == 1 {
             self.about.unread = Some(why);
         }
+        self.goes_on(cx);
+    }
+
+    /// Nothing here can read it yet: it is not waited for.
+    pub fn unknown(&mut self, cx: &mut Context<Self>) {
+        self.about.is_unknown = true;
         self.goes_on(cx);
     }
 
@@ -403,7 +412,10 @@ impl Card {
         let row = div().flex().items_center().gap(px(10.)).h(px(ROW));
         match (self.ask, self.by_sides) {
             (Ask::Bytes, _) => row
-                .child(div().flex_none().child("每张不超过"))
+                .child(div().flex_none().child(match self.about.is_film {
+                    true => "每个不超过",
+                    false => "每张不超过",
+                }))
                 .child(self.number(&self.most, "MB", window, cx).flex_1()),
             (_, true) => row
                 .child(self.number(&self.wide, "宽", window, cx).flex_1())

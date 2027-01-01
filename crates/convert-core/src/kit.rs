@@ -38,11 +38,12 @@ const LICENSE: Piece = Piece {
     hash: "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
 };
 /// What it has to be built with.
-const PARTS: [&str; 7] = [
+const PARTS: [&str; 8] = [
     "--enable-libx264",
     "--enable-libvpx",
     "--enable-libopus",
     "--enable-libmp3lame",
+    "--enable-libvorbis",
     "--enable-libzimg",
     "--enable-libwebp",
     "--enable-libaom",

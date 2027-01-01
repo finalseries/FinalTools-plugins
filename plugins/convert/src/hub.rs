@@ -457,7 +457,7 @@ impl Hub {
         let said = move |to| {
             let _ = words.send(Word::Asked(number, to));
         };
-        match ask::start(ask, files.clone(), self.dark, said) {
+        match ask::start(ask, files.clone(), &self.folder, self.dark, said) {
             Ok(asking) => self.question = Some((number, files, asking)),
             Err(e) => {
                 self.comes();

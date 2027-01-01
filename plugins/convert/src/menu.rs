@@ -67,11 +67,15 @@ fn group(kind: Kind, items: Vec<Item>) -> Group {
     }
 }
 
-/// In the order of Flect's.
-fn pictures() -> Vec<Item> {
+fn sizes() -> Item {
     let mut sizes = Vec::from([50, 25].map(|n| item(To::Scaled(n))));
     sizes.push(asks(Ask::Size, "自定义…").line());
-    let limits = [10, 5, 3, 1].map(|n| {
+    Item::more("调整尺寸", sizes)
+}
+
+/// In no more than so many megabytes.
+fn smaller(most: [u32; 4]) -> Item {
+    let limits = most.map(|n| {
         let limit = item(To::Smaller(Some(n << 10)));
         limit.over(u64::from(n) << 20)
     });
@@ -79,7 +83,16 @@ fn pictures() -> Vec<Item> {
     smaller.extend(limits);
     smaller.push(asks(Ask::Bytes, "自定义…").line());
     smaller[1].line = true;
+    Item::more("压缩", smaller)
+}
+
+fn turns() -> Item {
     let turns = [90, 270, 180, 45].map(|n| item(To::Turned(n)));
+    Item::more("旋转", turns.into())
+}
+
+/// In the order of Flect's.
+fn pictures() -> Vec<Item> {
     let formats = vec![
         other(To::Jpg, &["jpg", "jpeg", "jpe", "jfif"]),
         other(To::Png, &["png"]),
@@ -94,9 +107,9 @@ fn pictures() -> Vec<Item> {
         item(To::OnePdf).several(),
     ];
     vec![
-        Item::more("调整尺寸", sizes),
-        Item::more("压缩", smaller).only(&SMALLER),
-        Item::more("旋转", turns.into()),
+        sizes(),
+        smaller([10, 5, 3, 1]).only(&SMALLER),
+        turns(),
         into(formats),
         item(To::Read),
         item(To::Bare).only(&BARE),
@@ -117,6 +130,10 @@ fn groups() -> Vec<Group> {
             other(To::M4a, own(&["m4a"])),
             other(To::Wav, own(&["wav"])),
             other(To::Flac, own(&["flac"])),
+            other(To::Aiff, own(&["aif", "aiff"])),
+            other(To::Aac, own(&["aac"])),
+            other(To::Ogg, own(&["ogg", "oga"])),
+            other(To::Wma, own(&["wma"])),
         ]
     };
     vec![
@@ -133,9 +150,16 @@ fn groups() -> Vec<Group> {
         group(
             Video,
             vec![
+                sizes(),
+                smaller([50, 25, 20, 5]),
+                turns(),
                 into(vec![
                     other(To::Mp4, &["mp4"]),
+                    other(To::Mov, &["mov", "qt"]),
+                    other(To::Mkv, &["mkv"]),
                     other(To::Webm, &["webm"]),
+                    other(To::Avi, &["avi"]),
+                    other(To::Flv, &["flv"]),
                     item(To::Gif),
                 ]),
                 Item::more("提取音频", sounds(true)),

@@ -124,6 +124,14 @@ pub enum To {
     /// A web page that is one file.
     Html,
     Text,
+    Mov,
+    Mkv,
+    Avi,
+    Flv,
+    Aac,
+    Ogg,
+    Wma,
+    Aiff,
     /// A picture, for which FFmpeg is needed.
     Webp,
     Avif,
@@ -136,14 +144,14 @@ pub enum To {
     Bmp,
     /// The picture in a frame for programs that draw.
     Svg,
-    /// A picture of the same kind in fewer bytes, and in no more than so many kilobytes.
+    /// A picture of the same kind or a film in fewer bytes, and in no more than so many kilobytes.
     Smaller(Option<u32>),
-    /// A picture in so many hundredths of its width and height.
+    /// A picture or a film in so many hundredths of its width and height.
     Scaled(u16),
-    /// A picture as large as it can be in this width and height, as wide for its height as it was. If this is false, one that
+    /// A picture or a film as large as it can be in this width and height, as wide for its height as it was. If this is false, one that
     /// is no larger already stays as it is.
     Sized(u32, u32, bool),
-    /// A picture turned to the right, by so many degrees.
+    /// A picture or a film turned to the right, by so many degrees.
     Turned(u16),
     /// A picture without what is noted about it. Its dots are not touched.
     Bare,
@@ -160,13 +168,20 @@ pub const BARE: [&str; 9] = [
 ];
 
 impl To {
-    /// Whether FFmpeg does it.
-    pub fn takes_ffmpeg(self) -> bool {
+    /// Whether FFmpeg does it, with one of these files at least.
+    pub fn takes_ffmpeg(self, files: &[PathBuf]) -> bool {
         use To::*;
-        matches!(
-            self,
-            Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac | Webp | Avif
-        )
+        match self {
+            Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac | Webp | Avif => true,
+            Mov | Mkv | Avi | Flv | Aac | Ogg | Wma | Aiff => true,
+            _ => self.changes_film() && files.iter().any(|f| kind(f) == Some(Kind::Video)),
+        }
+    }
+
+    /// Whether a film is still one after it.
+    fn changes_film(self) -> bool {
+        use To::*;
+        matches!(self, Smaller(_) | Scaled(_) | Sized(..) | Turned(_))
     }
 
     fn extension(self) -> &'static str {
@@ -181,6 +196,14 @@ impl To {
             To::M4a => "m4a",
             To::Wav => "wav",
             To::Flac => "flac",
+            To::Mov => "mov",
+            To::Mkv => "mkv",
+            To::Avi => "avi",
+            To::Flv => "flv",
+            To::Aac => "aac",
+            To::Ogg => "ogg",
+            To::Wma => "wma",
+            To::Aiff => "aiff",
             To::Word => "docx",
             To::Markdown => "md",
             To::Html => "html",
@@ -406,7 +429,8 @@ pub fn convert(
             files.get(n).map(|f| (n, f))
         } {
             let part = |part| tell(Told::Part(file, part));
-            let result = go.on().and_then(|()| match (to.takes_ffmpeg(), ffmpeg) {
+            let takes = to.takes_ffmpeg(std::slice::from_ref(path));
+            let result = go.on().and_then(|()| match (takes, ffmpeg) {
                 (false, _) => each(path, to, &go),
                 (_, None) => Err(Failed::NoFfmpeg),
                 (_, Some(program)) if matches!(to, To::Webp | To::Avif) => {
@@ -418,6 +442,9 @@ pub fn convert(
                         media::picture(program, &from.open(n)?, to, out, &go)
                     })
                 }
+                (_, Some(program)) if to.changes_film() => {
+                    media::change(program, path, to, &go, &part)
+                }
                 (_, Some(program)) => place::file(&[path], to.extension(), &go, |out| {
                     media::make(program, path, to, out, &go, &part)
                 }),
@@ -428,7 +455,8 @@ pub fn convert(
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
     // One film takes all of the computer that there is.
     let at_once = match to {
-        To::Mp4 | To::Webm | To::Gif => 1,
+        To::Mp4 | To::Webm | To::Gif | To::Mov | To::Mkv | To::Avi | To::Flv => 1,
+        _ if to.changes_film() && to.takes_ffmpeg(files) => 1,
         // All of a picture is in memory, more than once.
         To::Smaller(_) | To::Turned(_) | To::Webp | To::Avif => 2,
         To::GifPicture | To::Bmp | To::Ico | To::Cut(_) => 2,
@@ -597,6 +625,14 @@ pub fn seen(path: &Path, most: Option<u32>) -> Result<((u32, u32), Dots)> {
     };
     Ok((size, dots))
 }
+
+/// The same of a film: its size as it is seen, and one of its pictures, small.
+pub fn film_seen(program: &Path, path: &Path, most: u32) -> Result<((u32, u32), Dots)> {
+    media::seen(program, path, most, &Go(&AtomicBool::new(false)))
+}
+
+/// What a side of a film may have, and a size as a film can have it.
+pub use media::{even, SIDE as FILM_SIDE};
 
 /// A JPEG is made of a JPEG. Of others a PNG, unless they lost something already and nothing can be seen through.
 fn changed(
