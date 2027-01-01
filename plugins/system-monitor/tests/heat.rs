@@ -45,20 +45,6 @@ fn answers(place: &Place, outcome: Outcome) {
     place.wish_with("heat-answer", &outcome.code().to_string());
 }
 
-/// An answer counts only half a second after the question could be seen, which is late where much else begins as well: then it
-/// is given again, as a person would.
-fn answers_with(person: &Person, word: words::Word) {
-    person.waits_for(&t(words::HEAT_ASK), LONG);
-    until("the question is gone", LONG, || {
-        pause(1000);
-        if !person.finds(&t(words::HEAT_ASK)) {
-            return Some(());
-        }
-        person.presses(&t(word));
-        None
-    });
-}
-
 fn to_settings(person: &Person) {
     person.presses(&t(words::SETTINGS));
     person.waits_for(&t(words::HEAT), LONG);
@@ -69,7 +55,7 @@ fn it_is_offered_once_and_no_is_an_answer() {
     let place = Place::new("heat-offer");
     place.wish("heat-offer");
     let person = place.open(exe());
-    answers_with(&person, words::HEAT_LATER);
+    person.answers(words::HEAT_ASK, words::HEAT_LATER);
     until("it is kept", LONG, || was_asked(&place).then_some(()));
     person.closes();
     assert!(place.said("heat-asked.txt").is_empty());
@@ -106,7 +92,7 @@ fn what_became_of_it_is_told() {
     let place = Place::new("heat-answers");
     place.wish("heat-offer");
     let person = place.open(exe());
-    answers_with(&person, words::HEAT_INSTALL);
+    person.answers(words::HEAT_ASK, words::HEAT_INSTALL);
     person.waits_for(&t(words::HEAT_REFUSED), LONG);
     until("it is kept", LONG, || was_asked(&place).then_some(()));
 
