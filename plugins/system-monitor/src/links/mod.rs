@@ -481,6 +481,17 @@ pub(crate) mod tests {
         }
     }
 
+    pub fn key(is_udp: bool, owner: u32, local: End, remote: Option<End>) -> Key {
+        Key {
+            is_udp,
+            local,
+            remote,
+            owner,
+            created: None,
+            nth: 0,
+        }
+    }
+
     pub fn raw(local: &str, state: Option<u32>, owner: u32, created: i64) -> Raw {
         Raw {
             local: end(local, 80),

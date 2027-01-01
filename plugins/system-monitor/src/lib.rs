@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod diagnostics;
 pub mod disk;
 pub mod ending;
+pub mod flows;
 pub mod frame;
 pub mod history;
 pub mod hosts;
