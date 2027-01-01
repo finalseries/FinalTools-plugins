@@ -79,7 +79,7 @@ pub fn stacks(state: &State, shown: &[Account], now: u64) -> Vec<(Account, Vec<A
         }
     }
     let order = |mut stack: Vec<Account>| {
-        stack.sort_by_key(|a| before(urge(state, *a, now)));
+        stack.sort_by_cached_key(|a| before(urge(state, *a, now)));
         let front = stack.remove(0);
         (front, stack)
     };
@@ -106,7 +106,7 @@ pub fn large(
     let left = |a: &Account| scarce(state, *a, now).map(|l| l.left);
     let mut all = shown.to_vec();
     // Those nothing is known of are the last.
-    all.sort_by_key(|a| {
+    all.sort_by_cached_key(|a| {
         let left = left(a);
         (before(urge(state, *a, now)), left.is_none(), left)
     });
