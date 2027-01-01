@@ -131,9 +131,13 @@ impl Shell {
             return;
         }
         if let Some(is_there) = self.has_reader() {
-            let heat = (!is_there && client::is_possible()).then_some(true);
-            self.ask(Question::Reader { heat, is_there }, window, cx);
+            self.ask_for_reader(is_there, window, cx);
         }
+    }
+
+    fn ask_for_reader(&mut self, is_there: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let heat = (!is_there && client::is_possible()).then_some(true);
+        self.ask(Question::Reader { heat, is_there }, window, cx);
     }
 
     /// Whoever does not want it, here or when Windows asks, goes on without (C20).
@@ -146,12 +150,18 @@ impl Shell {
     pub(super) fn reader_agreed(
         &mut self,
         with_heat: bool,
+        is_there: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_of_now = client::is_of_now();
+        // It has gone meanwhile. What was agreed to was that Windows asks nothing, so that is asked first.
+        if is_there && !is_of_now {
+            return self.ask_for_reader(false, window, cx);
+        }
         self.change(READER_ASKED, 1, window, cx);
         // Nothing is to be put there, and Windows has nothing to ask.
-        if client::is_of_now() {
+        if is_of_now {
             return self.is_done(words::READER_INSTALLED.text());
         }
         let verb = match with_heat {

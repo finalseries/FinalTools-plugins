@@ -1025,8 +1025,8 @@ impl Shell {
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
-            Some(Question::Reader { heat, .. }) => {
-                self.reader_agreed(heat == Some(true), window, cx);
+            Some(Question::Reader { heat, is_there }) => {
+                self.reader_agreed(heat == Some(true), is_there, window, cx);
             }
             Some(Question::Leave(_)) => {
                 self.answered_before_the_end(true);

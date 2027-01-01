@@ -128,6 +128,29 @@ fn an_older_one_is_replaced() {
     assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
 }
 
+/// Whoever read that Windows asks nothing is not asked by Windows before being told otherwise.
+#[test]
+fn one_that_goes_while_the_person_reads_is_asked_for_anew() {
+    let place = Place::new("heat-gone");
+    place.wish("heat-offer");
+    place.wish("heat-impossible");
+    place.wish("reader");
+    answers(&place, Outcome::Done);
+    let person = place.open(exe());
+    person.waits_for(&t(words::READER_THERE), LONG);
+    place.unwish("reader");
+    pause(1000);
+    person.presses(&t(words::READER_GO));
+    person.waits_for(&t(words::READER_ONCE), LONG);
+    assert!(!was_asked(&place));
+    assert!(place.said("heat-asked.txt").is_empty());
+    person.answers(words::READER_ASK, words::READER_GO);
+    person.waits_for(&t(words::READER_INSTALLED), LONG);
+    until("it is kept", LONG, || was_asked(&place).then_some(()));
+    person.closes();
+    assert_eq!(place.said("heat-asked.txt"), ["install-reader"]);
+}
+
 /// The driver is only for a processor it is of use with, and can be left out.
 #[test]
 fn the_service_comes_without_the_driver() {
