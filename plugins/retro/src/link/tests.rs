@@ -338,30 +338,181 @@ fn a_save_gets_there_whichever_part_comes_first() {
     assert_eq!(deal(&links[1]).save, saves[0]);
 }
 
-#[test]
-fn who_stands_has_given_all_there_is() {
+/// One of two who play, as the game does it.
+struct One<'a> {
+    link: &'a Link,
+    delay: u32,
+    at: u32,
+    told: u32,
+    stands: bool,
+}
+
+impl One<'_> {
+    fn stand(&mut self, stands: bool) {
+        self.stands = stands;
+        self.link.stand(stands);
+    }
+
+    /// Goes on by a picture when it may.
+    fn goes(&mut self) -> bool {
+        while !self.stands && self.told <= self.at + self.delay {
+            self.link.put(1);
+            self.told += 1;
+        }
+        let took = self.link.take(self.at, Duration::ZERO).is_some();
+        self.at += u32::from(took);
+        assert!(self.told >= self.at);
+        took
+    }
+}
+
+fn ones(links: &[Link; 2]) -> [One<'_>; 2] {
+    [0, 1].map(|n| One {
+        link: &links[n],
+        delay: deal(&links[n]).delay,
+        at: 0,
+        told: 0,
+        stands: false,
+    })
+}
+
+fn same_game(way: impl FnOnce(SocketAddrV4) -> SocketAddrV4) -> [Link; 2] {
     let game = tiny::gba();
     let offers = [0, 1].map(|_| offer(&game, Vec::new(), &[(&game, "here")]));
-    let links = two(offers, |place| place);
-    links.iter().for_each(|l| drop(deal(l)));
-    let long = Duration::from_secs(10);
-    (0..5).for_each(|_| links[0].put(1));
-    links[0].stand(true);
-    until(|| links[1].friend().stands.then_some(()));
-    assert!(!links[1].friend().out);
-    (0..5).for_each(|at| assert_eq!(links[1].take(at, long), Some(1)));
-    assert!(links[1].friend().out);
-    assert_eq!(links[1].take(5, Duration::from_millis(50)), None);
-    until(|| (links[0].friend().at == 5).then_some(()));
-    links[0].stand(false);
-    links[0].put(2);
-    assert_eq!(links[1].take(5, long), Some(2));
-    assert!(!links[1].friend().out);
+    two(offers, way)
+}
+
+#[test]
+fn one_who_goes_on_alone_gets_no_further() {
+    let links = same_game(|place| place);
+    let [mut a, mut b] = ones(&links);
+    let long = |one: &mut One, other: &mut One| {
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            one.goes();
+            other.goes();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    long(&mut a, &mut b);
+    assert!(a.at > 3);
+    a.stand(true);
+    long(&mut a, &mut b);
+    assert!(a.link.settled());
+    b.stand(true);
+    long(&mut a, &mut b);
+    let stood = a.at;
+    assert_eq!(b.at, stood);
+    // There are buttons of the other one for more.
+    a.stand(false);
+    long(&mut a, &mut b);
+    assert_eq!((a.at, b.at), (stood, stood));
+    b.stand(false);
+    long(&mut a, &mut b);
+    assert!(a.at > stood);
     // One sees that the games are not the same.
     links[1].parts();
     for link in &links {
         assert_eq!(until(|| link.ends()), End::Apart);
     }
+}
+
+/// However the two stop and go on, and whatever the way does: who stands and is settled can leave, and the other one ends there too.
+#[test]
+fn it_ends_at_the_same_picture_for_both() {
+    let mut seed = 7_u32;
+    let mut chance = |of: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % of
+    };
+    std::thread::scope(|scope| {
+        for round in 0..24 {
+            let (leaves, steps) = (round % 2, 150 + chance(200));
+            let mut turns: Vec<_> = (0..2000).map(|_| (chance(30), chance(3))).collect();
+            scope.spawn(move || {
+                let links = same_game(bad_way);
+                let mut both = ones(&links);
+                let mut step = |both: &mut [One; 2], who: usize| {
+                    let (turn, lazy) = turns.pop().unwrap_or((1, 1));
+                    if turn == 0 {
+                        let stands = !both[who].stands;
+                        both[who].stand(stands);
+                    }
+                    if lazy != 0 {
+                        both[who].goes();
+                    }
+                };
+                for _ in 0..steps {
+                    step(&mut both, 0);
+                    step(&mut both, 1);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // One wants to leave. The other does not know yet, or is busy, or stops too.
+                both[leaves].stand(true);
+                let began = Instant::now();
+                loop {
+                    while both[leaves].goes() {}
+                    if both[leaves].link.settled() {
+                        break;
+                    }
+                    assert!(began.elapsed() < Duration::from_secs(10));
+                    step(&mut both, 1 - leaves);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let left = both[leaves].at;
+                // As when it is dropped.
+                both[leaves].link.leaves();
+                let other = &mut both[1 - leaves];
+                until(|| other.link.ends());
+                while other.goes() {}
+                assert_eq!(other.at, left, "round {round}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_server_that_is_silent_is_not_asked_all_the_time() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let SocketAddr::V4(place) = server.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let game = tiny::gba();
+    let mine = offer(&game, Vec::new(), &[(&game, "here")]);
+    let room = Link::new(mine, [5; 16], true, Vec::new(), Servers::Test(vec![place])).unwrap();
+    let (began, mut count) = (Instant::now(), 0);
+    let mut all = [0; 64];
+    while began.elapsed() < ASKED + Duration::from_millis(1800) {
+        count += u32::from(server.recv_from(&mut all).is_ok());
+    }
+    assert!(matches!(room.phase(), Phase::Waits { near: true, .. }));
+    assert!((3..=10).contains(&count), "{count}");
+}
+
+#[test]
+fn an_old_answer_of_a_server_changes_nothing() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(place) = server.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let game = tiny::gba();
+    let mine = offer(&game, Vec::new(), &[(&game, "here")]);
+    let room = Link::new(mine, [5; 16], true, Vec::new(), Servers::Test(vec![place])).unwrap();
+    let mut all = [0; 64];
+    let (long, from) = server.recv_from(&mut all).unwrap();
+    let says = |place: &str| {
+        let answer = stun::tests::says(&all[..long], place.parse().unwrap());
+        server.send_to(&answer, from).unwrap();
+    };
+    let seen = || room.0.lock().seen;
+    says("203.0.113.9:40000");
+    until(seen);
+    says("203.0.113.9:50000");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(seen(), Some("203.0.113.9:40000".parse().unwrap()));
 }
 
 #[test]

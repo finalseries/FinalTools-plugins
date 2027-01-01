@@ -57,8 +57,9 @@ pub struct Meet {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
-    /// The sender has stopped for now.
-    pub stands: bool,
+    /// How many times the sender stopped or went on, and how many times the other one did by what it heard.
+    pub turn: u32,
+    pub saw: u32,
     /// The picture that it is at, and the first whose buttons it does not have of the other.
     pub at: u32,
     pub needs: u32,
@@ -138,7 +139,9 @@ impl Packet {
             }
             Say::Keys(k) => {
                 to.push(2);
-                to.push(u8::from(k.stands) | u8::from(k.mark.is_some()) << 1);
+                to.push(k.mark.is_some().into());
+                to.extend(k.turn.to_le_bytes());
+                to.extend(k.saw.to_le_bytes());
                 to.extend(k.at.to_le_bytes());
                 to.extend(k.needs.to_le_bytes());
                 let (at, mark) = k.mark.unwrap_or_default();
@@ -175,19 +178,21 @@ impl Packet {
                 Say::Part(at, std::mem::take(&mut r.0).into())
             }
             2 => {
-                let how = r.u8()?;
+                let marked = r.u8()? != 0;
+                let (turn, saw) = (r.u32()?, r.u32()?);
                 let (at, needs) = (r.u32()?, r.u32()?);
                 let mark = (r.u32()?, r.u64()?);
                 let first = r.u32()?;
                 let (down, rest) = std::mem::take(&mut r.0).as_chunks::<2>();
                 (rest.is_empty() && down.len() <= MANY).then_some(())?;
                 Say::Keys(Keys {
-                    stands: how & 1 != 0,
+                    turn,
+                    saw,
                     at,
                     needs,
                     first,
                     down: down.iter().map(|d| u16::from_le_bytes(*d)).collect(),
-                    mark: (how & 2 != 0).then_some(mark),
+                    mark: marked.then_some(mark),
                 })
             }
             3 => Say::Bye(match r.u8()? {
@@ -281,7 +286,8 @@ mod tests {
             }),
             Say::Part(7, vec![9; PART]),
             Say::Keys(Keys {
-                stands: true,
+                turn: 3,
+                saw: 2,
                 at: 1000,
                 needs: 998,
                 first: 990,

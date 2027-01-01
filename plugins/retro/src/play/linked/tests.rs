@@ -138,18 +138,23 @@ fn a_save_that_changed_meanwhile_is_not_played_with() {
 #[test]
 fn both_stand_at_the_same_picture_however_late_it_is_heard() {
     let two = Two::with([0, 0], bad_way, |_| {});
-    for (round, who) in [0, 1, 0, 1].into_iter().enumerate() {
-        let from = two.play(who).now().number;
-        until(two.play(who), |now| {
-            now.number > from + 20 + round as u64 * 3
-        });
+    let number = |who: usize| two.play(who).now().number;
+    let stands = |who: usize| {
         two.play(who).stand();
-        let stood = until(two.play(who), |now| now.state == State::Stands).number;
-        // As soon as the one stands, the other is there too: it may end now.
-        assert_eq!(two.play(1 - who).now().number, stood);
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(two.play(1 - who).now().number, stood);
+        until(two.play(who), |now| now.state == State::Stands).number
+    };
+    for (round, who) in [0, 1, 0, 1].into_iter().enumerate() {
+        let more = number(who) + 20 + round as u64 * 3;
+        until(two.play(who), |now| now.number > more);
+        let stood = stands(who);
+        until(two.play(1 - who), |now| now.number >= stood);
+        // Then the other one stops as well, and the first goes on alone: it waits.
+        assert_eq!(stands(1 - who), stood);
         two.play(who).go(0);
+        until(two.play(who), |now| is(now.waits, STANDS));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!([number(0), number(1)], [stood; 2]);
+        two.play(1 - who).go(0);
     }
     // Both at once.
     let from = two.play(0).now().number;
@@ -158,4 +163,27 @@ fn both_stand_at_the_same_picture_however_late_it_is_heard() {
     two.play(1).stand();
     let stood = [0, 1].map(|n| until(two.play(n), |now| now.state == State::Stands).number);
     assert_eq!(stood[0], stood[1]);
+}
+
+#[test]
+fn one_who_is_busy_still_gets_to_where_the_other_left() {
+    let mut two = Two::new([10, 20]);
+    until(two.play(1), |now| now.number > 30);
+    // Its game gets nothing done for a while. Its link does.
+    let held = two.tests[1].held.clone();
+    let busy = held.lock().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    two.play(0).stand();
+    let stood = until(two.play(0), |now| now.state == State::Stands).number;
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(two.plays[0].take().unwrap().end().is_none());
+    assert!(two.play(1).now().number < stood);
+    assert!(began.elapsed() < Duration::from_secs(3));
+    drop(busy);
+    let now = until(two.play(1), |now| {
+        now.apart.is_some() && now.state == State::Stands
+    });
+    assert!(is(now.apart, words(End::Left)));
+    assert_eq!(now.number, stood);
 }

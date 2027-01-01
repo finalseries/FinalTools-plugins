@@ -121,10 +121,6 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Friend {
     pub stands: bool,
-    /// It stands, and all buttons that it gave before were taken: there are no more until it goes on.
-    pub out: bool,
-    /// The picture that it was at when it was last heard.
-    pub at: u32,
     /// How many pictures this computer is ahead. Below zero it is behind.
     pub ahead: f64,
 }
@@ -146,13 +142,24 @@ struct Flow {
     theirs: VecDeque<u16>,
     /// The picture that this computer is at.
     theirs_first: u32,
-    stands: bool,
+    /// How many times this one stopped or went on, so it stands when that is odd. The other's, and which of this one's it knows of.
+    turn: u32,
+    other_turn: u32,
+    other_saw: u32,
     other_at: u32,
     other_when: Instant,
-    other_stands: bool,
     /// The other one plays too.
     begun: bool,
     marks: VecDeque<(u32, u64)>,
+}
+
+impl Flow {
+    /// While one of the two stands nobody gets further than the one who is furthest, and the other one gets there too. So wherever
+    /// it ends then, it is the same picture for both.
+    fn goes(&self) -> bool {
+        let stands = (self.turn | self.other_turn) % 2 == 1;
+        !stands || self.theirs_first < self.other_at
+    }
 }
 
 struct State {
@@ -299,10 +306,11 @@ impl Link {
                 mine_first: 0,
                 theirs: VecDeque::new(),
                 theirs_first: 0,
-                stands: false,
+                turn: 0,
+                other_turn: 0,
+                other_saw: 0,
                 other_at: 0,
                 other_when: now,
-                other_stands: false,
                 begun: false,
                 marks: VecDeque::new(),
             },
@@ -384,23 +392,26 @@ impl Link {
         self.0.say_keys(&mut state);
     }
 
-    /// The other's buttons of the picture `at`, which is the one after the last. None when they did not come in time.
+    /// The other's buttons of the picture `at`, which is the one after the last. None when they did not come in time, or when it is
+    /// not to be played now because somebody stands.
     pub fn take(&self, at: u32, wait: Duration) -> Option<u16> {
         let mut state = self.0.lock();
         let until = Instant::now() + wait;
         loop {
-            // First: what came with the news that it ended is not played any more.
-            if state.is_over() {
-                return None;
-            }
-            if state.flow.theirs_first == at {
+            // After the end only what the other one had played when it stood. Nothing when the two are not the same.
+            let ends = match state.phase {
+                Phase::Ends(End::Left | End::Gone) => state.flow.other_turn.is_multiple_of(2),
+                Phase::Ends(_) => true,
+                _ => false,
+            };
+            if state.flow.theirs_first == at && state.flow.goes() && !ends {
                 if let Some(down) = state.flow.theirs.pop_front() {
                     state.flow.theirs_first += 1;
                     return Some(down);
                 }
             }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || state.is_over() {
                 return None;
             }
             let waited = self.0.told.wait_timeout(state, left);
@@ -414,12 +425,22 @@ impl Link {
         self.0.end(&mut state, End::Apart, Some(Bye::Apart));
     }
 
-    /// The person stopped for now, or goes on. Who stops gives no more buttons, and plays on to where those that were given end: the
-    /// other one gets as far and no further, so both stand at the same picture.
+    /// The person stopped for now, or goes on. Who stands still asks for the other's buttons: see [`Link::take`].
     pub fn stand(&self, stands: bool) {
         let mut state = self.0.lock();
-        state.flow.stands = stands;
+        if stands != (state.flow.turn % 2 == 1) {
+            state.flow.turn += 1;
+        }
         self.0.say_keys(&mut state);
+    }
+
+    /// Whether this one, who stands, may leave: it is at the last picture that there is, and the other one knows that, and has
+    /// all that it needs to get there. Also when it has ended: then there is nobody to wait for.
+    pub fn settled(&self) -> bool {
+        let state = self.0.lock();
+        let flow = &state.flow;
+        let there = flow.other_at <= flow.theirs_first && flow.mine_first >= flow.theirs_first;
+        state.is_over() || flow.other_saw == flow.turn && there
     }
 
     pub fn friend(&self) -> Friend {
@@ -428,10 +449,8 @@ impl Link {
         let since = flow.other_when.elapsed().as_secs_f64() * 1000. + state.trip() / 2.;
         let other = f64::from(flow.other_at) + since * PICTURES;
         Friend {
-            stands: flow.other_stands,
-            out: flow.other_stands && flow.theirs.is_empty(),
-            at: flow.other_at,
-            ahead: match flow.begun && !flow.other_stands {
+            stands: flow.other_turn % 2 == 1,
+            ahead: match flow.begun && flow.other_turn.is_multiple_of(2) {
                 true => f64::from(flow.theirs_first) - other,
                 false => 0.,
             },
@@ -448,10 +467,16 @@ impl Link {
     }
 }
 
-impl Drop for Link {
-    fn drop(&mut self) {
+impl Link {
+    fn leaves(&self) {
         let mut state = self.0.lock();
         self.0.end(&mut state, End::Left, Some(Bye::Ends));
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.leaves();
     }
 }
 
@@ -590,7 +615,8 @@ impl Inside {
         }
         let flow = &state.flow;
         let keys = Keys {
-            stands: flow.stands,
+            turn: flow.turn,
+            saw: flow.other_turn,
             at: flow.theirs_first,
             needs: flow.theirs_first + flow.theirs.len() as u32,
             first: flow.mine_first,
@@ -629,6 +655,8 @@ impl Inside {
 
     fn hear(&self, state: &mut State, bytes: &[u8], from: SocketAddrV4) {
         if let Some(seen) = state.asked.and_then(|id| stun::answer(bytes, &id)) {
+            // Each question has one answer. What comes to an older one may be out of date.
+            state.asked = None;
             if state.seen.replace(seen) != Some(seen) {
                 self.show_code(state);
             }
@@ -803,7 +831,8 @@ impl Inside {
         let flow = &mut state.flow;
         flow.begun = true;
         (flow.other_at, flow.other_when) = (keys.at, Instant::now());
-        flow.other_stands = keys.stands;
+        flow.other_saw = keys.saw;
+        let turns = std::mem::replace(&mut flow.other_turn, keys.turn) != keys.turn;
         while flow.mine_first < keys.needs && flow.mine.pop_front().is_some() {
             flow.mine_first += 1;
         }
@@ -821,6 +850,10 @@ impl Inside {
         if apart {
             return self.end(state, End::Apart, Some(Bye::Apart));
         }
+        if turns {
+            // It waits for that.
+            self.say_keys(state);
+        }
         self.told.notify_all();
     }
 
@@ -837,7 +870,8 @@ impl Inside {
             };
             self.lock().here = ip.map(|ip| SocketAddrV4::new(ip, own.port()));
         }
-        let mut asks = Instant::now();
+        let began = Instant::now();
+        let mut asks = began;
         let mut told = Instant::now();
         loop {
             let now = Instant::now();
@@ -846,11 +880,12 @@ impl Inside {
                 if state.is_over() {
                     return;
                 }
+                let waited = servers.is_empty() || now - began > ASKED;
                 if now >= asks && !servers.is_empty() && state.met.is_none() {
-                    self.ask(&mut state, &servers);
-                    asks = now + if state.seen.is_some() { AGAIN } else { ASKS };
+                    let first = state.seen.is_none() && !waited;
+                    self.ask(&mut state, &servers, first);
+                    asks = now + if first { ASKS } else { AGAIN };
                 }
-                let waited = servers.is_empty() || self.began.elapsed() > ASKED;
                 if state.phase == Phase::Opens && (state.seen.is_some() || waited) {
                     self.show_code(&mut state);
                 }
@@ -860,9 +895,11 @@ impl Inside {
         }
     }
 
-    fn ask(&self, state: &mut State, servers: &[SocketAddrV4]) {
+    /// `again`: the same question as before, if there was one that has no answer yet.
+    fn ask(&self, state: &mut State, servers: &[SocketAddrV4], again: bool) {
         // The same for both: whichever answers first is heard.
-        let Some(id) = state.asked.or_else(|| by_chance().ok()) else {
+        let before = state.asked.filter(|_| again);
+        let Some(id) = before.or_else(|| by_chance().ok()) else {
             return;
         };
         state.asked = Some(id);
@@ -918,7 +955,7 @@ impl Inside {
             }
             return;
         }
-        let waits = !state.flow.mine.is_empty();
+        let waits = !state.flow.mine.is_empty() || state.flow.other_saw != state.flow.turn;
         if quiet >= if waits { RESAYS } else { QUIET } {
             self.say_keys(state);
         }

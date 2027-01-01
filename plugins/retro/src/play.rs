@@ -303,7 +303,6 @@ struct Table<'a, H> {
     alarm: Alarm,
 }
 
-#[derive(Clone, Copy)]
 enum Next {
     Stand,
     Go,

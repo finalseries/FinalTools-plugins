@@ -141,7 +141,7 @@ pub fn from_the_wall(wall: i64) -> (i64, i64) {
     let seconds = wall.div_euclid(1000);
     let near = seconds - ahead(seconds.max(0) as u64);
     let ahead = ahead(near.max(0) as u64);
-    ((seconds - ahead) * 1000, ahead)
+    (wall - ahead * 1000, ahead)
 }
 
 /// How many days after 1601-01-01 it is.
@@ -177,6 +177,7 @@ mod tests {
             let (back, ahead) = from_the_wall(wall);
             assert_eq!(back, unix as i64 * 1000);
             assert_eq!(back + ahead * 1000, wall);
+            assert_eq!(from_the_wall(wall + 123), (back + 123, ahead));
             // No place is further from the others.
             assert!((wall / 1000 - unix as i64).abs() <= 14 * 3600);
             let there = clock(unix);

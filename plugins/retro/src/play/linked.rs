@@ -17,8 +17,9 @@ const COMPARES: u32 = 60;
 /// How long a wait is before it is said, and how long at a time.
 const LONG: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_millis(8);
-/// How long whoever stops waits for the other one to get to the same picture, when nothing goes on.
-const GIVES: Duration = Duration::from_secs(1);
+/// How long whoever stops waits until the other one knows. Its link says so at once, whatever the game does there, so after this
+/// the two do not reach each other, and nothing could bring them to the same picture.
+const GIVES: Duration = Duration::from_secs(2);
 /// How much longer a picture is seen for each that this computer is ahead, so that the other need not be waited for, and at most.
 const EASE: f64 = 0.01;
 const MOST: f64 = 0.03;
@@ -183,56 +184,80 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
         }
     }
 
+    /// Plays one picture of both with what the other one has held. How long it is to be seen.
+    fn both(&mut self, others: u16) -> Duration {
+        let linked = self.linked();
+        let own = linked.own.pop_front().unwrap_or_default();
+        let seat = linked.deal.seat;
+        let down = if seat == 0 {
+            [own, others]
+        } else {
+            [others, own]
+        };
+        if !linked.pair.frame(down) {
+            linked.link.parts();
+            return Duration::ZERO;
+        }
+        linked.pair.peek(1 - seat).take_sound(&mut linked.unheard);
+        linked.unheard.clear();
+        if linked.at.is_multiple_of(COMPARES) {
+            let mark = linked.pair.mark();
+            linked.link.mark(linked.at, mark);
+        }
+        linked.at += 1;
+        self.hear(1);
+        self.show(own, false)
+    }
+
+    /// What is still to be played while somebody stands, or after the end, so that both are at the same picture. Whether there was
+    /// any.
+    fn catches_up(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let linked = self.linked();
+            let Some(others) = linked.link.take(linked.at, Duration::ZERO) else {
+                return any;
+            };
+            let long = self.both(others);
+            self.alarm.wait(Instant::now() + long);
+            any = true;
+        }
+    }
+
+    /// This one stands. Until it is sure that the other one gets to the same picture, also when it is left alone now.
+    fn settles(&mut self) {
+        let began = Instant::now();
+        loop {
+            self.catches_up();
+            if self.linked().link.settled() || began.elapsed() > GIVES {
+                return;
+            }
+            std::thread::sleep(WAIT);
+        }
+    }
+
     pub(super) fn goes_linked(&mut self, tells: &Receiver<Tell>) -> Next {
         let mut stale = self.begins();
         self.linked().link.stand(false);
         let mut due = Instant::now();
         let mut since = None;
-        // What is next once both are at the same picture, and when this one last got further.
-        let mut stops = None;
-        let mut moved = Instant::now();
         let next = loop {
-            let mut held = None;
-            if stops.is_none() {
-                match tells.try_recv() {
-                    Ok(Tell::Stand) => stops = Some(Next::Stand),
-                    Ok(Tell::End) | Err(TryRecvError::Disconnected) => stops = Some(Next::End),
-                    Ok(Tell::Spot(_, _, done)) => done(false),
-                    Ok(Tell::Go(_)) | Err(TryRecvError::Empty) => {}
-                }
-                held = (self.hands)().and_then(|held| fresh(&mut stale, held));
-                if held.is_none() {
-                    stops.get_or_insert(Next::Stand);
-                }
-                if stops.is_some() {
-                    self.linked().link.stand(true);
-                    moved = Instant::now();
-                }
+            match tells.try_recv() {
+                Ok(Tell::Stand) => break Next::Stand,
+                Ok(Tell::End) | Err(TryRecvError::Disconnected) => break Next::End,
+                Ok(Tell::Spot(_, _, done)) => done(false),
+                Ok(Tell::Go(_)) | Err(TryRecvError::Empty) => {}
             }
+            let Some(held) = (self.hands)().and_then(|held| fresh(&mut stale, held)) else {
+                break Next::Stand;
+            };
             let linked = self.linked();
-            if let Some(end) = linked.link.ends() {
-                lock(self.shared).apart = Some(words(end));
-                break stops.unwrap_or(Next::Stand);
+            if linked.link.ends().is_some() {
+                break Next::Stand;
             }
-            match (stops, held) {
-                (Some(next), _) => {
-                    let friend = linked.link.friend();
-                    let there = linked.at == linked.told || friend.out;
-                    if there && friend.at >= linked.at || moved.elapsed() > GIVES {
-                        break next;
-                    }
-                    if there {
-                        std::thread::sleep(WAIT);
-                        continue;
-                    }
-                }
-                // After a stop there are none for the next ones yet.
-                (None, held) => {
-                    let buttons = held.map_or(0, |held| held.buttons);
-                    while linked.told <= linked.at + linked.deal.delay {
-                        linked.tell(buttons);
-                    }
-                }
+            // More than one after a stop, when some were played and none were given.
+            while linked.told <= linked.at + linked.deal.delay {
+                linked.tell(held.buttons);
             }
             let Some(others) = linked.link.take(linked.at, WAIT) else {
                 let waits = *since.get_or_insert_with(Instant::now);
@@ -243,29 +268,8 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
                 continue;
             };
             since = None;
-            moved = Instant::now();
-            let own = linked.own.pop_front().unwrap_or_default();
-            let seat = linked.deal.seat;
-            let down = if seat == 0 {
-                [own, others]
-            } else {
-                [others, own]
-            };
-            if !linked.pair.frame(down) {
-                linked.link.parts();
-                lock(self.shared).apart = Some(words(End::Apart));
-                break Next::Stand;
-            }
-            linked.pair.peek(1 - seat).take_sound(&mut linked.unheard);
-            linked.unheard.clear();
-            if linked.at.is_multiple_of(COMPARES) {
-                let mark = linked.pair.mark();
-                linked.link.mark(linked.at, mark);
-            }
-            linked.at += 1;
-            let ahead = linked.link.friend().ahead;
-            self.hear(1);
-            let long = self.show(own, false);
+            let long = self.both(others);
+            let ahead = self.linked().link.friend().ahead;
             let ease = (ahead * EASE).clamp(0., MOST);
             due += long.mul_f64(1. + self.bend() + ease);
             // After a wait: not all of it at once.
@@ -273,20 +277,35 @@ impl<H: FnMut() -> Option<Held>> Table<'_, H> {
             self.alarm.wait(due);
         };
         self.linked().link.stand(true);
+        self.settles();
+        self.apart();
         // Nobody goes back in a game for two: the other would have to as well.
         self.past.clear();
         self.rests();
         next
     }
 
+    /// Says why it has ended, if it has.
+    fn apart(&mut self) {
+        if let Some(end) = self.linked().link.ends() {
+            lock(self.shared).apart.get_or_insert(words(end));
+        }
+    }
+
     pub(super) fn stands_linked(&mut self, tells: &Receiver<Tell>) -> Next {
         loop {
-            if let Some(end) = self.linked().link.ends() {
-                lock(self.shared).apart.get_or_insert(words(end));
+            // The other one may have got further before it heard of it.
+            if self.catches_up() {
+                self.past.clear();
+                self.rests();
             }
-            match tells.recv_timeout(Duration::from_millis(100)) {
+            self.apart();
+            match tells.recv_timeout(Duration::from_millis(50)) {
                 Err(RecvTimeoutError::Timeout) | Ok(Tell::Stand) => {}
-                Err(RecvTimeoutError::Disconnected) | Ok(Tell::End) => return Next::End,
+                Err(RecvTimeoutError::Disconnected) | Ok(Tell::End) => {
+                    self.settles();
+                    return Next::End;
+                }
                 Ok(Tell::Go(_)) => return Next::Go,
                 Ok(Tell::Spot(_, _, done)) => done(false),
             }
