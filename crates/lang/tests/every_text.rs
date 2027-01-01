@@ -21,34 +21,6 @@ use syn::{Attribute, Expr, Lit, Meta, Stmt, Token};
 
 const REASON: &str = "One language: ";
 
-/// The plug-ins without English yet. One is looked at all the same once it has its first pair.
-const NOT_YET: [&str; 24] = [
-    "aiquota",
-    "convert",
-    "currency",
-    "dictionary",
-    "disk-health",
-    "disk-space",
-    "display",
-    "editor",
-    "gemini",
-    "history",
-    "homeassistant",
-    "imagegen",
-    "input-check",
-    "localsend",
-    "media-editor",
-    "netspeed",
-    "preview",
-    "quick-ring",
-    "retro",
-    "roon",
-    "sendlink",
-    "storyboard",
-    "system-monitor",
-    "tinyimg",
-];
-
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
     /// An identifier, a number or one mark.
@@ -66,7 +38,6 @@ struct Read {
     /// All of it is.
     whole: bool,
     modules: Vec<Module>,
-    imports: bool,
 }
 
 /// A module in a file of its own, where a source says there is one.
@@ -116,7 +87,6 @@ fn read(source: &str) -> syn::Result<Read> {
         excused,
         whole,
         modules: seen.modules,
-        imports: seen.imports,
     })
 }
 
@@ -167,8 +137,6 @@ struct Seen {
     within: Vec<(String, bool)>,
     hidden: Vec<Range<LineColumn>>,
     modules: Vec<Module>,
-    /// `lang` is there by another name, or for its macros.
-    imports: bool,
 }
 
 macro_rules! without_tests {
@@ -242,18 +210,6 @@ impl<'a> Visit<'a> for Seen {
         visit_local: Local,
         visit_field_pat: FieldPat,
         visit_stmt_macro: StmtMacro,
-    }
-
-    /// What is within a path is of another module, whatever its name.
-    fn visit_use_path(&mut self, _: &'a syn::UsePath) {}
-
-    fn visit_use_rename(&mut self, node: &'a syn::UseRename) {
-        self.imports |= node.ident == "lang" && !self.tests;
-    }
-
-    fn visit_item_extern_crate(&mut self, node: &'a syn::ItemExternCrate) {
-        let tests = self.tests || node.attrs.iter().any(of_tests);
-        self.imports |= node.ident == "lang" && !tests;
     }
 
     fn visit_expr(&mut self, node: &'a Expr) {
@@ -496,14 +452,6 @@ fn of_crate(folder: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Whether a crate is to have all its texts in both languages, also before its first pair. One of those without English yet
-/// is, from when its `plugin.json` has an English name on.
-fn must(group: &str, name: &str, manifest: &str) -> bool {
-    // Within a text there would be a backslash before the mark.
-    let manifest: String = manifest.split_whitespace().collect();
-    group == "plugins" && (!NOT_YET.contains(&name) || manifest.contains("\"en\":{"))
-}
-
 /// The path without its `..`, as [`sources`] finds the same file.
 fn straight(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -515,14 +463,9 @@ fn straight(path: &Path) -> PathBuf {
     out
 }
 
-/// The faults of a crate with these `files`. Unless it `must` have English, nothing for one that has nothing of `lang` yet.
-fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
+/// The faults of a crate with these `files`.
+fn look(files: Vec<(PathBuf, String)>) -> Vec<String> {
     let files: BTreeMap<PathBuf, String> = files.into_iter().collect();
-    // Not worth a closer look.
-    let names = |s: &String| s.contains("lang");
-    if !must && !files.values().any(names) {
-        return Vec::new();
-    }
     // Each that was looked at, with whether that was for tests alone.
     let mut seen: BTreeMap<PathBuf, (bool, Read)> = BTreeMap::new();
     // Elsewhere a file with such a name is a module as any other.
@@ -583,21 +526,6 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
         .into_iter()
         .filter_map(|(file, (tests, read))| (!tests).then_some((file, read)))
         .collect();
-    let begun = all.iter().any(|(_, r)| {
-        // `a::lang::` is a module of `a`. After any other keyword, as in `use ::lang::`, it is the crate.
-        let is_module = |t: &str| {
-            ["crate", "self", "super"].contains(&t) || syn::parse_str::<syn::Ident>(t).is_ok()
-        };
-        let is_within = |at: usize| {
-            let before = at.checked_sub(3).map_or("", |at| plain(&r.tokens, at));
-            follows(&r.tokens, at, &[":", ":"]) && is_module(before)
-        };
-        let path = |at| follows(&r.tokens, at, &["lang", ":", ":"]) && !is_within(at - 3);
-        r.imports || (0..=r.tokens.len()).any(path)
-    });
-    if !must && !begun {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for (file, read) in &all {
         let of_file = |(line, text)| format!("{}:{line}: {text}", file.display());
@@ -606,7 +534,7 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
     out
 }
 
-/// `LANG_CRATE=volume` looks at that one alone, also when it is one of those without English yet.
+/// `LANG_CRATE=volume` looks at that one alone.
 #[test]
 fn no_text_is_in_chinese_alone() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -620,9 +548,7 @@ fn no_text_is_in_chinese_alone() {
             let name = folder.file_name().to_string_lossy().into_owned();
             // This one's own are the two words between texts.
             if name != "lang" && only.as_ref().is_none_or(|o| *o == name) {
-                let manifest = std::fs::read_to_string(folder.path().join("plugin.json"));
-                let must = only.is_some() || must(group, &name, &manifest.unwrap_or_default());
-                folders.push((folder.path(), must));
+                folders.push(folder.path());
             }
         }
     }
@@ -633,8 +559,8 @@ fn no_text_is_in_chinese_alone() {
         for _ in 0..workers {
             scope.spawn(|| loop {
                 let folder = next.lock().unwrap().next();
-                let Some((folder, must)) = folder else { break };
-                let faults = look(of_crate(&folder), must);
+                let Some(folder) = folder else { break };
+                let faults = look(of_crate(&folder));
                 found.lock().unwrap().extend(faults);
             });
         }
@@ -652,65 +578,6 @@ fn no_text_is_in_chinese_alone() {
     );
 }
 
-#[test]
-fn a_plug_in_without_any_english_is_found() {
-    assert!(must("plugins", "new", "") && !must("crates", "new", ""));
-    let manifest = |more: &str| format!("{{\n  \"name\": \"甲\"{more}\n}}");
-    assert!(!must("plugins", NOT_YET[0], &manifest("")));
-    for en in ["\"en\": {", "\"en\" : {", "\"en\"\n:\n{"] {
-        let en = format!(",\n  {en} \"name\": \"A\" }}");
-        assert!(must("plugins", NOT_YET[0], &manifest(&en)));
-    }
-    assert!(!must(
-        "plugins",
-        NOT_YET[0],
-        &manifest(", \"description\": \"\\\"en\\\": {\"")
-    ));
-    let look = |sources: [&str; 2], must| {
-        let files = ["src/lib.rs", "src/a.rs"].map(PathBuf::from);
-        let files = files.into_iter().zip(sources.map(String::from));
-        look(files.collect(), must).len()
-    };
-    let chinese = "fn a() { f(\"甲\") }";
-    assert_eq!(look(["mod a;", chinese], true), 1);
-    for begun in [
-        "use lang ::tr;",
-        "use lang as l;",
-        "use ::lang as l;",
-        "use ::lang::tr;",
-        "fn b() { match ::lang::tr!(\"乙\", \"B\") { _ => {} } }",
-        "fn b() -> String { return ::lang::tag().into() }",
-        "use {std::fmt, lang as l};",
-        "extern crate lang;",
-    ] {
-        assert_eq!(look([&format!("{begun} mod a;"), chinese], false), 1);
-    }
-    // One that may be without is looked at from its first pair on, in whichever file that is; not for an example.
-    assert_eq!(look(["mod a;", chinese], false), 0);
-    assert_eq!(
-        look(
-            [
-                "use lang::tr; mod a; fn b() { tr!(\"乙\", \"B\") }",
-                chinese
-            ],
-            false
-        ),
-        1
-    );
-    for only in [
-        "// lang::tr!(\"乙\", \"B\")\nmod a;",
-        "use crate::settings::lang as l; mod a;",
-        "use crate::settings::lang::of; mod a;",
-        "use crate::lang::of; mod a;",
-        "use {std::fmt, crate::{settings::lang as l, lang as m}}; mod a;",
-        "mod a; fn b(lang: &str) { tr!(\"乙\", \"B\") }",
-        "mod a; fn b(lang: u8) -> usize { lang as usize }",
-        "mod a; #[cfg(test)] mod tests { fn b() { lang::tr!(\"乙\", \"B\") } }",
-    ] {
-        assert_eq!(look([only, chinese], false), 0);
-    }
-}
-
 /// The faults of a file, or of what is within a function.
 fn of(source: &str) -> Vec<String> {
     let read = read(source).or_else(|_| read(&format!("fn a() {{ {source} }}")));
@@ -724,7 +591,7 @@ fn the_files_of_tests_are_the_ones_of_the_module_they_are_in() {
         let files = sources
             .iter()
             .map(|(f, s)| (PathBuf::from(f), s.to_string()));
-        let found = look(files.collect(), true);
+        let found = look(files.collect());
         let mut found: Vec<char> = found.iter().filter_map(|f| f.chars().last()).collect();
         found.sort();
         String::from_iter(found)
