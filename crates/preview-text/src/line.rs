@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use lang::trf;
 use preview_window::{Cluster, Code, Laid};
 
 use crate::character::{begins_right, is_from_right, show, Characters};
@@ -369,7 +370,10 @@ impl Line {
         match row {
             Row::Cells(cells) => self.shown[self.places(cells)].into(),
             Row::Of(n) => self.shown[self.within[*n].clone()].into(),
-            Row::Left(left) => format!("…还有 {left} 个字符没有显示"),
+            Row::Left(left) => trf!(
+                zh: ("…还有 {left} 个字符没有显示"),
+                en: ("… {} not shown", lang::count(*left, "character", "characters")),
+            ),
         }
     }
 

@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use preview_text::body::{was_raw, Body as Raw, SIZE};
 use preview_text::job::Job;
 use preview_text::seek::Seek;
@@ -35,10 +36,13 @@ const STILL: f32 = 4.0;
 /// Between two looks at whether something came.
 const SOON: Duration = Duration::from_millis(10);
 
-const WORKING: &str = "正在排版…";
-const MEANWHILE: &str = "正在排版，先显示原始文字";
-const RAW: &str = "原始文字";
-const SET: &str = "排版";
+const WORKING: Text = Text::new("正在排版…", "Formatting…");
+const MEANWHILE: Text = Text::new(
+    "正在排版，先显示原始文字",
+    "Formatting… The source is shown for now.",
+);
+const RAW: Text = Text::new("原始文字", "Source");
+const SET: Text = Text::new("排版", "Formatted");
 
 /// The buttons of what is typeset, after the one for the other way: smaller, larger, as it is, and the encoding. Then what is
 /// looked for, and to copy.
@@ -47,7 +51,7 @@ const SEARCH: usize = 5;
 const COPY: usize = 6;
 
 /// The headings, beside the document.
-const SIDE: &str = "目录";
+const SIDE: Text = Text::new("目录", "Table of Contents");
 const LIKING: &str = "markdown.side";
 /// In units: how wide that is, how high each of them, and how much further to the right the ones in it are.
 const WIDE: i32 = 240;
@@ -62,6 +66,8 @@ struct Work {
     since: Instant,
     ask: Ask,
     job: Option<Job<Result<Ready, Plain>>>,
+    /// The person reads another language since it was begun: some of what comes may be in the one before.
+    is_reworded: bool,
 }
 
 pub struct Body {
@@ -161,6 +167,7 @@ impl Body {
             since,
             ask: ask.clone(),
             job: None,
+            is_reworded: false,
         });
         // What is wanted already would not be asked for again, and another answer is wanted all the same.
         book.want(Vec::new());
@@ -207,7 +214,10 @@ impl Body {
             None => {}
         }
         view.seek(|_, _| Did::Nothing);
-        (self.view, self.work) = (Some(view), None);
+        if self.work.take().is_some_and(|work| work.is_reworded) {
+            view.language();
+        }
+        self.view = Some(view);
         self.views += 1;
         self.short.borrow_mut().clear();
         // The text need not have been where this is.
@@ -443,16 +453,19 @@ impl body::Body for Body {
             let (line, lines) = (self.line_seen() + 1, self.raw.lines());
             let encoding = self.raw.encoding();
             let percent = self.raw.percent();
-            let mut says = format!("第 {line} 行起，共 {lines} 行。");
+            let mut says = vec![trf!(
+                "第 {line} 行起，共 {lines} 行",
+                "From line {line} of {lines}"
+            )];
             let seek = self.view.as_ref().map(|view| &view.seek);
             let more = seek.map(|seek| [seek.says_picked(), seek.says()]);
-            for more in more.into_iter().flatten().flatten() {
-                says.push_str(&format!("{more}。"));
-            }
-            format!("{says}编码 {encoding}。{percent}%")
+            says.extend(more.into_iter().flatten().flatten());
+            says.push(trf!("编码 {encoding}", "Encoding {encoding}"));
+            says.push(format!("{percent}%"));
+            preview_window::sentences(says)
         };
         let way = if self.shows_raw() { RAW } else { SET };
-        format!("{way}。{says}")
+        safe_read::sentences(&way, &says)
     }
 
     fn script(&self) -> Option<Script> {
@@ -623,12 +636,16 @@ impl body::Body for Body {
         let own = |name: String, sign, on| Own { name, sign, on };
         let turns = match self.plain {
             Some(plain) => own(
-                format!("不能切换到排版：{}", plain.text()),
+                trf!(
+                    "不能切换到排版：{}",
+                    "Can’t show it formatted. {}",
+                    plain.text()
+                ),
                 "\u{E8A5}",
                 false,
             ),
-            None if self.shows_raw() => own(format!("{SET}（R）"), "\u{E8A5}", false),
-            None => own(format!("{RAW}（R）"), "\u{E943}", false),
+            None if self.shows_raw() => own(trf!("{SET}（R）", "{SET} (R)"), "\u{E8A5}", false),
+            None => own(trf!("{RAW}（R）", "{RAW} (R)"), "\u{E943}", false),
         };
         let raw = self.raw.buttons();
         let rest = if self.shows_raw() {
@@ -723,13 +740,22 @@ impl body::Body for Body {
     fn side(&self) -> Option<Side> {
         let headings = self.headings().len();
         let not = match &self.view {
-            _ if self.shows_raw() => Some("显示原始文字时没有目录"),
-            None => Some("还在排版，目录稍后才有"),
-            Some(_) if headings == 0 => Some("这份文档没有标题，没有目录可显示"),
+            _ if self.shows_raw() => Some(tr!(
+                "显示原始文字时没有目录",
+                "The table of contents isn’t available while the source is shown"
+            )),
+            None => Some(tr!(
+                "还在排版，目录稍后才有",
+                "The table of contents will be available after formatting"
+            )),
+            Some(_) if headings == 0 => Some(tr!(
+                "这份文档没有标题，没有目录可显示",
+                "This document has no headings, so there’s no table of contents"
+            )),
             Some(_) => None,
         };
         Some(Side {
-            name: SIDE,
+            name: SIDE.s(),
             liking: LIKING,
             width: WIDE,
             entry: ENTRY,
@@ -793,7 +819,20 @@ impl body::Body for Body {
         let (line, lines) = (self.line_seen() + 1, self.raw.lines());
         let encoding = self.raw.encoding();
         let percent = self.raw.percent();
-        format!("第 {line} / {lines} 行 · {encoding} · {percent}%")
+        trf!(
+            "第 {line} / {lines} 行 · {encoding} · {percent}%",
+            "Line {line} of {lines} · {encoding} · {percent}%"
+        )
+    }
+
+    fn language(&mut self) {
+        body::Body::language(&mut self.raw);
+        if let Some(view) = &mut self.view {
+            view.language();
+        }
+        if let Some(work) = &mut self.work {
+            work.is_reworded = true;
+        }
     }
 
     fn notes(&self) -> Vec<String> {
@@ -811,7 +850,13 @@ impl body::Body for Body {
             if let Some(view) = &self.view {
                 let all = view.flow.document.headings.len();
                 if all > HEADINGS {
-                    notes.push(format!("目录只列出前 2,000 个标题，共 {all} 个"));
+                    notes.push(trf!(
+                        zh: ("目录只列出前 2,000 个标题，共 {all} 个"),
+                        en: (
+                            "The table of contents lists the first 2,000 of {} headings.",
+                            lang::grouped(&all.to_string())
+                        ),
+                    ));
                 }
                 notes.extend(view.seek.notes());
             }
@@ -1292,5 +1337,101 @@ mod tests {
             ("b".into(), Some(6))
         );
         assert_eq!(test.body.entry(2), "");
+    }
+
+    /// All that is written of it and around it.
+    fn written(body: &Body) -> Vec<String> {
+        let mut all = vec![body.says(), body.line()];
+        all.extend(body.notes());
+        all.extend(body.buttons().into_iter().map(|own| own.name));
+        let side = body.side();
+        all.extend(
+            side.into_iter()
+                .flat_map(|side| [side.name.to_string(), side.not.unwrap_or_default()]),
+        );
+        all
+    }
+
+    #[track_caller]
+    fn is_english(body: &Body) {
+        for text in written(body) {
+            assert!(!lang::has_chinese(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let mut test = Test::new("# a\n\nb\n");
+            is_english(&test.body);
+            test.says("# a\n\nb\n");
+            is_english(&test.body);
+            assert!(test.body.says().starts_with("Formatted. From line 1 of "));
+            assert_eq!(test.first_button(), "Source (R)");
+            test.body.press(0);
+            is_english(&test.body);
+            assert!(test.body.says().starts_with("Source. "));
+            for plain in [
+                Plain::Size,
+                Plain::Blocks,
+                Plain::Inline,
+                Plain::Cells,
+                Plain::Links,
+                Plain::Time,
+                Plain::Memory,
+                Plain::Broken,
+                Plain::Part,
+            ] {
+                assert!(!lang::has_chinese(plain.text()));
+            }
+        });
+    }
+
+    #[test]
+    fn what_is_written_of_a_picture_is_written_anew_in_another_language() {
+        let mut test = Test::set("a ![b](https://c.example/d.png)\n");
+        let view = test.body.view.as_mut().unwrap();
+        assert!(view
+            .flow
+            .reading
+            .text()
+            .contains("[图片：b｜外部图片不会加载｜"));
+        view.language();
+        assert!(view.due().is_some(), "it is made again");
+        let by = Instant::now() + Duration::from_secs(9);
+        while view.due().is_some() {
+            assert!(Instant::now() < by);
+            view.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn what_was_begun_in_another_language_is_written_anew_once_it_is_there() {
+        let text = "a ![b](https://c.example/d.png)\n";
+        let mut test = Test::new(text);
+        let by = Instant::now() + Duration::from_secs(9);
+        let ready = lang::with(lang::Lang::En, || {
+            let document = unpack(&pack(&read(text, text.len() as u64, by)));
+            Ready::new(
+                document.ok().unwrap(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+        });
+        assert!(test.body.work.is_some());
+        test.body.language();
+        test.body.set(ready);
+        let is = |body: &Body, what: &str| {
+            let view = body.view.as_ref().unwrap();
+            view.flow.reading.text().contains(what)
+        };
+        assert!(is(&test.body, "[Image: b"));
+        while !is(&test.body, "[图片：b") {
+            assert!(Instant::now() < by);
+            assert!(test.body.due().is_some(), "it is made again");
+            test.body.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

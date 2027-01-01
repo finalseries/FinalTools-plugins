@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use lang::tr;
 use windows::core::{w, Owned, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -161,6 +162,15 @@ thread_local! {
     pub(crate) static FAIL_CANVASES: Cell<u32> = const { Cell::new(0) };
     /// The window that is told that there are some.
     static HUB: Cell<isize> = const { Cell::new(0) };
+}
+
+/// How something is that is switched on and off.
+fn is_on(on: bool) -> &'static str {
+    if on {
+        tr!("开", "On")
+    } else {
+        tr!("关", "Off")
+    }
 }
 
 /// For whoever wakes this thread.
@@ -430,11 +440,11 @@ impl Pane {
             pane.edit.set(child(w!("EDIT"), ES_AUTOHSCROLL as u32)?);
             let read = (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32;
             let fields = [child(w!("EDIT"), read)?, child(w!("EDIT"), read)?];
-            for (field, name) in fields.into_iter().zip(["网址", "网址的说明"]) {
-                let _ = call_it(field, name);
+            for field in fields {
                 let _ = ImmAssociateContext(field, HIMC::default());
             }
             pane.asked.fields.set(fields);
+            pane.call_asked();
             if bare {
                 for field in [pane.edit.get(), fields[0], fields[1]] {
                     let _ = SetWindowSubclass(field, Some(bare::field_procedure), 0, 0);
@@ -464,6 +474,29 @@ impl Pane {
 
     pub fn window(&self) -> isize {
         self.window.get().0 as isize
+    }
+
+    /// The names of the two fields a link is asked about in.
+    fn call_asked(&self) {
+        let [to, says] = self.asked.fields.get();
+        let _ = call_it(to, tr!("网址", "Link address"));
+        let _ = call_it(says, tr!("网址的说明", "About this link"));
+    }
+
+    /// Whatever is written around the content is in another language from now on.
+    pub fn reword(&self) {
+        self.call_asked();
+        self.reword_asked();
+        if let Some(lock) = self.lock.borrow().as_ref() {
+            let _ = call_it(self.secret.get(), lock.name);
+        }
+        if let Some(field) = self.field.borrow().as_ref() {
+            let _ = call_it(self.edit.get(), field.name);
+        }
+        self.label();
+        self.name_content();
+        self.arrange();
+        self.redraw();
     }
 
     pub fn is_front(&self) -> bool {
@@ -706,13 +739,13 @@ impl Pane {
     fn named(&self, mut says: String) -> String {
         let text = self.text.borrow();
         if !says.contains(&text.name) {
-            says = format!("{}。{says}", text.name);
+            says = safe_read::sentences(&text.name, &says);
         }
         for note in &text.notes {
-            says = format!("{says}。{note}");
+            says = safe_read::sentences(&says, note);
         }
         if text.pinned {
-            says.push_str("。已固定");
+            says = safe_read::sentences(&says, tr!("已固定", "Pinned"));
         }
         says
     }
@@ -907,25 +940,31 @@ impl Pane {
             Button::Own(n) => own.0.get(usize::from(n)).map_or("", |own| &own.name),
             Button::Beside(n) => beside(&field, n).map_or("", |own| &own.name),
             Button::Act => text.act.unwrap_or_default(),
-            Button::Pin if text.full => "固定：已达 6 个上限，请先关闭一个",
-            Button::Pin => "固定：保留这个窗口，之后不能取消，只能关闭",
-            Button::Top if self.top.get() => "置顶：已开启",
-            Button::Top => "置顶：已关闭",
-            Button::Full if full => "退出全屏（F11 或 Esc）",
-            Button::Full => "全屏（F11）",
-            Button::Reload => "重新加载（F5）",
-            Button::Copy => "复制路径",
-            Button::Open => "打开（Enter）",
-            Button::With => "打开方式",
-            Button::Least => "最小化",
-            Button::Most if most => "还原",
-            Button::Most => "最大化",
-            Button::Close => "关闭（Esc）",
+            Button::Pin if text.full => tr!(
+                "固定：已达 6 个上限，请先关闭一个",
+                "Pin: 6 previews are already pinned. Close one first"
+            ),
+            Button::Pin => tr!(
+                "固定：保留这个窗口，之后不能取消，只能关闭",
+                "Pin: Keep this window. It can’t be unpinned, only closed"
+            ),
+            Button::Top if self.top.get() => tr!("置顶：已开启", "Always on Top: On"),
+            Button::Top => tr!("置顶：已关闭", "Always on Top: Off"),
+            Button::Full if full => tr!("退出全屏（F11 或 Esc）", "Exit Full Screen (F11 or Esc)"),
+            Button::Full => tr!("全屏（F11）", "Full Screen (F11)"),
+            Button::Reload => tr!("重新加载（F5）", "Reload (F5)"),
+            Button::Copy => tr!("复制路径", "Copy Path"),
+            Button::Open => tr!("打开（Enter）", "Open (Enter)"),
+            Button::With => tr!("打开方式", "Open With…"),
+            Button::Least => tr!("最小化", "Minimize"),
+            Button::Most if most => tr!("还原", "Restore"),
+            Button::Most => tr!("最大化", "Maximize"),
+            Button::Close => tr!("关闭（Esc）", "Close (Esc)"),
             // Another one opens the file.
-            Button::Follow => "打开这个网址",
-            Button::Address => "复制网址",
-            Button::Cancel if self.can_follow() => "取消（Esc）",
-            Button::Cancel => "关闭说明（Esc）",
+            Button::Follow => tr!("打开这个网址", "Open This Link"),
+            Button::Address => tr!("复制网址", "Copy Link"),
+            Button::Cancel if self.can_follow() => tr!("取消（Esc）", "Cancel (Esc)"),
+            Button::Cancel => tr!("关闭说明（Esc）", "Close Details (Esc)"),
         };
         name.into()
     }
@@ -1565,7 +1604,7 @@ impl Pane {
                 };
                 write(dc, "\u{E840}", sign, *fonts.signs, look.text);
                 x += units(24, dpi);
-                let says = "已固定";
+                let says = tr!("已固定", "Pinned");
                 let w = measured(*fonts.text, |width| width(says));
                 let at = Rect {
                     x,

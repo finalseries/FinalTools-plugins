@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 
+use lang::{tr, trf, Text};
 use safe_read::count::ITEMS;
 use safe_read::facts::{
     About, Aim, Bin, Count, Counting, Drive, DriveKind, Fact, Halt, Picture, Tree,
@@ -20,9 +21,9 @@ use crate::kinds::{self, Kind};
 use crate::region::Region;
 use crate::{open, system};
 
-const COMING: &str = "正在获取…";
-const UNKNOWN: &str = "无法取得";
-const COUNTING: &str = "正在计算…";
+const COMING: Text = Text::new("正在获取…", "Loading…");
+const UNKNOWN: Text = Text::new("无法取得", "Unknown");
+const COUNTING: Text = Text::new("正在计算…", "Calculating…");
 
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
@@ -40,7 +41,10 @@ impl Part {
     fn says(&self) -> Option<String> {
         match self {
             Part::Reason(text) | Part::Note(text) => Some(text.clone()),
-            Part::Row(label, value) => Some(format!("{label}：{}", value.replace('\n', "，"))),
+            Part::Row(label, value) => {
+                let value = value.replace('\n', tr!("，", ", "));
+                Some(trf!("{label}：{value}", "{label}: {value}"))
+            }
             // The row before it says so.
             Part::Bar(_) => None,
         }
@@ -63,7 +67,6 @@ pub struct Info {
 
 const EDGE: f32 = 24.0;
 const ICON: f32 = 64.0;
-const LABEL: f32 = 76.0;
 const BETWEEN: f32 = 8.0;
 const BAR: f32 = 8.0;
 /// Wider than that, lines are hard to follow.
@@ -72,6 +75,14 @@ const MOST: f32 = 720.0;
 const LEAST: f32 = 340.0;
 /// Room for what may be said below when a folder is counted.
 const LATER: f32 = 108.0;
+
+/// How much room there is for what a value is.
+fn label() -> f32 {
+    match lang::current() {
+        lang::Lang::Zh => 76.0,
+        lang::Lang::En => 92.0,
+    }
+}
 
 impl Info {
     pub fn of(name: &str, card: &Card, subject: &Subject) -> Info {
@@ -91,7 +102,7 @@ impl Info {
     fn measure(&self, to: &Painter, width: f32) -> f32 {
         let mut heights = self.heights.borrow_mut();
         if heights.0 != width || heights.1.len() != self.parts.len() {
-            let value = (width - LABEL).max(1.0);
+            let value = (width - label()).max(1.0);
             let high = |part: &Part| match part {
                 Part::Reason(text) => to.height(text, Style::Title, width) + BETWEEN,
                 Part::Row(_, text) => to.height(text, Style::Plain, value),
@@ -138,13 +149,13 @@ impl Body for Info {
             }
             match part {
                 Part::Reason(text) => to.left(text, Style::Title, at),
-                Part::Row(label, text) => {
-                    to.left(label, Style::Quiet, Area { w: LABEL, ..at });
-                    let (x, w) = (x + LABEL, (width - LABEL).max(1.0));
+                Part::Row(name, text) => {
+                    to.left(name, Style::Quiet, Area { w: label(), ..at });
+                    let (x, w) = (x + label(), (width - label()).max(1.0));
                     to.left(text, Style::Plain, Area { x, w, ..at });
                 }
                 Part::Bar(Some(full)) => {
-                    let (x, w) = (x + LABEL, (width - LABEL).max(1.0));
+                    let (x, w) = (x + label(), (width - label()).max(1.0));
                     to.bar(Area { x, w, ..at }, *full);
                 }
                 Part::Bar(None) => {}
@@ -156,12 +167,12 @@ impl Body for Info {
     fn says(&self) -> String {
         // While it counts, not what changes with every word of it.
         let steady = |part: &&Part| {
-            let numbers = matches!(part, Part::Row(label, _) if COUNTED.contains(&&**label));
+            let numbers = matches!(part, Part::Row(label, _) if COUNTED.contains(label));
             !(self.counts && numbers)
         };
         let all = self.parts.iter().filter(steady).filter_map(Part::says);
         let all: Vec<_> = all.map(brief).collect();
-        all.join("。")
+        crate::sentences(all)
     }
 
     fn rows(&self) -> Vec<(String, Area)> {
@@ -199,13 +210,26 @@ impl Body for Info {
 pub(crate) fn brief(line: String) -> String {
     const MUCH: usize = 1_000;
     match line.char_indices().nth(MUCH) {
-        Some((end, _)) => format!("{}……后面还有", &line[..end]),
+        Some((end, _)) => trf!("{}……后面还有", "{}… and more", &line[..end]),
         None => line,
     }
 }
 
 /// The rows that change while a folder is counted.
-const COUNTED: [&str; 3] = ["文件", "文件夹", "总大小"];
+struct Counted([Text; 3]);
+
+const COUNTED: Counted = Counted([
+    Text::new("文件", "Files"),
+    Text::new("文件夹", "Folders"),
+    Text::new("总大小", "Total size"),
+]);
+
+impl Counted {
+    /// Whichever language it was written in.
+    fn contains(&self, label: &str) -> bool {
+        self.0.iter().any(|text| text.both().contains(&label))
+    }
+}
 
 fn fact<T>(fact: &Fact<T>, text: impl FnOnce(&T) -> String) -> String {
     match fact {
@@ -234,7 +258,7 @@ fn is_coming(card: &Card) -> bool {
 fn parts(name: &str, card: &Card, subject: &Subject, region: &Region) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
     parts.extend(reason(card, subject).map(Part::Reason));
-    parts.push(row("名称", display_name(name, card)));
+    parts.push(row(tr!("名称", "Name"), display_name(name, card)));
 
     let known = |fact: &Fact<u64>, listed: Option<u64>| match (fact, listed) {
         // What File Explorer has in its list, if nothing else is known.
@@ -244,14 +268,19 @@ fn parts(name: &str, card: &Card, subject: &Subject, region: &Region) -> Vec<Par
     let size = known(&card.size, subject.size);
     let modified = known(&card.modified, subject.modified);
     let time = |t: &u64| system::time(*t, region).unwrap_or_else(|| UNKNOWN.into());
-    let kind = || row("类型", word_for(card, subject));
-    let size_row = || row("大小", fact(&size, |bytes| region.size(*bytes)));
-    let modified_row = || row("修改时间", fact(&modified, time));
+    let kind = || row(tr!("类型", "Kind"), word_for(card, subject));
+    let size_row = || {
+        row(
+            tr!("大小", "Size"),
+            fact(&size, |bytes| region.size(*bytes)),
+        )
+    };
+    let modified_row = || row(tr!("修改时间", "Modified"), fact(&modified, time));
     match &card.about {
         About::File => {
             parts.push(kind());
             if let Some(Why::Elsewhere(target)) = &card.why {
-                parts.push(row("目标", target.clone()));
+                parts.push(row(tr!("目标", "Target"), target.clone()));
             }
             parts.extend([size_row(), modified_row()]);
         }
@@ -275,11 +304,16 @@ fn parts(name: &str, card: &Card, subject: &Subject, region: &Region) -> Vec<Par
             }
         }
         About::Bin(bin) => match bin {
-            Fact::Is(Bin { items: 0, .. }) => parts.push(Part::Note("回收站是空的".into())),
+            Fact::Is(Bin { items: 0, .. }) => parts.push(Part::Note(
+                tr!("回收站是空的", "The Recycle Bin is empty.").into(),
+            )),
             bin => {
                 let items = fact(bin, |b| region.number(b.items));
                 let bytes = fact(bin, |b| region.size(b.bytes));
-                parts.extend([row("项目数", items), row("总大小", bytes)]);
+                parts.extend([
+                    row(tr!("项目数", "Items"), items),
+                    row(tr!("总大小", "Total size"), bytes),
+                ]);
             }
         },
         About::Item => {
@@ -332,8 +366,10 @@ fn word_for(card: &Card, subject: &Subject) -> String {
     let is_link = matches!(card.about, About::Shortcut(_));
     let is_program = !is_link && open::may(subject) == Kind::Program;
     match &card.kind {
-        Fact::Is(kind) if is_program && !kind.contains("程序") => format!("{kind}（程序）"),
-        Fact::Unknown if is_program => "程序".into(),
+        Fact::Is(kind) if is_program && !kind.contains(tr!("程序", "Application")) => {
+            trf!("{kind}（程序）", "{kind} (app)")
+        }
+        Fact::Unknown if is_program => tr!("程序", "App").into(),
         kind => fact(kind, String::clone),
     }
 }
@@ -343,39 +379,64 @@ fn shortcut(aim: &Aim, parts: &mut Vec<Part>) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     let none = match aim {
         Aim::At { targets, arguments } => {
-            let labels: &[&str] = if targets.len() > 1 {
-                notes.push("这个快捷方式记录了不止一个目标，彼此不同".into());
-                &["目标 1", "目标 2", "目标 3"]
+            let labels = if targets.len() > 1 {
+                notes.push(
+                    tr!(
+                        "这个快捷方式记录了不止一个目标，彼此不同",
+                        "This shortcut lists more than one target, and they differ."
+                    )
+                    .into(),
+                );
+                [
+                    tr!("目标 1", "Target 1"),
+                    tr!("目标 2", "Target 2"),
+                    tr!("目标 3", "Target 3"),
+                ]
             } else {
-                &["目标"]
+                [tr!("目标", "Target"); 3]
             };
             for (n, target) in targets.iter().enumerate() {
-                let label = labels.get(n).copied().unwrap_or("目标");
+                let label = labels.get(n).copied().unwrap_or(tr!("目标", "Target"));
                 parts.push(row(label, target));
             }
             if targets.is_empty() {
-                parts.push(row("目标", "没有可以显示的路径"));
+                parts.push(row(
+                    tr!("目标", "Target"),
+                    tr!("没有可以显示的路径", "No path to show"),
+                ));
             }
             if targets.iter().any(|t| is_far(t)) {
-                notes.push("目标在其他电脑上".into());
+                notes.push(tr!("目标在其他电脑上", "The target is on another PC.").into());
             }
             if targets.iter().any(|t| is_program(t)) {
-                notes.push("目标是程序".into());
+                notes.push(tr!("目标是程序", "The target is an app.").into());
             }
             if let Some(arguments) = arguments {
-                parts.push(row("参数", arguments));
+                parts.push(row(tr!("参数", "Arguments"), arguments));
             }
             let mut all = targets.iter().chain(arguments);
             if all.any(|text| text.trim_end().contains("        ")) {
-                notes.push("里面有一长串空格，空格后面还有内容".into());
+                notes.push(
+                    tr!(
+                        "里面有一长串空格，空格后面还有内容",
+                        "It contains a long run of spaces with more text after it."
+                    )
+                    .into(),
+                );
             }
             return notes;
         }
-        Aim::Nameless => "没有可以显示的路径",
-        Aim::Damaged => "快捷方式已损坏，读不出目标",
-        Aim::TooLarge => "快捷方式太大，没有读取它的目标",
+        Aim::Nameless => tr!("没有可以显示的路径", "No path to show"),
+        Aim::Damaged => tr!(
+            "快捷方式已损坏，读不出目标",
+            "The shortcut is damaged, and its target couldn’t be read"
+        ),
+        Aim::TooLarge => tr!(
+            "快捷方式太大，没有读取它的目标",
+            "The shortcut is too large, and its target wasn’t read"
+        ),
     };
-    parts.push(row("目标", none));
+    parts.push(row(tr!("目标", "Target"), none));
     notes
 }
 
@@ -416,17 +477,29 @@ fn is_program(target: &str) -> bool {
 }
 
 fn folder(tree: &Tree, region: &Region, parts: &mut Vec<Part>) {
-    let [files, folders, bytes] = COUNTED;
+    let [files, folders, bytes] = COUNTED.0;
     let unknown = |parts: &mut Vec<Part>| {
-        parts.extend(COUNTED.map(|label| row(label, UNKNOWN)));
+        parts.extend(COUNTED.0.map(|label| row(label, UNKNOWN)));
     };
     let (count, counting) = match tree {
         Tree::Far => {
-            return parts.push(Part::Note("网络文件夹不统计大小".into()));
+            return parts.push(Part::Note(
+                tr!(
+                    "网络文件夹不统计大小",
+                    "Sizes aren’t calculated for network folders."
+                )
+                .into(),
+            ));
         }
         Tree::Online => {
             unknown(parts);
-            return parts.push(Part::Note("这个文件夹的清单只在线上，没有展开".into()));
+            return parts.push(Part::Note(
+                tr!(
+                    "这个文件夹的清单只在线上，没有展开",
+                    "This folder is online only and wasn’t opened."
+                )
+                .into(),
+            ));
         }
         Tree::Closed(reason) => {
             unknown(parts);
@@ -439,12 +512,22 @@ fn folder(tree: &Tree, region: &Region, parts: &mut Vec<Part>) {
         Counting::Whole => count.misses(),
         Counting::Stopped(_) => true,
     };
-    let least = if least { "至少 " } else { "" };
+    let least = if least {
+        tr!("至少 ", "At least ")
+    } else {
+        ""
+    };
     parts.extend([
         row(files, format!("{least}{}", region.number(count.files))),
         row(folders, format!("{least}{}", region.number(count.folders))),
         row(bytes, format!("{least}{}", region.size(count.bytes))),
-        Part::Note("总大小是文件大小的总和，不是实际占用的磁盘空间".into()),
+        Part::Note(
+            tr!(
+                "总大小是文件大小的总和，不是实际占用的磁盘空间",
+                "The total is the sum of the file sizes, not the space used on the drive."
+            )
+            .into(),
+        ),
     ]);
     if counting == Counting::Going {
         // The rest is said when it is done.
@@ -458,30 +541,59 @@ fn notes(count: &Count, counting: Counting, region: &Region) -> Vec<String> {
     let mut notes: Vec<String> = Vec::new();
     if let Counting::Stopped(halt) = counting {
         notes.push(match halt {
-            Halt::Items => format!("已达到 {} 项，没有继续计算", region.number(ITEMS)),
-            Halt::Time => "已计算 60 秒，没有继续".into(),
-            Halt::Silence => "磁盘一直没有回应，没有继续计算".into(),
-            Halt::Broken => "计算中断，没有完成".into(),
+            Halt::Items => trf!(
+                "已达到 {} 项，没有继续计算",
+                "Calculating stopped at {} items.",
+                region.number(ITEMS)
+            ),
+            Halt::Time => tr!(
+                "已计算 60 秒，没有继续",
+                "Calculating stopped after 60 seconds."
+            )
+            .into(),
+            Halt::Silence => tr!(
+                "磁盘一直没有回应，没有继续计算",
+                "Calculating stopped because the drive didn’t respond."
+            )
+            .into(),
+            Halt::Broken => tr!(
+                "计算中断，没有完成",
+                "Calculating was interrupted and didn’t finish."
+            )
+            .into(),
         });
     }
-    let some = [
-        (count.closed, "个文件夹无法读取"),
-        (count.links, "个链接已略过，没有进入"),
-        (count.unlisted, "个文件夹的清单只在线上，没有展开"),
-        (count.online, "个文件的内容只在线上，按完整大小计入"),
+    type Say = fn(&str, bool) -> String;
+    let some: [(u64, Say); 4] = [
+        (
+            count.closed,
+            |n: &str, is_one: bool| trf!(zh: ("有 {n} 个文件夹无法读取"), en: ("{n} {}", if is_one { "folder couldn’t be read." } else { "folders couldn’t be read." })),
+        ),
+        (
+            count.links,
+            |n: &str, is_one: bool| trf!(zh: ("有 {n} 个链接已略过，没有进入"), en: ("{n} {}", if is_one { "link was skipped." } else { "links were skipped." })),
+        ),
+        (
+            count.unlisted,
+            |n: &str, is_one: bool| trf!(zh: ("有 {n} 个文件夹的清单只在线上，没有展开"), en: ("{n} {}", if is_one { "folder is online only and wasn’t opened." } else { "folders are online only and weren’t opened." })),
+        ),
+        (
+            count.online,
+            |n: &str, is_one: bool| trf!(zh: ("有 {n} 个文件的内容只在线上，按完整大小计入"), en: ("{n} {}", if is_one { "file is online only and counted at its full size." } else { "files are online only and counted at their full size." })),
+        ),
     ];
     let some = some.into_iter().filter(|(n, _)| *n > 0);
-    notes.extend(some.map(|(n, what)| format!("有 {} {what}", region.number(n))));
+    notes.extend(some.map(|(n, say)| say(&region.number(n), n == 1)));
     notes
 }
 
 fn word(kind: DriveKind) -> &'static str {
     match kind {
-        DriveKind::Fixed => "本地磁盘",
-        DriveKind::Removable => "可移动磁盘",
-        DriveKind::Network => "网络磁盘",
-        DriveKind::Disc => "光盘驱动器",
-        DriveKind::Memory => "内存磁盘",
+        DriveKind::Fixed => tr!("本地磁盘", "Local disk"),
+        DriveKind::Removable => tr!("可移动磁盘", "Removable disk"),
+        DriveKind::Network => tr!("网络磁盘", "Network drive"),
+        DriveKind::Disc => tr!("光盘驱动器", "Optical drive"),
+        DriveKind::Memory => tr!("内存磁盘", "RAM disk"),
     }
 }
 
@@ -496,7 +608,7 @@ fn full(total: u64, free: u64) -> (String, f32) {
     let word = match (used, free) {
         (0, _) => "0%".into(),
         (_, 0) => "100%".into(),
-        _ if percent == 0 => "不到 1%".into(),
+        _ if percent == 0 => tr!("不到 1%", "Less than 1%").into(),
         _ => format!("{}%", percent.min(99)),
     };
     (word, (used as f64 / total as f64) as f32)
@@ -505,28 +617,47 @@ fn full(total: u64, free: u64) -> (String, f32) {
 fn drive(drive: &Drive, region: &Region, parts: &mut Vec<Part>) {
     let mut row = |label, value: String| parts.push(row(label, value));
     // A volume without a letter has a long name of Windows' own.
-    row("代号", drive.name.trim_end_matches('\\').into());
-    row("类型", word(drive.kind).into());
+    row(
+        tr!("代号", "Drive"),
+        drive.name.trim_end_matches('\\').into(),
+    );
+    row(tr!("类型", "Kind"), word(drive.kind).into());
     let space = &drive.space;
-    row("文件系统", fact(space, |s| s.system.clone()));
-    row("总容量", fact(space, |s| region.size(s.total)));
+    row(
+        tr!("文件系统", "File system"),
+        fact(space, |s| s.system.clone()),
+    );
+    row(
+        tr!("总容量", "Capacity"),
+        fact(space, |s| region.size(s.total)),
+    );
     let free = |s: &safe_read::facts::Space| {
         let available = region.size(s.available);
         if s.limited {
             let free = region.about(s.free);
-            format!("{available}，受配额限制；磁盘实际剩余 {free}")
+            trf!(
+                "{available}，受配额限制；磁盘实际剩余 {free}",
+                "{available}, limited by a quota. The drive has {free} free"
+            )
         } else {
             available
         }
     };
-    row("可用空间", fact(space, free));
+    row(tr!("可用空间", "Available"), fact(space, free));
     let of = |s: &safe_read::facts::Space| full(s.total, s.free);
     let used = |s: &safe_read::facts::Space| {
         let used = region.about(s.total - s.free);
-        let whose = if s.limited { "整个磁盘" } else { "" };
-        format!("{whose}已使用 {}（{used}）", of(s).0)
+        let full = of(s).0;
+        if s.limited {
+            trf!(
+                "整个磁盘已使用 {full}（{used}）",
+                "{full} of the whole drive ({used})"
+            )
+        } else {
+            trf!("已使用 {full}（{used}）", "{full} ({used})")
+        }
     };
-    row("使用比例", fact(space, used));
+    row(tr!("使用比例", "Used"), fact(space, used));
     parts.push(Part::Bar(match space {
         Fact::Is(s) => Some(of(s).1),
         _ => None,
@@ -541,15 +672,28 @@ fn one_of_all(drive: &Drive, region: &Region, parts: &mut Vec<Part>) {
         Fact::Is(s) => {
             let (used, bar) = full(s.total, s.free);
             let name = if s.label.is_empty() { what } else { &s.label };
-            let limited = if s.limited { "，受配额限制" } else { "" };
+            let limited = if s.limited {
+                tr!("，受配额限制", ", limited by a quota")
+            } else {
+                ""
+            };
             let (available, total) = (region.about(s.available), region.about(s.total));
             // The second line has room for the longest, so that what is below stays where it is.
-            let text = format!("{name}，已使用 {used}{limited}\n可用 {available}，共 {total}");
+            let text = trf!(
+                "{name}，已使用 {used}{limited}\n可用 {available}，共 {total}",
+                "{name}, {used} used{limited}\n{available} available of {total}"
+            );
             (text, Some(bar))
         }
         Fact::Coming => (format!("{what}\n{COMING}"), None),
-        Fact::Unknown if far => (format!("{what}\n未查询容量"), None),
-        Fact::Unknown => (format!("{what}\n目前无法读取"), None),
+        Fact::Unknown if far => (
+            trf!("{what}\n未查询容量", "{what}\nCapacity not checked"),
+            None,
+        ),
+        Fact::Unknown => (
+            trf!("{what}\n目前无法读取", "{what}\nNot available right now"),
+            None,
+        ),
     };
     parts.push(row(drive.name.clone(), text));
     parts.push(Part::Bar(bar));
@@ -962,5 +1106,111 @@ mod tests {
         assert!(one.says().contains("正在计算") && !one.is_complete());
         let done = of(2, Counting::Whole);
         assert!(done.says().contains("文件：2") && done.is_complete());
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let card = Card {
+                kind: Fact::Is("PNG File".into()),
+                ..file(Why::Unsupported(Some(Format::Png)))
+            };
+            assert_eq!(
+                lines("a.png", What::File, &card),
+                [
+                    "PNG files can’t be previewed yet.",
+                    "Name: a.png",
+                    "Kind: PNG File",
+                    "Size: 1.5 KB (1,536 bytes)",
+                    "Modified: Unknown",
+                ]
+            );
+            let program = lines("a.exe", What::File, &card);
+            assert_eq!(program[2], "Kind: PNG File (app)");
+
+            let count = Count {
+                files: 1_234,
+                folders: 1,
+                bytes: 1,
+                closed: 1,
+                links: 2,
+                unlisted: 1,
+                online: 1_000,
+            };
+            let whole = folder_of(count, Counting::Whole);
+            assert_eq!(
+                whole[2..5],
+                [
+                    "Files: At least 1,234",
+                    "Folders: At least 1",
+                    "Total size: At least 1 byte"
+                ]
+            );
+            assert_eq!(whole[6], "1 folder couldn’t be read.");
+            assert_eq!(whole[7], "2 links were skipped.");
+            assert_eq!(
+                whole[9],
+                "1,000 files are online only and counted at their full size."
+            );
+            let mut all = [lines("a.png", What::File, &card), whole].concat();
+            for halt in [Halt::Items, Halt::Time, Halt::Silence, Halt::Broken] {
+                all.extend(folder_of(count, Counting::Stopped(halt)));
+            }
+            all.extend(folder_of(count, Counting::Going));
+            for tree in [
+                Tree::Far,
+                Tree::Online,
+                Tree::Closed(safe_read::Reason::NoPermission),
+            ] {
+                let card = Card::of(None, About::Folder(tree));
+                all.extend(lines("a", What::Folder, &card));
+            }
+
+            let space = Fact::Is(Space {
+                label: "Data".into(),
+                system: "NTFS".into(),
+                total: 100 << 30,
+                free: 25 << 30,
+                available: 5 << 30,
+                limited: true,
+            });
+            let spaces = [space, Fact::Coming, Fact::Unknown];
+            let kinds = [DriveKind::Fixed, DriveKind::Removable, DriveKind::Network];
+            let drives = spaces.into_iter().zip(kinds).map(|(space, kind)| Drive {
+                name: "D:".into(),
+                kind,
+                space,
+            });
+            let drives: Vec<_> = drives.collect();
+            for drive in &drives {
+                let card = Card::of(None, About::Drive(drive.clone()));
+                all.extend(lines("D:", What::Folder, &card));
+            }
+            let computer = lines("PC", What::Other, &Card::of(None, About::Computer(drives)));
+            let first = "D:: Data, 75% used, limited by a quota, 5 GB available of 100 GB";
+            assert_eq!(computer[1], first);
+            all.extend(computer);
+
+            let far = r"\\server\a.exe        x".to_string();
+            for aim in [
+                Aim::At {
+                    targets: vec![far.clone(), "b".into()],
+                    arguments: Some(far),
+                },
+                Aim::Nameless,
+                Aim::Damaged,
+                Aim::TooLarge,
+            ] {
+                let card = Card::of(Some(Why::Shortcut), About::Shortcut(aim));
+                all.extend(lines("a.lnk", What::File, &card));
+            }
+            for items in [0, 3] {
+                let bin = Fact::Is(Bin { items, bytes: 5 });
+                all.extend(lines("bin", What::Other, &Card::of(None, About::Bin(bin))));
+            }
+            for line in all {
+                assert!(!lang::has_chinese(&line), "{line}");
+            }
+        });
     }
 }

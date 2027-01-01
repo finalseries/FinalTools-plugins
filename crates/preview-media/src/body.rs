@@ -4,12 +4,13 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use preview_image::held::Held;
 use preview_window::body::{self, Area, Did, Menu, Motion, New, Own, Scroll, Slide, Slider};
 use preview_window::desk::Likings;
 use preview_window::look::Color;
 use preview_window::place::{filled, Size};
-use preview_window::{Painter, Style};
+use preview_window::{sentences, Painter, Style};
 use safe_read::location::visible;
 use safe_read::play::{clock, Command, Going, Track};
 use safe_read::{Content, Play};
@@ -22,13 +23,13 @@ const LOOP: &str = "media.loop";
 const FIRST: u32 = 60;
 const STEP: u32 = 5;
 /// In percent of how fast it was made.
-const SPEEDS: [(u32, &str, &str); 6] = [
-    (50, "0.5 倍", "0.5x"),
-    (80, "0.8 倍", "0.8x"),
-    (100, "1 倍", "1x"),
-    (120, "1.2 倍", "1.2x"),
-    (150, "1.5 倍", "1.5x"),
-    (200, "2 倍", "2x"),
+const SPEEDS: [(u32, Text, &str); 6] = [
+    (50, Text::new("0.5 倍", "0.5x"), "0.5x"),
+    (80, Text::new("0.8 倍", "0.8x"), "0.8x"),
+    (100, Text::new("1 倍", "1x"), "1x"),
+    (120, Text::new("1.2 倍", "1.2x"), "1.2x"),
+    (150, Text::new("1.5 倍", "1.5x"), "1.5x"),
+    (200, Text::new("2 倍", "2x"), "2x"),
 ];
 const NORMAL: usize = 2;
 /// In microseconds: how far a key goes.
@@ -42,11 +43,20 @@ const BETWEEN: f32 = 8.0;
 const COVER: f32 = 200.0;
 const COVERS: (f32, f32) = (96.0, 360.0);
 
-const STOPPED: &str = "已经停下，重新加载后才能继续播放（F5）";
-const SHORT: &str = "这个文件不完整，缺少后面的内容，只能播放到断开的地方";
-const SILENT_FILM: &str = "没有可用的声音输出设备，只播放画面；接上后会恢复声音";
-const LOST: &str = "声音输出设备中断过，这个文件无法跳转，按播放会从头开始";
-const SILENT_SONG: &str = "没有可用的声音输出设备，已暂停；接上后可以继续播放";
+const STOPPED: Text = Text::new(
+    "已经停下，重新加载后才能继续播放（F5）",
+    "Playback stopped. Reload to play it again (F5)",
+);
+const SHORT: Text = Text::new(
+    "这个文件不完整，缺少后面的内容，只能播放到断开的地方",
+    "This file is incomplete and plays only up to where it breaks off.",
+);
+const SILENT_FILM: Text = Text::new("没有可用的声音输出设备，只播放画面；接上后会恢复声音", "No sound output device is available, so only the video plays. Sound comes back when you connect one.");
+const LOST: Text = Text::new("声音输出设备中断过，这个文件无法跳转，按播放会从头开始", "The sound output device was interrupted. You can’t skip in this file, so it plays from the beginning.");
+const SILENT_SONG: Text = Text::new(
+    "没有可用的声音输出设备，已暂停；接上后可以继续播放",
+    "Paused because no sound output device is available. Connect one to continue.",
+);
 
 pub fn is_media(content: &Content) -> bool {
     content.play.is_some()
@@ -65,6 +75,26 @@ pub fn make(new: &New) -> Box<dyn body::Body> {
             Box::new(body)
         }
         None => Box::new(body::Words::default()),
+    }
+}
+
+/// What may become of it while it plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trouble {
+    Short,
+    SilentFilm,
+    SilentSong,
+    Lost,
+}
+
+impl Trouble {
+    fn text(self) -> Text {
+        match self {
+            Trouble::Short => SHORT,
+            Trouble::SilentFilm => SILENT_FILM,
+            Trouble::SilentSong => SILENT_SONG,
+            Trouble::Lost => LOST,
+        }
     }
 }
 
@@ -104,7 +134,7 @@ struct Body {
     /// Whether it was told to go somewhere, and nobody was told yet where it came to.
     goes: bool,
     /// What of [`Body::troubles`] was said.
-    said: Vec<&'static str>,
+    said: Vec<Trouble>,
     scroll: Scroll,
     /// What is written of a song, and where it was seen last.
     rows: RefCell<Vec<(String, Area)>>,
@@ -195,7 +225,7 @@ impl Body {
 
     fn total(&self) -> String {
         let length = self.play.media().length;
-        length.map_or_else(|| "总长未知".into(), clock)
+        length.map_or_else(|| tr!("总长未知", "unknown length").into(), clock)
     }
 
     fn own(&self) -> Vec<Button> {
@@ -205,20 +235,20 @@ impl Body {
     }
 
     /// What became of it since it began.
-    fn troubles(&self) -> Vec<&'static str> {
+    fn troubles(&self) -> Vec<Trouble> {
         let now = self.play.now();
         let silent = match self.play.media().size {
-            Some(_) => SILENT_FILM,
-            None => SILENT_SONG,
+            Some(_) => Trouble::SilentFilm,
+            None => Trouble::SilentSong,
         };
         // That it is lost says more: it does not go on.
         let all = [
-            (now.short, SHORT),
+            (now.short, Trouble::Short),
             (now.unheard && !now.lost, silent),
-            (now.lost, LOST),
+            (now.lost, Trouble::Lost),
         ];
         let all = all.into_iter().filter(|(is, _)| *is);
-        all.map(|(_, says)| says).collect()
+        all.map(|(_, trouble)| trouble).collect()
     }
 
     // ---- what it is told ----
@@ -232,7 +262,14 @@ impl Body {
             return Did::Say(SILENT_SONG.into());
         }
         self.tell(if is_on { Command::Pause } else { Command::Play });
-        Did::Aloud(if is_on { "已暂停" } else { "正在播放" }.into())
+        Did::Aloud(
+            if is_on {
+                tr!("已暂停", "Paused")
+            } else {
+                tr!("正在播放", "Playing")
+            }
+            .into(),
+        )
     }
 
     fn go(&mut self, to: u64) -> Did {
@@ -269,7 +306,7 @@ impl Body {
             (VOLUME.into(), self.volume.into()),
             (MUTE.into(), self.mutes.into()),
         ];
-        Did::Likes(all, format!("音量 {}%", self.volume))
+        Did::Likes(all, trf!("音量 {}%", "Volume {}%", self.volume))
     }
 
     fn louder(&mut self, volume: u32) -> Did {
@@ -287,9 +324,9 @@ impl Body {
         self.mutes = !self.mutes;
         self.tell(Command::Mute(self.mutes));
         let says = if self.mutes {
-            "已静音".into()
+            tr!("已静音", "Muted").into()
         } else {
-            format!("已取消静音，音量 {}%", self.volume)
+            trf!("已取消静音，音量 {}%", "Unmuted, volume {}%", self.volume)
         };
         Did::Likes(vec![(MUTE.into(), self.mutes.into())], says)
     }
@@ -298,9 +335,9 @@ impl Body {
         self.loops = !self.loops;
         self.tell(Command::Repeat(self.loops));
         let says = if self.loops {
-            "循环：已开启"
+            tr!("循环：已开启", "Repeat: On")
         } else {
-            "循环：已关闭"
+            tr!("循环：已关闭", "Repeat: Off")
         };
         Did::Likes(vec![(LOOP.into(), self.loops.into())], says.into())
     }
@@ -309,7 +346,7 @@ impl Body {
         self.speed = speed.min(SPEEDS.len() - 1);
         let (percent, name, _) = SPEEDS[self.speed];
         self.tell(Command::Speed(percent));
-        Did::Say(format!("速度：{name}"))
+        Did::Say(trf!("速度：{name}", "Speed: {name}"))
     }
 
     // ---- a song ----
@@ -433,15 +470,19 @@ impl body::Body for Body {
     fn says(&self) -> String {
         let media = self.play.media();
         let what = match media.size {
-            Some((w, h)) => format!("视频。宽 {w}、高 {h} 像素"),
+            Some((w, h)) => trf!(
+                "视频。宽 {w}、高 {h} 像素",
+                "Video. {w} pixels wide, {h} pixels high"
+            ),
             None => {
-                let lines: Vec<_> = self.lines().map(|(_, line)| line).collect();
-                format!("音频。{}", lines.join("。"))
+                let lines = self.lines().map(|(_, line)| line.to_owned());
+                let first = [tr!("音频", "Audio").to_owned()];
+                sentences(first.into_iter().chain(lines))
             }
         };
         match media.length {
-            Some(length) => format!("{what}。总长 {}", clock(length)),
-            None => format!("{what}。总长未知"),
+            Some(length) => sentences([what, trf!("总长 {}", "Length {}", clock(length))]),
+            None => sentences([what, tr!("总长未知", "Unknown length").into()]),
         }
     }
 
@@ -475,22 +516,41 @@ impl body::Body for Body {
     }
 
     fn buttons(&self) -> Vec<Own> {
-        let is = |on| if on { "已开启" } else { "已关闭" };
+        let is = |on| {
+            if on {
+                tr!("已开启", "On")
+            } else {
+                tr!("已关闭", "Off")
+            }
+        };
         let own = |button| {
             let (name, sign, on) = match button {
-                Button::Play if self.is_on() => ("暂停（P）".into(), "\u{E769}", false),
-                Button::Play => ("播放（P）".into(), "\u{E768}", false),
+                Button::Play if self.is_on() => {
+                    (tr!("暂停（P）", "Pause (P)").into(), "\u{E769}", false)
+                }
+                Button::Play => (tr!("播放（P）", "Play (P)").into(), "\u{E768}", false),
                 Button::Mute => {
                     let sign = if self.mutes { "\u{E74F}" } else { "\u{E767}" };
-                    (format!("静音（M）：{}", is(self.mutes)), sign, self.mutes)
+                    (
+                        trf!("静音（M）：{}", "Mute (M): {}", is(self.mutes)),
+                        sign,
+                        self.mutes,
+                    )
                 }
                 Button::Speed => {
                     let (_, name, sign) = SPEEDS[self.speed];
                     let on = self.speed != NORMAL;
-                    (format!("播放速度（[ 和 ]）：{name}"), sign, on)
+                    (
+                        trf!(
+                            "播放速度（[ 和 ]）：{name}",
+                            "Playback Speed ([ and ]): {name}"
+                        ),
+                        sign,
+                        on,
+                    )
                 }
                 Button::Loop => {
-                    let name = format!("循环（L）：{}", is(self.loops));
+                    let name = trf!("循环（L）：{}", "Repeat (L): {}", is(self.loops));
                     (name, "\u{E8EE}", self.loops)
                 }
             };
@@ -526,20 +586,29 @@ impl body::Body for Body {
             _ => ms(self.at()),
         };
         let mut all = vec![Slider {
-            name: "播放进度（左右键）",
+            name: tr!("播放进度（左右键）", "Playback position (Left and Right)"),
             at: at.min(most),
             most,
             step: ms(TEN),
             says: match self.play.media().length {
-                Some(_) => format!("{}，总长 {}", clock(u64::from(at) * 1_000), self.total()),
-                None => format!("{}，{}", clock(self.at()), self.total()),
+                Some(_) => trf!(
+                    "{}，总长 {}",
+                    "{} of {}",
+                    clock(u64::from(at) * 1_000),
+                    self.total()
+                ),
+                None => trf!("{}，{}", "{}, {}", clock(self.at()), self.total()),
             },
             can: self.can_go(),
         }];
         if self.is_heard() {
-            let mute = if self.mutes { "，已静音" } else { "" };
+            let mute = if self.mutes {
+                tr!("，已静音", ", muted")
+            } else {
+                ""
+            };
             all.push(Slider {
-                name: "音量（上下键）",
+                name: tr!("音量（上下键）", "Volume (Up and Down)"),
                 at: self.volume,
                 most: 100,
                 step: STEP,
@@ -585,19 +654,24 @@ impl body::Body for Body {
     fn line(&self) -> String {
         match self.held {
             Some((PLACE, to)) => {
-                return format!("跳到 {} / {}", clock(u64::from(to) * 1_000), self.total())
+                return trf!(
+                    "跳到 {} / {}",
+                    "Go to {} / {}",
+                    clock(u64::from(to) * 1_000),
+                    self.total()
+                )
             }
-            Some((_, to)) => return format!("音量 {to}%"),
+            Some((_, to)) => return trf!("音量 {to}%", "Volume {to}%"),
             None => {}
         }
         let mut time = format!("{} / {}", clock(self.at()), self.total());
         if self.play.now().going == Going::Loads && self.is_on() {
-            time.push_str(" · 正在载入…");
+            time.push_str(tr!(" · 正在载入…", " · Loading…"));
         }
         let media = self.play.media();
         match (media.size, media.picture) {
             (Some((w, h)), _) => format!("{time} · {w} × {h}"),
-            (None, Track::Cannot) => format!("{time} · 宽高未知"),
+            (None, Track::Cannot) => trf!("{time} · 宽高未知", "{time} · Unknown size"),
             _ => time,
         }
     }
@@ -606,24 +680,62 @@ impl body::Body for Body {
         let media = self.play.media();
         let mut notes = Vec::new();
         if media.picture == Track::Cannot {
-            notes.push("这台电脑的系统无法播放它的画面，只播放声音".into());
+            notes.push(
+                tr!(
+                    "这台电脑的系统无法播放它的画面，只播放声音",
+                    "Windows can’t play the video in this file, so only the sound plays."
+                )
+                .into(),
+            );
         }
         match media.sound {
-            Track::Cannot => notes.push("这台电脑的系统无法播放它的声音，只播放画面".into()),
+            Track::Cannot => notes.push(
+                tr!(
+                    "这台电脑的系统无法播放它的声音，只播放画面",
+                    "Windows can’t play the sound in this file, so only the video plays."
+                )
+                .into(),
+            ),
             Track::Unheard => {
-                notes.push("这台电脑没有可用的声音输出设备，只播放画面".into());
+                notes.push(
+                    tr!(
+                        "这台电脑没有可用的声音输出设备，只播放画面",
+                        "This PC has no sound output device, so only the video plays."
+                    )
+                    .into(),
+                );
             }
             Track::Plays if media.sounds > 1 => {
-                notes.push(format!("共有 {} 条声音，播放的是默认的一条", media.sounds));
+                notes.push(trf!(
+                    "共有 {} 条声音，播放的是默认的一条",
+                    "This file has {} audio tracks. The default one is playing.",
+                    media.sounds
+                ));
             }
             _ => {}
         }
         if media.length.is_none() {
-            notes.push("总长未知，无法跳转".into());
+            notes.push(
+                tr!(
+                    "总长未知，无法跳转",
+                    "The length is unknown, so you can’t skip to another position."
+                )
+                .into(),
+            );
         } else if !media.seeks {
-            notes.push("这个文件无法跳转，只能从头播放".into());
+            notes.push(
+                tr!(
+                    "这个文件无法跳转，只能从头播放",
+                    "You can’t skip in this file. It only plays from the beginning."
+                )
+                .into(),
+            );
         }
-        notes.extend(self.troubles().into_iter().map(String::from));
+        notes.extend(
+            self.troubles()
+                .into_iter()
+                .map(|trouble| trouble.text().into()),
+        );
         notes
     }
 
@@ -650,15 +762,18 @@ impl body::Body for Body {
         let is_waited_for = self.play.is_waited_for();
         self.waits = self.is_on() || is_waited_for && !self.play.is_over();
         let troubles = self.troubles();
-        let new = troubles.iter().find(|says| !self.said.contains(says));
-        let new = new.map(|says| (*says).to_owned());
+        let new = troubles.iter().find(|trouble| !self.said.contains(trouble));
+        let new = new.map(|trouble| trouble.text().into());
         self.said = troubles;
         if let Some(says) = new {
             return Did::Say(says);
         }
         if !is_waited_for && std::mem::take(&mut self.goes) && self.play.now().near {
             let at = clock(self.play.now().at);
-            return Did::Say(format!("这个文件只能跳到附近，现在是 {at}"));
+            return Did::Say(trf!(
+                "这个文件只能跳到附近，现在是 {at}",
+                "This file can only skip to nearby positions. Now at {at}"
+            ));
         }
         Did::Around
     }
@@ -998,7 +1113,7 @@ mod tests {
         };
         assert_eq!(hear(&mut new, &told, short), Did::Say(SHORT.into()));
         assert_eq!(new.tick(Instant::now()), Did::Around);
-        assert_eq!((new.notes(), new.due()), (vec![SHORT.to_owned()], None));
+        assert_eq!((new.notes(), new.due()), (vec![SHORT.to_string()], None));
 
         // A song that nobody can hear waits until they can.
         let (mut new, told) = body(song(), &[]);
@@ -1068,5 +1183,63 @@ mod tests {
         assert!(!new.plays() && new.due().is_some());
         new.tick(now);
         assert_eq!(new.due(), None);
+    }
+
+    /// All that is written of it and around it.
+    fn written(body: &Body) -> Vec<String> {
+        let mut all = vec![body.says(), body.line()];
+        all.extend(body.notes());
+        all.extend(body.buttons().into_iter().map(|own| own.name));
+        all.extend(
+            body.sliders()
+                .into_iter()
+                .flat_map(|slider| [slider.name.to_string(), slider.says]),
+        );
+        all
+    }
+
+    #[track_caller]
+    fn is_english(body: &Body) {
+        for text in written(body) {
+            assert!(!lang::has_chinese(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let (mut body, told) = body(film(), &[]);
+            done(&body, &told, 62, Going::Plays);
+            is_english(&body);
+            assert!(body
+                .says()
+                .starts_with("Video. 1920 pixels wide, 1080 pixels high"));
+            assert_eq!(body.sliders()[0].says, "1:02 of 1:40");
+            assert_eq!(body.buttons()[2].name, "Playback Speed ([ and ]): 1x");
+            body.mute();
+            is_english(&body);
+            assert!(body.sliders()[1].says.ends_with("%, muted"));
+
+            let long = Media {
+                length: None,
+                picture: Track::Cannot,
+                sounds: 2,
+                title: Some("A song".into()),
+                ..song()
+            };
+            let (body, told) = self::body(long, &[]);
+            done(&body, &told, 1, Going::Plays);
+            is_english(&body);
+            assert_eq!(body.says(), "Audio. A song. Unknown length");
+            assert_eq!(body.notes().len(), 3);
+            for trouble in [
+                Trouble::Short,
+                Trouble::SilentFilm,
+                Trouble::SilentSong,
+                Trouble::Lost,
+            ] {
+                assert!(!lang::has_chinese(&trouble.text()));
+            }
+        });
     }
 }

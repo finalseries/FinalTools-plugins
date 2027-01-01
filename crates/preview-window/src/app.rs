@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf};
 use safe_read::location::{visible, Location};
 use safe_read::{Action, Config, Previewer, State, View, Why};
 use windows::core::w;
@@ -102,6 +103,23 @@ pub enum Said {
     Beside { number: u32, window: isize },
     /// There is no window for it, and why.
     NotBeside { number: u32, trouble: String },
+}
+
+/// Why there is no window beside the results. What Windows said of it is in Windows' language.
+enum Unseen {
+    Window(String),
+    Reading(String),
+}
+
+impl Unseen {
+    fn text(&self) -> String {
+        match self {
+            Unseen::Window(why) => {
+                trf!("无法显示预览：{why}", "Couldn’t show the preview: {why}")
+            }
+            Unseen::Reading(why) => trf!("无法读取文件：{why}", "Couldn’t read the file: {why}"),
+        }
+    }
 }
 
 pub struct Setup {
@@ -232,7 +250,10 @@ const PICKED: Duration = Duration::from_secs(5);
 /// Until a link was followed for so long, whatever comes to the front may be the program that opens it.
 const LEADS: Duration = Duration::from_secs(20);
 
-const NOT_COPIED: &str = "没有复制成功：剪贴板正被其他程序使用";
+const NOT_COPIED: lang::Text = lang::Text::new(
+    "没有复制成功：剪贴板正被其他程序使用",
+    "Couldn’t copy. Another app is using the clipboard",
+);
 
 impl Windows {
     pub fn new(setup: Setup) -> io::Result<(Windows, Remote)> {
@@ -589,6 +610,8 @@ struct App {
     spare: Option<Rc<Pane>>,
     /// The number of what it was last said to show.
     told: Option<u32>,
+    /// That there is none for the file with this number, as long as no other is asked for.
+    unseen: Option<(u32, Unseen)>,
 }
 
 impl App {
@@ -634,6 +657,7 @@ impl App {
             had: false,
             spare: None,
             told: None,
+            unseen: None,
         })
     }
 
@@ -708,7 +732,16 @@ impl App {
     fn order(&mut self, order: Order) {
         let now = Instant::now();
         let effects = match order {
-            Order::Rules(rules) => self.desk.set(rules, now),
+            Order::Rules(rules) => {
+                let other = rules.language.filter(|to| *to != lang::current());
+                let effects = self.desk.set(rules, now);
+                self.act(effects);
+                if let Some(language) = other {
+                    lang::set(language);
+                    self.reword();
+                }
+                return;
+            }
             Order::Ask(number) => return (self.setup.said)(Said::Here(number)),
             Order::Show {
                 subject,
@@ -742,7 +775,7 @@ impl App {
                 dark,
                 subject,
             } => {
-                self.told = None;
+                (self.told, self.unseen) = (None, None);
                 if std::mem::replace(&mut self.dark, dark) != dark {
                     if let Some(open) = self.open.get(&BESIDE) {
                         open.pane.set_look(self.look_of(BESIDE));
@@ -754,12 +787,15 @@ impl App {
                 self.act(effects);
                 if self.desk.window(BESIDE).is_some() {
                     if let Err(trouble) = self.make_beside() {
-                        self.not_beside(format!("无法显示预览：{}", trouble.message()));
+                        self.not_beside(Unseen::Window(trouble.message()));
                     }
                 }
                 return;
             }
-            Order::BesideOver => self.desk.beside_over(),
+            Order::BesideOver => {
+                self.unseen = None;
+                self.desk.beside_over()
+            }
         };
         self.act(effects);
     }
@@ -779,7 +815,7 @@ impl App {
                             self.loads.insert(load, (previewer, choice));
                         }
                         Err(e) if id == Some(BESIDE) => {
-                            self.not_beside(format!("无法读取文件：{e}"));
+                            self.not_beside(Unseen::Reading(e.to_string()));
                         }
                         // No thread can be made, so there is nothing to be done here.
                         // SAFETY: only asks.
@@ -918,10 +954,12 @@ impl App {
     }
 
     /// What was asked for last cannot be seen there.
-    fn not_beside(&mut self, trouble: String) {
+    fn not_beside(&mut self, why: Unseen) {
         let number = self.desk.window(BESIDE).map_or(0, |w| w.number);
         let effects = self.desk.beside_over();
         self.act(effects);
+        let trouble = why.text();
+        self.unseen = Some((number, why));
         (self.setup.said)(Said::NotBeside { number, trouble });
     }
 
@@ -1084,7 +1122,7 @@ impl App {
     fn say(&mut self, id: Id, says: &str) {
         if let Some(open) = self.open.get_mut(&id) {
             // Beside the results no key is for this window.
-            let without = (id == BESIDE).then(|| says.replace("（F5）", ""));
+            let without = (id == BESIDE).then(|| says.replace(tr!("（F5）", " (F5)"), ""));
             let says = without.as_deref().unwrap_or(says);
             open.word = Some(Instant::now() + WORD);
             open.pane.say(Some(says.into()));
@@ -1174,8 +1212,18 @@ impl App {
             return;
         }
         self.led.take_if(|led| led.which == which);
-        let what = if is_mail { "邮件程序" } else { "浏览器" };
-        self.say(id, &format!("没有打开：找不到{what}，或它没有打开"));
+        let says = if is_mail {
+            tr!(
+                "没有打开：找不到邮件程序，或它没有打开",
+                "Couldn’t open. No mail app was found, or it didn’t start"
+            )
+        } else {
+            tr!(
+                "没有打开：找不到浏览器，或它没有打开",
+                "Couldn’t open. No browser was found, or it didn’t start"
+            )
+        };
+        self.say(id, says);
     }
 
     // ---- what the person does ----
@@ -1316,6 +1364,45 @@ impl App {
         }
     }
 
+    /// The person reads another language from now on, also in what is open.
+    fn reword(&mut self) {
+        self.rewrite();
+        if let Some((number, why)) = &self.unseen {
+            let (number, trouble) = (*number, why.text());
+            (self.setup.said)(Said::NotBeside { number, trouble });
+        }
+        for (id, open) in &mut self.open {
+            let window = self.desk.window(*id);
+            let seen = window.and_then(|w| Some((w, w.front.as_ref()?)));
+            let made = open.made.as_ref().map(|(run, _)| *run);
+            if let Some((window, front)) = seen.filter(|(_, front)| made == Some(front.run)) {
+                let (view, of) = (&front.view, &front.subject);
+                open.pane.with_body(|body| body.language());
+                // That one is nothing but a word.
+                let waits = matches!(view.state, State::Loading | State::Fetching);
+                let make = &self.setup.make;
+                let body =
+                    waits.then(|| body::of(view, of, make, &window.likings, None, *id == BESIDE));
+                let around = text(window, of, view, self.desk.is_full());
+                open.pane.show(around, body);
+            } else {
+                // Nothing but the word that a file is read, which is written again once it is to be seen.
+                open.made = None;
+            }
+            // What was said of what the person just did.
+            if open.word.take().is_some() {
+                open.pane.say(None);
+            }
+            open.pane.reword();
+            if open.aloud.is_none() {
+                open.was = open.pane.says();
+            }
+        }
+        if let Some(pane) = &self.spare {
+            pane.reword();
+        }
+    }
+
     fn close(&mut self, id: Id) {
         let effects = self.desk.close(id, Instant::now());
         self.act(effects);
@@ -1381,7 +1468,7 @@ impl App {
                 if system::copy_text(open.pane.window(), &text) {
                     self.say(id, &says);
                 } else {
-                    self.say(id, NOT_COPIED);
+                    self.say(id, NOT_COPIED.s());
                 }
             }
             // Nobody can write there.
@@ -1408,8 +1495,7 @@ impl App {
             None => return false,
             Some(Turn::Not(why)) => self.say(id, &why),
             Some(Turn::Called { name, open }) => {
-                let is = if open { "已打开" } else { "已关闭" };
-                self.say(id, &format!("{is}{name}"));
+                self.say(id, &is_open(name, open));
             }
             Some(Turn::Can { liking, name, open }) => {
                 let how = i64::from(!open);
@@ -1419,8 +1505,7 @@ impl App {
                     pane.like(&window.likings);
                 }
                 pane.rearrange();
-                let is = if open { "已关闭" } else { "已打开" };
-                self.say(id, &format!("{is}{name}"));
+                self.say(id, &is_open(name, !open));
             }
         }
         true
@@ -1452,9 +1537,9 @@ impl App {
                     return;
                 };
                 let says = if system::copy_text(pane.window(), &address.to) {
-                    "已复制网址"
+                    tr!("已复制网址", "Link copied")
                 } else {
-                    NOT_COPIED
+                    NOT_COPIED.s()
                 };
                 self.say(id, says);
             }
@@ -1471,7 +1556,13 @@ impl App {
             Button::Pin => match self.desk.pin(id) {
                 Some(effects) => self.act(effects),
                 None => {
-                    self.say(id, &format!("最多固定 {MOST} 个，请先关闭一个固定的预览"));
+                    self.say(
+                        id,
+                        &trf!(
+                            "最多固定 {MOST} 个，请先关闭一个固定的预览",
+                            "Up to {MOST} previews can be pinned. Close a pinned one first"
+                        ),
+                    );
                 }
             },
             Button::Top => pane.turn_top(),
@@ -1484,9 +1575,9 @@ impl App {
                 let front = self.desk.window(id).and_then(|w| w.front.as_ref());
                 if let Some(path) = front.and_then(|f| f.subject.path.clone()) {
                     let says = if system::copy(pane.window(), &path) {
-                        "已复制路径"
+                        tr!("已复制路径", "Path copied")
                     } else {
-                        NOT_COPIED
+                        NOT_COPIED.s()
                     };
                     self.say(id, says);
                 }
@@ -1701,12 +1792,32 @@ impl App {
             return;
         };
         match open::may(&subject) {
-            Kind::Program => return self.say(id, "预览不会直接执行这种文件"),
+            Kind::Program => {
+                return self.say(
+                    id,
+                    tr!(
+                        "预览不会直接执行这种文件",
+                        "File Preview doesn’t run this type of file"
+                    ),
+                )
+            }
             Kind::Odd => {
-                return self.say(id, "这个文件名会被当成另一个文件，请在文件资源管理器里打开")
+                return self.say(
+                    id,
+                    tr!(
+                        "这个文件名会被当成另一个文件，请在文件资源管理器里打开",
+                        "Windows would take this name for another file. Open it in File Explorer"
+                    ),
+                )
             }
             Kind::Plain if !has_place(&subject) => {
-                return self.say(id, "没有打开：不知道这个文件在哪里")
+                return self.say(
+                    id,
+                    tr!(
+                        "没有打开：不知道这个文件在哪里",
+                        "Couldn’t open. The file’s location isn’t known"
+                    ),
+                )
             }
             Kind::Plain => {}
         }
@@ -1736,16 +1847,34 @@ impl App {
             return;
         };
         match (how, came) {
-            (_, Came::Program) => self.say(id, "预览不会直接执行这种文件"),
+            (_, Came::Program) => self.say(
+                id,
+                tr!(
+                    "预览不会直接执行这种文件",
+                    "File Preview doesn’t run this type of file"
+                ),
+            ),
             // The dialog says so also when nothing was picked.
             (_, Came::Done) => {
                 opening.done = Some((Instant::now(), system::last_input()));
                 return;
             }
             (How::Open, Came::Failed) => {
-                self.say(id, "没有打开：找不到文件，或没有可以打开它的程序");
+                self.say(
+                    id,
+                    tr!(
+                        "没有打开：找不到文件，或没有可以打开它的程序",
+                        "Couldn’t open. The file is missing, or no app can open it"
+                    ),
+                );
             }
-            (How::With, Came::Failed) => self.say(id, "没有打开：无法选择程序"),
+            (How::With, Came::Failed) => self.say(
+                id,
+                tr!(
+                    "没有打开：无法选择程序",
+                    "Couldn’t show the apps to choose from"
+                ),
+            ),
         }
         self.opening = None;
         self.leave();
@@ -1899,7 +2028,7 @@ impl App {
                 let mut new = rows.into_iter().map(|(says, _)| brief(says));
                 let new: Vec<_> = new.by_ref().filter(is_new).collect();
                 if open.read == run && !new.is_empty() {
-                    open.pane.announce(&new.join("。"));
+                    open.pane.announce(&crate::sentences(new));
                 } else if open.was != says {
                     open.pane.announce(&says);
                 }
@@ -1985,6 +2114,15 @@ impl Drop for App {
         for pane in self.open.values().map(|open| &open.pane).chain(&self.spare) {
             pane.end();
         }
+    }
+}
+
+/// What became of the list beside the content.
+fn is_open(name: &str, open: bool) -> String {
+    if open {
+        trf!("已打开{name}", "{name} shown")
+    } else {
+        trf!("已关闭{name}", "{name} hidden")
     }
 }
 
@@ -2210,6 +2348,128 @@ fn beside_the_results_the_last_one_is_read_and_a_window_that_cannot_be_is_told()
     });
 }
 
+#[test]
+fn what_is_open_is_written_anew_in_another_language() {
+    let _windows = test_windows();
+    let subject = Subject {
+        what: crate::desk::What::File,
+        path: Some(r"C:\a.txt".into()),
+        name: "a.txt".into(),
+        title: "a.txt".into(),
+        size: None,
+        modified: None,
+        id: Vec::new(),
+    };
+    APP.with(|slot| {
+        let mut app = slot.borrow_mut();
+        let app = app.as_mut().unwrap();
+        app.words(vec![Word::Order(Order::Beside {
+            number: 1,
+            dark: false,
+            subject,
+        })]);
+        let load = *app.loads.keys().next().unwrap();
+        let about = safe_read::facts::About::File;
+        let card = safe_read::Card::of(Some(Why::Empty), about);
+        let of = |state| View {
+            choice: 1,
+            name: "a.txt".into(),
+            state,
+            actual: None,
+            changed: true,
+            gone: false,
+        };
+        let says = |app: &App| app.open[&BESIDE].pane.says();
+        for state in [State::Fetching, State::Card(card)] {
+            app.words(vec![Word::View(load, of(state))]);
+            app.draw(BESIDE);
+            let before = says(app);
+            assert!(lang::has_chinese(&before), "{before}");
+            lang::with(lang::Lang::En, || app.reword());
+            let after = says(app);
+            assert!(!lang::has_chinese(&after), "{after}");
+            app.reword();
+            assert_eq!(says(app), before, "and back");
+        }
+
+        // What was asked stays, and what was said of what the person just did goes.
+        app.ask(
+            BESIDE,
+            Address {
+                to: "https://a.example".into(),
+                says: vec![body::Remark::Foreign],
+                is_mail: false,
+                not: None,
+            },
+        );
+        app.say(BESIDE, "已复制路径");
+        lang::with(lang::Lang::En, || app.reword());
+        let open = &app.open[&BESIDE];
+        assert!(open.word.is_none() && open.pane.is_asking());
+    });
+}
+
+#[test]
+fn why_nothing_is_beside_the_results_is_said_again_in_another_language() {
+    let said = Rc::new(RefCell::new(Vec::new()));
+    let says = said.clone();
+    let setup = Setup {
+        config: Config::new("unused"),
+        make: Box::new(|_| panic!("there is no file")),
+        opener: PathBuf::new(),
+        open: "",
+        said: Box::new(move |s| says.borrow_mut().push(s)),
+    };
+    let _windows = Windows::new(setup).unwrap().0;
+    APP.with(|slot| {
+        let mut app = slot.borrow_mut();
+        let app = app.as_mut().unwrap();
+        app.not_beside(Unseen::Reading("x".into()));
+        let trouble = |said: Vec<Said>| match &said[..] {
+            [Said::NotBeside { number: 0, trouble }] => trouble.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(trouble(said.take()), "无法读取文件：x");
+        lang::with(lang::Lang::En, || app.reword());
+        assert_eq!(trouble(said.take()), "Couldn’t read the file: x");
+        app.words(vec![Word::Order(Order::BesideOver)]);
+        app.reword();
+        assert_eq!(said.take(), [], "nobody wants to know any more");
+    });
+}
+
+#[test]
+fn a_window_nobody_sees_yet_comes_in_the_other_language() {
+    let _windows = test_windows();
+    APP.with(|slot| {
+        let mut app = slot.borrow_mut();
+        let app = app.as_mut().unwrap();
+        let subject = Subject {
+            what: crate::desk::What::File,
+            path: Some(r"C:\a.txt".into()),
+            name: "a.txt".into(),
+            title: "a.txt".into(),
+            size: None,
+            modified: None,
+            id: Vec::new(),
+        };
+        let now = Instant::now();
+        app.desk.show(subject, 1, Some(now), now);
+        let id = app.desk.active().unwrap();
+        app.make(id);
+        app.stand();
+        let pane = app.open[&id].pane.clone();
+        assert!(lang::has_chinese(&pane.says()));
+        lang::with(lang::Lang::En, || {
+            app.reword();
+            let effects = app.desk.tick(app.desk.due().unwrap());
+            app.act(effects);
+            assert!(!lang::has_chinese(&pane.says()), "{}", pane.says());
+        });
+        pane.end();
+    });
+}
+
 /// All that is written around the content.
 fn text(window: &Window, subject: &Subject, view: &View, is_full: bool) -> Text {
     let mut notes = view.notes();
@@ -2223,7 +2483,13 @@ fn text(window: &Window, subject: &Subject, view: &View, is_full: bool) -> Text 
         State::Content(_) => {}
     }
     if window.total > 1 {
-        let total = format!("已选取 {} 个项目，这是第一个", window.total);
+        let total = trf!(
+            zh: ("已选取 {} 个项目，这是第一个", window.total),
+            en: (
+                "{} selected. This is the first one.",
+                lang::count(window.total, "item", "items")
+            ),
+        );
         notes.insert(0, total);
     }
     let path = match &subject.path {

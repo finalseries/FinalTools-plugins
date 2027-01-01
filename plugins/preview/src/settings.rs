@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lang::{tr, trf};
 use preview_window::desk::Likings;
 use serde::{Deserialize, Serialize};
 
@@ -49,9 +50,83 @@ impl Default for Settings {
     }
 }
 
+/// Why something is not set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    Empty,
+    Long,
+    Forbidden(char),
+    Dot,
+    /// This one is in the list.
+    There(String),
+    Full,
+    /// The file could not be read before, and can be now.
+    Back,
+    Unread,
+    /// For this reason of Windows'.
+    Unsaved(i32),
+    Large,
+}
+
+impl Refused {
+    pub fn text(&self) -> String {
+        let text = match self {
+            Refused::Empty => tr!(
+                "请输入扩展名，例如 mp4",
+                "Enter a file extension, such as mp4"
+            ),
+            Refused::Long => {
+                return trf!(
+                    "扩展名最多 {LONG} 个字符",
+                    "File extensions can be up to {LONG} characters"
+                )
+            }
+            Refused::Forbidden(c) if c.is_control() => tr!(
+                "扩展名里有看不见的字符",
+                "The file extension has a character that can’t be seen"
+            ),
+            Refused::Forbidden(bad) => {
+                return trf!(
+                    "扩展名里不能有 {bad}",
+                    "File extensions can’t contain {bad}"
+                )
+            }
+            Refused::Dot => tr!(
+                "只写最后一个点后面的部分，例如 gz",
+                "Enter only the part after the last period, such as gz"
+            ),
+            Refused::There(name) => {
+                return trf!("{name} 已经在清单里", "{name} is already in the list")
+            }
+            Refused::Full => {
+                return trf!(
+                    "最多 {MANY} 项，请先移除不需要的",
+                    "The list can have up to {MANY} types. Remove one first"
+                )
+            }
+            Refused::Back => tr!("设置文件可以读取了，已恢复原来的设置，请再改一次", "The settings file can be read again, and your settings are back. Make the change again"),
+            Refused::Unread => tr!(
+                "设置文件打不开，没有保存。请稍后再试",
+                "Couldn’t open the settings file, so nothing was saved. Try again later"
+            ),
+            Refused::Unsaved(code) => {
+                return trf!(
+                    "设置没有保存（错误 {code}）",
+                    "The settings weren’t saved (error {code})"
+                )
+            }
+            Refused::Large => tr!(
+                "设置太多，没有保存",
+                "There are too many settings, so they weren’t saved"
+            ),
+        };
+        text.into()
+    }
+}
+
 impl Settings {
     /// By the id of what it is switched with.
-    pub fn switch(&mut self, id: &str, on: bool) -> Result<(), String> {
+    pub fn switch(&mut self, id: &str, on: bool) -> Result<(), Refused> {
         match id {
             panel::ON => self.on = on,
             panel::HOLD => self.hold = on,
@@ -62,33 +137,29 @@ impl Settings {
     }
 
     /// `written` is as the person wrote it. Says why not, if so.
-    pub fn add(&mut self, written: &str) -> Result<(), String> {
+    pub fn add(&mut self, written: &str) -> Result<(), Refused> {
         let name = written.trim();
         let name = name.strip_prefix('.').unwrap_or(name).trim();
         let name = name.to_lowercase();
         let forbidden = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
         if name.is_empty() {
-            return Err("请输入扩展名，例如 mp4".into());
+            return Err(Refused::Empty);
         }
         if name.chars().count() > LONG {
-            return Err(format!("扩展名最多 {LONG} 个字符"));
+            return Err(Refused::Long);
         }
         if let Some(bad) = name.chars().find(|&c| forbidden(c)) {
-            return Err(if bad.is_control() {
-                "扩展名里有看不见的字符".into()
-            } else {
-                format!("扩展名里不能有 {bad}")
-            });
+            return Err(Refused::Forbidden(bad));
         }
         // What is before it would never be looked at.
         if name.contains('.') {
-            return Err("只写最后一个点后面的部分，例如 gz".into());
+            return Err(Refused::Dot);
         }
         if self.skip.contains(&name) {
-            return Err(format!("{name} 已经在清单里"));
+            return Err(Refused::There(name));
         }
         if self.skip.len() >= MANY {
-            return Err(format!("最多 {MANY} 项，请先移除不需要的"));
+            return Err(Refused::Full);
         }
         self.skip.push(name);
         Ok(())
@@ -197,35 +268,35 @@ impl Store {
     /// Changes what is set and keeps it, both or neither. Says why not, if so.
     pub fn change(
         &mut self,
-        how: impl FnOnce(&mut Settings) -> Result<(), String>,
-    ) -> Result<(), String> {
+        how: impl FnOnce(&mut Settings) -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
         self.keep(how, self.damaged.clone())
     }
 
     /// The person has seen that the file was damaged.
-    pub fn seen(&mut self) -> Result<(), String> {
+    pub fn seen(&mut self) -> Result<(), Refused> {
         self.keep(|_| Ok(()), None)
     }
 
     fn keep(
         &mut self,
-        how: impl FnOnce(&mut Settings) -> Result<(), String>,
+        how: impl FnOnce(&mut Settings) -> Result<(), Refused>,
         damaged: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refused> {
         if !self.known {
             self.look();
             // Also when it can be read now: what the person saw was not what is in it.
             return Err(if self.known {
-                "设置文件可以读取了，已恢复原来的设置，请再改一次".into()
+                Refused::Back
             } else {
-                "设置文件打不开，没有保存。请稍后再试".into()
+                Refused::Unread
             });
         }
         let mut new = self.now.clone();
         how(&mut new)?;
         write(&self.file, &new, damaged.as_ref()).map_err(|e| match e.raw_os_error() {
-            Some(code) => format!("设置没有保存（错误 {code}）"),
-            None => "设置太多，没有保存".into(),
+            Some(code) => Refused::Unsaved(code),
+            None => Refused::Large,
         })?;
         (self.now, self.damaged) = (new, damaged);
         Ok(())
@@ -486,6 +557,27 @@ mod tests {
             settings.add(&format!("x{n}")).unwrap();
         }
         assert_eq!(settings.skip.len(), 200);
-        assert!(settings.add("one-more").unwrap_err().contains("200"));
+        assert!(settings.add("one-more").unwrap_err().text().contains("200"));
+    }
+
+    #[test]
+    fn why_something_is_not_set_is_said_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            for refused in [
+                Refused::Empty,
+                Refused::Long,
+                Refused::Forbidden('*'),
+                Refused::Forbidden('\u{7}'),
+                Refused::Dot,
+                Refused::There("mp4".into()),
+                Refused::Full,
+                Refused::Back,
+                Refused::Unread,
+                Refused::Unsaved(5),
+                Refused::Large,
+            ] {
+                assert!(!lang::has_chinese(&refused.text()), "{refused:?}");
+            }
+        });
     }
 }

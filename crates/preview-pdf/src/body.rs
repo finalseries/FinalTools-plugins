@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use preview_window::body::{
     self, Area, Did, Field, Hand, Lock, Motion, New, Own, Side, NOTCH, OWN,
 };
@@ -44,22 +45,33 @@ const INK: Color = Color(0x55, 0x55, 0x55);
 /// How large a page is taken to be of which only that is not known.
 const PLAIN: (f64, f64) = (595.0, 842.0);
 
-const BUTTONS: [(&str, &str); 6] = [
-    ("缩小（-）", "\u{E71F}"),
-    ("放大（+）", "\u{E8A3}"),
-    ("适应宽度（0）", "\u{E799}"),
-    ("原始大小（1）", "1:1"),
-    ("适应整页（2）", "\u{E9A6}"),
-    ("转到页（Ctrl+G）", "\u{E7C3}"),
+const BUTTONS: [(Text, &str); 6] = [
+    (Text::new("缩小（-）", "Zoom Out (-)"), "\u{E71F}"),
+    (Text::new("放大（+）", "Zoom In (+)"), "\u{E8A3}"),
+    (Text::new("适应宽度（0）", "Fit Width (0)"), "\u{E799}"),
+    (Text::new("原始大小（1）", "Actual Size (1)"), "1:1"),
+    (Text::new("适应整页（2）", "Fit Page (2)"), "\u{E9A6}"),
+    (
+        Text::new("转到页（Ctrl+G）", "Go to Page (Ctrl+G)"),
+        "\u{E7C3}",
+    ),
 ];
 const GO: usize = 5;
 
-const LOCKED: &str = "这个 PDF 需要密码才能打开，请在下面输入";
+const LOCKED: Text = Text::new(
+    "这个 PDF 需要密码才能打开，请在下面输入",
+    "This PDF needs a password. Enter it below.",
+);
 /// Where nothing can be written.
-const LOCKED_HERE: &str = "这个 PDF 需要密码才能打开，这里不能输入密码，请打开文件查看";
+const LOCKED_HERE: Text = Text::new(
+    "这个 PDF 需要密码才能打开，这里不能输入密码，请打开文件查看",
+    "This PDF needs a password, and it can’t be entered here. Open the file to view it.",
+);
 /// So many characters of a password can be written.
 const LETTERS: usize = 127;
-const WRONG: &str = "密码不正确，请重新输入";
+const WRONG: Text = Text::new("密码不正确，请重新输入", "Incorrect password. Try again");
+
+const OPENING: Text = Text::new("正在打开…", "Opening…");
 
 /// The list of the pages, and what there is in an entry around the page and below it, all in units.
 const SIDE: i32 = 180;
@@ -68,7 +80,10 @@ const INSIDE: f32 = 6.0;
 const LABEL: f32 = 22.0;
 /// The window has so much between two entries.
 const BETWEEN: f32 = 4.0;
-const BROKEN: &str = "文件损坏，没有可以显示的页";
+const BROKEN: Text = Text::new(
+    "文件损坏，没有可以显示的页",
+    "The file is damaged and has no pages to show.",
+);
 
 /// Whether that is what this shows.
 pub fn is_pdf(content: &Content) -> bool {
@@ -123,7 +138,35 @@ enum Shows {
 struct Asks {
     text: String,
     /// What is wrong with it.
-    says: Option<String>,
+    wrong: Option<Wrong>,
+}
+
+/// What is wrong with the number of a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrong {
+    NoNumber,
+    /// There are so many.
+    Over(usize),
+    /// It is not known how many there are, but no more than these are shown.
+    OverAll,
+}
+
+/// What there is to say where the password is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Word {
+    #[default]
+    Nothing,
+    /// More was written than these bytes, which is all that counts.
+    Long(usize),
+    Opening,
+    /// None was written.
+    Empty,
+    Wrong,
+    /// Nothing opens it any more, for what [`Body::over`] says.
+    Closed,
+    Late,
+    Memory,
+    Broke,
 }
 
 pub struct Body {
@@ -139,8 +182,8 @@ pub struct Body {
     /// Nothing more comes, and why.
     over: Option<Option<Reason>>,
     goal: Cell<Option<Goal>>,
-    /// The one that was written is not there after all: what is still to be said of that.
-    missing: Option<String>,
+    /// The one that was written is not there after all, which is still to be said.
+    missing: Option<usize>,
     asks: Option<Asks>,
     /// What is waited for, since when, and when it was looked for last.
     asked: Vec<Draw>,
@@ -152,7 +195,7 @@ pub struct Body {
     asked_thumbs: Vec<Draw>,
     news: u64,
     /// What there is to say where the password is written, and whether it is tried now.
-    says: String,
+    word: Word,
     tries: bool,
     /// What came of something while nobody asked for that.
     late: Option<Did>,
@@ -196,7 +239,7 @@ impl Body {
             high_thumb: fit(PLAIN).1 as f32,
             asked_thumbs: Vec::new(),
             news: 0,
-            says: String::new(),
+            word: Word::Nothing,
             tries: false,
             late: None,
             is_new: Cell::new(true),
@@ -303,14 +346,27 @@ impl Body {
 
     fn arrive_or_say(&mut self) {
         if let Some(page) = self.arrive() {
-            let page = number(page + 1);
-            // Of a file that was not read to its end nobody knows what else is in there.
-            self.missing = Some(if self.about.is_whole {
-                let count = number(self.pages.len());
-                format!("没有第 {page} 页，共 {count} 页。没有翻页")
-            } else {
-                format!("读取已停止，无法确认有没有第 {page} 页。没有翻页")
-            });
+            self.missing = Some(page);
+        }
+    }
+
+    fn says_missing(&self, page: usize) -> String {
+        let page = number(page + 1);
+        // Of a file that was not read to its end nobody knows what else is in there.
+        if self.about.is_whole {
+            let count = self.pages.len();
+            trf!(
+                zh: ("没有第 {page} 页，共 {} 页。没有翻页", number(count)),
+                en: (
+                    "There’s no page {page}. This PDF has {}. The page didn’t change",
+                    lang::count(count, "page", "pages")
+                ),
+            )
+        } else {
+            trf!(
+                "读取已停止，无法确认有没有第 {page} 页。没有翻页",
+                "Reading stopped before page {page} was found. The page didn’t change"
+            )
         }
     }
 
@@ -332,7 +388,7 @@ impl Body {
                 self.arrive_or_say();
                 did = more(did, Did::Redraw);
                 if std::mem::take(&mut self.tries) {
-                    did = self.wrong(self.closed());
+                    did = self.wrong(Word::Closed);
                 }
             }
         }
@@ -410,32 +466,66 @@ impl Body {
     fn tried(&mut self, failed: Option<Failed>, said: Option<Said>) -> Did {
         self.tries = false;
         match (failed, said) {
-            (None, Some(Said::Wrong)) => self.wrong(WRONG.into()),
+            (None, Some(Said::Wrong)) => self.wrong(Word::Wrong),
             (None, Some(said @ (Said::Pages { .. } | Said::Broken))) => {
                 self.shows = Shows::Pages;
-                self.says.clear();
+                self.word = Word::Nothing;
                 self.hear(said);
                 if self.shows == Shows::Broken {
                     return Did::Aloud(BROKEN.into());
                 }
-                Did::Aloud(format!("已打开。{}", self.here()))
+                Did::Aloud(trf!("已打开。{}", "Opened. {}", self.here()))
             }
-            (Some(Failed::Late), _) => self.wrong("没有打开：处理超过 8 秒".into()),
-            (Some(Failed::Memory), _) => self.wrong("没有打开：需要的内存超过上限".into()),
-            _ => self.wrong("没有打开：处理这个文件时出错".into()),
+            (Some(Failed::Late), _) => self.wrong(Word::Late),
+            (Some(Failed::Memory), _) => self.wrong(Word::Memory),
+            _ => self.wrong(Word::Broke),
         }
     }
 
-    fn wrong(&mut self, says: String) -> Did {
-        self.says.clone_from(&says);
-        Did::Wrong(says)
+    fn wrong(&mut self, word: Word) -> Did {
+        self.word = word;
+        Did::Wrong(self.says_word())
+    }
+
+    /// What is said where the password is written.
+    fn says_word(&self) -> String {
+        match self.word {
+            Word::Nothing => String::new(),
+            Word::Long(most) => trf!(
+                "超出 {most} 字节的部分依标准忽略",
+                "Anything after {most} bytes is ignored, as the PDF standard says"
+            ),
+            Word::Opening => OPENING.into(),
+            Word::Empty => tr!("请先输入密码", "Enter the password first").into(),
+            Word::Wrong => WRONG.into(),
+            Word::Closed => self.closed(),
+            Word::Late => tr!(
+                "没有打开：处理超过 8 秒",
+                "Couldn’t open. It took more than 8 seconds"
+            )
+            .into(),
+            Word::Memory => tr!(
+                "没有打开：需要的内存超过上限",
+                "Couldn’t open. It needs too much memory"
+            )
+            .into(),
+            Word::Broke => tr!(
+                "没有打开：处理这个文件时出错",
+                "Couldn’t open. Something went wrong with this file"
+            )
+            .into(),
+        }
     }
 
     /// Why no password opens it any more.
     fn closed(&self) -> String {
         match self.over.flatten() {
-            Some(reason) => format!("没有打开：{}", reason.text()),
-            None => "没有打开：文件已更改或已不在原来的位置，请重新加载".into(),
+            Some(reason) => trf!("没有打开：{}", "Couldn’t open. {}", reason.text()),
+            None => tr!(
+                "没有打开：文件已更改或已不在原来的位置，请重新加载",
+                "Couldn’t open. The file has changed or moved. Reload it"
+            )
+            .into(),
         }
     }
 
@@ -548,7 +638,7 @@ impl Body {
         }
         self.asks.get_or_insert_with(|| Asks {
             text: (self.place.borrow().current() + 1).to_string(),
-            says: None,
+            wrong: None,
         });
         Did::Field
     }
@@ -568,9 +658,17 @@ impl Body {
         if let Some(not) = self.held.not(page, size) {
             let why = match not {
                 Not::Lost(lost) => of_lost(lost),
-                Not::Failed(Failed::Late) => "这一页处理超过 8 秒，没有显示".into(),
+                Not::Failed(Failed::Late) => tr!(
+                    "这一页处理超过 8 秒，没有显示",
+                    "This page took more than 8 seconds, so it isn’t shown."
+                )
+                .into(),
                 Not::Failed(Failed::Memory) => of_lost(Lost::Memory),
-                Not::Failed(Failed::Broke) => "这一页无法处理，没有显示".into(),
+                Not::Failed(Failed::Broke) => tr!(
+                    "这一页无法处理，没有显示",
+                    "This page couldn’t be processed, so it isn’t shown."
+                )
+                .into(),
             };
             return Some((why, None));
         }
@@ -580,8 +678,16 @@ impl Body {
             return None;
         }
         let why = match over {
-            Some(reason) => format!("没有载入这一页：{}", reason.text()),
-            None => "文件已更改或已不在原来的位置，没有载入这一页".into(),
+            Some(reason) => trf!(
+                "没有载入这一页：{}",
+                "This page wasn’t loaded. {}",
+                reason.text()
+            ),
+            None => tr!(
+                "文件已更改或已不在原来的位置，没有载入这一页",
+                "The file has changed or moved, so this page wasn’t loaded."
+            )
+            .into(),
         };
         Some((why, Some(gaps)))
     }
@@ -591,12 +697,12 @@ impl Body {
         let place = self.place.borrow();
         let page = number(place.current() + 1);
         let of = match self.count() {
-            Some(count) => format!("第 {page} 页，共 {} 页", number(count)),
-            None => format!("第 {page} 页"),
+            Some(count) => trf!("第 {page} 页，共 {} 页", "Page {page} of {}", number(count)),
+            None => trf!("第 {page} 页", "Page {page}"),
         };
         // Nobody knows how large it is before it was drawn.
         if self.is_drawn.get() {
-            format!("{of}，{}", place.percent())
+            trf!("{of}，{}", "{of}, {}", place.percent())
         } else {
             of
         }
@@ -666,7 +772,7 @@ impl Body {
             }
             is_clear = false;
             if there.is_empty() && self.is_long.get() {
-                let says = format!("第 {} 页", number(page + 1));
+                let says = trf!("第 {} 页", "Page {}", number(page + 1));
                 let w = to.width(&says);
                 let x = inside.x + ((inside.w - w) / 2.0).max(0.0);
                 to.within(inside, || {
@@ -751,10 +857,19 @@ fn weight(did: &Did) -> u8 {
 fn of_lost(lost: Lost) -> String {
     let points = |n: f64| number(n.ceil().min(1e15) as usize);
     match lost {
-        Lost::Damaged => "这一页已损坏，没有显示".into(),
-        Lost::Memory => "这一页需要的内存超过上限，没有显示".into(),
-        Lost::Large(w, h) => format!(
+        Lost::Damaged => tr!(
+            "这一页已损坏，没有显示",
+            "This page is damaged, so it isn’t shown."
+        )
+        .into(),
+        Lost::Memory => tr!(
+            "这一页需要的内存超过上限，没有显示",
+            "This page needs too much memory, so it isn’t shown."
+        )
+        .into(),
+        Lost::Large(w, h) => trf!(
             "这一页太大，没有显示：{} × {} 点，最多 {} 点",
+            "This page is too large to show: {} × {} points. The limit is {} points.",
             points(w),
             points(h),
             points(POINTS)
@@ -778,6 +893,7 @@ fn number(n: usize) -> String {
 /// The number that is written there, also with the digits an input method makes.
 fn read(text: &str) -> Option<usize> {
     let plain = |c: char| match c {
+        // One language: digits as an input method writes them.
         '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32),
         _ => Some(c),
     };
@@ -803,7 +919,7 @@ fn thumb(place: &Place, high: f32) -> Option<(f32, f32)> {
 /// In place of a page: which one, and why it is not there.
 fn missing(to: &Painter, at: Area, page: usize, why: &str) {
     let w = (at.w - 24.0).max(1.0);
-    let name = format!("第 {} 页", number(page + 1));
+    let name = trf!("第 {} 页", "Page {}", number(page + 1));
     let (first, then) = (
         to.height(&name, Style::Plain, w),
         to.height(why, Style::Plain, w),
@@ -857,11 +973,11 @@ impl body::Body for Body {
         self.high.set(area.h);
         self.stand(room(to, area), to.scale().into());
         let says = match self.shows {
-            Shows::Pages if self.hides() => "正在载入…",
+            Shows::Pages if self.hides() => tr!("正在载入…", "Loading…"),
             Shows::Pages => return self.paint(to, area),
-            Shows::Locked(_) if self.beside => LOCKED_HERE,
-            Shows::Locked(_) => LOCKED,
-            Shows::Broken => BROKEN,
+            Shows::Locked(_) if self.beside => LOCKED_HERE.s(),
+            Shows::Locked(_) => LOCKED.s(),
+            Shows::Broken => BROKEN.s(),
         };
         let (x, w) = (area.x + 24.0, (area.w - 48.0).max(1.0));
         let h = to.height(says, Style::Plain, w);
@@ -879,15 +995,17 @@ impl body::Body for Body {
             Shows::Locked(_) if self.beside => return LOCKED_HERE.into(),
             Shows::Locked(_) => return LOCKED.into(),
             Shows::Broken => return BROKEN.into(),
-            Shows::Pages if self.hides() => return "PDF 文档。正在载入".into(),
+            Shows::Pages if self.hides() => {
+                return tr!("PDF 文档。正在载入", "PDF document. Loading").into()
+            }
             Shows::Pages => {}
         }
-        let mut says = format!("PDF 文档。{}", self.here());
+        let mut says = trf!("PDF 文档。{}", "PDF document. {}", self.here());
         let page = self.place.borrow().current();
         if let Some(why) = self.why(page) {
-            says = format!("{says}。{why}");
+            says = safe_read::sentences(&says, &why);
         } else if self.unsure.contains(&page) {
-            says = format!("{says}。{UNSURE}");
+            says = safe_read::sentences(&says, &UNSURE);
         }
         says
     }
@@ -900,10 +1018,7 @@ impl body::Body for Body {
         let unit = place.unit() as f32;
         let row = |page: usize| {
             let (part, corner) = (place.part(page)?, place.corner(page));
-            let mut says = format!("第 {} 页", number(page + 1));
-            if let Some(why) = self.why(page) {
-                says = format!("{says}。{why}");
-            }
+            let says = self.entry(page);
             let at = Area {
                 x: (corner.0 + i64::from(part.at.0)) as f32 / unit,
                 y: (corner.1 + i64::from(part.at.1)) as f32 / unit,
@@ -995,10 +1110,17 @@ impl body::Body for Body {
             return Vec::new();
         }
         let how = self.place.borrow().how();
-        let own = |(n, (name, sign)): (usize, (&str, _))| {
+        let own = |(n, (name, sign)): (usize, (Text, _))| {
             let is_fit = n == 2 && how == How::Width || n == 4 && how == How::Whole;
             Own {
-                name: format!("{name}{}", if is_fit { "：使用中" } else { "" }),
+                name: format!(
+                    "{name}{}",
+                    if is_fit {
+                        tr!("：使用中", ": On")
+                    } else {
+                        ""
+                    }
+                ),
                 sign,
                 on: is_fit || n == GO && self.asks.is_some(),
             }
@@ -1029,23 +1151,36 @@ impl body::Body for Body {
 
     fn field(&self) -> Option<Field> {
         let asks = self.asks.as_ref()?;
-        let says = asks.says.clone().unwrap_or_else(|| match self.count() {
-            Some(count) => format!("共 {} 页", number(count)),
-            None => String::new(),
-        });
+        let says = match (asks.wrong, self.count()) {
+            (Some(Wrong::NoNumber), _) => tr!("请输入数字", "Enter a number").into(),
+            (Some(Wrong::Over(count)), _) => {
+                trf!("只有 1–{} 页", "Pages 1–{} only", number(count))
+            }
+            (Some(Wrong::OverAll), _) => {
+                trf!("只能输入 1–{}", "Enter 1–{}", number(PAGES))
+            }
+            (None, Some(count)) => trf!(
+                zh: ("共 {} 页", number(count)),
+                en: ("{}", lang::count(count, "page", "pages")),
+            ),
+            (None, None) => String::new(),
+        };
         let own = |name: &str, sign| Own {
             name: name.into(),
             sign,
             on: false,
         };
         Some(Field {
-            name: "页码",
+            name: tr!("页码", "Page number"),
             sign: "\u{E7C3}",
             text: asks.text.clone(),
             says,
             buttons: vec![
-                own("转到这一页（Enter）", "\u{E72A}"),
-                own("取消（Esc）", "\u{E711}"),
+                own(
+                    tr!("转到这一页（Enter）", "Go to This Page (Enter)"),
+                    "\u{E72A}",
+                ),
+                own(tr!("取消（Esc）", "Cancel (Esc)"), "\u{E711}"),
             ],
         })
     }
@@ -1053,7 +1188,7 @@ impl body::Body for Body {
     fn written(&mut self, text: &str) -> Did {
         match &mut self.asks {
             Some(asks) if asks.text != text => {
-                (asks.text, asks.says) = (text.into(), None);
+                (asks.text, asks.wrong) = (text.into(), None);
                 Did::Redraw
             }
             _ => Did::Nothing,
@@ -1065,14 +1200,22 @@ impl body::Body for Body {
         let not = match self.shows {
             Shows::Broken => return None,
             Shows::Locked(_) if self.beside => return None,
-            Shows::Locked(_) => Some("输入密码后才有缩略图"),
-            Shows::Pages if is_one && self.waits_for_more() => Some("还没有读到其他页"),
-            Shows::Pages if is_one => Some("只有一页，没有缩略图可选"),
+            Shows::Locked(_) => Some(tr!(
+                "输入密码后才有缩略图",
+                "Enter the password to see thumbnails"
+            )),
+            Shows::Pages if is_one && self.waits_for_more() => {
+                Some(tr!("还没有读到其他页", "No other pages have loaded yet"))
+            }
+            Shows::Pages if is_one => Some(tr!(
+                "只有一页，没有缩略图可选",
+                "This PDF has only one page, so there are no thumbnails"
+            )),
             Shows::Pages => None,
         };
         let is_there = !self.pages.is_empty() && !self.hides();
         Some(Side {
-            name: "缩略图",
+            name: tr!("缩略图", "Thumbnails"),
             liking: LIKING,
             width: SIDE,
             entry: self.high_thumb.ceil() + 2.0 * INSIDE + LABEL + BETWEEN,
@@ -1085,8 +1228,11 @@ impl body::Body for Body {
     }
 
     fn entry(&self, n: usize) -> String {
-        let why = self.why(n).map(|why| format!("。{why}"));
-        format!("第 {} 页{}", number(n + 1), why.unwrap_or_default())
+        let page = trf!("第 {} 页", "Page {}", number(n + 1));
+        match self.why(n) {
+            Some(why) => safe_read::sentences(&page, &why),
+            None => page,
+        }
     }
 
     fn draw_entry(&self, to: &Painter, n: usize, area: Area, with: Color) {
@@ -1131,8 +1277,8 @@ impl body::Body for Body {
                 draw(to, piece, corner, size, EVERY);
                 return;
             }
-            None if is_lost => "无法显示",
-            None if self.over.is_some() => "没有载入",
+            None if is_lost => tr!("无法显示", "Can’t be shown"),
+            None if self.over.is_some() => tr!("没有载入", "Not loaded"),
             None => return to.fill(at, PAPER),
         };
         to.fill(at, to.look.back);
@@ -1155,8 +1301,8 @@ impl body::Body for Body {
 
     fn lock(&self) -> Option<Lock> {
         matches!(self.shows, Shows::Locked(_)).then(|| Lock {
-            name: "密码",
-            says: self.says.clone(),
+            name: tr!("密码", "Password"),
+            says: self.says_word(),
             most: LETTERS,
             is_busy: self.tries,
         })
@@ -1169,15 +1315,15 @@ impl body::Body for Body {
         if self.tries {
             return Did::Nothing;
         }
-        let says = if crypt::over(secret, most) > 0 {
-            format!("超出 {most} 字节的部分依标准忽略")
+        let word = if crypt::over(secret, most) > 0 {
+            Word::Long(most)
         } else {
-            String::new()
+            Word::Nothing
         };
-        if self.says == says {
+        if self.word == word {
             return Did::Nothing;
         }
-        self.says = says;
+        self.word = word;
         Did::Redraw
     }
 
@@ -1187,14 +1333,14 @@ impl body::Body for Body {
             return Did::Nothing;
         }
         if secret.is_empty() {
-            return self.wrong("请先输入密码".into());
+            return self.wrong(Word::Empty);
         }
         let Some(book) = self.book.as_ref().filter(|_| self.over.is_none()) else {
-            return self.wrong(self.closed());
+            return self.wrong(Word::Closed);
         };
         book.want(vec![unlock(secret)]);
         self.tries = true;
-        self.says = "正在打开…".into();
+        self.word = Word::Opening;
         Did::Redraw
     }
 
@@ -1204,20 +1350,33 @@ impl body::Body for Body {
             return Did::Nothing;
         };
         let count = self.count();
-        let (short, says) = match (read(&asks.text), count) {
-            (None, _) => ("请输入数字".into(), "请输入数字。没有翻页".into()),
+        let (wrong, says) = match (read(&asks.text), count) {
+            (None, _) => (
+                Wrong::NoNumber,
+                tr!(
+                    "请输入数字。没有翻页",
+                    "Enter a number. The page didn’t change"
+                )
+                .into(),
+            ),
             (Some(n), Some(count)) if n == 0 || n > count => {
-                let count = number(count);
+                let most = number(count);
                 (
-                    format!("只有 1–{count} 页"),
-                    format!("没有这一页，请输入 1 到 {count}。没有翻页"),
+                    Wrong::Over(count),
+                    trf!(
+                        "没有这一页，请输入 1 到 {most}。没有翻页",
+                        "Enter a page number from 1 to {most}. The page didn’t change"
+                    ),
                 )
             }
             (Some(n), None) if n == 0 || n > PAGES => {
                 let most = number(PAGES);
                 (
-                    "没有这一页".into(),
-                    format!("没有这一页，最多到第 {most} 页。没有翻页"),
+                    Wrong::OverAll,
+                    trf!(
+                        "没有这一页，最多到第 {most} 页。没有翻页",
+                        "Enter a page number from 1 to {most}. The page didn’t change"
+                    ),
                 )
             }
             (Some(n), _) => {
@@ -1227,7 +1386,7 @@ impl body::Body for Body {
             }
         };
         if let Some(asks) = &mut self.asks {
-            asks.says = Some(short);
+            asks.wrong = Some(wrong);
         }
         Did::Aloud(says)
     }
@@ -1239,18 +1398,35 @@ impl body::Body for Body {
         let place = self.place.borrow();
         let page = place.current();
         let mut line = match self.count() {
-            Some(count) => format!("第 {} / {} 页", number(page + 1), number(count)),
-            None => format!("第 {} 页", number(page + 1)),
+            Some(count) => trf!(
+                "第 {} / {} 页",
+                "Page {} of {}",
+                number(page + 1),
+                number(count)
+            ),
+            None => trf!("第 {} 页", "Page {}", number(page + 1)),
         };
         line = format!("{line} · {}", place.percent());
         if let Some(goal) = self.goal.get().filter(|goal| goal.why == Why::Asked) {
-            line = format!("{line} · 正在找第 {} 页…", number(goal.page + 1));
+            line = trf!(
+                "{line} · 正在找第 {} 页…",
+                "{line} · Finding page {}…",
+                number(goal.page + 1)
+            );
         } else if self.is_long.get() {
-            line.push_str(" · 正在载入…");
+            line.push_str(tr!(" · 正在载入…", " · Loading…"));
         } else if self.unsure.contains(&page) {
             line = format!("{line} · {UNSURE}");
         }
         line
+    }
+
+    fn language(&mut self) {
+        // What came of something and is still to be said.
+        self.late = self.late.take().map(|did| match did {
+            Did::Wrong(_) => Did::Wrong(self.says_word()),
+            _ => Did::Aloud(self.says()),
+        });
     }
 
     fn notes(&self) -> Vec<String> {
@@ -1262,25 +1438,50 @@ impl body::Body for Body {
         match about.total {
             Some(total) if about.is_whole && total > PAGES as u64 => {
                 let total = number(usize::try_from(total).unwrap_or(usize::MAX));
-                notes.push(format!(
+                notes.push(trf!(
                     "只显示了一部分：前 {} 页，共 {total} 页",
+                    "Showing only the first {} of {total} pages.",
                     number(there)
                 ));
             }
-            None if about.is_whole => notes.push("文件不完整，总页数未知".into()),
+            None if about.is_whole => notes.push(
+                tr!(
+                    "文件不完整，总页数未知",
+                    "The file is incomplete, and the number of pages is unknown."
+                )
+                .into(),
+            ),
             _ if about.is_damaged => {
-                notes.push("文件不完整，有些内容已损坏或缺少".into());
+                notes.push(
+                    tr!(
+                        "文件不完整，有些内容已损坏或缺少",
+                        "The file is incomplete. Some of its content is damaged or missing."
+                    )
+                    .into(),
+                );
             }
             _ => {}
         }
         if self.over.is_some() && !about.is_whole {
-            notes.push("没有读到后面的页".into());
+            notes.push(tr!("没有读到后面的页", "Later pages weren’t loaded.").into());
         }
         if about.is_dynamic {
-            notes.push("不支持动态表单，显示的是文件里附带的页面".into());
+            notes.push(
+                tr!(
+                    "不支持动态表单，显示的是文件里附带的页面",
+                    "Dynamic forms aren’t supported. The pages saved in the file are shown."
+                )
+                .into(),
+            );
         }
         if about.has_files {
-            notes.push("含有附件，未打开".into());
+            notes.push(
+                tr!(
+                    "含有附件，未打开",
+                    "This PDF has attachments. They weren’t opened."
+                )
+                .into(),
+            );
         }
         notes
     }
@@ -1325,8 +1526,8 @@ impl body::Body for Body {
             self.is_long.set(true);
             did = more(did, Did::Frame);
         }
-        if let Some(says) = self.missing.take() {
-            return Did::Say(says);
+        if let Some(page) = self.missing.take() {
+            return Did::Say(self.says_missing(page));
         }
         if self.changed.is_some_and(|at| now >= at + STILL) {
             self.changed = None;
@@ -1336,8 +1537,10 @@ impl body::Body for Body {
             };
             if self.told.replace(Some(here)) != Some(here) {
                 let page = self.place.borrow().current();
-                let why = self.why(page).map(|why| format!("。{why}"));
-                return Did::Aloud(self.here() + &why.unwrap_or_default());
+                return Did::Aloud(match self.why(page) {
+                    Some(why) => safe_read::sentences(&self.here(), &why),
+                    None => self.here(),
+                });
             }
         }
         did
@@ -1368,7 +1571,7 @@ impl body::Body for Body {
     }
 }
 
-const UNSURE: &str = "这一页可能不完整";
+const UNSURE: Text = Text::new("这一页可能不完整", "This page may be incomplete");
 /// More room than any window has.
 const EVERY: (u32, u32) = (1 << 20, 1 << 20);
 
@@ -1693,8 +1896,8 @@ mod tests {
         assert_eq!(body.notes(), ["含有附件，未打开"]);
         body.moved(Motion::PageDown);
         let says = body.says();
-        assert!(says.contains("第 2 页，共 20 页") && says.ends_with(UNSURE));
-        assert!(body.line().ends_with(UNSURE), "{}", body.line());
+        assert!(says.contains("第 2 页，共 20 页") && says.ends_with(UNSURE.s()));
+        assert!(body.line().ends_with(UNSURE.s()), "{}", body.line());
         body.moved(Motion::PageUp);
         pass(&mut body, OFTEN + LOOK);
         assert!(!book.wanted().iter().any(|ask| page_of(ask) == 1));
@@ -2040,5 +2243,146 @@ mod tests {
         body.hand(Hand::Down(806.0, 2.0));
         body.hand(Hand::Move(806.0, 5_000.0));
         assert_eq!(at(&body), 20);
+    }
+
+    /// All that is written of it and around it.
+    fn written(body: &Body) -> Vec<String> {
+        let mut all = vec![body.says(), body.line()];
+        all.extend(body.notes());
+        all.extend(body.buttons().into_iter().map(|own| own.name));
+        all.extend((0..body.pages.len()).map(|n| body.entry(n)));
+        let side = body.side();
+        all.extend(
+            side.into_iter()
+                .flat_map(|side| [side.name.to_string(), side.not.unwrap_or_default()]),
+        );
+        let field = body.field().into_iter().flat_map(|field| {
+            let own = field.buttons.into_iter().map(|own| own.name);
+            [field.name.to_string(), field.says].into_iter().chain(own)
+        });
+        all.extend(field);
+        let lock = body.lock().into_iter();
+        all.extend(lock.flat_map(|lock| [lock.name.to_string(), lock.says]));
+        all
+    }
+
+    #[track_caller]
+    fn is_english(body: &Body) {
+        for text in written(body) {
+            assert!(!lang::has_chinese(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let (mut body, _book) = twenty();
+            is_english(&body);
+            assert!(
+                body.line().starts_with("Page 1 of 20 · "),
+                "{}",
+                body.line()
+            );
+            assert_eq!(body.typed('G', true), Did::Field);
+            assert_eq!(body.field().unwrap().says, "20 pages");
+            for (text, says) in [("x", "Enter a number"), ("21", "Pages 1–20 only")] {
+                body.written(text);
+                let Did::Aloud(aloud) = body.find(false) else {
+                    panic!("it is said");
+                };
+                assert!(!lang::has_chinese(&aloud), "{aloud}");
+                assert_eq!(body.field().unwrap().says, says);
+                is_english(&body);
+            }
+
+            let about = About {
+                total: Some(PAGES as u64 + 5),
+                has_files: true,
+                is_dynamic: true,
+                ..ALL
+            };
+            let (body, _book) = new(&pages(0, 2, about), None, false);
+            assert_eq!(body.notes().len(), 3);
+            is_english(&body);
+            let damaged = About {
+                is_damaged: true,
+                ..ALL
+            };
+            is_english(&new(&pages(0, 1, damaged), None, false).0);
+
+            let (mut body, _book) = new(&Said::Locked { most: 3 }, None, false);
+            is_english(&body);
+            body.writes("long");
+            assert!(body.lock().unwrap().says.contains("3 bytes"));
+            is_english(&body);
+            is_english(&new(&Said::Broken, None, false).0);
+            for lost in [Lost::Damaged, Lost::Memory, Lost::Large(1e5, 2e5)] {
+                assert!(!lang::has_chinese(&of_lost(lost)));
+            }
+        });
+    }
+
+    #[test]
+    fn what_is_wrong_is_still_said_in_another_language() {
+        let (mut body, _book) = new(&Said::Locked { most: 3 }, None, false);
+        let lock = |body: &Body| body.lock().unwrap().says;
+        body.writes("long");
+        assert_eq!(lock(&body), "超出 3 字节的部分依标准忽略");
+        let english = |body: &mut Body| {
+            lang::with(lang::Lang::En, || {
+                body.language();
+                lock(body)
+            })
+        };
+        let is = "Anything after 3 bytes is ignored, as the PDF standard says";
+        assert_eq!(english(&mut body), is);
+        assert_eq!(body.writes("long"), Did::Nothing, "it is said already");
+        for (word, is) in [
+            (Word::Wrong, "password"),
+            (Word::Empty, "Enter the password first"),
+            (Word::Closed, "Couldn’t open. The file has changed"),
+            (Word::Late, "8 seconds"),
+            (Word::Memory, "too much memory"),
+            (Word::Broke, "Something went wrong"),
+        ] {
+            let Did::Wrong(chinese) = body.wrong(word) else {
+                panic!("{word:?}");
+            };
+            assert_eq!(lock(&body), chinese);
+            body.late = Some(Did::Wrong(chinese));
+            let says = english(&mut body);
+            assert!(says.contains(is) && !lang::has_chinese(&says), "{says}");
+            assert_eq!(body.late, Some(Did::Wrong(says)), "it is not said yet");
+        }
+
+        let (mut body, _book) = twenty();
+        body.typed('G', true);
+        for (text, is) in [("x", "Enter a number"), ("21", "Pages 1–20 only")] {
+            body.written(text);
+            body.find(false);
+            lang::with(lang::Lang::En, || {
+                body.language();
+                let field = body.field().unwrap();
+                assert_eq!((&*field.text, &*field.says), (text, is));
+            });
+        }
+    }
+
+    #[test]
+    fn a_number_over_all_that_is_shown_says_what_may_be_written() {
+        let none = About {
+            total: None,
+            is_whole: false,
+            ..ALL
+        };
+        let (mut body, _book) = new(&pages(0, 3, none), None, false);
+        lang::with(lang::Lang::En, || {
+            body.typed('G', true);
+            body.written("10001");
+            let most = number(PAGES);
+            let is = format!("Enter a page number from 1 to {most}. The page didn’t change");
+            assert_eq!(body.find(false), Did::Aloud(is));
+            assert_eq!(body.field().unwrap().says, format!("Enter 1–{most}"));
+        });
     }
 }

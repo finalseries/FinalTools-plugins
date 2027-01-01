@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use lang::{tr, trf, Text};
 use serde::{Deserialize, Serialize};
 
 use crate::book::Book;
@@ -155,25 +156,25 @@ impl Why {
     pub fn text(&self) -> String {
         match self {
             Why::Failed(reason) => reason.text(),
-            Why::Online => "内容只在线上，没有下载到本机".into(),
-            Why::Elsewhere(_) => "这个链接指向其他位置，没有打开，也没有检查目标是否存在".into(),
-            Why::Shortcut => "这是快捷方式，没有检查目标是否存在".into(),
+            Why::Online => tr!("内容只在线上，没有下载到本机", "This file is online only and isn’t downloaded to this PC.").into(),
+            Why::Elsewhere(_) => tr!("这个链接指向其他位置，没有打开，也没有检查目标是否存在", "This link points to another location. It wasn’t opened, and its target wasn’t checked.").into(),
+            Why::Shortcut => tr!("这是快捷方式，没有检查目标是否存在", "This is a shortcut. Its target wasn’t checked.").into(),
             Why::Drive(reason) => reason.of_drive().into(),
-            Why::Empty => "文件是空的".into(),
-            Why::NoFile => "这里的项目不能直接预览".into(),
-            Why::Skipped => "此类型已设定为略过预览".into(),
-            Why::Unsupported(Some(format)) => format!("暂不支持预览 {} 文件", format.name()),
-            Why::Unsupported(None) => "不支持预览这种类型的文件".into(),
-            Why::Encoding => "这是文本文件，但不支持它的编码（UTF-32）".into(),
-            Why::NoText => "文件里没有文字，只有编码标记".into(),
-            Why::Protected => "不支持这种保护方式，没有联网，也没有使用证书".into(),
+            Why::Empty => tr!("文件是空的", "The file is empty.").into(),
+            Why::NoFile => tr!("这里的项目不能直接预览", "Items here can’t be previewed.").into(),
+            Why::Skipped => tr!("此类型已设定为略过预览", "Previews are turned off for this type of file.").into(),
+            Why::Unsupported(Some(format)) => trf!("暂不支持预览 {} 文件", "{} files can’t be previewed yet.", format.name()),
+            Why::Unsupported(None) => tr!("不支持预览这种类型的文件", "This type of file can’t be previewed.").into(),
+            Why::Encoding => tr!("这是文本文件，但不支持它的编码（UTF-32）", "This is a text file, but its encoding (UTF-32) isn’t supported.").into(),
+            Why::NoText => tr!("文件里没有文字，只有编码标记", "The file has no text, only an encoding mark.").into(),
+            Why::Protected => tr!("不支持这种保护方式，没有联网，也没有使用证书", "This type of protection isn’t supported. File Preview didn’t go online or use a certificate.").into(),
             Why::NoSupport(format) => {
-                format!("这是 {} 图片，系统缺少对它的支持", format.name())
+                trf!("这是 {} 图片，系统缺少对它的支持", "This is an image in {} format, and Windows is missing support for it.", format.name())
             }
             Why::Unplayable(why) => why.text().into(),
-            Why::Closed(Closed::Locked) => "压缩文件的清单已加密，因此无法列出".into(),
-            Why::Closed(Closed::Parts) => "这是分卷压缩文件的其中一个，需要其他分卷才能列出".into(),
-            Why::Closed(Closed::Part) => "这可能是分卷压缩文件的其中一个，不能单独预览".into(),
+            Why::Closed(Closed::Locked) => tr!("压缩文件的清单已加密，因此无法列出", "The archive’s file list is encrypted, so its contents can’t be shown.").into(),
+            Why::Closed(Closed::Parts) => tr!("这是分卷压缩文件的其中一个，需要其他分卷才能列出", "This is one part of a split archive. The other parts are needed to show its contents.").into(),
+            Why::Closed(Closed::Part) => tr!("这可能是分卷压缩文件的其中一个，不能单独预览", "This may be one part of a split archive. It can’t be previewed on its own.").into(),
         }
     }
 }
@@ -181,14 +182,14 @@ impl Why {
 impl View {
     /// The button there is, and what it says.
     pub fn action(&self) -> Option<(Action, &'static str)> {
-        const RETRY: &str = "重试";
+        const RETRY: Text = Text::new("重试", "Try Again");
         match &self.state {
             State::Card(card) => match card.why.as_ref()? {
-                Why::Online => Some((Action::Fetch, "下载并预览")),
+                Why::Online => Some((Action::Fetch, tr!("下载并预览", "Download and Preview"))),
                 // To look at it again would only find it online, as before.
-                Why::Failed(Reason::DownloadFailed) => Some((Action::Fetch, RETRY)),
+                Why::Failed(Reason::DownloadFailed) => Some((Action::Fetch, RETRY.s())),
                 Why::Failed(_) | Why::Drive(_) | Why::Unplayable(Unplayable::Unheard) => {
-                    Some((Action::Reload, RETRY))
+                    Some((Action::Reload, RETRY.s()))
                 }
                 _ => None,
             },
@@ -197,8 +198,10 @@ impl View {
                 let play = content.play.as_ref();
                 let unheard = play.is_some_and(|play| play.media().sound == Track::Unheard);
                 (failed || unheard)
-                    .then_some((Action::Reload, RETRY))
-                    .or(self.changed.then_some((Action::Reload, "重新加载")))
+                    .then_some((Action::Reload, RETRY.s()))
+                    .or(self
+                        .changed
+                        .then_some((Action::Reload, tr!("重新加载", "Reload"))))
             }
             State::Loading | State::Fetching => None,
         }
@@ -208,11 +211,15 @@ impl View {
     pub fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if let Some(format) = self.actual {
-            notes.push(format!("实际格式是 {}", format.name()));
+            notes.push(trf!(
+                "实际格式是 {}",
+                "The actual format is {}.",
+                format.name()
+            ));
         }
         match &self.state {
-            State::Loading => notes.push("正在读取…".into()),
-            State::Fetching => notes.push("正在下载…".into()),
+            State::Loading => notes.push(tr!("正在读取…", "Loading…").into()),
+            State::Fetching => notes.push(tr!("正在下载…", "Downloading…").into()),
             State::Card(card) => notes.extend(card.why.as_ref().map(Why::text)),
             State::Content(content) => {
                 if let Some(partial) = content.partial {
@@ -221,12 +228,37 @@ impl View {
             }
         }
         if self.gone {
-            notes.push("原位置已找不到这个文件".into());
+            notes.push(
+                tr!(
+                    "原位置已找不到这个文件",
+                    "The file is no longer in its original location."
+                )
+                .into(),
+            );
         } else if self.changed {
-            notes.push("文件已更改，可以重新加载".into());
+            notes.push(
+                tr!(
+                    "文件已更改，可以重新加载",
+                    "The file has changed. Reload to see the latest version."
+                )
+                .into(),
+            );
         }
         notes
     }
+}
+
+/// One sentence after another, whether the first one has its full stop or not.
+pub fn sentences(first: &str, then: &str) -> String {
+    // One language: how a sentence ends in each.
+    let chinese = first.ends_with(['。', '？', '！', '…', '：']);
+    let english = first.ends_with(['.', '?', '!', '…', ':']);
+    let (zh, en) = (
+        if chinese { "" } else { "。" },
+        if english { "" } else { "." },
+    );
+
+    trf!("{first}{zh}{then}", "{first}{en} {then}")
 }
 
 impl Partial {
@@ -239,19 +271,42 @@ impl Partial {
         let part = match self.total {
             _ if self.unit == Unit::Time => {
                 let total = self.total.map(|t| format!(" / {}", of(t)));
-                format!("已停在 {}{}", of(self.shown), total.unwrap_or_default())
+                trf!(
+                    "已停在 {}{}",
+                    "Stopped at {}{}",
+                    of(self.shown),
+                    total.unwrap_or_default()
+                )
             }
             // There is some of each, and not all of that.
-            Some(total) if total == self.shown => "内容不完整".into(),
+            Some(total) if total == self.shown => {
+                tr!("内容不完整", "The content is incomplete.").into()
+            }
             // Rounded they are the same.
             Some(total) if of(total) == of(self.shown) => {
-                format!("只显示了一部分：{} / {total} 字节", self.shown)
+                trf!(
+                    zh: ("只显示了一部分：{} / {total} 字节", self.shown),
+                    en: (
+                        "Showing only part: {} of {} bytes",
+                        lang::grouped(&self.shown.to_string()),
+                        lang::grouped(&total.to_string())
+                    ),
+                )
             }
-            Some(total) => format!("只显示了一部分：{} / {}", of(self.shown), of(total)),
-            None => format!("只显示了一部分：{}，总量未知", of(self.shown)),
+            Some(total) => trf!(
+                "只显示了一部分：{} / {}",
+                "Showing only part: {} of {}",
+                of(self.shown),
+                of(total)
+            ),
+            None => trf!(
+                "只显示了一部分：{}，总量未知",
+                "Showing only part: {} of an unknown total",
+                of(self.shown)
+            ),
         };
         match self.why {
-            Some(why) => format!("{part}。{}", why.text()),
+            Some(why) => sentences(&part, &why.text()),
             None => part,
         }
     }
@@ -260,6 +315,19 @@ impl Partial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sentence_has_one_end() {
+        for (first, both) in [
+            ("甲", ["甲。B", "甲. B"]),
+            ("甲。", ["甲。B", "甲。. B"]),
+            ("A.", ["A.。B", "A. B"]),
+            ("甲…", ["甲…B", "甲… B"]),
+        ] {
+            let said = [lang::Lang::Zh, lang::Lang::En];
+            assert_eq!(said.map(|l| lang::with(l, || sentences(first, "B"))), both);
+        }
+    }
 
     fn view(state: State) -> View {
         View {
@@ -329,6 +397,66 @@ mod tests {
         };
         assert_eq!(time(Some(3_600_000_000)).text(), "已停在 1:02 / 1:00:00");
         assert_eq!(time(None).text(), "已停在 1:02");
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        let elsewhere = Why::Elsewhere(r"\\a\b".into());
+        let all = [
+            Why::Online,
+            elsewhere,
+            Why::Shortcut,
+            Why::Empty,
+            Why::NoFile,
+            Why::Skipped,
+            Why::Unsupported(Some(Format::Heic)),
+            Why::Unsupported(None),
+            Why::Encoding,
+            Why::NoText,
+            Why::Protected,
+            Why::NoSupport(Format::Heic),
+            Why::Unplayable(Unplayable::NoPlayer),
+            Why::Unplayable(Unplayable::Unknown),
+            Why::Unplayable(Unplayable::Protected),
+            Why::Unplayable(Unplayable::Nothing),
+            Why::Unplayable(Unplayable::Unheard),
+            Why::Closed(Closed::Locked),
+            Why::Closed(Closed::Parts),
+            Why::Closed(Closed::Part),
+        ];
+        let part = Partial {
+            shown: 8 << 20,
+            total: Some((8 << 20) + 1),
+            unit: Unit::Bytes,
+            why: None,
+        };
+        lang::with(lang::Lang::En, || {
+            for why in all {
+                let text = why.text();
+                assert!(!lang::has_chinese(&text) && text.ends_with('.'), "{text}");
+            }
+            assert_eq!(
+                part.text(),
+                "Showing only part: 8,388,608 of 8,388,609 bytes"
+            );
+            let late = Partial {
+                total: Some(20 << 30),
+                why: Some(Reason::TimedOut),
+                ..part
+            };
+            let is = "Showing only part: 8 MB of 20 GB. Reading timed out. No data was received.";
+            assert_eq!(late.text(), is);
+            let whole = Partial {
+                total: Some(part.shown),
+                ..late
+            };
+            let is = "The content is incomplete. Reading timed out. No data was received.";
+            assert_eq!(whole.text(), is);
+            let mut card = card(Why::Failed(Reason::InUse));
+            (card.gone, card.actual) = (true, Some(Format::Heic));
+            assert_eq!(card.action(), Some((Action::Reload, "Try Again")));
+            assert!(!card.notes().iter().any(|note| lang::has_chinese(note)));
+        });
     }
 
     #[test]

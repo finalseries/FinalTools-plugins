@@ -2,7 +2,8 @@
 //! Windows would break them.
 //!
 //! Chinese is in Microsoft YaHei from the start. Windows finds a font that has the letters for one that has not, but looks for
-//! it anew for each part of a text, and for a long one that takes longer than anybody waits.
+//! it anew for each part of a text, and for a long one that takes longer than anybody waits. In that font the quotes that curl
+//! are as wide as a sign, which tears an “it’s” apart, so that what has no signs is in Segoe UI.
 
 use std::ops::Range;
 
@@ -19,6 +20,8 @@ pub enum Script {
     Chinese,
     Japanese,
     Korean,
+    /// There are none of them.
+    Latin,
 }
 
 impl Script {
@@ -27,6 +30,8 @@ impl Script {
             Script::Chinese => (w!("Microsoft YaHei"), w!("zh-CN")),
             Script::Japanese => (w!("Yu Gothic UI"), w!("ja-JP")),
             Script::Korean => (w!("Malgun Gothic"), w!("ko-KR")),
+            // What is said between may still be Chinese.
+            Script::Latin => (w!("Segoe UI"), w!("zh-CN")),
         }
     }
 }

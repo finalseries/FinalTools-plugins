@@ -2,8 +2,10 @@
 //! content can cover it, change it or look like it from within. The address and what there is to say of it are in fields of
 //! Windows' own that nobody can write in: they can be scrolled, gone through by keys, and are known to a screen reader.
 
+use lang::tr;
+
 use super::*;
-use crate::body::{brief_address, Address, LONGEST_ADDRESS};
+use crate::body::{brief_address, Address, Remark, LONGEST_ADDRESS};
 
 /// So many lines there are at most of the address, and of the rest.
 const LINES: [i32; 2] = [6, 5];
@@ -20,18 +22,34 @@ pub(super) struct Asked {
 /// What is asked, or why nothing is.
 fn title_of(address: &Address) -> &'static str {
     match address.not {
-        Some(why) => why,
-        None if address.is_mail => "用邮件程序打开这个地址吗？",
-        None => "用浏览器打开这个网址吗？",
+        Some(why) => why.s(),
+        None if address.is_mail => tr!(
+            "用邮件程序打开这个地址吗？",
+            "Open this address in your mail app?"
+        ),
+        None => tr!(
+            "用浏览器打开这个网址吗？",
+            "Open this link in your browser?"
+        ),
     }
 }
 
-fn says_of(address: &Address) -> String {
-    let mut says = address.says.clone();
+fn lines_of(address: &Address) -> Vec<String> {
+    let mut says: Vec<_> = address.says.iter().map(Remark::text).collect();
     if address.to.chars().nth(LONGEST_ADDRESS).is_some() {
-        says.push("这里只显示前 2,048 个字符，复制可以得到全部。".into());
+        says.push(
+            tr!(
+                "这里只显示前 2,048 个字符，复制可以得到全部。",
+                "Only the first 2,048 characters are shown here. Copy the link to get all of it."
+            )
+            .into(),
+        );
     }
-    says.join("\r\n")
+    says
+}
+
+fn says_of(address: &Address) -> String {
+    lines_of(address).join("\r\n")
 }
 
 /// How high that is in rows as wide as this, broken as a field does.
@@ -86,9 +104,8 @@ impl Pane {
     pub fn ask(&self, address: Option<Address>) -> String {
         let is_here = self.focus().is_some();
         let says = address.as_ref().map_or(String::new(), |address| {
-            let says = says_of(address).replace("\r\n", "。");
-            let to = brief_address(&address.to);
-            format!("{}。{to}。{says}", title_of(address))
+            let first = [title_of(address).into(), brief_address(&address.to)];
+            crate::sentences(first.into_iter().chain(lines_of(address)))
         });
         self.set_asked(address);
         self.label();
@@ -116,6 +133,15 @@ impl Pane {
         for (field, is) in [(to, is), (says, is && !says_text.is_empty())] {
             // SAFETY: the windows are this thread's.
             let _ = unsafe { ShowWindow(field, if is { SW_SHOWNA } else { SW_HIDE }) };
+        }
+    }
+
+    /// What there is to say of it is in another language from now on. The address stays as it is, with what is selected of it.
+    pub(super) fn reword_asked(&self) {
+        let says = self.asked.now.borrow().as_ref().map(says_of);
+        if let Some(says) = says {
+            self.asked.high.take();
+            title(self.asked.fields.get()[1], &says);
         }
     }
 
@@ -185,10 +211,10 @@ impl Pane {
 
     pub(super) fn label_of(&self, button: Button) -> &'static str {
         match button {
-            Button::Follow => "打开",
-            Button::Address => "复制网址",
-            _ if self.can_follow() => "取消",
-            _ => "关闭",
+            Button::Follow => tr!("打开", "Open"),
+            Button::Address => tr!("复制网址", "Copy Link"),
+            _ if self.can_follow() => tr!("取消", "Cancel"),
+            _ => tr!("关闭", "Close"),
         }
     }
 

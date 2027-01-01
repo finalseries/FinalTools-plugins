@@ -9,8 +9,9 @@ pub(super) const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN
 /// In units, until it is told another one: about as large as it is in the end, so that little is drawn twice.
 pub(super) const SIZE: Size = Size { w: 460, h: 500 };
 
-/// `缩小（-）` as `缩小`.
+/// `缩小（-）` as `缩小`, and `Zoom Out (-)` as `Zoom Out`.
 pub(super) fn without_keys(name: &str) -> String {
+    // One language: only Chinese has these brackets, and nothing but keys is in them.
     let mut left = String::new();
     let mut rest = name;
     while let Some((before, after)) = rest.split_once('（') {
@@ -20,7 +21,37 @@ pub(super) fn without_keys(name: &str) -> String {
         left.push_str(before);
         rest = behind;
     }
-    left + rest
+    left += rest;
+
+    // In English something else may be in brackets.
+    let mut from = 0;
+    while let Some(start) = left[from..].find(" (").map(|at| from + at) {
+        let Some(end) = left[start..].find(')').map(|at| start + at) else {
+            break;
+        };
+        if are_keys(&left[start + 2..end]) {
+            left.replace_range(start..=end, "");
+            from = start;
+        } else {
+            from = end;
+        }
+    }
+    left
+}
+
+/// Whether nothing but keys is named there, such as `F11 or Esc`, `Ctrl+X` and `[ and ]`.
+fn are_keys(what: &str) -> bool {
+    const KEYS: [&str; 10] = [
+        "Enter", "Esc", "Shift", "Ctrl", "Left", "Right", "Up", "Down", "Arrow", "Keys",
+    ];
+    let is_key = |word: &str| {
+        let number = word.strip_prefix('F').map(str::parse::<u8>);
+        word.chars().count() <= 1
+            || KEYS.contains(&word)
+            || matches!(word, "or" | "and")
+            || matches!(number, Some(Ok(_)))
+    };
+    what.split([' ', '+']).all(is_key)
 }
 
 impl Pane {
@@ -178,7 +209,7 @@ pub(super) extern "system" fn field_procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body::{Area, Side, Slider};
+    use crate::body::{Area, Remark, Side, Slider};
     use crate::desk::BESIDE;
     use crate::look::{DARK, LIGHT};
 
@@ -331,6 +362,14 @@ mod tests {
             ("编码", "编码"),
             ("（a）b（c）", "b"),
             ("没有关（上", "没有关（上"),
+            ("Zoom Out (-)", "Zoom Out"),
+            ("Zoom In (+)", "Zoom In"),
+            ("Mute (M): On", "Mute: On"),
+            ("Exit Full Screen (F11 or Esc)", "Exit Full Screen"),
+            ("Copy (Ctrl+C)", "Copy"),
+            ("Speed ([ and ]): 1x", "Speed: 1x"),
+            ("Encoding: GBK (guessed)", "Encoding: GBK (guessed)"),
+            ("not closed (a", "not closed (a"),
         ] {
             assert_eq!(without_keys(name), left);
         }
@@ -463,7 +502,7 @@ mod tests {
         }
         let to_ask = crate::body::Address {
             to: "https://example.org".into(),
-            says: vec!["a".into()],
+            says: vec![crate::body::Remark::Foreign],
             is_mail: false,
             not: None,
         };
@@ -498,5 +537,61 @@ mod tests {
         assert!(pane.says().contains("所有"));
         assert_eq!(pane.rect().size(), Size { w: 460, h: 500 });
         pane.end();
+    }
+
+    #[test]
+    fn all_around_the_content_is_in_english_too() {
+        let pane = pane();
+        lang::with(lang::Lang::En, || {
+            pane.reword();
+            for button in ALL {
+                let own = matches!(button, Button::Own(_) | Button::Beside(_) | Button::Act);
+                let asks = matches!(button, Button::Show | Button::Unlock | Button::Side);
+                // The names those have are the content's.
+                if !own && !asks {
+                    let (name, label) = (pane.name_with_key(button), pane.label_of(button));
+                    assert!(!lang::has_chinese(&name), "{name}");
+                    assert!(!lang::has_chinese(label), "{label}");
+                }
+            }
+            assert_eq!(pane.name_with_key(Button::Close), "Close (Esc)");
+            assert_eq!(pane.name_of(Button::Close), "Close");
+        });
+    }
+
+    #[test]
+    fn what_is_asked_stays_and_is_said_in_another_language() {
+        let pane = pane();
+        let host = || "b.example".to_string();
+        pane.ask(Some(crate::body::Address {
+            to: "https://a@b.example".into(),
+            says: vec![
+                Remark::Host(host()),
+                Remark::Login(host()),
+                Remark::Foreign,
+                Remark::Another,
+            ],
+            is_mail: false,
+            not: None,
+        }));
+        let [to, says] = pane.asked.fields.get();
+        let before = text_of(says);
+        assert!(before.starts_with("网域：b.example\r\n注意：网址里带有用户名或密码"));
+        // SAFETY: the window is this thread's.
+        unsafe { SendMessageW(to, EM_SETSEL, Some(WPARAM(2)), Some(LPARAM(5))) };
+        lang::with(lang::Lang::En, || {
+            pane.reword();
+            let after = text_of(says);
+            assert!(after.starts_with("Domain: b.example\r\nCareful: This link contains"));
+            assert!(!lang::has_chinese(&after), "{after}");
+        });
+        assert!(pane.is_asking());
+        assert_eq!(text_of(to), "https://a@b.example");
+        // SAFETY: as above.
+        let picked =
+            unsafe { SendMessageW(to, windows::Win32::UI::Controls::EM_GETSEL, None, None) };
+        assert_eq!(picked.0, 5 << 16 | 2, "what is selected");
+        pane.reword();
+        assert_eq!(text_of(says), before, "and back");
     }
 }

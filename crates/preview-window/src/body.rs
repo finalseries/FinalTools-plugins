@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
+use lang::{tr, trf};
 use safe_read::{Content, Play, State, View};
 
 use crate::canvas::{Painter, Style};
@@ -143,11 +144,37 @@ pub struct Address {
     /// It is shown, copied and opened as this, letter by letter.
     pub to: String,
     /// What else there is to know of it, a line each: whose it is, and what may be mistaken about it.
-    pub says: Vec<String>,
+    pub says: Vec<Remark>,
     /// It is a mail that is begun.
     pub is_mail: bool,
     /// Why it cannot be opened, if so. Then it can only be copied.
-    pub not: Option<&'static str>,
+    pub not: Option<lang::Text>,
+}
+
+/// Whose an [`Address`] is, and what may have somebody take it for another's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Remark {
+    Host(String),
+    /// There is a name or a password before the host, which is this.
+    Login(String),
+    /// There are letters other than the English ones in the host.
+    Foreign,
+    /// It is written in the document as an address of somebody else.
+    Another,
+}
+
+impl Remark {
+    pub fn text(&self) -> String {
+        match self {
+            Remark::Host(host) => trf!("网域：{host}", "Domain: {host}"),
+            Remark::Login(host) => trf!(
+                "注意：网址里带有用户名或密码，真正的网域是 {host}。",
+                "Careful: This link contains a user name or password. The real domain is {host}."
+            ),
+            Remark::Foreign => tr!("注意：网域含有英文以外的文字，可能和别的网域很像。", "Careful: The domain has characters that aren’t English and may look like another domain.").into(),
+            Remark::Another => tr!("注意：链接的文字是另一个网址，和这里的网域不同。请以这里的网址为准。", "Careful: The text of this link shows an address on a different domain. The address here is the real one.").into(),
+        }
+    }
 }
 
 /// What in the content the keys are at, if that is not all of it.
@@ -167,7 +194,13 @@ pub const LONGEST_ADDRESS: usize = 2_048;
 /// The address as it is seen: the beginning of one that is longer, and how long it is.
 pub fn brief_address(to: &str) -> String {
     match to.char_indices().nth(LONGEST_ADDRESS) {
-        Some((end, _)) => format!("{}…（共 {} 个字符）", &to[..end], to.chars().count()),
+        Some((end, _)) => {
+            let count = to.chars().count();
+            trf!(
+                zh: ("{}…（共 {count} 个字符）", &to[..end]),
+                en: ("{}… ({})", &to[..end], lang::count(count, "character", "characters")),
+            )
+        }
         None => to.into(),
     }
 }
@@ -320,6 +353,9 @@ pub trait Body {
     fn renew(&mut self, _view: &View, _subject: &Subject) -> bool {
         false
     }
+
+    /// The person reads another language from now on. For what keeps texts: all else is asked for again, and drawn.
+    fn language(&mut self) {}
 
     /// Whether what it says is all there is to say.
     fn is_complete(&self) -> bool {
@@ -580,8 +616,8 @@ pub(crate) fn of(
             })
         }
         State::Card(card) => return Box::new(Info::of(&view.name, card, subject)),
-        State::Loading => "正在读取…",
-        State::Fetching => "正在下载…",
+        State::Loading => tr!("正在读取…", "Loading…"),
+        State::Fetching => tr!("正在下载…", "Downloading…"),
     };
     Box::new(Words::new(vec![
         (Style::Title, view.name.clone()),
@@ -677,8 +713,7 @@ impl Body for Words {
     }
 
     fn says(&self) -> String {
-        let lines: Vec<_> = self.lines.iter().map(|(_, l)| l.as_str()).collect();
-        lines.join("。")
+        crate::sentences(self.lines.iter().map(|(_, line)| line.clone()))
     }
 
     fn moved(&mut self, motion: Motion) -> Did {

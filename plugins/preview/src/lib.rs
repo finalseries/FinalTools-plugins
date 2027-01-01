@@ -30,6 +30,7 @@ use std::time::Duration;
 use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin, Shown};
+use lang::tr;
 use safe_read::worker::Decoder;
 
 pub use preview_image::copy::run as copy;
@@ -83,6 +84,17 @@ impl Preview {
 }
 
 impl Plugin for Preview {
+    fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
+        self.tell(Word::Language);
+    }
+
+    /// The panel, the page of the settings and the windows are all sent again by what stays.
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        self.tell(Word::Language);
+    }
+
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         match message {
             // An empty panel would be seen for a moment, and take no file.
@@ -115,7 +127,13 @@ impl Plugin for Preview {
 
     fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
         let set = self.hear(|done| Word::Set(id.into(), value, done));
-        set.unwrap_or_else(|| Err("文件预览没有响应，请再试一次".into()))
+        set.unwrap_or_else(|| {
+            Err(tr!(
+                "文件预览没有响应，请再试一次",
+                "File Preview isn’t responding. Try again."
+            )
+            .into())
+        })
     }
 
     fn settings_closed(&mut self, _: &mut Host) {

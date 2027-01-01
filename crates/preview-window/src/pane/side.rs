@@ -1,6 +1,7 @@
 //! The list beside the content ([`crate::body::Side`]), a window of its own that the content draws the entries of. What a
 //! screen reader has of it is a list as any, with the entry the keys are at in it.
 
+use lang::trf;
 use windows::core::{implement, IUnknown, IUnknownImpl, Interface, BSTR};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::SafeArrayCreateVector;
@@ -121,8 +122,8 @@ impl Pane {
     pub(super) fn name_of_side(&self) -> String {
         let side = self.side.now.borrow();
         let name = side.as_ref().map_or("", |side| side.name);
-        let is = if self.is_side_open() { "开" } else { "关" };
-        format!("{name}（T）：{is}")
+        let is = is_on(self.is_side_open());
+        trf!("{name}（T）：{is}", "{name} (T): {is}")
     }
 
     /// None if the content has no such thing.
@@ -146,7 +147,10 @@ impl Pane {
                 }
                 return Some(Turn::Called { name, open });
             }
-            return Some(Turn::Not(format!("窗口太窄，放不下{name}，请先加宽窗口")));
+            return Some(Turn::Not(trf!(
+                "窗口太窄，放不下{name}，请先加宽窗口",
+                "There’s no room for “{name}”. Make the window wider first"
+            )));
         }
         Some(Turn::Can {
             liking: side.liking,

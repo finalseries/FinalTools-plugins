@@ -1,6 +1,6 @@
 {
-  "version": "0.2.0",
-  "released": "2026-12-31",
+  "version": "0.3.0",
+  "released": "2027-01-01",
   "summary": "选中文件按空白键，马上看到里面是什么",
   "category": "files",
   "online": false,
@@ -15,9 +15,7 @@
     "文件夹、磁盘和快捷方式：显示大小、数量、可用空间和指向哪里；预览窗口能固定，最多 6 个"
   ],
   "changes": [
-    "在 FinalTools 里搜索文件时，结果旁边直接显示选中的文件，能看的格式和预览窗口一样。需要有这个功能的 FinalTools，旧版本照常使用其他功能",
-    "旁边的预览不抢键盘，影片和声音按「播放」才开始，换文件或收起就停；只读取选中的那一个，内容不离开这台电脑",
-    "不需要时，在 FinalTools 的设置里关闭「预览文件」，空白键预览不受影响"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "new",
@@ -46,5 +44,33 @@
     { "file": "pdf.png", "title": "带缩略图的 PDF" },
     { "file": "film.png", "title": "直接播放影片" },
     { "file": "zip.png", "title": "不解压看压缩文件" }
-  ]
+  ],
+  "en": {
+    "summary": "Select a file and press Space to see what’s inside right away",
+    "features": [
+      "Select a file in File Explorer or on the desktop and press Space to open a preview. Press it again to close. Select another file, and the preview follows",
+      "Images: JPG, PNG, GIF, WebP, BMP, TIFF, and ICO. Zoom and copy. Animated images play",
+      "Text and code: syntax colors, line numbers, search, and select and copy. If the encoding was guessed wrong, you can change it",
+      "Markdown: shown formatted, with a table of contents, tables, and images from the folder. You can also see the source",
+      "PDF: thumbnails, go to page, and zoom. Enter the password to open protected files",
+      "Video and audio: play as soon as they open. Skip to any point, change the speed and volume, and repeat",
+      "Archives: see what’s in ZIP, 7z, and TAR files without extracting them",
+      "Folders, drives, and shortcuts: see the size, item count, free space, and where a shortcut points. Pin up to 6 preview windows"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "The decoders built into Windows. HEIC, AVIF, and HEVC need a PC that can already decode them",
+    "network": "Doesn’t go online. Links in Markdown open in your browser only after you confirm",
+    "running": "Listens for Space in the background, without blocking or recording keys. You can turn this off in the panel",
+    "cost": "Free",
+    "note": "Doesn’t change files or keep what you’ve viewed. Doesn’t work in windows that run as administrator",
+    "shots": [
+      { "file": "image-en.png", "title": "View images" },
+      { "file": "markdown-en.png", "title": "Formatted Markdown" },
+      { "file": "pdf-en.png", "title": "PDFs with thumbnails" },
+      { "file": "film-en.png", "title": "Play videos right away" },
+      { "file": "zip-en.png", "title": "See what’s in an archive without extracting" }
+    ]
+  }
 }

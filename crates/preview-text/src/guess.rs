@@ -14,6 +14,7 @@ const CLEARLY: i32 = 5;
 const BROKEN: i32 = -8;
 
 /// The characters written most, by which a language is known. Other bytes read as these only by chance.
+// One language: what an encoding is told by.
 const CHINESE: &str = "的一是不了在人有我他中大上到子和你地出道也得就那要下以生自去之家可她小心多天而能好都然日起成事只作想看文手十用主行方又如前所本面公同三已老知民分外但身些高意把法此回二理美月明其全工己者向情部正名定女力等很最新什打便位因重被走四第相次政海口使教西再平真世信北少加化由却代入先山五太水市眼才比住九笑性通目立命活神件安表原白路期叫死常提感金何更反合放做系或司利受光王果及今京制解各任至清物台象共接它特望直服毛林建南度色字交百吃科怎元社六功指思非流每青管夫跟花快院言往展近留治周保武半候七必城父步完革深即求品士量空甚技程告江英基派式李息呢令德收倒未持取始版越史商千片容研像找友孩站改形委早房音火首影失拿香似斯石若兵弟校志究包造落喜\
     这来个国说们为时会着过学对里后么没于还发当开无经头见动两长样现将与进实点种声话儿问机给几业间电门东气关并内军产万体别处总场师书员报马张难数车应计务边风战干觉题统请爱让认论义术结连远资队带条变联权该领传红决达办运强区转众轻语满写识极黄脸钱党设双历单据导网专谁读飞观争组视济离虽\
     這來個國說們為時會著過學對裡後麼沒於還發當開無經頭見動兩長樣現將與進實點種聲話兒問機給幾業間電門東氣關並內軍產萬體別處總場師書員報馬張難數車應計務邊風戰幹覺題統請愛讓認論義術結連遠資隊帶條變聯權該領傳紅決達辦運強區轉眾輕語滿寫識極黃臉錢黨設雙歷單據導網專誰讀飛觀爭組視濟離雖";
@@ -100,6 +101,7 @@ fn rating(bytes: &[u8], encoding: Encoding) -> Rating {
         // The syllables of Japanese are among the characters of the others, where nobody writes them.
         'ぁ'..='ん' if encoding == Encoding::SHIFT_JIS => 2,
         '가'..='힣' if KOREAN.contains(c) => 2,
+        // One language: a range of characters.
         '一'..='鿿' if CHINESE.contains(c) => 2,
         _ => 0,
     };

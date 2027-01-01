@@ -10,12 +10,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::tr;
 use preview_image::still::{fit, Want};
 use safe_read::{Answer, Ask, Failed};
 
 use crate::document::Document;
 use crate::picture::names;
-use crate::shot::{ask, Shot, Why};
+use crate::shot::{ask, Note, Shot, Why};
 
 /// No more pictures of a document are looked at. Each time there is one counts.
 pub(crate) const MOST: usize = 200;
@@ -44,7 +45,7 @@ enum State {
     Known {
         /// As it is in the file.
         whole: (u32, u32),
-        note: Option<String>,
+        note: Option<Note>,
     },
     Not(Why),
 }
@@ -175,9 +176,11 @@ impl Shots {
             State::Not(why) => Says::Not(*why),
             State::Known { note, .. } => {
                 let less = self.is_less(picture as u32);
-                let less = less.then(|| "为节省内存，已缩小显示".to_string());
-                let notes: Vec<_> = note.iter().cloned().chain(less).collect();
-                Says::Shown((!notes.is_empty()).then(|| notes.join("；")))
+                let less = less.then(|| {
+                    tr!("为节省内存，已缩小显示", "Shown smaller to save memory").to_string()
+                });
+                let notes: Vec<_> = note.map(Note::text).into_iter().chain(less).collect();
+                Says::Shown((!notes.is_empty()).then(|| notes.join(tr!("；", "; "))))
             }
         }
     }

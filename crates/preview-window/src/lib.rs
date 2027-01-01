@@ -44,3 +44,10 @@ pub use code::{Cluster, Code, Laid, Piece, Rows};
 pub use prose::{Aligned, Face, Prose, Script, Set};
 pub use region::Region;
 pub use system::{animates, clock, region, tick, time};
+
+/// One sentence after another, as they are read aloud.
+pub fn sentences(all: impl IntoIterator<Item = String>) -> String {
+    let all = all.into_iter();
+    all.reduce(|first, then| safe_read::sentences(&first, &then))
+        .unwrap_or_default()
+}

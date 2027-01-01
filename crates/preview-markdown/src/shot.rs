@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use lang::{tr, trf};
 use preview_image::still::{self, rows, Want};
 use safe_read::beside;
 use safe_read::source::Fault;
@@ -45,6 +46,29 @@ pub(crate) enum Why {
     Changed,
 }
 
+/// What is not to be seen of a picture that is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Note {
+    Moves,
+    /// The file has so many, and it is this one of them.
+    One {
+        which: u32,
+        count: u32,
+    },
+}
+
+impl Note {
+    pub fn text(self) -> String {
+        match self {
+            Note::Moves => tr!("动图，这是静态画面", "Animated image, shown as a still").into(),
+            Note::One { which, count } => trf!(
+                "共 {count} 张，这是第 {which} 张的静态画面",
+                "Still of image {which} of {count}"
+            ),
+        }
+    }
+}
+
 impl Why {
     const ALL: [Why; 17] = [
         Why::Web,
@@ -70,21 +94,39 @@ impl Why {
         match self {
             Why::Web => Refused::Web.text(),
             Why::NotAllowed => Refused::NotAllowed.text(),
-            Why::Network => "网络位置的文档不加载图片",
-            Why::Online => "图片只在线上，没有下载",
-            Why::NotFound => "找不到图片",
-            Why::NoPermission => "没有权限读取图片",
-            Why::InUse => "图片正由其他程序使用",
-            Why::Disconnected => "图片所在的设备已断开",
-            Why::Unreadable => "无法读取图片",
-            Why::Damaged => "图片已损坏，或内容与类型不符",
-            Why::Unsupported => "不支持这种图片格式",
-            Why::TooLarge => "图片太大，超过上限",
-            Why::Memory => "内存不足，没有显示图片",
-            Why::Late => "等待太久，没有显示图片",
-            Why::Broke => "解码图片时出错",
-            Why::Many => "图片太多，只处理前 200 张",
-            Why::Changed => "文档已更改，重新加载后才读取图片",
+            Why::Network => tr!(
+                "网络位置的文档不加载图片",
+                "Images aren’t loaded for documents on the network"
+            ),
+            Why::Online => tr!("图片只在线上，没有下载", "Image is online only"),
+            Why::NotFound => tr!("找不到图片", "Image not found"),
+            Why::NoPermission => tr!("没有权限读取图片", "No permission to open the image"),
+            Why::InUse => tr!("图片正由其他程序使用", "Image is in use by another app"),
+            Why::Disconnected => tr!(
+                "图片所在的设备已断开",
+                "The device with the image was disconnected"
+            ),
+            Why::Unreadable => tr!("无法读取图片", "Image couldn’t be read"),
+            Why::Damaged => tr!(
+                "图片已损坏，或内容与类型不符",
+                "Image is damaged, or isn’t the type its name says"
+            ),
+            Why::Unsupported => tr!("不支持这种图片格式", "Image format isn’t supported"),
+            Why::TooLarge => tr!("图片太大，超过上限", "Image is too large"),
+            Why::Memory => tr!(
+                "内存不足，没有显示图片",
+                "Not enough memory to show the image"
+            ),
+            Why::Late => tr!("等待太久，没有显示图片", "Image took too long to load"),
+            Why::Broke => tr!("解码图片时出错", "Image couldn’t be decoded"),
+            Why::Many => tr!(
+                "图片太多，只处理前 200 张",
+                "Only the first 200 images are shown"
+            ),
+            Why::Changed => tr!(
+                "文档已更改，重新加载后才读取图片",
+                "The document has changed. Reload to see the image"
+            ),
         }
     }
 
@@ -257,12 +299,12 @@ impl Shot {
     }
 
     /// What is to be known of it: nobody would see that there is more in the file.
-    pub fn note(&self) -> Option<String> {
+    pub fn note(&self) -> Option<Note> {
         if self.moves {
-            Some("动图，这是静态画面".into())
+            Some(Note::Moves)
         } else if self.count > 1 {
             let (count, which) = (self.count, self.which);
-            Some(format!("共 {count} 张，这是第 {which} 张的静态画面"))
+            Some(Note::One { which, count })
         } else {
             None
         }
@@ -378,5 +420,17 @@ pub(crate) mod tests {
             ..WANT
         };
         assert_eq!(Shot::of(good, &few), Err(Why::Broke));
+    }
+
+    #[test]
+    fn why_there_is_none_is_said_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            for why in Why::ALL {
+                assert!(!lang::has_chinese(why.text()), "{}", why.text());
+            }
+            let one = Note::One { which: 2, count: 9 };
+            assert_eq!(one.text(), "Still of image 2 of 9");
+            assert!(!lang::has_chinese(&Note::Moves.text()));
+        });
     }
 }

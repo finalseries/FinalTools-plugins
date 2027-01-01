@@ -1,6 +1,7 @@
 //! Where the links of a document lead, by what is written alone. Only web and mail addresses can be opened, by whoever has
 //! seen all of the address and says so. Everything else says why it cannot.
 
+use lang::Text;
 use safe_read::location::is_hidden;
 use url::Url;
 
@@ -45,13 +46,27 @@ pub enum Nowhere {
 }
 
 impl Nowhere {
-    pub fn text(self) -> &'static str {
+    pub fn text(self) -> Text {
         match self {
-            Nowhere::Blocked => "这种链接已被封锁，不会打开",
-            Nowhere::File => "不支持打开指向文件的链接",
-            Nowhere::Malformed => "网址的写法不正确，不会打开",
-            Nowhere::Fields => "邮件链接含有不允许的字段，不会打开",
-            Nowhere::TooLong => "网址超过 2,048 个字符，不会打开",
+            Nowhere::Blocked => Text::new(
+                "这种链接已被封锁，不会打开",
+                "This type of link is blocked and won’t open",
+            ),
+            Nowhere::File => {
+                Text::new("不支持打开指向文件的链接", "Links to files can’t be opened")
+            }
+            Nowhere::Malformed => Text::new(
+                "网址的写法不正确，不会打开",
+                "This link isn’t valid and won’t open",
+            ),
+            Nowhere::Fields => Text::new(
+                "邮件链接含有不允许的字段，不会打开",
+                "This email link has fields that aren’t allowed and won’t open",
+            ),
+            Nowhere::TooLong => Text::new(
+                "网址超过 2,048 个字符，不会打开",
+                "This link is longer than 2,048 characters and won’t open",
+            ),
         }
     }
 }

@@ -36,6 +36,7 @@ impl<'a> Iterator for Characters<'a> {
 /// Between two of these there is always the end of a character. Not all of them are here, only most of what is written.
 /// <https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundary_Rules>
 fn stands_alone(c: char) -> bool {
+    // One language: ranges of characters.
     matches!(c, ' '..='~' | '\t' | 'À'..='ʯ' | 'А'..='я' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '、'..='】'
         | '㐀'..='䶿' | '一'..='鿿' | '가'..='힣' | '！'..='～' | '\u{FFFD}')
 }
