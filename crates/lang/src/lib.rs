@@ -9,11 +9,15 @@
 //!
 //! What a person finds things by, what is stored and what goes to another program do not depend on it.
 
+mod spoken;
+
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+pub use spoken::Spoken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
