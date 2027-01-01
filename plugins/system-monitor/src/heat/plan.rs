@@ -306,6 +306,14 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
     }
     let program = folder.join(PROGRAM);
     let old = folder.join(format!("{OLD}{}", std::process::id()));
+    // Looked for while it can still be tried again.
+    let mut olds = vec![old.clone()];
+    for one in fs::read_dir(folder).map_err(files)? {
+        let one = one.map_err(files)?;
+        if one.file_name().to_string_lossy().starts_with(OLD) && one.path() != old {
+            olds.push(one.path());
+        }
+    }
     let has_moved = match patiently(|| fs::rename(&program, &old)) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -322,11 +330,9 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
     // Only now, as the list may have run one of these. A program cannot delete itself: Windows does it when it starts the next
     // time. Under such a name, and not under the one that the next one will have.
     let mut waits = false;
-    for one in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let one = one.path();
-        let name = one.file_name().unwrap_or_default().to_string_lossy();
-        let runs = own == one || (own == program && one == old);
-        if name.starts_with(OLD) && (runs || deleted(&one).is_err()) {
+    for one in olds {
+        let runs = one.exists() && (own == one || (own == program && one == old));
+        if runs || deleted(&one).is_err() {
             hands.later(&one);
             waits = true;
         }
