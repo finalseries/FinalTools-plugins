@@ -60,7 +60,6 @@ impl Shell {
         if cfg!(test) {
             return;
         }
-        self.heat_seen();
         let mail = self.mail.clone();
         client::start(move || mail.send(Letter::Heat));
     }

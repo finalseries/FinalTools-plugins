@@ -305,7 +305,8 @@ fn create(program: &Path) -> windows::core::Result<()> {
                     None,
                     None,
                     None,
-                    None,
+                    // Said here, as otherwise it would keep another one that somebody has given it, which the driver refuses.
+                    w!("LocalSystem"),
                     None,
                     &shown,
                 )

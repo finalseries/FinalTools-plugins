@@ -536,6 +536,9 @@ impl Shell {
         shell.processes_opened(window, cx);
         shell.sync_keys();
         shell.tells_plan();
+        // Only as long as the window can be seen: one that begins minimized does not listen, and each change of that is told,
+        // too. The process that stays in the background is another one and never listens.
+        shell.heat_seen();
         shell.heat_opened();
         if start.hello.to_background {
             shell.go_to_background(window, cx);

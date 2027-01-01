@@ -304,10 +304,13 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
     for name in [PAWNIO_NAME, NEW] {
         deleted(&folder.join(name)).map_err(files)?;
     }
-    // Of earlier times, unless they still run.
+    // Of earlier times. One that still runs, which may be this one, goes later.
+    let mut waits = false;
     for old in fs::read_dir(folder).map_err(files)?.flatten() {
-        if old.file_name().to_string_lossy().starts_with(OLD) {
-            let _ = fs::remove_file(old.path());
+        let is_old = old.file_name().to_string_lossy().starts_with(OLD);
+        if is_old && (own == old.path() || fs::remove_file(old.path()).is_err()) {
+            hands.later(&old.path());
+            waits = true;
         }
     }
     let program = folder.join(PROGRAM);
@@ -318,8 +321,10 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
         Err(e) => return Err(files(e)),
     };
     if hands.unlist().is_err() {
-        if has_moved {
-            let _ = fs::rename(&old, &program);
+        if has_moved && patiently(|| fs::rename(&old, &program)).is_err() {
+            // Then the list is to run it under the name it has now.
+            let _ = hands.list(&old);
+            return Err(Outcome::NotRestored);
         }
         return Err(Outcome::Files);
     }
@@ -327,6 +332,9 @@ fn take_away(hands: &impl Hands, folder: &Path, own: &Path) -> Result<Outcome, O
     // the next one will have.
     if has_moved && (own.starts_with(folder) || deleted(&old).is_err()) {
         hands.later(&old);
+        waits = true;
+    }
+    if waits {
         // Only if it is empty by then.
         hands.later(folder);
     }
@@ -404,6 +412,11 @@ mod tests {
         is_unsure: Cell<bool>,
         reboots: Cell<bool>,
         later: RefCell<Vec<PathBuf>>,
+        /// What the list of programs runs.
+        runs: RefCell<PathBuf>,
+        /// A virus scanner has this folder's old program open from when the entry in the list could not be deleted.
+        scans: RefCell<Option<PathBuf>>,
+        scanned: RefCell<Option<File>>,
     }
 
     impl Made {
@@ -458,12 +471,18 @@ mod tests {
         fn is_listed(&self) -> Done<bool> {
             Ok(self.is.borrow().listed)
         }
-        fn list(&self, _: &Path) -> Done {
+        fn list(&self, program: &Path) -> Done {
             self.step("list")?;
+            *self.runs.borrow_mut() = program.to_owned();
             self.is.borrow_mut().listed = true;
             Ok(())
         }
         fn unlist(&self) -> Done {
+            if let Some(folder) = self.scans.borrow().as_ref() {
+                let old = folder.join(format!("{OLD}{}", std::process::id()));
+                let held = File::options().read(true).share_mode(1).open(old);
+                *self.scanned.borrow_mut() = Some(held.unwrap());
+            }
             self.step("unlist")?;
             let mut is = self.is.borrow_mut();
             (is.listed, is.brought) = (false, false);
@@ -687,6 +706,23 @@ mod tests {
         drop(held);
         assert_eq!(case.remove(), Outcome::Done);
         assert!(case.is_all_gone());
+    }
+
+    /// Not even the name can be given back: then it is that one which the list of programs runs, and all goes with it.
+    #[test]
+    fn the_list_of_programs_always_runs_what_is_there() {
+        let case = Case::with_one();
+        *case.made.scans.borrow_mut() = Some(case.folder());
+        case.made.never.set("unlist");
+        assert_eq!(case.remove(), Outcome::NotRestored);
+        let runs = case.made.runs.borrow().clone();
+        assert!(runs.exists() && case.made.is().listed);
+        case.made.never.set("");
+        case.made.scans.take();
+        case.made.scanned.take();
+        assert_eq!(remove(&case.made, &case.folder(), &runs), Outcome::Done);
+        assert_eq!(case.made.is(), Is::default());
+        assert_eq!(*case.made.later.borrow(), [runs, case.folder()]);
     }
 
     #[test]
