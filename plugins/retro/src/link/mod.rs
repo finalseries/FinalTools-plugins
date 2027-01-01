@@ -44,7 +44,8 @@ const QUIET: Duration = Duration::from_millis(100);
 const RESAYS: Duration = Duration::from_millis(20);
 /// How long nothing may come until the other one is gone.
 const GONE: Duration = Duration::from_secs(10);
-/// How long the saves may get no further. Some networks let small packets through and no large ones.
+/// How long the saves may get no further: some networks let small packets through and no large ones. And how long the game may not
+/// when nobody stands: one that hangs there still has a link that speaks.
 const STUCK: Duration = Duration::from_secs(20);
 /// How many times the way there and back is measured before a game begins.
 const MEASURES: usize = 8;
@@ -204,7 +205,7 @@ struct State {
     /// What was said of this one's save, and which part is next.
     other_has: usize,
     next: usize,
-    /// When more of either save was there than before.
+    /// When more of either save was there than before, and later when one of the two last got to another picture.
     moved: Instant,
     /// Both are the room's, from when all was there: it may have waited for long.
     delay: u8,
@@ -458,6 +459,7 @@ impl Link {
             if state.flow.theirs_first == at && state.flow.goes() && !ends {
                 if let Some(down) = state.flow.theirs.pop_front() {
                     state.flow.theirs_first += 1;
+                    state.moved = Instant::now();
                     return Some(down);
                 }
             }
@@ -885,7 +887,7 @@ impl Inside {
             state.clock = self.offer.clock + self.began.elapsed().as_millis() as i64;
         }
         if all && state.delay != 0 {
-            state.phase = Phase::Ready;
+            (state.phase, state.moved) = (Phase::Ready, Instant::now());
             match self.room {
                 true => self.say_meet(state),
                 false => self.say_keys(state),
@@ -914,6 +916,9 @@ impl Inside {
             return self.end(state, End::Version, Some(Bye::Version));
         }
         flow.begun = true;
+        if keys.at > flow.other_at {
+            state.moved = Instant::now();
+        }
         (flow.other_at, flow.other_when) = (keys.at, Instant::now());
         flow.other_saw = keys.saw;
         let turns = std::mem::replace(&mut flow.other_turn, keys.turn) != keys.turn;
@@ -1026,6 +1031,12 @@ impl Inside {
         let plays = state.phase == Phase::Ready;
         if state.sure && !plays && now.saturating_duration_since(state.moved) > STUCK {
             return self.end(state, End::Stuck, Some(Bye::Stuck));
+        }
+        if (state.flow.turn | state.flow.other_turn) % 2 == 1 {
+            state.moved = now;
+        }
+        if plays && now.saturating_duration_since(state.moved) > STUCK {
+            return self.end(state, End::Gone, Some(Bye::Ends));
         }
         if !plays || self.room && !state.flow.begun {
             // Once it is there the rest is quick, and it is measured how far it is.

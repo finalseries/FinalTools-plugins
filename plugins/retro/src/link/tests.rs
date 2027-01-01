@@ -790,10 +790,14 @@ fn what_cannot_be_ends_it() {
         (None, says(2, 2, 2)),
         // None for the first picture.
         (None, from(1, says(0, 0, 0))),
-        // Buttons of pictures that are far away, or are none.
-        (None, from(AHEAD - 8, says(0, 0, 0))),
-        (None, from(u32::MAX, says(0, 0, 0))),
-        (None, from(u32::MAX - 9, says(0, 0, 0))),
+        // More than it can have given by now.
+        (
+            None,
+            Keys {
+                down: vec![1; AHEAD as usize + 1],
+                ..says(0, 0, 0)
+            },
+        ),
         // Back again.
         (Some(&good), says(1, 2, 1)),
         (Some(&good), says(1, 1, 1)),
@@ -864,4 +868,50 @@ fn what_cannot_be_agreed_on_ends_it() {
     assert_eq!(meet(&links, &|m| m.has = 1).3, moved);
     assert_eq!(meet(&links, &|m| m.delay = 3).2, 3);
     assert_eq!(meet(&links, &|m| m.delay = 4).2, 3);
+}
+
+#[test]
+fn there_is_no_picture_after_the_last() {
+    let links = same_game(|place| place);
+    links.iter().for_each(|l| drop(deal(l)));
+    let mut state = links[0].0.lock();
+    state.flow.theirs_first = u32::MAX - 1;
+    let keys = Keys {
+        first: u32::MAX - 1,
+        down: vec![1; 3],
+        ..Keys::default()
+    };
+    links[0].0.take_keys(&mut state, keys);
+    assert_eq!(state.phase, Phase::Ends(End::Version));
+}
+
+#[test]
+fn a_game_that_hangs_is_not_waited_for_for_ever() {
+    let links = same_game(|place| place);
+    let [mut a, mut b] = ones(&links);
+    for _ in 0..20 {
+        a.goes();
+        b.goes();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Both links speak all the time, and that is not enough. Where the other one got to is heard a little later.
+    std::thread::sleep(Duration::from_millis(1200));
+    {
+        let state = links[0].0.lock();
+        assert!(state.heard.unwrap().1.elapsed() < Duration::from_millis(400));
+        assert!(state.moved.elapsed() > Duration::from_millis(500));
+    }
+    // Whoever stands may do so for as long as they like.
+    b.stand(true);
+    until(|| links[0].friend().stands.then_some(()));
+    for link in &links {
+        link.0.lock().moved -= STUCK * 2;
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(links.iter().all(|l| l.ends().is_none()));
+    b.stand(false);
+    until(|| (!links[0].friend().stands).then_some(()));
+    links[0].0.lock().moved -= STUCK * 2;
+    assert_eq!(until(|| links[0].ends()), End::Gone);
+    until(|| links[1].ends());
 }
