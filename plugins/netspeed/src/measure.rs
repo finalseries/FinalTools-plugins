@@ -7,7 +7,7 @@
 //! that. Where a handshake does not go to the server, with a proxy or a VPN that answers in its place, it is a request's
 //! time without what the server says it worked. Which it is, the connection of the first request tells.
 
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
@@ -66,6 +66,8 @@ pub struct Report {
     /// The server's name, and its data centre.
     pub server: String,
     pub place: Option<String>,
+    /// Its address, when this computer reaches it itself.
+    pub at: Option<IpAddr>,
     pub latency: Option<Latency>,
     pub down: Option<Speed>,
     pub up: Option<Speed>,
@@ -179,6 +181,9 @@ fn with(
     drop(answer);
     let (probe, latency) = Probe::find(server, &site, from, stop)?;
     report.latency = Some(latency);
+    if let Probe::Handshake(at) = &probe {
+        report.at = Some(at.ip());
+    }
     let flow = |way, report: &mut Report, tell: &mut dyn FnMut(&Report)| {
         flow(&site, way, times, &probe, stop, |live, part| {
             report.live = live;
@@ -219,7 +224,7 @@ fn known(server: &Server) -> Vec<SocketAddr> {
 }
 
 /// What `find` finds, unless it takes longer than `wait`. It then ends by itself, and nobody hears of it.
-fn within<T: Send + 'static>(
+pub(crate) fn within<T: Send + 'static>(
     wait: Duration,
     find: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
@@ -309,7 +314,7 @@ fn latency(took: &[f64]) -> Option<Latency> {
 }
 
 /// Of an even number, halfway between the two in the middle.
-fn middle(of: &[f64]) -> Option<f64> {
+pub(crate) fn middle(of: &[f64]) -> Option<f64> {
     let mut sorted = of.to_vec();
     sorted.sort_by(f64::total_cmp);
     let upper = *sorted.get(sorted.len() / 2)?;

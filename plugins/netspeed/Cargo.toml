@@ -1,11 +1,11 @@
 [package]
 name = "netspeed"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "网速测试, the FinalTools plug-in: how fast this computer downloads and uploads, and how long an answer takes."
+description = "网络诊断, the FinalTools plug-in: how fast this computer downloads and uploads, and where on the way a line fails."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `netspeed.exe`.
 [[bin]]
@@ -31,11 +31,14 @@ features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_SystemInformation",
