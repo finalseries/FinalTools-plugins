@@ -51,7 +51,7 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
         "shots": [
           { "title": "拖进来就压好", "url": "……/store-index/tinyimg-done-66af1ffd5873.png", "size": 499115, "sha256": "66af1ffd…" }
         ],
-        "en": { "summary": "…", "features": ["…"], "changes": ["…"], "shots": ["……"] }
+        "en": { "summary": "…", "features": ["…"], "changes": ["…"], "shots": [{ "title": "…", "url": "……", "size": 499115, "sha256": "66af1ffd…" }] }
       }
     }
   ]

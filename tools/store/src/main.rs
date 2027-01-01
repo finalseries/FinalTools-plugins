@@ -26,7 +26,7 @@ mod page;
 #[path = "../../../vendor/ft-plugin-store/zip.rs"]
 mod zip;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -537,7 +537,7 @@ fn is_called(program: &[u8], plugin: &Plugin) -> bool {
         return matches!(&told[..], [(_, only)] if only == name);
     };
     // The language without the country.
-    let in_language = |wanted: usize| told.iter().filter(move |(l, _)| l & 0x3ff == wanted);
+    let in_language = |wanted: u16| told.iter().filter(move |(l, _)| l & 0x3ff == wanted);
     let (chinese, english) = (in_language(4).count(), in_language(9).count());
     chinese > 0
         && english > 0
@@ -549,7 +549,7 @@ fn is_called(program: &[u8], plugin: &Plugin) -> bool {
 /// The `FileDescription` in a program's version information for each language of Windows it has one for: what the volume
 /// plug-in, Windows' own mixer and the task manager show for it. None when one of those says it is in several.
 /// <https://learn.microsoft.com/en-us/windows/win32/menurc/vs-versioninfo>
-fn described(program: &[u8]) -> Option<Vec<(usize, String)>> {
+fn described(program: &[u8]) -> Option<Vec<(u16, String)>> {
     let layout = Layout::of(program)?;
     let resources = layout.at(Some(layout.directory(2)?).filter(|rva| *rva != 0)?)?;
     const DEEPER: usize = 1 << 31;
@@ -572,7 +572,8 @@ fn described(program: &[u8]) -> Option<Vec<(usize, String)>> {
         let at = Some(at).filter(|at| at & DEEPER == 0)?;
         let version = layout.at(long(resources, at)?)?;
         let version = version.get(..long(resources, at + 4)?)?;
-        Some((language, description(version)?))
+        // A larger one is where a name is, or of no language.
+        Some((u16::try_from(language).ok()?, description(version)?))
     };
     of_languages.into_iter().map(one).collect()
 }
@@ -861,7 +862,10 @@ fn add_pages(
                 file.display()
             ));
         }
-        let take = |shots: &[ToldShot]| take_shots(shots, &entry.id, &folder, images);
+        // The two languages may show the same.
+        let mut taken = HashMap::new();
+        let mut take =
+            |shots: &[ToldShot]| take_shots(shots, &entry.id, &folder, images, &mut taken);
         let shots = take(&told.shots)?;
         let en = told.en.map(|en| {
             Ok::<_, String>(page::English {
@@ -901,16 +905,24 @@ fn add_pages(
     Ok(())
 }
 
-/// The screenshots in `folder` that are told of plug-in `id`, each written into `images`.
+/// The screenshots in `folder` that are told of plug-in `id`, each written into `images` unless it was `taken` before.
 fn take_shots(
     told: &[ToldShot],
     id: &str,
     folder: &Path,
     images: &Path,
+    taken: &mut HashMap<String, Image>,
 ) -> Result<Vec<Shot>, String> {
     let file = folder.join(STORE_FILE);
     let mut shots = Vec::new();
     for shot in told {
+        if let Some(image) = taken.get(&shot.file) {
+            shots.push(Shot {
+                title: shot.title.clone(),
+                image: image.clone(),
+            });
+            continue;
+        }
         let path = folder.join(&shot.file);
         let stem = shot
             .file
@@ -929,13 +941,15 @@ fn take_shots(
         let name = format!("{id}-{stem}-{}.png", &sha256[..12]);
         std::fs::write(images.join(&name), &bytes)
             .map_err(|e| format!("{}: {e}", images.join(&name).display()))?;
+        let image = Image {
+            url: format!("{RELEASES}/{INDEX_TAG}/{name}"),
+            size: bytes.len() as u64,
+            sha256,
+        };
+        taken.insert(shot.file.clone(), image.clone());
         shots.push(Shot {
             title: shot.title.clone(),
-            image: Image {
-                url: format!("{RELEASES}/{INDEX_TAG}/{name}"),
-                size: bytes.len() as u64,
-                sha256,
-            },
+            image,
         });
     }
     Ok(shots)
@@ -1218,6 +1232,9 @@ mod tests {
             &[(cn, "音乐"), (us, "Song")],
             &[(tw, "roon"), (cn, "音乐"), (us, "Music")],
             &[(cn, "音乐"), (us, "Music"), (0x411, "Music")],
+            // By a name instead of a number, and by one that is too large.
+            &[(0x8000_0000 | cn, "音乐"), (us, "Music")],
+            &[(cn, "音乐"), (0x1_0000 | us, "Music")],
         ] {
             assert!(!is_called(&program_for(bad, CHINESE), &both), "{bad:?}");
         }

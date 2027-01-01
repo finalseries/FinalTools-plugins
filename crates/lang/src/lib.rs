@@ -234,8 +234,9 @@ impl From<Text> for Cow<'static, str> {
 }
 
 impl PartialEq for Text {
+    /// By both, so that it holds whichever language is in use, and when that changes.
     fn eq(&self, other: &Text) -> bool {
-        self.s() == other.s()
+        (self.zh, self.en) == (other.zh, other.en)
     }
 }
 
@@ -269,12 +270,46 @@ impl PartialEq<Text> for String {
 /// space or a comma, may be nothing in Chinese.
 #[doc(hidden)]
 pub const fn check(zh: &str, en: &str) {
-    let (no_zh, no_en) = (zh.trim_ascii().is_empty(), en.trim_ascii().is_empty());
+    let (no_zh, no_en) = (is_blank(zh), is_blank(en));
     let between = no_en || matches!(en.as_bytes().trim_ascii(), b",");
     assert!(
         if no_zh { between } else { !no_en },
         "a text without its Chinese or its English"
     );
+}
+
+/// Whether nothing of it shows: Unicode's white space, and the letters that are as empty. `char::is_whitespace` of a whole
+/// text, as it is compiled.
+const fn is_blank(text: &str) -> bool {
+    let (b, mut at) = (text.as_bytes(), 0);
+    while at < b.len() {
+        let first = b[at] as u32;
+        let length = match first {
+            0..0x80 => 1,
+            0x80..0xe0 => 2,
+            0xe0..0xf0 => 3,
+            _ => 4,
+        };
+        let mut letter = if length == 1 {
+            first
+        } else {
+            first & (0x7f >> length)
+        };
+        let mut next = 1;
+        while next < length {
+            letter = letter << 6 | (b[at + next] & 0x3f) as u32;
+            next += 1;
+        }
+        let shows = !matches!(
+            letter,
+            9..=13 | 0x20 | 0x85 | 0xa0 | 0x1680 | 0x2000..=0x200d | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x2060 | 0x3000 | 0xfeff | 0xffa0
+        );
+        if shows {
+            return false;
+        }
+        at += length;
+    }
+    true
 }
 
 /// `tr!("中文", "English")`: the text of the language in use.
@@ -318,11 +353,15 @@ mod tests {
             let (tr, trf) = (tr!("一", "one"), trf!("「{name}」{}", "“{name}” {}", 2));
             (HELLO.s(), HELLO.to_string(), tr, trf)
         };
-        assert_eq!(all(), ("你好", "你好".into(), "一", "「x」2".into()));
-        let english = with(Lang::En, all);
-        assert_eq!(english, ("Hello", "Hello".into(), "one", "“x” 2".into()));
-        assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
-        assert!(HELLO == "你好" && with(Lang::En, || HELLO == "Hello"));
+        // These run in English too.
+        with(Lang::Zh, || {
+            assert_eq!(all(), ("你好", "你好".into(), "一", "「x」2".into()));
+            let english = with(Lang::En, all);
+            assert_eq!(english, ("Hello", "Hello".into(), "one", "“x” 2".into()));
+            assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
+            assert!(HELLO == "你好" && with(Lang::En, || HELLO == "Hello"));
+        });
+        assert!(HELLO == Text::new("你好", "Hello") && HELLO != Text::new("你好", "Hi"));
     }
 
     #[test]
@@ -362,14 +401,25 @@ mod tests {
 
     #[test]
     fn with_ends_when_its_closure_panics() {
-        let panics = || with(Lang::En, || panic!("on purpose"));
-        assert!(std::panic::catch_unwind(panics).is_err());
-        assert_eq!(current(), Lang::Zh);
+        let before = current();
+        for lang in [Lang::Zh, Lang::En] {
+            let panics = || with(lang, || panic!("on purpose"));
+            assert!(std::panic::catch_unwind(panics).is_err());
+            assert_eq!(current(), before);
+        }
     }
 
     #[test]
     fn a_text_with_a_language_left_out_is_none() {
-        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}")] {
+        for (zh, en) in [
+            ("保存", ""),
+            ("保存", " \n"),
+            ("保存", "\u{3000}"),
+            ("保存", "\u{200b}\u{a0}"),
+            ("", "Save"),
+            (" ", "{}"),
+            ("\u{3000}", "Save"),
+        ] {
             assert!(
                 std::panic::catch_unwind(|| check(zh, en)).is_err(),
                 "{zh:?} {en:?}"
@@ -383,6 +433,17 @@ mod tests {
             ("{}", "{}"),
         ] {
             check(zh, en);
+        }
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let empty = matches!(
+                c,
+                '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{ffa0}'
+            );
+            assert_eq!(
+                is_blank(c.encode_utf8(&mut [0; 4])),
+                c.is_whitespace() || empty,
+                "{c:?}"
+            );
         }
     }
 }

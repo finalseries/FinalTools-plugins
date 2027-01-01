@@ -3,13 +3,41 @@
 //!
 //! What is no text of the interface, such as a word a person may type or the data of a table, says why it is in one
 //! language: `// One language: what is typed.` on its line or the line above holds for that statement's lines up to the
-//! next blank line, and `//! One language: …` at the top of a file for all of it. Tests are passed over.
+//! next blank line, and `//! One language: …` before the first code of a file for all of it. Tests are passed over.
 
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 const REASON: &str = "One language: ";
+
+/// The plug-ins without English yet. One is looked at all the same once it has its first pair.
+const NOT_YET: [&str; 24] = [
+    "aiquota",
+    "convert",
+    "currency",
+    "dictionary",
+    "disk-health",
+    "disk-space",
+    "display",
+    "editor",
+    "gemini",
+    "history",
+    "homeassistant",
+    "imagegen",
+    "input-check",
+    "localsend",
+    "media-editor",
+    "netspeed",
+    "preview",
+    "quick-ring",
+    "retro",
+    "roon",
+    "sendlink",
+    "storyboard",
+    "system-monitor",
+    "tinyimg",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Token {
@@ -58,7 +86,8 @@ fn read(source: &str) -> Read {
             }
             let comment: String = c[from..at].iter().collect();
             if comment.contains(REASON) {
-                if comment.starts_with("//!") {
+                // Of a module within the file it is no more than a comment.
+                if comment.starts_with("//!") && out.tokens.is_empty() {
                     out.whole = true;
                 }
                 let mut on = began;
@@ -343,8 +372,8 @@ fn sources(folder: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The faults of a crate, or nothing for one that has no text in both languages yet.
-fn look(folder: &Path, every: bool) -> Vec<String> {
+/// The faults of a crate. Unless it `must` have English, nothing for one that has no text in both languages yet.
+fn look(folder: &Path, must: bool) -> Vec<String> {
     let mut files = Vec::new();
     sources(&folder.join("src"), &mut files);
     files.sort();
@@ -359,7 +388,7 @@ fn look(folder: &Path, every: bool) -> Vec<String> {
         let pairs = ["tr!(", "trf!(", "Text::new("];
         source.contains("lang::") && pairs.iter().any(|b| source.contains(b))
     };
-    if !every && !files.iter().any(|(_, source)| begun(source)) {
+    if !must && !files.iter().any(|(_, source)| begun(source)) {
         return Vec::new();
     }
     let (mut of_tests, mut all) = (Vec::new(), Vec::new());
@@ -389,7 +418,7 @@ fn look(folder: &Path, every: bool) -> Vec<String> {
     out
 }
 
-/// `LANG_CRATE=volume` looks at that one alone, and at one that has no text in both languages yet.
+/// `LANG_CRATE=volume` looks at that one alone, also when it is one of those without English yet.
 #[test]
 fn no_text_is_in_chinese_alone() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -411,7 +440,8 @@ fn no_text_is_in_chinese_alone() {
             if name == "lang" || only.as_ref().is_some_and(|o| *o != name) {
                 continue;
             }
-            for fault in look(&folder, only.is_some()) {
+            let must = only.is_some() || group == "plugins" && !NOT_YET.contains(&&*name);
+            for fault in look(&folder, must) {
                 writeln!(said, "{}", fault.trim_start_matches(r"\\?\")).unwrap();
             }
         }
@@ -421,6 +451,16 @@ fn no_text_is_in_chinese_alone() {
         "{} texts in one language:\n{said}",
         said.lines().count()
     );
+}
+
+#[test]
+fn a_plug_in_without_any_english_is_found() {
+    let folder = std::env::temp_dir().join(format!("every-text-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/lib.rs"), "fn a() { f(\"甲\") }").unwrap();
+    let (must, may) = (look(&folder, true), look(&folder, false));
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!((must.len(), may.len()), (1, 0), "{must:?}");
 }
 
 fn of(source: &str) -> Vec<String> {
@@ -470,6 +510,10 @@ fn what_is_found_and_what_is_not() {
         ["5 丙"]
     );
     assert!(of("//! One language: data.\n\nf(\"甲\")").is_empty());
+    assert_eq!(
+        of("mod a {\n//! One language: data.\nf(\"甲\")\n}\n\nf(\"乙\")"),
+        ["6 乙"]
+    );
     // By its number too, but not where that is the text itself.
     assert_eq!(of(r#"tr!("甲", "a\u{7532}\n")"#), ["1 a甲\\n"]);
     assert_eq!(of(r"f('\u{75_32}')"), ["1 甲"]);

@@ -131,6 +131,17 @@ impl Field {
         self
     }
 
+    /// It is called something else now, as in another language. What is typed and selected stays.
+    pub fn rename(
+        &mut self,
+        hint: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.hint, self.name) = (hint.into(), Some(name.into()));
+        cx.notify();
+    }
+
     /// Another size of text.
     pub fn resize(&mut self, size: f32, cx: &mut Context<Self>) {
         self.size = size;

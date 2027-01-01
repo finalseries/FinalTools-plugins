@@ -68,6 +68,17 @@ pub struct Panel {
     closed: bool,
 }
 
+/// What of a panel goes on in the one that is opened in its place. What was done already is not in `typed`, so that Enter
+/// does not do it again.
+#[derive(Default)]
+pub struct Stand {
+    chosen: Option<String>,
+    text: String,
+    typed: Typed,
+    entered: bool,
+    page: usize,
+}
+
 /// The pictures asked for in this panel, each once, by the numbers FinalTools gets them with.
 struct Pictures {
     remote: Remote,
@@ -158,19 +169,24 @@ impl Panel {
         self.closed = true;
     }
 
-    /// The device the person chose, if one.
-    pub fn chosen(&self) -> Option<String> {
-        self.chosen.clone()
+    /// Where the person is in it.
+    pub fn stand(&self) -> Stand {
+        Stand {
+            chosen: self.chosen.clone(),
+            text: self.text.clone(),
+            typed: self.typed.clone(),
+            entered: self.entered,
+            page: self.page,
+        }
     }
 
-    /// The device the person chose in a panel before this one, which has not been drawn yet.
-    pub fn choose(&mut self, device: Option<String>) {
-        self.chosen = device;
-    }
-
-    /// What is typed after the keyword.
-    pub fn text(&self) -> &str {
-        &self.text
+    /// As the panel before this one stood, before this one is drawn.
+    pub fn stand_at(&mut self, before: Stand) {
+        self.chosen = before.chosen;
+        self.text = before.text;
+        self.typed = before.typed;
+        self.entered = before.entered;
+        self.page = before.page;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -496,7 +512,9 @@ impl Panel {
                     )),
                     None => {}
                     Some(device) => {
-                        if self.shown.replace(device.id) != Some(device.id) {
+                        // The first that is shown goes on at the page of the panel before.
+                        let before = self.shown.replace(device.id);
+                        if before.is_some_and(|id| id != device.id) {
                             self.page = 0;
                         }
                         let apart = apart(&self.puts, device.id, Some(device.percent));
@@ -1439,6 +1457,41 @@ mod tests {
         p.event(clicked("page.next"));
         p.typed("应用");
         assert_eq!(drawn().unwrap()[0], "未知应用 1% [静音 mute.10]");
+    }
+
+    /// Another language has another panel opened in the place of this one.
+    #[test]
+    fn a_panel_in_the_place_of_another_goes_on_where_that_was() {
+        let many = || {
+            let programs = (10..10 + 2 * MAX_PROGRAMS as u32).map(|id| program(id, "abc", 1, true));
+            Some(vec![device(1, "扬声器", true, programs.collect())])
+        };
+        let (mut before, _rx) = panel();
+        found(&mut before, many(), 0);
+        before.event(clicked("page.next"));
+        before.event(Event::Entered { text: "+10".into() });
+        before.close();
+        let (mut next, orders) = panel();
+        next.stand_at(before.stand());
+        found(&mut next, many(), 0);
+        let shown = drawn().unwrap().join("\n");
+        assert!(shown.contains("第 2 / 2 页"), "{shown}");
+        assert!(!shown.contains("enter."), "done already: {shown}");
+        assert!(orders.try_recv().is_err());
+        // Enter before the first look is still to come.
+        let (mut before, _rx) = panel();
+        before.event(Event::Entered { text: "30".into() });
+        before.close();
+        let (mut next, orders) = panel();
+        next.stand_at(before.stand());
+        found(&mut next, many(), 0);
+        let change = Change::Percent(30);
+        let set = Order::Set {
+            id: 1,
+            change,
+            number: 1,
+        };
+        assert_eq!(orders.try_recv(), Ok(set));
     }
 
     #[test]
