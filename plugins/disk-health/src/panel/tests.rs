@@ -1,7 +1,7 @@
 //! The panel over disks that are made up.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use disk_smart::ask::{Answer, Bus, Found, Identity, Lack, Query};
@@ -12,7 +12,7 @@ use ft_plugin_guest::{deliver, sent};
 
 use super::state::{Job, State, View, Work};
 use super::{tree, words, DiskHealth};
-use crate::desktop::{Desktop, Heard};
+use crate::desktop::{Desktop, Gone, Heard};
 
 type Log = [u8; 512];
 
@@ -31,6 +31,9 @@ struct Fake {
     /// Windows does not say which disks there are.
     unlisted: AtomicBool,
     places: Mutex<Places>,
+    /// It takes too long to say where the disks are.
+    lost: AtomicBool,
+    looks: AtomicUsize,
     says: Mutex<HashMap<String, Says>>,
     /// The disk, whether it may be woken, whether the person said so.
     asked: Mutex<Vec<(String, bool, bool)>>,
@@ -49,8 +52,13 @@ impl Desktop for Fake {
         }
     }
 
-    fn places(&self) -> Places {
-        self.places.lock().unwrap().clone()
+    fn places(&self) -> (Option<Places>, Option<Gone>) {
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        if self.lost.load(Ordering::Relaxed) {
+            let gone = self.gone.clone();
+            return (None, Some(Box::new(move || gone.load(Ordering::Relaxed))));
+        }
+        (Some(self.places.lock().unwrap().clone()), None)
     }
 
     fn ask(&self, found: &Found, wake: bool, by_hand: bool) -> Heard {
@@ -137,7 +145,8 @@ fn nvme(model: &str, gb: u64, change: impl FnOnce(&mut Log)) -> Report {
         put(&mut log, at, n);
     }
     change(&mut log);
-    let mut limits = vec![0; 24];
+    let mut limits = vec![0; 40];
+    (limits[0], limits[4], limits[12]) = (40, 40, 1);
     (limits[8], limits[10]) = (85, 82);
     let all = vec![
         (Query::NvmeController, Ok(log.to_vec())),
@@ -448,7 +457,7 @@ fn at(name: &str, controller: &str) -> Found {
 fn state(all: &[Found]) -> State {
     let mut state = State::new(true, true);
     assert_eq!(state.look(), Work::Look);
-    state.found(Ok(all.to_vec()), &Places::default());
+    state.found(Ok(all.to_vec()), None);
     state
 }
 
@@ -464,6 +473,94 @@ fn two_at_once_and_one_at_a_controller() {
     assert_eq!(next(&["2"]), Some("b".into()));
     assert_eq!(next(&[]), Some("d".into()));
     assert_eq!(next(&[]), None);
+}
+
+/// Nobody knows what it hangs on: it is asked alone.
+#[test]
+fn a_controller_without_a_name_may_be_any() {
+    let mut state = state(&[at("a", ""), at("b", "1")]);
+    let mut next = |held: &[&str]| state.next(held).map(|j| j.found.name);
+    assert_eq!(next(&[""]), None);
+    assert_eq!(next(&["2"]), Some("b".into()));
+    assert_eq!(next(&["1"]), None);
+    assert_eq!(next(&[]), Some("a".into()));
+}
+
+/// Where the disks are is asked of all of them at once. When that hangs, none is asked until it is over.
+#[test]
+fn nobody_is_asked_while_one_of_them_does_not_say_where_it_is() {
+    let mut shown = Shown::new(|f| {
+        f.add("One", 'C', well("One"));
+        f.lost.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(shown.dial("One").label, "等待检查");
+    shown.act("again");
+    assert!(shown.fake.asked().is_empty());
+    assert_eq!(shown.fake.looks.load(Ordering::Relaxed), 1);
+    shown.fake.gone.store(true, Ordering::Relaxed);
+    shown.fake.lost.store(false, Ordering::Relaxed);
+    shown.act("again");
+    assert_eq!(judged(shown.dial("One")), "未见告警");
+    assert_eq!(shown.dial("One").subtitle, "C: · 1 TB");
+    // What is known of where they are stays when it is not said again.
+    shown.fake.lost.store(true, Ordering::Relaxed);
+    shown.act("again");
+    assert_eq!(shown.dial("One").subtitle, "C: · 1 TB");
+}
+
+/// It was asked by hand and expects to fail. Looked at again by itself, it is not asked that.
+#[test]
+fn a_warning_is_not_over_because_it_was_not_asked_again() {
+    let none = || Says::Report(report("Turning", Bus::Sata, 4000, Vec::new()));
+    let mut fails = vec![0; 516];
+    fails[0] = 1;
+    let fails = report(
+        "Turning",
+        Bus::Sata,
+        4000,
+        vec![(Query::Predict, Ok(fails))],
+    );
+    let mut shown = Shown::new(|f| f.add("Turning", 'D', none()));
+    shown.fake.says("Turning", Says::Report(fails));
+    shown.press("Turning", "check");
+    let dial = shown.dial("Turning");
+    let said = (dial.label.as_str(), dial.note.as_str(), dial.level);
+    assert_eq!(said, ("预测会出故障", "尽快备份", Level::Error));
+
+    shown.fake.says("Turning", none());
+    shown.act("again");
+    assert_eq!(shown.dial("Turning").label, "未检查");
+    shown.press("Turning", "open");
+    assert_eq!(shown.says("verdict"), "无法判断");
+    assert!(shown.says("trouble").starts_with("没有自动检查"));
+    assert_eq!(
+        shown.says("finding0"),
+        "上次（09:05）：硬盘预测自己很快会出故障"
+    );
+}
+
+/// It said who it is, and was asleep when it was asked how it is.
+#[test]
+fn a_disk_that_falls_asleep_meanwhile_is_not_woken_either() {
+    let slept = vec![(Query::NvmeController, Err(Lack::Asleep))];
+    let slept = report("One", Bus::Nvme, 1000, slept);
+    let mut shown = Shown::new(|f| f.add("One", 'C', Says::Report(slept)));
+    assert_eq!(shown.dial("One").label, "休眠中");
+    shown.fake.asked();
+    shown.press("One", "check");
+    assert_eq!(shown.says("question"), "唤醒这块硬盘来检查？");
+    assert!(shown.fake.asked().is_empty());
+}
+
+#[test]
+fn a_temperature_over_the_limit_is_not_said_to_be_the_disks_warning() {
+    let hot = nvme("One", 1000, |l| {
+        l[1..3].copy_from_slice(&356_u16.to_le_bytes())
+    });
+    let mut shown = Shown::new(|f| f.add("One", 'C', Says::Report(hot)));
+    shown.act("first");
+    assert_eq!(shown.says("finding0"), "温度异常，现在 83 °C");
+    assert_eq!(shown.fact("硬盘自己的警告"), "没有");
 }
 
 /// Closed while a disk is asked: the next panel waits for that, and is told when it is over.
@@ -500,7 +597,7 @@ fn what_is_heard_of_a_disk_that_was_replaced_is_not_the_new_ones() {
     };
     let mut state = state(std::slice::from_ref(&old));
     let job = state.next(&[]).unwrap();
-    state.found(Ok(vec![new.clone()]), &Places::default());
+    state.found(Ok(vec![new.clone()]), None);
     // It waits for the old one's answer, for both hang on the same.
     assert_eq!(state.next(&["1"]), None);
     state.heard(&job, Heard::Read(nvme("a", 1, |_| ())), (1, 2));

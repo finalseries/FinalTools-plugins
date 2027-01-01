@@ -13,9 +13,9 @@ pub struct Health {
     pub warning: u8,
     /// In degrees Celsius. None when it says none.
     pub temperature: Option<i32>,
-    /// What is left of the spare blocks, and from where on that is too little, in percent.
-    pub spare: u8,
-    pub spare_least: u8,
+    /// What is left of the spare blocks, and from where on that is too little, in percent. None when it cannot be: more than
+    /// all of it.
+    pub spare: Option<(u8, u8)>,
     /// How much of the life its maker expects is used, in percent. It may be above 100; 255 is everything above 254.
     pub used: u8,
     /// In thousands of 512 bytes, rounded up.
@@ -36,17 +36,12 @@ pub fn health(log: &[u8]) -> Option<Health> {
     }
     let big = |at: usize| u128::from_le_bytes(std::array::from_fn(|i| log[at + i]));
     let kelvin = u16::from_le_bytes([log[1], log[2]]);
-    // More than all of it cannot be left.
-    if log[3] > 100 || log[4] > 100 {
-        return None;
-    }
     Some(Health {
         warning: log[0],
         temperature: (200..=500)
             .contains(&kelvin)
             .then(|| i32::from(kelvin) - 273),
-        spare: log[3],
-        spare_least: log[4],
+        spare: (log[3] <= 100 && log[4] <= 100).then_some((log[3], log[4])),
         used: log[5],
         units_read: big(32),
         units_written: big(48),
@@ -61,6 +56,16 @@ pub fn health(log: &[u8]) -> Option<Health> {
 /// From where on a disk is too hot by its own account, and from where on so hot that it may be harmed, in degrees Celsius, in
 /// a `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`.
 pub fn limits(of: &[u8]) -> (Option<i32>, Option<i32>) {
+    let word = |at: usize| Some(u32::from_le_bytes(*of.get(at..)?.first_chunk()?) as usize);
+    // Its own length and all of it, with at least one sensor of 16 bytes.
+    let whole = || {
+        let sensors = usize::from(u16::from_le_bytes([*of.get(12)?, *of.get(13)?]));
+        let (own, all) = (word(0)?, word(4)?);
+        Some(own >= 24 && all <= of.len() && sensors > 0 && 24 + 16 * sensors <= all)
+    };
+    if whole() != Some(true) {
+        return (None, None);
+    }
     let at = |at: usize| {
         let degrees = i16::from_le_bytes(*of.get(at..)?.first_chunk()?);
         // What is none is written as 0, or as the least there is.
@@ -100,10 +105,7 @@ mod tests {
         let of = health(&log()).unwrap();
         assert_eq!(of.temperature, Some(41));
         // Used up more than expected, and no warning: it has not failed.
-        assert_eq!(
-            (of.warning, of.spare, of.spare_least, of.used),
-            (0, 100, 10, 105)
-        );
+        assert_eq!((of.warning, of.spare, of.used), (0, Some((100, 10)), 105));
         assert_eq!(
             (of.power_cycles, of.hours, of.unsafe_shutdowns),
             (1285, 8632, 12)
@@ -119,18 +121,26 @@ mod tests {
         assert_eq!(health(&[0xff; 512]), None);
         assert_eq!(health(&log()[..511]), None);
         let mut odd = log();
-        odd[3] = 101;
-        assert_eq!(health(&odd), None);
+        (odd[0], odd[3]) = (READ_ONLY, 101);
+        // One field that cannot be does not take the warning with it.
+        let odd = health(&odd).unwrap();
+        assert_eq!((odd.warning, odd.spare), (READ_ONLY, None));
     }
 
     #[test]
     fn the_limits_are_those_the_disk_has() {
-        let mut of = [0; 24];
-        (of[8], of[10]) = (85, 82);
+        let mut of = [0; 40];
+        (of[0], of[4], of[8], of[10], of[12]) = (40, 40, 85, 82, 1);
         assert_eq!(limits(&of), (Some(82), Some(85)));
         of[8..12].copy_from_slice(&[0, 0x80, 0, 0]);
         assert_eq!(limits(&of), (None, None));
-        assert_eq!(limits(&of[..9]), (None, None));
+        (of[8], of[9], of[10]) = (85, 0, 30);
+        for (at, wrong) in [(0, 0), (4, 41), (12, 2), (12, 0)] {
+            let mut odd = of;
+            odd[at] = wrong;
+            assert_eq!(limits(&odd), (None, None));
+        }
+        assert_eq!(limits(&of[..39]), (None, None));
     }
 
     #[test]

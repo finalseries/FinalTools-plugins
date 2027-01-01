@@ -125,7 +125,9 @@ fn report(found: &Found, wake: bool, how: How) -> Result<Report, Lack> {
     }
     let disk = Disk::open(&found.path, wake)?;
     let identity = disk.identity()?;
-    let size = disk.size();
+    // Unasked, a disk that may have stopped by itself is asked no more than who it is, which Windows knows without it.
+    let quiet = how == How::Unasked && identity.bus != ask::Bus::Nvme;
+    let size = if quiet { None } else { disk.size() };
     let all = match how {
         How::All => &Query::ALL,
         _ => Query::of(identity.bus, how == How::ByHand),

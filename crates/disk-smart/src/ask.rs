@@ -423,12 +423,12 @@ fn word(of: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The 512 bytes in a `STORAGE_PROTOCOL_DATA_DESCRIPTOR`, if it says that they are what was asked for.
-fn page(of: &[u8], [kind, data, ..]: [u32; 4]) -> Option<Vec<u8>> {
+fn page(of: &[u8], asked: [u32; 4]) -> Option<Vec<u8>> {
     let whole = (BEFORE + PROTOCOL) as u32;
     let right = word(of, 0)? == whole
         && word(of, 4)? == whole
-        && word(of, BEFORE)? == kind
-        && word(of, BEFORE + 4)? == data;
+        // Of what kind, of what number and which part.
+        && (0..4).all(|i| word(of, BEFORE + 4 * i) == Some(asked[i]));
     let (at, long) = (word(of, BEFORE + 16)? as usize, word(of, BEFORE + 20)?);
     if !right || at < PROTOCOL || long < 512 {
         return None;
@@ -439,12 +439,23 @@ fn page(of: &[u8], [kind, data, ..]: [u32; 4]) -> Option<Vec<u8>> {
 
 /// From a `STORAGE_DEVICE_DESCRIPTOR`.
 fn identity(of: &[u8]) -> Option<Identity> {
+    let of = of.get(..word(of, 4)? as usize)?;
+    let end = |at: usize| Some(at + of.get(at..)?.iter().position(|b| *b == 0)?);
+    // Where the serial number is, if it has one. What reaches into it is not read, whatever it is said to be.
+    let serial = match word(of, 24)? as usize {
+        at if at == 0 || at >= of.len() => 0..0,
+        at => at..end(at).unwrap_or(of.len()),
+    };
     let text = |field: usize| {
         let at = word(of, field)? as usize;
         if at == 0 {
             return Some(String::new());
         }
-        let text = of.get(at..)?.split(|b| *b == 0).next()?;
+        let end = end(at)?;
+        if at < serial.end && serial.start <= end {
+            return None;
+        }
+        let text = &of[at..end];
         let text: String = text.iter().map(|b| char::from(*b)).collect();
         Some(plain(&text))
     };
@@ -477,10 +488,13 @@ mod tests {
     fn a_page_is_taken_only_if_it_is_the_one_asked_for() {
         let asked = [3, 2, 2, 0];
         assert_eq!(page(&answer(3, 2, 40, 512), asked), Some(vec![7; 512]));
+        let mut other_log = answer(3, 2, 40, 512);
+        other_log[16] = 1;
         for wrong in [
             answer(2, 2, 40, 512),
             answer(3, 1, 40, 512),
             answer(3, 2, 8, 512),
+            other_log,
             answer(3, 2, 41, 512),
             answer(3, 2, u32::MAX, 512),
             answer(3, 2, 40, 0),
@@ -515,6 +529,8 @@ mod tests {
             of[field] = of.len() as u8;
             of.extend(text.bytes().chain([0]));
         }
+        of[4] = of.len() as u8;
+        let made = of.clone();
         let of = identity(&of).unwrap();
         assert_eq!(
             (of.model.as_str(), of.firmware.as_str()),
@@ -523,6 +539,15 @@ mod tests {
         assert_eq!(of.bus, Bus::Nvme);
         assert!(!serde_json::to_string(&of).unwrap().contains("SECRET"));
         assert_eq!(identity(&[0; 20]), None);
+        // The firmware is said to be where the serial number is, or runs into it, or has no end.
+        for (at, to) in [(20, made[24]), (20, made[24] + 2), (4, made[24] - 1)] {
+            let mut odd = made.clone();
+            odd[at] = to;
+            assert_eq!(identity(&odd), None);
+        }
+        let mut odd = made.clone();
+        odd[usize::from(made[24]) - 1] = b'1';
+        assert_eq!(identity(&odd), None);
         assert_eq!(plain(" a\u{202e}b\tc "), "a b c");
     }
 

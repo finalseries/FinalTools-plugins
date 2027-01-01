@@ -32,11 +32,19 @@ fn says<'a>(tree: &'a Tree, id: &str) -> &'a str {
     }
 }
 
-/// Nobody is asked any more.
+/// Nobody is asked any more, whether it has a card, a small one or a line.
 fn done(tree: &Tree) -> bool {
-    let busy = |d: &Dial| d.pale || ["正在检查", "等待检查"].contains(&d.label.as_str());
-    let none = says(tree, "sum") == "没有找到硬盘";
-    none || (!dials(tree).is_empty() && !dials(tree).iter().any(busy))
+    let busy = |text: &str| ["正在检查", "等待检查"].contains(&text);
+    let waits = |d: &Dial| d.pale || busy(&d.label) || busy(&d.value);
+    let cards = match tree.find("disks").map(|n| &n.kind) {
+        Some(Kind::Dials { dials, rest, .. }) => !dials.iter().chain(rest).any(waits),
+        _ => says(tree, "sum") == "没有找到硬盘",
+    };
+    let lines = match tree.find("more").map(|n| &n.kind) {
+        Some(Kind::List { rows }) => !rows.iter().any(|r| busy(&r.right)),
+        _ => true,
+    };
+    cards && lines
 }
 
 #[test]

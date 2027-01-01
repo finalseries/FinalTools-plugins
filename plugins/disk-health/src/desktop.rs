@@ -23,7 +23,8 @@ pub enum Heard {
 
 pub trait Desktop: Send + Sync {
     fn disks(&self) -> Result<Vec<Found>, Lack>;
-    fn places(&self) -> Places;
+    /// Nothing when it took too long or came to nothing, and what is to be waited for.
+    fn places(&self) -> (Option<Places>, Option<Gone>);
     fn ask(&self, found: &Found, wake: bool, by_hand: bool) -> Heard;
     /// Whether it is on the clipboard.
     fn copy(&self, text: &str) -> bool;
@@ -46,11 +47,11 @@ impl Desktop for Windows {
         ask::disks()
     }
 
-    fn places(&self) -> Places {
+    fn places(&self) -> (Option<Places>, Option<Gone>) {
         match ask(&Asked::Places, LIMIT) {
-            Outcome::Read(Said::Places(places)) => places,
-            // They are then without their letters, which is no reason not to look at them.
-            _ => Places::default(),
+            Outcome::Read(Said::Places(places)) => (Some(places), None),
+            Outcome::Late(mut late) => (None, Some(Box::new(move || late.gone()))),
+            _ => (None, None),
         }
     }
 

@@ -76,12 +76,21 @@ pub struct Seen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
+    /// It answered, but not so that anything can be said.
+    Unknown(Unknown),
     Lack(Lack),
     Late,
     Failed,
 }
 
 impl Disk {
+    fn place(&mut self, places: &Places) {
+        let number = places.numbers.iter().find(|(p, _)| *p == self.found.path);
+        self.number = number.map(|(_, n)| *n);
+        let on = |(_, disks): &&(char, Vec<u32>)| self.number.is_some_and(|n| disks.contains(&n));
+        self.letters = places.letters.iter().filter(on).map(|(l, _)| *l).collect();
+    }
+
     /// None while it was never heard. What was seen before something went wrong does not hold any more.
     pub fn grade(&self) -> Option<Grade> {
         match (&self.trouble, &self.seen) {
@@ -113,10 +122,16 @@ impl Disk {
 
     /// It sleeps, or may: only the person can have it asked.
     pub fn sleeps(&self) -> bool {
-        matches!(
-            self.trouble,
-            Some(Trouble::Lack(Lack::Asleep | Lack::SleepUnknown))
-        )
+        // It may have fallen asleep after it said who it is.
+        let why = match (self.trouble, &self.seen) {
+            (Some(Trouble::Lack(why) | Trouble::Unknown(Unknown::Lack(why))), _) => Some(why),
+            (None, Some(seen)) => match seen.verdict.unknown {
+                Some(Unknown::Lack(why)) => Some(why),
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(why, Some(Lack::Asleep | Lack::SleepUnknown))
     }
 }
 
@@ -141,7 +156,7 @@ impl State {
     }
 
     /// The disks that are there now. What is known of one that was there before stays until it was asked again.
-    pub fn found(&mut self, all: Result<Vec<Found>, Lack>, places: &Places) {
+    pub fn found(&mut self, all: Result<Vec<Found>, Lack>, places: Option<&Places>) {
         self.looking = false;
         self.failed = all.is_err();
         let Ok(all) = all else { return };
@@ -163,11 +178,9 @@ impl State {
                     }
                 }
             };
-            let number = places.numbers.iter().find(|(p, _)| *p == disk.found.path);
-            disk.number = number.map(|(_, n)| *n);
-            let on =
-                |(_, disks): &&(char, Vec<u32>)| disk.number.is_some_and(|n| disks.contains(&n));
-            disk.letters = places.letters.iter().filter(on).map(|(l, _)| *l).collect();
+            if let Some(places) = places {
+                disk.place(places);
+            }
             if disk.now == Now::Idle {
                 disk.now = Now::Waits {
                     wake: false,
@@ -191,7 +204,11 @@ impl State {
         if held.len() >= AT_ONCE {
             return None;
         }
-        let free = |d: &Disk| !held.contains(&d.found.controller.as_str());
+        // One nobody knows the controller of may be at any of them.
+        let free = |d: &Disk| match d.found.controller.as_str() {
+            "" => held.is_empty(),
+            at => !held.contains(&at) && !held.contains(&""),
+        };
         let next = self.disks.iter_mut().find_map(|d| match d.now {
             Now::Waits { wake, by_hand } if free(d) => Some((d, wake, by_hand)),
             _ => None,
@@ -215,12 +232,21 @@ impl State {
         disk.trouble = match heard {
             Heard::Read(report) => {
                 let verdict = verdict(&report);
-                disk.seen = Some(Seen {
-                    report,
-                    verdict,
-                    at,
-                });
-                None
+                let judged = |s: &Seen| s.verdict.grade != Grade::Unknown;
+                match verdict.unknown {
+                    // What was found before is not over because it could not be seen this time.
+                    Some(why) if disk.seen.as_ref().is_some_and(judged) => {
+                        Some(Trouble::Unknown(why))
+                    }
+                    _ => {
+                        disk.seen = Some(Seen {
+                            report,
+                            verdict,
+                            at,
+                        });
+                        None
+                    }
+                }
             }
             Heard::Lack(why) => Some(Trouble::Lack(why)),
             Heard::Late(_) => Some(Trouble::Late),

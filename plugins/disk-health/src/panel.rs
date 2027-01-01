@@ -16,6 +16,7 @@ use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::{Host, Plugin, Remote};
 
 use disk_smart::ask::Found;
+use disk_smart::worker::Places;
 
 use crate::desktop::{Desktop, Gone, Heard, Windows};
 use state::{Job, State, Work};
@@ -35,6 +36,8 @@ struct Crew {
     desktop: Arc<dyn Desktop>,
     /// The disks that are being asked, for whichever panel, also one that is closed.
     held: Arc<Mutex<Vec<Held>>>,
+    /// One looks where the disks are at a time.
+    looks: Arc<Mutex<()>>,
     /// The panel that is open, if one is.
     shown: Arc<Mutex<Weak<Mutex<Panel>>>>,
     /// Off in tests, which do it step by step.
@@ -42,6 +45,7 @@ struct Crew {
 }
 
 struct Held {
+    /// Without a name when it was asked where all of them are: nobody knows which one it waits for.
     found: Found,
     /// Its process was ended, and may still be there.
     gone: Option<Gone>,
@@ -68,11 +72,12 @@ impl Default for DiskHealth {
 
 impl DiskHealth {
     fn with(desktop: Arc<dyn Desktop>, threads: bool) -> DiskHealth {
-        let (held, shown) = Default::default();
+        let (held, looks, shown) = Default::default();
         DiskHealth {
             crew: Crew {
                 desktop,
                 held,
+                looks,
                 shown,
                 threads,
             },
@@ -172,16 +177,52 @@ impl Crew {
         match work {
             Work::Look => {
                 let disks = self.desktop.disks();
-                let places = match &disks {
-                    Ok(all) if !all.is_empty() => self.desktop.places(),
-                    _ => Default::default(),
+                let (places, late) = match &disks {
+                    Ok(all) if !all.is_empty() => self.places(),
+                    _ => (None, false),
                 };
-                self.tell(panel, |s| s.found(disks, &places));
+                self.tell(panel, |s| s.found(disks, places.as_ref()));
+                self.ask_next();
+                if late {
+                    self.wait_for(&Found::default());
+                }
             }
             Work::Copy(text) => {
                 let copied = self.desktop.copy(&text);
                 self.tell(panel, |s| s.copied(copied));
             }
+        }
+        self.ask_next();
+    }
+
+    /// Where the disks are, and whether that took too long and is not over yet.
+    fn places(&self) -> (Option<Places>, bool) {
+        let _one = lock(&self.looks);
+        // It may be any of them that does not answer, so they are not all opened once more.
+        if self.holds(&Found::default()) {
+            return (None, false);
+        }
+        let (places, gone) = self.desktop.places();
+        let late = gone.and_then(still);
+        let waits = late.is_some();
+        if waits {
+            let (found, gone) = (Found::default(), late);
+            lock(&self.held).push(Held { found, gone });
+        }
+        (places, waits)
+    }
+
+    /// Whether a process that was ended is still there.
+    fn holds(&self, found: &Found) -> bool {
+        let mut held = lock(&self.held);
+        held.retain_mut(|h| !h.gone.as_mut().is_some_and(|gone| gone()));
+        held.iter().any(|h| h.found == *found && h.gone.is_some())
+    }
+
+    /// Somebody may wait for that one to be gone, and nothing else would tell.
+    fn wait_for(&self, found: &Found) {
+        while self.threads && self.holds(found) {
+            std::thread::sleep(LOOK);
         }
         self.ask_next();
     }
@@ -216,9 +257,9 @@ impl Crew {
         let mut heard = self.desktop.ask(&job.found, job.wake, job.by_hand);
         let mut late = None;
         if let Heard::Late(gone) = &mut heard {
-            late = (!gone()).then(|| std::mem::replace(gone, Box::new(|| true)));
+            late = still(std::mem::replace(gone, Box::new(|| true)));
         }
-        let mut waits = late.is_some();
+        let waits = late.is_some();
         let mut held = lock(&self.held);
         // Nobody else asks at the same controller, so it is there once.
         if let Some(n) = held.iter().position(|h| h.found == job.found) {
@@ -231,16 +272,14 @@ impl Crew {
         let at = self.desktop.clock();
         self.tell(panel, |s| s.heard(job, heard, at));
         self.ask_next();
-        // Somebody may wait for that one to be gone, and nothing else would tell.
-        while waits && self.threads {
-            std::thread::sleep(LOOK);
-            self.ask_next();
-            let held = lock(&self.held);
-            waits = held
-                .iter()
-                .any(|h| h.found == job.found && h.gone.is_some());
+        if waits {
+            self.wait_for(&job.found);
         }
     }
+}
+
+fn still(mut gone: Gone) -> Option<Gone> {
+    (!gone()).then_some(gone)
 }
 
 impl Panel {

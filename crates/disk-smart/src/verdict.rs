@@ -24,8 +24,8 @@ pub enum Finding {
     Unreliable,
     /// By its own account.
     ExpectsToFail,
-    /// What is left of its spare blocks, and the least there should be, in percent.
-    SpareLow(u8, u8),
+    /// What is left of its spare blocks, and the least there should be, in percent, if it says so.
+    SpareLow(Option<(u8, u8)>),
     /// It warns of its temperature, which may be too low as well, or has reached what it warns from.
     Temperature(Option<i32>),
     /// What it has not written yet is lost when the power goes.
@@ -100,9 +100,15 @@ pub fn verdict(of: &Report) -> Verdict {
                 let why = all.iter().flatten().find_map(|a| a.err());
                 return none(Unknown::Lack(why.unwrap_or(Lack::Unreasonable)), limits);
             };
-            let findings = findings(&health, limits.0);
-            let grade = findings.first().map_or(Grade::Clear, |f| f.grade());
-            let (health, unknown) = (Some(health), None);
+            let findings = findings(&health, limits);
+            // What it warns of holds, whatever else it says. To be well, all of it has to be in order.
+            let whole = health.spare.is_some();
+            let (grade, unknown) = match findings.first() {
+                Some(first) => (first.grade(), None),
+                None if whole => (Grade::Clear, None),
+                None => (Grade::Unknown, Some(Unknown::Lack(Lack::Unreasonable))),
+            };
+            let health = Some(health);
             Verdict {
                 grade,
                 findings,
@@ -140,12 +146,10 @@ fn none(why: Unknown, limits: (Option<i32>, Option<i32>)) -> Verdict {
     }
 }
 
-fn findings(of: &Health, warns_at: Option<i32>) -> Vec<Finding> {
+fn findings(of: &Health, limits: (Option<i32>, Option<i32>)) -> Vec<Finding> {
     let warns = |bit: u8| of.warning & bit != 0;
-    let hot = of
-        .temperature
-        .zip(warns_at)
-        .is_some_and(|(is, at)| is >= at);
+    let least = limits.0.into_iter().chain(limits.1).min();
+    let hot = of.temperature.zip(least).is_some_and(|(is, at)| is >= at);
     let known = nvme::SPARE_LOW
         | nvme::TEMPERATURE
         | nvme::UNRELIABLE
@@ -156,8 +160,8 @@ fn findings(of: &Health, warns_at: Option<i32>) -> Vec<Finding> {
         (warns(nvme::READ_ONLY), Finding::ReadOnly),
         (warns(nvme::UNRELIABLE), Finding::Unreliable),
         (
-            warns(nvme::SPARE_LOW) || of.spare < of.spare_least,
-            Finding::SpareLow(of.spare, of.spare_least),
+            warns(nvme::SPARE_LOW) || of.spare.is_some_and(|(left, least)| left < least),
+            Finding::SpareLow(of.spare),
         ),
         (of.media_errors > 0, Finding::MediaErrors(of.media_errors)),
         (warns(nvme::BACKUP_FAILED), Finding::BackupFailed),
@@ -197,14 +201,20 @@ mod tests {
         }
     }
 
+    fn limits(critical: u8, warning: u8) -> Vec<u8> {
+        let mut of = vec![0; 40];
+        (of[0], of[4], of[12]) = (40, 40, 1);
+        (of[8], of[10]) = (critical, warning);
+        of
+    }
+
     /// Of a disk that is well, and then changed.
     fn log(change: impl FnOnce(&mut [u8])) -> Report {
         let mut log = vec![0; 512];
         log[1..3].copy_from_slice(&314_u16.to_le_bytes());
         (log[3], log[4], log[5]) = (100, 10, 7);
         change(&mut log);
-        let mut limits = vec![0; 24];
-        (limits[8], limits[10]) = (85, 82);
+        let limits = limits(85, 82);
         let all = vec![
             (Query::NvmeController, Ok(log)),
             (Query::Temperature, Ok(limits)),
@@ -244,13 +254,31 @@ mod tests {
         assert_eq!(found(|l| l[3] = 10).0, Grade::Clear);
         assert_eq!(
             found(|l| l[3] = 9),
-            (Grade::Attend, vec![Finding::SpareLow(9, 10)])
+            (Grade::Attend, vec![Finding::SpareLow(Some((9, 10)))])
         );
         // Stopped often, and long at work: that alone is nothing.
         assert_eq!(
             found(|l| (l[144], l[176], l[130]) = (200, 9, 1)).0,
             Grade::Clear
         );
+    }
+
+    #[test]
+    fn the_critical_temperature_is_enough() {
+        let mut of = log(|l| l[1..3].copy_from_slice(&363_u16.to_le_bytes()));
+        of.answers[1].data = Ok(limits(85, 0));
+        let hot = vec![Finding::Temperature(Some(90))];
+        assert_eq!(verdict(&of).findings, hot);
+    }
+
+    #[test]
+    fn a_field_that_cannot_be_leaves_the_warnings_and_is_never_well() {
+        let of = verdict(&log(|l| l[3] = 101));
+        let why = Some(Unknown::Lack(Lack::Unreasonable));
+        assert_eq!((of.grade, of.unknown), (Grade::Unknown, why));
+        assert!(of.health.is_some());
+        let of = found(|l| (l[0], l[3]) = (8, 101));
+        assert_eq!(of, (Grade::Backup, vec![Finding::ReadOnly]));
     }
 
     #[test]
@@ -262,7 +290,7 @@ mod tests {
             all,
             [
                 Finding::ReadOnly,
-                Finding::SpareLow(100, 10),
+                Finding::SpareLow(Some((100, 10))),
                 Finding::MediaErrors(2),
                 used
             ]

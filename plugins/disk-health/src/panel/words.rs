@@ -21,12 +21,13 @@ pub fn finding(of: Finding) -> String {
         Finding::ReadOnly => "硬盘已经变成只读，不能再写入".into(),
         Finding::Unreliable => "硬盘报告自己的可靠性已经下降".into(),
         Finding::ExpectsToFail => "硬盘预测自己很快会出故障".into(),
-        Finding::SpareLow(left, least) if left < least => {
+        Finding::SpareLow(Some((left, least))) if left < least => {
             format!("备用空间只剩 {left}%，低于硬盘的下限 {least}%")
         }
-        Finding::SpareLow(left, _) => format!("硬盘警告备用空间不足，现在是 {left}%"),
-        Finding::Temperature(Some(now)) => format!("硬盘警告温度异常，现在 {now} °C"),
-        Finding::Temperature(None) => "硬盘警告温度异常".into(),
+        Finding::SpareLow(Some((left, _))) => format!("硬盘警告备用空间不足，现在是 {left}%"),
+        Finding::SpareLow(None) => "硬盘警告备用空间不足".into(),
+        Finding::Temperature(Some(now)) => format!("温度异常，现在 {now} °C"),
+        Finding::Temperature(None) => "温度异常".into(),
         Finding::BackupFailed => "断电保护失效，突然断电时可能丢失还没写完的内容".into(),
         Finding::Other(bits) => format!("硬盘报告了一个含义不明的警告（代码 {bits:02X}h）"),
         Finding::MediaErrors(n) => format!("累计有 {} 次没能正确读写数据", grouped(n)),
@@ -56,7 +57,7 @@ fn unknown(why: Unknown) -> &'static str {
         Unknown::Virtual => "这是虚拟硬盘，它报告的数字不代表真正的硬盘。",
         Unknown::Bus(Bus::Other(7)) => "通过 USB 连接的硬盘，目前还读不到它的健康数据。",
         Unknown::Bus(_) => "这种连接方式，目前还读不到硬盘的健康数据。",
-        Unknown::NotAsked => "还没有检查。检查时可能会让停转的硬盘转起来。",
+        Unknown::NotAsked => "没有自动检查，检查时可能会让停转的硬盘转起来。",
         Unknown::OnlyExpects => {
             "硬盘没有预测自己会出故障，但没有读到更详细的健康数据，不能断定没有问题。"
         }
@@ -79,6 +80,7 @@ fn lack(why: Lack) -> &'static str {
 pub fn trouble(of: Trouble) -> &'static str {
     match of {
         Trouble::Lack(why) => lack(why),
+        Trouble::Unknown(why) => unknown(why),
         Trouble::Late => "硬盘没有及时回应，已停止等待。",
         Trouble::Failed => "没能开始检查，请再试一次。",
     }
@@ -86,21 +88,29 @@ pub fn trouble(of: Trouble) -> &'static str {
 
 /// Why there is no number on its card, in few words.
 pub fn brief(disk: &Disk) -> &'static str {
+    let lack = |why| match why {
+        Lack::Asleep => "休眠中",
+        Lack::SleepUnknown => "可能在休眠",
+        Lack::Gone => "已断开",
+        _ => "没能读取",
+    };
+    let unknown = |why| match why {
+        Unknown::NotAsked => "未检查",
+        Unknown::Virtual => "虚拟硬盘",
+        Unknown::Bus(_) => "读不到健康数据",
+        Unknown::OnlyExpects => "无法判断",
+        Unknown::Lack(why) => lack(why),
+    };
     match (disk.now, disk.trouble, &disk.seen) {
         (Now::Asked, ..) => "正在检查",
         (Now::Waits { .. }, ..) => "等待检查",
-        (_, Some(Trouble::Lack(Lack::Asleep)), _) => "休眠中",
-        (_, Some(Trouble::Lack(Lack::SleepUnknown)), _) => "可能在休眠",
-        (_, Some(Trouble::Lack(Lack::Gone)), _) => "已断开",
+        (_, Some(Trouble::Lack(why)), _) => lack(why),
+        (_, Some(Trouble::Unknown(why)), _) => unknown(why),
         (_, Some(Trouble::Late), _) => "没有回应",
-        (_, Some(_), _) => "没能读取",
-        (_, None, Some(seen)) => match seen.verdict.unknown {
-            Some(Unknown::NotAsked) => "未检查",
-            Some(Unknown::Virtual) => "虚拟硬盘",
-            Some(Unknown::Bus(_)) => "读不到健康数据",
-            _ => "无法判断",
-        },
+        (_, Some(Trouble::Failed), _) => "没能读取",
         (_, None, None) => "未检查",
+        // All else that is found comes with a number.
+        (_, None, Some(seen)) => seen.verdict.unknown.map_or("预测会出故障", unknown),
     }
 }
 
@@ -176,10 +186,13 @@ pub fn facts(of: &Health, warns_at: Option<i32>) -> Vec<Fact> {
     let units = |n| nvme::bytes(n).map_or("超出可以计算的范围".into(), size);
     let times = |n| format!("{} 次", grouped(n));
     let hot = warns_at.map_or(String::new(), |at| format!("到 {at} °C 硬盘会警告"));
-    let least = match of.spare_least {
-        0 => String::new(),
-        least => format!("低于 {least}% 硬盘会警告"),
+    let least = match of.spare {
+        None | Some((_, 0)) => String::new(),
+        Some((_, least)) => format!("低于 {least}% 硬盘会警告"),
     };
+    let spare = of
+        .spare
+        .map_or("数字无效".into(), |(left, _)| format!("{left}%"));
     let warns = match of.warning {
         0 => "没有".into(),
         bits => format!("有（代码 {bits:02X}h）"),
@@ -191,7 +204,7 @@ pub fn facts(of: &Health, warns_at: Option<i32>) -> Vec<Fact> {
         ("硬盘自己的警告", warns, ""),
         ("已用寿命", percent(of.used), "厂商的估计值"),
         ("温度", temperature, &hot),
-        ("备用空间", format!("{}%", of.spare), &least),
+        ("备用空间", spare, &least),
         ("数据错误", times(of.media_errors), "没能正确读写数据的次数"),
         ("累计写入", units(of.units_written), ""),
         ("累计读取", units(of.units_read), ""),
