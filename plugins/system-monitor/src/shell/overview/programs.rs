@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 
 use gpui::SharedString;
+use windows::core::{s, w, HRESULT};
 use windows::Win32::System::SecurityCenter::*;
 
+use super::library::function;
 use super::registry::{is_there, number, string, subkeys, CU, LM};
 use super::{is_day, public, Inventory, Rows};
 use crate::processes::copy::Names;
@@ -319,6 +321,8 @@ fn updates() -> Vec<SharedString> {
     all.into_iter().map(Into::into).collect()
 }
 
+type Health = unsafe extern "system" fn(u32, *mut WSC_SECURITY_PROVIDER_HEALTH) -> HRESULT;
+
 /// Whether Windows is content with what guards it. Which program that is it does not say here.
 #[allow(unsafe_code)]
 fn guards(rows: &mut Rows) {
@@ -329,7 +333,11 @@ fn guards(rows: &mut Rows) {
         // It stays at that when the service that knows it is not there.
         let mut health = WSC_SECURITY_PROVIDER_HEALTH(-1);
         // SAFETY: one place that outlives the call.
-        let read = unsafe { WscGetSecurityProviderHealth(of.0 as u32, &mut health) }.is_ok();
+        let read = unsafe {
+            let ask: Option<Health> =
+                function(w!("wscapi.dll"), s!("WscGetSecurityProviderHealth"));
+            ask.is_some_and(|ask| ask(of.0 as u32, &mut health).is_ok())
+        };
         let word = match health {
             _ if !read || health.0 < 0 => words::UNAVAILABLE,
             WSC_SECURITY_PROVIDER_HEALTH_GOOD => words::SYS_HEALTH_GOOD,

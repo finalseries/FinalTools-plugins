@@ -1,12 +1,15 @@
 //! Present device descriptions and network link properties, never addresses or device identifiers.
 #![allow(unsafe_code)]
 
+use super::library::function;
 use super::{detail, public, Inventory, Rows};
 use crate::processes::copy::Names;
 use crate::words;
 use gpui::SharedString;
 use std::collections::{BTreeMap, BTreeSet};
-use windows::core::{GUID, PCWSTR};
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use windows::core::{s, w, GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::*;
 use windows::Win32::Foundation::{DEVPROPKEY, HANDLE, NO_ERROR};
@@ -306,21 +309,39 @@ pub(super) fn devices(names: &Names, info: &mut Inventory) {
 }
 
 // SAFETY: T must match the requested output or its prefix and allow every bit pattern.
+type WlanOpen = unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32;
+type WlanQuery = unsafe extern "system" fn(
+    HANDLE,
+    *const GUID,
+    WLAN_INTF_OPCODE,
+    *const c_void,
+    *mut u32,
+    *mut *mut c_void,
+    *mut WLAN_OPCODE_VALUE_TYPE,
+) -> u32;
+type WlanClose = unsafe extern "system" fn(HANDLE, *const c_void) -> u32;
+type WlanFree = unsafe extern "system" fn(*const c_void);
+
 unsafe fn wlan<T: Copy>(guid: &GUID, op: WLAN_INTF_OPCODE) -> Option<T> {
     let mut handle = HANDLE::default();
     let (mut version, mut len, mut data) = (0, 0, std::ptr::null_mut());
     // SAFETY: both callers request only integer records. Check length and copy before freeing.
     unsafe {
-        if WlanOpenHandle(2, None, &mut version, &mut handle) != 0 {
+        let wlan = w!("wlanapi.dll");
+        let open: WlanOpen = function(wlan, s!("WlanOpenHandle"))?;
+        let query: WlanQuery = function(wlan, s!("WlanQueryInterface"))?;
+        let close: WlanClose = function(wlan, s!("WlanCloseHandle"))?;
+        let free: WlanFree = function(wlan, s!("WlanFreeMemory"))?;
+        if open(2, null(), &mut version, &mut handle) != 0 {
             return None;
         }
-        let status = WlanQueryInterface(handle, guid, op, None, &mut len, &mut data, None);
-        WlanCloseHandle(handle, None);
+        let status = query(handle, guid, op, null(), &mut len, &mut data, null_mut());
+        close(handle, null());
         if status != 0 || data.is_null() {
             return None;
         }
         let pair = (len as usize >= size_of::<T>()).then(|| data.cast::<T>().read_unaligned());
-        WlanFreeMemory(data);
+        free(data);
         pair
     }
 }

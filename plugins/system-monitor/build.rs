@@ -12,6 +12,7 @@ fn main() {
         // spoken, which holds for all.
         for name in [
             "cfgmgr32",
+            "d2d1",
             "d3d11",
             "dcomp",
             "dwmapi",
@@ -22,6 +23,7 @@ fn main() {
             "netapi32",
             "uiautomationcore",
             "userenv",
+            "wevtapi",
             "winmm",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");

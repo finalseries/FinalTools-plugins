@@ -2,6 +2,7 @@
 mod events;
 mod firmware;
 mod hardware;
+mod library;
 #[cfg(feature = "trial")]
 mod made;
 mod markdown;

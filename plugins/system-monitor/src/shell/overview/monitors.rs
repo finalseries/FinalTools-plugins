@@ -1,14 +1,15 @@
 //! Active paths, colour capabilities and the physical dimensions cached by Windows.
 #![allow(unsafe_code)]
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{s, w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{ERROR_SUCCESS, POINT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, POINT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use gpui::SharedString;
 
+use super::library::function;
 use super::{public, Rows};
 use crate::processes::copy::Names;
 use crate::words;
@@ -88,19 +89,29 @@ pub(super) fn about(edid: &[u8; 128], monitor: &mut Monitor) {
     }
 }
 
+type Count = unsafe extern "system" fn(HMONITOR, *mut u32) -> BOOL;
+type Physical = unsafe extern "system" fn(HMONITOR, u32, *mut PHYSICAL_MONITOR) -> BOOL;
+type Bright = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
+type Done = unsafe extern "system" fn(u32, *const PHYSICAL_MONITOR) -> BOOL;
+
 fn brightness(monitor: HMONITOR) -> Option<u32> {
     let mut count = 0;
     let mut physical = [PHYSICAL_MONITOR::default()];
     // SAFETY: only query a one-to-one mapping. Release the monitor even on a failed read.
     unsafe {
-        GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count).ok()?;
+        let dxva = w!("dxva2.dll");
+        let many: Count = function(dxva, s!("GetNumberOfPhysicalMonitorsFromHMONITOR"))?;
+        let get: Physical = function(dxva, s!("GetPhysicalMonitorsFromHMONITOR"))?;
+        let bright: Bright = function(dxva, s!("GetMonitorBrightness"))?;
+        let done: Done = function(dxva, s!("DestroyPhysicalMonitors"))?;
+        many(monitor, &mut count).ok().ok()?;
         if count != 1 {
             return None;
         }
-        GetPhysicalMonitorsFromHMONITOR(monitor, &mut physical).ok()?;
+        get(monitor, 1, physical.as_mut_ptr()).ok().ok()?;
         let (mut low, mut now, mut high) = (0, 0, 0);
-        let ok = GetMonitorBrightness(physical[0].hPhysicalMonitor, &mut low, &mut now, &mut high);
-        let _ = DestroyPhysicalMonitors(&physical);
+        let ok = bright(physical[0].hPhysicalMonitor, &mut low, &mut now, &mut high);
+        let _ = done(1, physical.as_ptr());
         if ok == 0 || high <= low || !(low..=high).contains(&now) {
             return None;
         }
