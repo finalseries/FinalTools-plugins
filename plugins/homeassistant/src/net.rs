@@ -5,6 +5,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lang::Text;
 use rustls::ClientConnection;
 
 use crate::address::{is_home, Address};
@@ -35,15 +36,15 @@ pub enum Trouble {
 }
 
 impl Trouble {
-    pub fn says(self) -> &'static str {
+    pub fn says(self) -> Text {
         match self {
-            Trouble::Name => "找不到这个地址，看看有没有打错",
-            Trouble::Open => "外网要用 https 地址，用 http 的话登录信息会被别人看到",
-            Trouble::Silent => "连不上，看看 Home Assistant 有没有开着、端口对不对（通常是 8123）",
-            Trouble::Certificate => "它的 HTTPS 证书不受 Windows 信任，所以没有连接",
-            Trouble::Other => "这个地址上的不是 Home Assistant",
-            Trouble::Lost => "连接断了",
-            Trouble::SignedOut => "登录已失效，要重新登录",
+            Trouble::Name => Text::new("找不到这个地址，看看有没有打错", "Couldn’t find this address. Check it for typos"),
+            Trouble::Open => Text::new("外网要用 https 地址，用 http 的话登录信息会被别人看到", "Use an https address over the internet. With http, others could see your sign-in"),
+            Trouble::Silent => Text::new("连不上，看看 Home Assistant 有没有开着、端口对不对（通常是 8123）", "Couldn’t connect. Check that Home Assistant is running and the port is right, usually 8123"),
+            Trouble::Certificate => Text::new("它的 HTTPS 证书不受 Windows 信任，所以没有连接", "Couldn’t connect safely. Windows doesn’t trust its HTTPS certificate"),
+            Trouble::Other => Text::new("这个地址上的不是 Home Assistant", "What’s at this address isn’t Home Assistant"),
+            Trouble::Lost => Text::new("连接断了", "The connection was lost"),
+            Trouble::SignedOut => Text::new("登录已失效，要重新登录", "Your sign-in has expired. Sign in again"),
         }
     }
 }

@@ -8,7 +8,11 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
+use lang::Text;
+
 use crate::edid::Spec;
+use crate::maker;
+use crate::place::Place;
 
 /// How long after the last word with the monitors they are read again.
 pub const EVERY: Duration = Duration::from_secs(3);
@@ -45,9 +49,8 @@ pub enum Order {
 pub struct Screen {
     /// The same for as long as the panel is open.
     pub id: u32,
-    /// Where it is, in words; empty for one alone.
-    pub place: String,
-    /// The maker and the model, such as `ASUS XG27ACS`.
+    pub place: Place,
+    /// As it says itself, such as `XG27ACS`.
     pub model: Option<String>,
     /// Windows' path of it, by which the person's name for it is kept. The same the next time, in the same socket.
     pub path: Option<String>,
@@ -57,7 +60,7 @@ pub struct Screen {
     pub logo: u32,
     pub spec: Spec,
     /// The way it is connected, such as `HDMI`.
-    pub link: Option<&'static str>,
+    pub link: Option<Text>,
     /// The resolution it is driven at, 0 by 0 when that is not known.
     pub size: (u32, u32),
     /// In hertz.
@@ -66,6 +69,13 @@ pub struct Screen {
     pub rates: Vec<u32>,
     /// Whether it is on. None for one that cannot.
     pub hdr: Option<bool>,
+}
+
+impl Screen {
+    /// The maker and the model, such as `ASUS XG27ACS`.
+    pub fn called(&self) -> Option<String> {
+        maker::name(self.spec.maker.as_deref(), self.model.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

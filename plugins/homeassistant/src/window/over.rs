@@ -8,6 +8,7 @@ use gpui::{
     canvas, div, px, relative, AnyElement, Bounds, Context, Div, FontWeight, MouseButton,
     MouseDownEvent, Pixels, SharedString, Stateful,
 };
+use lang::{tr, trf, Lang};
 
 use super::board::{Asks, Board, Sure};
 use super::parts::{
@@ -252,7 +253,7 @@ impl Board {
             .border_color(theme::line())
             .shadow(shadow(8., 28.))
             .child(
-                row("browser", "在浏览器打开")
+                row("browser", tr!("在浏览器打开", "Open in Browser"))
                     .child(key("Ctrl+B"))
                     .on_click(cx.listener(|board, _, _, cx| {
                         cx.stop_propagation();
@@ -262,17 +263,20 @@ impl Board {
             )
             .map(|card| match self.apart {
                 true => card.child(
-                    faint("退出登录：管理中心 › 我的扩展 › Home Assistant")
-                        .px(px(10.))
-                        .py(px(6.)),
+                    faint(tr!(
+                        "退出登录：管理中心 › 我的扩展 › Home Assistant",
+                        "To sign out: Management Center › My Extensions › Home Assistant"
+                    ))
+                    .px(px(10.))
+                    .py(px(6.)),
                 ),
-                false => card.child(row("sign-out", "退出登录…").on_click(cx.listener(
-                    |board, _, _, cx| {
+                false => card.child(row("sign-out", tr!("退出登录…", "Sign Out…")).on_click(
+                    cx.listener(|board, _, _, cx| {
                         cx.stop_propagation();
                         board.ask(Sure::SignOut);
                         cx.notify();
-                    },
-                ))),
+                    }),
+                )),
             })
     }
 
@@ -285,15 +289,18 @@ impl Board {
             Sure::Call(call) => {
                 let name = entity.map_or(&*call.entity, |e| e.name());
                 (
-                    format!("要{}「{name}」吗？", call.label),
-                    "会让人进得来，所以再按一次才执行",
-                    format!("确认{}", call.label),
+                    trf!("要{}「{name}」吗？", "{} “{name}”?", call.label),
+                    tr!(
+                        "会让人进得来，所以再按一次才执行",
+                        "This could let someone in. Press again to confirm"
+                    ),
+                    trf!("确认{}", "{}", call.label),
                 )
             }
             Sure::SignOut => (
-                "要退出登录吗？".into(),
-                crate::page::GOES,
-                "退出登录".into(),
+                tr!("要退出登录吗？", "Sign out of Home Assistant?").into(),
+                crate::page::GOES.s(),
+                tr!("退出登录", "Sign Out").into(),
             ),
         };
         let picture = entity.map(|e| (theme::tone(e), icons::of(e)));
@@ -303,10 +310,11 @@ impl Board {
                 .child(self.picture(name, 28.))
         });
         let wide = |b: Stateful<Div>| b.flex_1().h(px(36.)).rounded(px(10.)).text_size(px(13.));
-        let not = wide(button("not", "不要")).on_click(cx.listener(|board, _, _, cx| {
-            cx.stop_propagation();
-            board.back(cx);
-        }));
+        let not =
+            wide(button("not", tr!("不要", "Cancel"))).on_click(cx.listener(|board, _, _, cx| {
+                cx.stop_propagation();
+                board.back(cx);
+            }));
         let sure = wide(strong("sure", yes, theme::danger()));
         let sure = sure.on_click(cx.listener(|board, _, _, cx| {
             cx.stop_propagation();
@@ -341,9 +349,9 @@ impl Board {
                     .items_center()
                     .gap(px(6.))
                     .child(key("Enter"))
-                    .child(faint("确认").mr(px(8.)))
+                    .child(faint(tr!("确认", "Confirm")).mr(px(8.)))
                     .child(key("Esc"))
-                    .child(faint("不要")),
+                    .child(faint(tr!("不要", "Cancel"))),
             )
     }
 
@@ -359,6 +367,9 @@ impl Board {
             false => entity.says(),
         };
         let kind = area.is_empty().then(|| entity.kind().name().to_owned());
+        // English is longer, and the name above often begins with the area.
+        let told = lang::current() == Lang::En && view.home.name_in_area(entity) != entity.name();
+        let area = if told { String::new() } else { area };
         let about = kind.into_iter().chain([area, says]).chain(entity.more());
         let about: Vec<String> = about.filter(|a| !a.is_empty()).collect();
         let switches = matches!(
@@ -441,14 +452,14 @@ impl Board {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child("自动运行")
+                .child(tr!("自动运行", "Run automatically"))
                 .child(switch)
         });
         let hints = [
-            settable.then_some(("↑ ↓", "调整")),
-            (settable && rows.len() > 1).then_some(("Tab", "下一项")),
-            entity.press().map(|c| ("Enter", c.label)),
-            Some(("Esc", "返回")),
+            settable.then_some(("↑ ↓", tr!("调整", "Adjust"))),
+            (settable && rows.len() > 1).then_some(("Tab", tr!("下一项", "Next item"))),
+            entity.press().map(|c| ("Enter", c.label.s())),
+            Some(("Esc", tr!("返回", "Back"))),
         ];
         let hints = hints.into_iter().flatten().map(|(name, does)| {
             div()
@@ -510,7 +521,7 @@ impl Board {
         }
         let acts = acts.into_iter().filter_map(|(name, act)| {
             let id = entity.id.clone();
-            let button = button(format!("{name}-{id}"), act(entity)?.label)
+            let button = button(format!("{name}-{id}"), act(entity)?.label.s())
                 .flex_1()
                 .h(px(36.))
                 .rounded(px(10.))
@@ -606,7 +617,7 @@ impl Board {
                     .font_weight(FontWeight::LIGHT)
                     .children(target),
             )
-            .child(step("warmer", "＋", |e| e.warmer(1)))
+            .child(step("warmer", tr!("＋", "+"), |e| e.warmer(1)))
     }
 }
 

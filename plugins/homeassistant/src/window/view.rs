@@ -12,6 +12,7 @@ use gpui::{
     ImageFormat, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful,
     WeakEntity, Window,
 };
+use lang::{tr, trf, Lang};
 
 use super::board::{places, At, Board, Lay};
 use super::over::{circle, has_more, Over};
@@ -30,6 +31,8 @@ const GAP: f32 = 10.;
 /// The least a tile is wide: one that is used, and one that is only read.
 const USED: f32 = 210.;
 const READ: f32 = 150.;
+/// “Living Room · Temperature” is longer than it is in Chinese.
+const READ_EN: f32 = 200.;
 const ROW: f32 = 52.;
 
 /// From one page to the next, from off to on, and how far a page comes from.
@@ -182,15 +185,15 @@ impl Board {
         let mut rows: Vec<AnyElement> = Vec::new();
         for (at, place) in places(home).into_iter().enumerate() {
             let head = match (&place, at) {
-                (_, 1) if !home.areas.is_empty() => Some("区域"),
-                (At::Started, _) => Some("全部"),
+                (_, 1) if !home.areas.is_empty() => Some(tr!("区域", "Areas")),
+                (At::Started, _) => Some(tr!("全部", "All")),
                 _ => None,
             };
             if let Some(head) = head {
                 let head = faint(head).text_size(px(11.)).flex_none();
                 rows.push(head.px(px(10.)).pt(px(12.)).pb(px(3.)).into_any_element());
             }
-            let (name, more) = self.sums_up(home, overview, &place);
+            let (name, more) = self.sums_up(home, overview, &place, true);
             let on = place == *now && !searching;
             // With the keys at the tiles the place is only where they are.
             let ring = on && self.picked.is_none() && self.one.is_none();
@@ -224,9 +227,9 @@ impl Board {
             rows.push(row.into_any_element());
         }
         let (state, color) = match view.status {
-            Status::Ready => ("已连接", theme::good()),
-            Status::Connecting => ("正在连接…", theme::faint()),
-            Status::Not(_) => ("没有连上", theme::danger()),
+            Status::Ready => (tr!("已连接", "Connected"), theme::good()),
+            Status::Connecting => (tr!("正在连接…", "Connecting…"), theme::faint()),
+            Status::Not(_) => (tr!("没有连上", "Not connected"), theme::danger()),
         };
         div()
             .flex_none()
@@ -271,6 +274,7 @@ impl Board {
         home: &Home,
         overview: &home::Overview<'_>,
         at: &At,
+        brief: bool,
     ) -> (SharedString, String) {
         let count = |many: usize| match many {
             0 => String::new(),
@@ -282,7 +286,11 @@ impl Board {
                     return Default::default();
                 };
                 let (warm, lights) = overview.glance(home, area);
-                let lights = (lights > 0).then(|| format!("{lights} 灯亮"));
+                let lights = (lights > 0).then(|| match brief {
+                    // Beside the name of the area there is little room.
+                    true => trf!("{lights} 灯亮", "{lights} on"),
+                    false => crate::panel::lit(lights),
+                });
                 let more: Vec<String> = warm.into_iter().chain(lights).collect();
                 (area.name.clone().into(), more.join(" · "))
             }
@@ -292,16 +300,19 @@ impl Board {
                 } else {
                     overview.visible
                 };
-                ("所有实体".into(), count(many))
+                (tr!("所有实体", "All Entities").into(), count(many))
             }
             At::Favorites => {
                 let own = self.chosen.favorites.iter();
                 let many = own.filter(|id| home.get(id).is_some()).count();
-                ("收藏".into(), count(many))
+                (tr!("收藏", "Favorites").into(), count(many))
             }
-            At::Nowhere => ("没有区域".into(), count(overview.nowhere)),
-            At::Started => ("场景和脚本".into(), count(overview.started)),
-            At::Sensors => ("传感器".into(), count(overview.sensors)),
+            At::Nowhere => (tr!("没有区域", "No Area").into(), count(overview.nowhere)),
+            At::Started => (
+                tr!("场景和脚本", "Scenes and Scripts").into(),
+                count(overview.started),
+            ),
+            At::Sensors => (tr!("传感器", "Sensors").into(), count(overview.sensors)),
         }
     }
 
@@ -314,13 +325,19 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> Div {
         let (title, about): (SharedString, String) = match self.words.as_str() {
-            "" => match (now, self.sums_up(&view.home, overview, now)) {
+            "" => match (now, self.sums_up(&view.home, overview, now, false)) {
                 (At::Area(_), sums) => sums,
                 (_, (title, many)) if many.is_empty() => (title, many),
-                (_, (title, many)) => (title, format!("{many} 个")),
+                (_, (title, many)) => {
+                    let things = if many == "1" { "item" } else { "items" };
+                    (title, trf!(zh: ("{many} 个"), en: ("{many} {things}")))
+                }
             },
-            words if found == 0 => (format!("「{words}」").into(), String::new()),
-            words => (format!("「{words}」").into(), format!("找到 {found} 个")),
+            words if found == 0 => (trf!("「{words}」", "“{words}”").into(), String::new()),
+            words => (
+                trf!("「{words}」", "“{words}”").into(),
+                trf!("找到 {found} 个", "{found} found"),
+            ),
         };
         let is_lit = match now {
             At::Area(id) if self.words.is_empty() => overview.lights(id) > 0,
@@ -349,11 +366,12 @@ impl Board {
                     .text_color(theme::soft()),
             )
             .when(is_lit, |d| {
-                let off = button("dark", "关掉这里的灯");
+                let off = button("dark", tr!("关掉这里的灯", "Turn Off Lights"));
                 d.child(off.on_click(cx.listener(|board, _, _, cx| board.darken(cx))))
             })
             .when(!self.words.is_empty() && found > 0, |d| {
-                let assist = button("assist", "让 Assist 执行").child(key("Ctrl+J"));
+                let assist =
+                    button("assist", tr!("让 Assist 执行", "Ask Assist")).child(key("Ctrl+J"));
                 d.child(assist.on_click(cx.listener(|board, _, _, cx| board.assist(cx))))
             })
     }
@@ -372,7 +390,7 @@ impl Board {
         }
         kinds.insert(0, (None, all));
         let chips = kinds.into_iter().enumerate().map(|(at, (kind, many))| {
-            let name = kind.map_or("全部", Kind::name);
+            let name = kind.map_or(tr!("全部", "All"), Kind::names);
             chip(("kind", at), format!("{name} {many}"), kind == self.kind).on_click(cx.listener(
                 move |board, _, _, cx| {
                     (board.kind, board.picked) = (kind, None);
@@ -382,13 +400,17 @@ impl Board {
             ))
         });
         let chips = chips.collect::<Vec<_>>();
-        let aside = chip("aside", "含隐藏和诊断", self.aside)
-            .debug_selector(|| "aside".into())
-            .on_click(cx.listener(|board, _, _, cx| {
-                (board.aside, board.picked) = (!board.aside, None);
-                board.to_top();
-                cx.notify();
-            }));
+        let aside = chip(
+            "aside",
+            tr!("含隐藏和诊断", "Hidden and diagnostic"),
+            self.aside,
+        )
+        .debug_selector(|| "aside".into())
+        .on_click(cx.listener(|board, _, _, cx| {
+            (board.aside, board.picked) = (!board.aside, None);
+            board.to_top();
+            cx.notify();
+        }));
         div()
             .flex_none()
             .flex()
@@ -460,7 +482,7 @@ impl Board {
             about = vec![entity.kind().name().into()];
         }
         about.retain(|a| !a.is_empty());
-        let press = entity.press().map_or("查看", |c| c.label);
+        let press = entity.press().map_or(tr!("查看", "View"), |c| c.label.s());
         let press = button(format!("press-{id}"), press);
         let press = match on {
             true => press.bg(theme::lit()).child(key("Enter")),
@@ -513,7 +535,10 @@ impl Board {
             .child(
                 div()
                     .flex_none()
-                    .w(px(104.))
+                    .w(px(match lang::current() {
+                        Lang::Zh => 104.,
+                        Lang::En => 118.,
+                    }))
                     .flex()
                     .justify_end()
                     .child(press),
@@ -560,7 +585,11 @@ impl Board {
         let says = Some(says).filter(|s| !s.is_empty());
         let started = entity.kind().is_started().then(|| entity.kind().name());
         let about = says.or(started.map(Into::into)).into_iter();
-        let about: Vec<String> = about.chain(entity.more()).chain(area).collect();
+        let about: Vec<String> = match lang::current() {
+            Lang::Zh => about.chain(entity.more()).chain(area).collect(),
+            // There is not the room for both.
+            Lang::En => about.chain(area.or_else(|| entity.more())).collect(),
+        };
         let (own, more) = (id.clone(), id.clone());
         let picked = self.picked.as_ref() == Some(&id);
         let star = self.star(&id, 22., cx);
@@ -740,8 +769,8 @@ impl Board {
         }
         let fold = (lay.offline > 0).then(|| {
             let label = match self.offline {
-                true => "收起离线的".into(),
-                false => format!("还有 {} 个离线", lay.offline),
+                true => tr!("收起离线的", "Hide Unavailable").into(),
+                false => trf!("还有 {} 个离线", "Show {} Unavailable", lay.offline),
             };
             let fold = button("offline", label);
             div()
@@ -754,7 +783,11 @@ impl Board {
                 })))
         });
         let more = (lay.more > 0).then(|| {
-            let more = format!("还有 {} 个，打字或到「所有实体」里看", lay.more);
+            let more = trf!(
+                "还有 {} 个，打字或到「所有实体」里看",
+                "{} more. Type to search, or look in All Entities",
+                lay.more
+            );
             faint(more).py(px(8.))
         });
         div()
@@ -780,17 +813,23 @@ impl Board {
         let words = !self.words.is_empty();
         let (says, hint) = match (words, now) {
             (true, _) => (
-                "没有找到",
-                "换个词再试，或者把这句话交给 Home Assistant 的 Assist",
+                tr!("没有找到", "Nothing Found"),
+                tr!(
+                    "换个词再试，或者把这句话交给 Home Assistant 的 Assist",
+                    "Try another word, or hand this to Assist in Home Assistant"
+                ),
             ),
             (_, At::Favorites) => (
-                "还没有收藏",
-                "把鼠标移到一个设备上点星星，或者选中它按 Ctrl+D",
+                tr!("还没有收藏", "No Favorites Yet"),
+                tr!(
+                    "把鼠标移到一个设备上点星星，或者选中它按 Ctrl+D",
+                    "Point to a device and click the star, or select it and press Ctrl+D"
+                ),
             ),
-            _ => ("这里没有东西", ""),
+            _ => (tr!("这里没有东西", "Nothing Here"), ""),
         };
         let assist = (words && !view.thinking).then(|| {
-            let assist = button("assist", "让 Assist 执行").child(key("Enter"));
+            let assist = button("assist", tr!("让 Assist 执行", "Ask Assist")).child(key("Enter"));
             assist.on_click(cx.listener(|board, _, _, cx| board.assist(cx)))
         });
         middle()
@@ -806,30 +845,42 @@ impl Board {
             _ => None,
         };
         let said = match (&self.said, trouble) {
-            (Some((said, wrong)), _) => Some((said.clone(), *wrong)),
-            _ if view.thinking => Some(("Assist 正在想…".into(), false)),
+            (Some(said), _) => Some((SharedString::from(said.says()), said.is_wrong())),
+            _ if view.thinking => {
+                Some((tr!("Assist 正在想…", "Assist is thinking…").into(), false))
+            }
             (None, Some(trouble)) => {
-                let says = format!("{}。显示的是断开前的状态", trouble.says());
+                let says = trf!(
+                    "{}。显示的是断开前的状态",
+                    "{}. Showing the last known states",
+                    trouble.says()
+                );
                 Some((says.into(), true))
             }
             (None, None) => None,
         };
         let entity = self.picked.as_ref().and_then(|id| view.home.get(id));
-        let press = entity.map(|e| e.press().map_or("查看", |c| c.label));
+        let press = entity.map(|e| e.press().map_or(tr!("查看", "View"), |c| c.label.s()));
         let mut keys: Vec<(&str, &str)> = Vec::new();
         if said.is_none() && lay.first().is_some() {
             match (press, self.words.is_empty()) {
                 (Some(press), true) => keys.push(("Enter", press)),
-                (None, true) => keys.extend([("↑ ↓", "换地方"), ("→", "选设备")]),
-                (_, false) => keys.push(("↑ ↓", "选")),
+                (None, true) => keys.extend([
+                    ("↑ ↓", tr!("换地方", "Change list")),
+                    ("→", tr!("选设备", "Select device")),
+                ]),
+                (_, false) => keys.push(("↑ ↓", tr!("选", "Select"))),
             }
             if press.is_some() || !self.words.is_empty() {
-                keys.extend([("Tab", "调节"), ("Ctrl+D", "收藏")]);
+                keys.extend([
+                    ("Tab", tr!("调节", "Adjust")),
+                    ("Ctrl+D", tr!("收藏", "Favorite")),
+                ]);
             }
             let link = self.link.as_ref();
             let away = link.is_some() && *now != self.usual(&view.home);
             if away && self.words.is_empty() {
-                keys.push(("Esc", "返回"));
+                keys.push(("Esc", tr!("返回", "Back")));
             }
         }
         let keys = keys.into_iter().map(|(name, does)| {
@@ -861,7 +912,10 @@ impl Board {
                     })
             }))
             .when(trouble.is_some(), |d| {
-                d.child(button("retry", "现在再试").on_click(cx.listener(|b, _, _, _| b.retry())))
+                d.child(
+                    button("retry", tr!("现在再试", "Try Again"))
+                        .on_click(cx.listener(|b, _, _, _| b.retry())),
+                )
             })
             .children(keys)
     }
@@ -875,30 +929,34 @@ impl Board {
                 self.moves.any = true;
                 return middle();
             }
-            return middle().child(big("正在连接你的 Home Assistant…"));
+            return middle().child(big(tr!(
+                "正在连接你的 Home Assistant…",
+                "Connecting to your Home Assistant…"
+            )));
         };
         middle()
-            .child(big(trouble.says()))
-            .child(faint("会自动再试"))
+            .child(big(trouble.says().s()))
+            .child(faint(tr!("会自动再试", "FinalTools will try again")))
             .child(
                 div()
                     .pt(px(10.))
                     .flex()
                     .gap(px(8.))
                     .child(
-                        button("retry", "现在再试").on_click(cx.listener(|b, _, _, _| b.retry())),
+                        button("retry", tr!("现在再试", "Try Again"))
+                            .on_click(cx.listener(|b, _, _, _| b.retry())),
                     )
                     .child(
-                        button("browser", "在浏览器打开")
+                        button("browser", tr!("在浏览器打开", "Open in Browser"))
                             .child(key("Ctrl+B"))
                             .on_click(cx.listener(|b, _, _, cx| b.browse(cx))),
                     )
-                    .child(button("sign-out", "退出登录…").on_click(cx.listener(
-                        |board, _, _, cx| {
+                    .child(button("sign-out", tr!("退出登录…", "Sign Out…")).on_click(
+                        cx.listener(|board, _, _, cx| {
                             board.ask(super::board::Sure::SignOut);
                             cx.notify();
-                        },
-                    ))),
+                        }),
+                    )),
             )
     }
 
@@ -920,7 +978,11 @@ impl Board {
         let width = f32::from(window.viewport_size().width);
         let room = width - SIDE - 14. - 2. * PAD;
         let cols = |least: f32| ((room + GAP) / (least + GAP)).floor().max(1.) as usize;
-        self.cols = (cols(USED), cols(READ));
+        let read = match lang::current() {
+            Lang::Zh => READ,
+            Lang::En => READ_EN,
+        };
+        self.cols = (cols(USED), cols(read));
         let now = self.now(&view.home);
         let lay = self.lay(&view.home);
         let searches = !self.words.is_empty();

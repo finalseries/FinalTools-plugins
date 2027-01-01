@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use serde_json::{json, Value};
 
 use crate::home::{Call, Dial, Entity, Home, What};
@@ -27,10 +28,48 @@ pub enum Status {
 /// Something to tell the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
-    /// It was not done.
-    Wrong(String),
-    /// What Assist answered.
-    Assist(String),
+    /// Something did not work.
+    Wrong(Text),
+    /// Home Assistant did not do what was asked of this one, and said why or did not.
+    Refused { name: String, why: Option<String> },
+    /// Nor did Assist.
+    NotDone(Option<String>),
+    /// What Assist answered, if it was anything.
+    Assist(Option<String>),
+}
+
+impl Said {
+    pub fn is_wrong(&self) -> bool {
+        !matches!(self, Said::Assist(_))
+    }
+
+    /// It in words, in the language in use. What Home Assistant said is as it said it.
+    pub fn says(&self) -> String {
+        let or = |why: &Option<String>| {
+            why.clone()
+                .unwrap_or_else(|| tr!("没有说明原因", "No reason was given").into())
+        };
+        match self {
+            Said::Wrong(what) => what.to_string(),
+            Said::Refused { name, why } => trf!(
+                "{name}：没有执行，{}",
+                "Couldn’t control {name}: {}",
+                or(why)
+            ),
+            Said::NotDone(why) => {
+                trf!(
+                    "Assist 没有执行，{}",
+                    "Assist couldn’t do this: {}",
+                    or(why)
+                )
+            }
+            Said::Assist(answer) => trf!(
+                "Assist：{}",
+                "Assist: {}",
+                answer.as_deref().unwrap_or(tr!("好了", "Done"))
+            ),
+        }
+    }
 }
 
 pub struct View {
@@ -305,8 +344,11 @@ impl Link {
         };
         self.shared.change(|view| {
             if !sent {
-                let why = "没有连上 Home Assistant，没有执行";
-                view.said.push(Said::Wrong(why.into()));
+                let why = Text::new(
+                    "没有连上 Home Assistant，没有执行",
+                    "Not connected to Home Assistant, so nothing was done",
+                );
+                view.said.push(Said::Wrong(why));
                 view.unset(set);
             }
         });
@@ -353,8 +395,11 @@ fn work(shared: &Shared, account: &Account, patience: Patience) {
             view.status = Status::Not(trouble);
             view.set.clear();
             if lost {
-                let why = "连接断了，不知道有没有执行，看看设备的状态";
-                view.said.push(Said::Wrong(why.into()));
+                let why = Text::new(
+                    "连接断了，不知道有没有执行，看看设备的状态",
+                    "The connection was lost, so this may not have been done. Check the device",
+                );
+                view.said.push(Said::Wrong(why));
             }
         });
         if trouble == Trouble::SignedOut {
@@ -541,9 +586,7 @@ fn listen(
 fn answered(shared: &Shared, asked: Asked, message: &Value) {
     let result = &message["result"];
     let good = message["success"] == true;
-    let why = message["error"]["message"]
-        .as_str()
-        .unwrap_or("没有说明原因");
+    let why = message["error"]["message"].as_str().map(str::to_owned);
     match asked {
         Asked::Lists if good => shared.change(|v| v.home.list(result)),
         Asked::Devices if good => shared.change(|v| v.home.place(result)),
@@ -555,21 +598,22 @@ fn answered(shared: &Shared, asked: Asked, message: &Value) {
                     .home
                     .get(&call.entity)
                     .map_or(&*call.entity, |e| e.name());
-                let said = format!("{name}：没有执行，{why}");
-                view.said.push(Said::Wrong(said));
+                let name = name.to_owned();
+                view.said.push(Said::Refused { name, why });
             }
         }),
         Asked::Assist => shared.change(|view| {
             let response = &result["response"];
             let speech = response["speech"]["plain"]["speech"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty());
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
             let said = if !good {
-                Said::Wrong(format!("Assist 没有执行，{why}"))
+                Said::NotDone(why)
             } else if response["response_type"] == "error" {
-                Said::Wrong(format!("Assist 没有执行，{}", speech.unwrap_or(why)))
+                Said::NotDone(speech.or(why))
             } else {
-                Said::Assist(speech.unwrap_or("好了").into())
+                Said::Assist(speech)
             };
             view.said.push(said);
         }),
@@ -698,19 +742,28 @@ pub mod tests {
         house.state().refuses = Some("Not today".into());
         press(&link);
         until(&link, |v| !v.said.is_empty());
-        let why = Said::Wrong("客厅主灯：没有执行，Not today".into());
-        assert_eq!(link.view().take_said(), [why]);
+        let said = link.view().take_said();
+        assert_eq!(said[0].says(), "客厅主灯：没有执行，Not today");
+        // It is worded as it is shown, which may be after the language changed.
+        lang::with(lang::Lang::En, || {
+            assert_eq!(said[0].says(), "Couldn’t control 客厅主灯: Not today");
+        });
         link.say("打开客厅灯");
         until(&link, |v| !v.said.is_empty());
-        let answer = Said::Assist("已打开客厅灯".into());
+        let answer = Said::Assist(Some("已打开客厅灯".into()));
         assert_eq!(link.view().take_said(), [answer]);
         assert_eq!(house.state().calls[2]["text"], "打开客厅灯");
         let error = json!({"success":true,"result":{"response":{"response_type":"error"}}});
         answered(&link.shared, Asked::Assist, &error);
-        assert!(matches!(
-            link.view().take_said().as_slice(),
-            [Said::Wrong(_)]
-        ));
+        let said = link.view().take_said();
+        assert_eq!(said, [Said::NotDone(None)]);
+        assert_eq!(said[0].says(), "Assist 没有执行，没有说明原因");
+        assert_eq!(Said::Assist(None).says(), "Assist：好了");
+        for said in [Said::NotDone(None), Said::Assist(None)] {
+            lang::with(lang::Lang::En, || {
+                assert!(!lang::has_chinese(&said.says()), "{said:?}");
+            });
+        }
     }
 
     #[test]

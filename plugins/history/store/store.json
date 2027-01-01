@@ -1,6 +1,6 @@
 {
-  "version": "0.3.5",
-  "released": "2026-12-31",
+  "version": "0.4.0",
+  "released": "2027-01-01",
   "summary": "一次搜索所有浏览器的历史记录",
   "features": [
     "支持 Chrome、Edge、Firefox、Brave、Vivaldi、Opera、夸克等，浏览器开着也能读",
@@ -11,8 +11,7 @@
     "按 Enter 用默认浏览器打开，也可以复制链接"
   ],
   "changes": [
-    "换了新图标：一本夹着书签的黑皮书",
-    "显示网站图标、清空搜索和缩小日期范围时更快"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "network": "不联网；只读取，不更改浏览器的记录",
   "running": "关掉面板就结束",
@@ -22,5 +21,28 @@
     { "file": "recent.png", "title": "最近看过的在最前面" },
     { "file": "search.png", "title": "打几个字就找到" },
     { "file": "filter.png", "title": "只看今天的" }
-  ]
+  ],
+  "en": {
+    "summary": "Search the history of all your browsers at once",
+    "features": [
+      "Works with Chrome, Edge, Firefox, Brave, Vivaldi, Opera, Quark, and more, even while they’re open",
+      "Each row has the website’s own icon, just like in your browser",
+      "Type a few letters to find a page by its title or address",
+      "A page you visited in several browsers appears only once",
+      "Press Ctrl+F to see only one browser, one profile, or the last few days",
+      "Press Enter to open a page in your default browser, or copy its link"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "network": "Never goes online. It only reads your browsers’ history and never changes it",
+    "running": "Ends when you close the panel",
+    "cost": "Free",
+    "note": "How far back you can search is up to the browser. Chrome keeps about 90 days",
+    "shots": [
+      { "file": "recent-en.png", "title": "Recent pages come first" },
+      { "file": "search-en.png", "title": "Type a few letters to find a page" },
+      { "file": "filter-en.png", "title": "See only today" }
+    ]
+  }
 }

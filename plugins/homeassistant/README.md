@@ -84,6 +84,6 @@ cargo test -p homeassistant --test host      # 编译发行版程序，用 Final
 | `src/net.rs`、`tls.rs`、`socket.rs`、`http.rs` | 网络。证书交给 Windows 判断 |
 | `tests/house/` | 测试用的 Home Assistant |
 
-看界面而不用真的 Home Assistant，也不会有窗口跳到桌面上：设 `FT_LOOK` 为一个文件夹，执行 `cargo test -p homeassistant --lib -- --ignored pictures`，每个画面的深色和浅色图片会写在那里。
+看界面而不用真的 Home Assistant，也不会有窗口跳到桌面上：设 `FT_LOOK` 为一个文件夹，执行 `cargo test -p homeassistant --lib -- --ignored pictures`，每个画面的深色和浅色图片会写在那里。英文的再设 `FT_PLUGIN_LANGUAGE=en`；商店的图由 `tools/shots/hosted.py` 从这些图做出。
 
 图标来自 [Material Design Icons](https://github.com/Templarian/MaterialDesign-SVG)（Apache 2.0，见 `LICENSE-material-design-icons`）。

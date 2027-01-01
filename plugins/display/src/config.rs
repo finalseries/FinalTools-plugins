@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use lang::Text;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
@@ -51,7 +52,7 @@ pub struct Target {
     pub model: Option<String>,
     pub path: Option<String>,
     pub built_in: bool,
-    pub link: Option<&'static str>,
+    pub link: Option<Text>,
     pub spec: Spec,
     /// Width, height and refresh rate.
     pub now: (u32, u32, u32),
@@ -261,14 +262,14 @@ fn target(path: &DISPLAYCONFIG_PATH_INFO, device: Vec<u16>, old: &[Target]) -> O
     })
 }
 
-fn link(how: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> Option<&'static str> {
+fn link(how: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> Option<Text> {
     Some(match how {
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => "HDMI",
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => "DisplayPort",
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL => "USB4",
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => "DVI",
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => "VGA",
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST => "无线投屏",
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => Text::same("HDMI"),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => Text::same("DisplayPort"),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL => Text::same("USB4"),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => Text::same("DVI"),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => Text::same("VGA"),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST => Text::new("无线投屏", "Wireless display"),
         _ => return None,
     })
 }

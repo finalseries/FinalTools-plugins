@@ -10,7 +10,7 @@ const MOST: usize = 10;
 pub struct Past {
     /// As the clock of the computer said: `12-24 17:30`.
     pub at: String,
-    /// The server and its data centre.
+    /// The server and its data centre: `Cloudflare TPE`. Until 0.2.0 the Chinese name of its city stood there.
     pub server: String,
     /// Megabits in a second.
     pub down: f64,

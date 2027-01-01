@@ -13,6 +13,7 @@ use ft_plugin_guest::core::ui::{
     Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 use shown_pictures::Pictures;
 
 use crate::browsers::{Source, BROWSERS};
@@ -130,11 +131,14 @@ struct Results {
     more: usize,
 }
 
+/// A page that was found. What is said of it in the language in use comes as it is drawn.
 struct Row {
+    id: String,
     url: String,
     time: i64,
     source: usize,
-    item: ListRow,
+    title: String,
+    address: String,
 }
 
 impl Results {
@@ -167,20 +171,14 @@ impl Results {
             &mut candidates,
         );
         let row = |hit: &Hit| {
-            let source = &pages.sources[hit.source];
-            let (title, subtitle) = about(hit, whose(pages, source, from));
+            let (title, address) = about(hit);
             Row {
+                id: row_id(&hit.page.url),
                 url: hit.page.url.clone(),
                 time: hit.time.div_euclid(MICROS),
                 source: hit.source,
-                item: ListRow {
-                    id: row_id(&hit.page.url),
-                    icon: None,
-                    title,
-                    subtitle,
-                    right: String::new(),
-                    buttons: vec![option("copy", "复制")],
-                },
+                title,
+                address,
             }
         };
         Self {
@@ -197,11 +195,11 @@ impl Results {
 
 const ALL: &str = "all";
 /// The times to choose from, with their ids.
-const WHEN: [(&str, &str); 4] = [
-    (ALL, "全部时间"),
-    ("today", "今天"),
-    ("week", "7 天内"),
-    ("month", "30 天内"),
+const WHEN: [(&str, Text); 4] = [
+    (ALL, Text::new("全部时间", "Any time")),
+    ("today", Text::new("今天", "Today")),
+    ("week", Text::new("7 天内", "Last 7 days")),
+    ("month", Text::new("30 天内", "Last 30 days")),
 ];
 
 impl Panel {
@@ -242,6 +240,11 @@ impl Panel {
     /// The first tree is shown now, whatever there is.
     pub fn opened(&mut self) {
         self.opening = false;
+        self.draw();
+    }
+
+    /// The language is another: all of it is said again.
+    pub fn language(&mut self) {
         self.draw();
     }
 
@@ -354,7 +357,7 @@ impl Panel {
     }
 
     fn row(&self, id: &str) -> Option<&str> {
-        let row = self.rows().iter().find(|row| row.item.id == id)?;
+        let row = self.rows().iter().find(|row| row.id == id)?;
         Some(&row.url)
     }
 
@@ -385,7 +388,10 @@ impl Panel {
             // The input window would stay over the browser.
             self.remote.close();
         } else {
-            self.remote.notify("没能打开默认浏览器", Level::Error);
+            self.remote.notify(
+                tr!("没能打开默认浏览器", "Couldn’t open your default browser"),
+                Level::Error,
+            );
         }
     }
 
@@ -393,9 +399,16 @@ impl Panel {
         if self.desktop.copy(url) {
             // Which one: the keys copy the first, wherever the person is in the list.
             let page: String = clean(&shown(url)).chars().take(MAX_SAID).collect();
-            self.remote.notify(&format!("已复制 {page}"), Level::Info);
+            self.remote
+                .notify(&trf!("已复制 {page}", "Copied {page}"), Level::Info);
         } else {
-            self.remote.notify("没能复制链接，请再试一次", Level::Error);
+            self.remote.notify(
+                tr!(
+                    "没能复制链接，请再试一次",
+                    "Couldn’t copy the link. Try again"
+                ),
+                Level::Error,
+            );
         }
     }
 
@@ -422,7 +435,13 @@ impl Panel {
         }
         let Some(pages) = &self.pages else {
             let bar = node("reading", Kind::Progress { value: None });
-            let children = vec![bar, hint("state", "正在读取浏览器的历史记录…")];
+            let children = vec![
+                bar,
+                hint(
+                    "state",
+                    tr!("正在读取浏览器的历史记录…", "Loading browser history…"),
+                ),
+            ];
             self.show(Tree {
                 root: node("all", Kind::Column { children }),
             });
@@ -456,10 +475,16 @@ impl Panel {
             self.results = Some(found);
         }
         // The date or the time zone may have changed even when the same pages are shown, and pictures may have come.
-        let row = |row: &Row| ListRow {
-            icon: Some(self.icons.of(&seen(&self.places, row))),
-            right: when(&self.desktop.local(row.time), &today, &yesterday),
-            ..row.item.clone()
+        let row = |row: &Row| {
+            let whose = whose(pages, &pages.sources[row.source], &self.from);
+            ListRow {
+                id: row.id.clone(),
+                icon: Some(self.icons.of(&seen(&self.places, row))),
+                title: row.title.clone(),
+                subtitle: joined([whose, row.address.clone()]),
+                right: when(&self.desktop.local(row.time), &today, &yesterday),
+                buttons: vec![option("copy", tr!("复制", "Copy"))],
+            }
         };
         let mut rows: Vec<ListRow> = self.rows().iter().map(row).collect();
         let more = self.results.as_ref().map_or(0, |r| r.more);
@@ -467,8 +492,8 @@ impl Panel {
             rows.push(ListRow {
                 id: "more".into(),
                 icon: None,
-                title: format!("还有 {more} 个网页"),
-                subtitle: "再打一个词，范围就会缩小".into(),
+                title: trf!(zh: ("还有 {more} 个网页"), en: ("{} not shown", lang::count(more, "more page", "more pages"))),
+                subtitle: tr!("再打一个词，范围就会缩小", "Type another word to narrow the results").into(),
                 right: String::new(),
                 buttons: Vec::new(),
             });
@@ -479,15 +504,21 @@ impl Panel {
             lines.push(node("pages", Kind::List { rows }));
         } else {
             let state = if pages.sources.is_empty() {
-                "没有找到浏览器的历史记录"
+                tr!("没有找到浏览器的历史记录", "No browser history found")
             } else if pages.failed.len() == pages.sources.len() {
-                "没能读取浏览器的历史记录，按 Ctrl+R 再试一次"
+                tr!(
+                    "没能读取浏览器的历史记录，按 Ctrl+R 再试一次",
+                    "Couldn’t read your browser history. Press Ctrl+R to try again"
+                )
             } else if pages.count() == 0 {
-                "历史记录是空的"
+                tr!("历史记录是空的", "Your history is empty")
             } else if narrowed {
-                "在筛选的范围里没有符合的网页"
+                tr!(
+                    "在筛选的范围里没有符合的网页",
+                    "No matching pages with this filter"
+                )
             } else {
-                "没有符合的网页"
+                tr!("没有符合的网页", "No matching pages")
             };
             lines.push(hint("state", state));
         }
@@ -516,18 +547,17 @@ impl Panel {
             lines.push(node("filter", Kind::Row { children }));
         }
         if !pages.failed.is_empty() {
-            let mut message = String::from("读取不到：");
+            let mut message = String::from(tr!("读取不到：", "Couldn’t read: "));
             let mut room = ft_plugin_guest::core::ui::MAX_TEXT - message.chars().count();
             for (i, &source) in pages.failed.iter().enumerate() {
                 let name = label(pages, &pages.sources[source]);
-                let len = name.chars().count() + usize::from(i != 0);
+                let before = if i == 0 { "" } else { lang::comma() };
+                let len = name.chars().count() + before.chars().count();
                 if len > room || (len == room && i + 1 < pages.failed.len()) {
                     message.push('…');
                     break;
                 }
-                if i != 0 {
-                    message.push('、');
-                }
+                message.push_str(before);
                 message.push_str(&name);
                 room -= len;
             }
@@ -543,23 +573,33 @@ impl Panel {
         let mut actions = Vec::new();
         // What Enter does then: the page may be there after all.
         if !any && narrowed {
-            actions.push(action("everything", "在全部记录里找", "", true));
+            actions.push(action(
+                "everything",
+                tr!("在全部记录里找", "Search All History"),
+                "",
+                true,
+            ));
         }
         let reading = self.asked.is_some();
         let read = if reading {
-            "正在重新读取…"
+            tr!("正在重新读取…", "Reloading…")
         } else {
-            "重新读取"
+            tr!("重新读取", "Reload")
         };
         let filter = if self.filter {
-            "取消筛选"
+            tr!("取消筛选", "Clear Filter")
         } else {
-            "筛选浏览器和时间"
+            tr!("筛选浏览器和时间", "Filter by Browser and Time")
         };
         let some = pages.count() > 0;
         actions.extend([
-            action("open", "打开第一个", "", any),
-            action("copy", "复制第一个的链接", "ctrl+shift+c", any),
+            action("open", tr!("打开第一个", "Open First Page"), "", any),
+            action(
+                "copy",
+                tr!("复制第一个的链接", "Copy First Link"),
+                "ctrl+shift+c",
+                any,
+            ),
             action("filter", filter, "ctrl+f", some),
             action("when", after(self.when).1, "ctrl+t", some),
             action("read", read, "ctrl+r", !reading),
@@ -575,17 +615,17 @@ impl Panel {
 /// The time to choose after this one, and what choosing it does.
 fn after(when: &str) -> (&'static str, &'static str) {
     match when {
-        ALL => ("today", "只看今天"),
-        "today" => ("week", "只看 7 天内"),
-        "week" => ("month", "只看 30 天内"),
-        _ => (ALL, "看全部时间"),
+        ALL => ("today", tr!("只看今天", "Show Today Only")),
+        "today" => ("week", tr!("只看 7 天内", "Show Last 7 Days")),
+        "week" => ("month", tr!("只看 30 天内", "Show Last 30 Days")),
+        _ => (ALL, tr!("看全部时间", "Show All History")),
     }
 }
 
 /// The browser and the profile that the page was visited in last, as far as they do not go without saying.
 fn whose(pages: &Pages, source: &Source, from: &str) -> String {
     let others = pages.sources.iter().any(|s| s.browser != source.browser);
-    let browser = (from == ALL && others).then_some(source.browser.name);
+    let browser = (from == ALL && others).then_some(source.browser.name.s());
     let told = !several(pages, source) || from == profile(source);
     let profile = (!told).then(|| clean(&source.profile));
     let profile = profile.as_deref().filter(|name| !name.is_empty());
@@ -593,18 +633,21 @@ fn whose(pages: &Pages, source: &Source, from: &str) -> String {
     parts.collect::<Vec<_>>().join(" · ")
 }
 
-/// What a row says of the page, and `whose` it is where that is to be said.
-fn about(hit: &Hit, whose: String) -> (String, String) {
+/// What a row says of the page: its title and its address, or only that.
+fn about(hit: &Hit) -> (String, String) {
     let address = clean(&shown(&hit.page.url));
     let title = clean(hit.title);
-    let (title, address) = if title.is_empty() {
+    if title.is_empty() {
         (address, String::new())
     } else {
         (title, address)
-    };
-    let parts = [whose, address].into_iter().filter(|p| !p.is_empty());
-    let subtitle = parts.collect::<Vec<_>>().join(" · ");
-    (title, subtitle)
+    }
+}
+
+/// Those that say something, side by side.
+fn joined(parts: [String; 2]) -> String {
+    let parts = parts.into_iter().filter(|p| !p.is_empty());
+    parts.collect::<Vec<_>>().join(" · ")
 }
 
 /// When that was, as people remember it, and as short as it can be. Never how long ago: the panel may stay for hours, and
@@ -612,15 +655,18 @@ fn about(hit: &Hit, whose: String) -> (String, String) {
 fn when(at: &Local, today: &Local, yesterday: &Local) -> String {
     let clock = format!("{:02}:{:02}", at.hour, at.minute);
     if at.date() == today.date() {
-        format!("今天 {clock}")
+        trf!("今天 {clock}", "Today {clock}")
     } else if at.date() == yesterday.date() {
-        format!("昨天 {clock}")
+        trf!("昨天 {clock}", "Yesterday {clock}")
     } else if (1..7).contains(&(day(today) - day(at))) {
         format!("{} {clock}", weekday(at))
     } else if at.year == today.year {
-        format!("{}月{}日", at.month, at.day)
+        trf!(zh: ("{}月{}日", at.month, at.day), en: ("{} {}", month(at), at.day))
     } else {
-        format!("{}年{}月{}日", at.year, at.month, at.day)
+        trf!(
+            zh: ("{}年{}月{}日", at.year, at.month, at.day),
+            en: ("{} {}, {}", month(at), at.day, at.year)
+        )
     }
 }
 
@@ -634,8 +680,24 @@ fn day(at: &Local) -> i64 {
 }
 
 fn weekday(at: &Local) -> &'static str {
-    const DAYS: [&str; 7] = ["周二", "周三", "周四", "周五", "周六", "周日", "周一"];
-    DAYS[day(at).rem_euclid(7) as usize]
+    const DAYS: [Text; 7] = [
+        Text::new("周二", "Tue"),
+        Text::new("周三", "Wed"),
+        Text::new("周四", "Thu"),
+        Text::new("周五", "Fri"),
+        Text::new("周六", "Sat"),
+        Text::new("周日", "Sun"),
+        Text::new("周一", "Mon"),
+    ];
+    DAYS[day(at).rem_euclid(7) as usize].s()
+}
+
+/// As it is written in English.
+fn month(at: &Local) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS[usize::from(at.month.clamp(1, 12)) - 1]
 }
 
 /// When the person's day began that `now` is in. It is looked for by the date: when the clocks change, the time of day is not
@@ -676,13 +738,13 @@ fn several(pages: &Pages, source: &Source) -> bool {
 /// All browsers, each of them, and each profile of one that has several. With more than there is room for, `chosen` is still
 /// one of them.
 fn choices(pages: &Pages, chosen: &str) -> Vec<RowButton> {
-    let mut choices = vec![option(ALL, "全部浏览器")];
+    let mut choices = vec![option(ALL, tr!("全部浏览器", "All Browsers"))];
     for source in &pages.sources {
         let id = browser(source);
         if choices.iter().any(|c| c.id == id) {
             continue;
         }
-        choices.push(option(&id, source.browser.name));
+        choices.push(option(&id, &source.browser.name));
         if several(pages, source) {
             let own = pages.sources.iter().filter(|s| s.browser == source.browser);
             choices.extend(own.map(|s| option(&profile(s), &label(pages, s))));
@@ -907,6 +969,68 @@ mod tests {
     }
 
     #[test]
+    fn all_of_it_is_in_english_too() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let quark = source("夸克", "Default");
+        let many = (0..=MAX_ROWS).map(|n| visit(&format!("https://old/{n}"), "Old", NOW - 9 * DAY));
+        let mut visits = vec![
+            visit("https://a.b/new", "New", NOW - 60),
+            visit("https://a.b/yesterday", "Yesterday’s", NOW - DAY),
+            visit("https://a.b/week", "Week’s", NOW - 3 * DAY),
+        ];
+        visits.extend(many);
+        let read = || {
+            Pages::new(vec![
+                (quark.clone(), Some(visits.clone())),
+                (source("Edge", "a"), None),
+                (source("Edge", "b"), None),
+            ])
+        };
+        panel.loaded(read());
+        assert_eq!(rows(&tree())[0].subtitle, "夸克 · a.b/new");
+        lang::with(lang::Lang::En, || {
+            let seen = || {
+                let tree = tree();
+                assert!(!lang::has_chinese(&format!("{tree:?}")), "{tree:?}");
+                tree
+            };
+            // What was found before is said again, and not looked for again.
+            let found = panel.results.as_ref().unwrap().rows.as_ptr();
+            panel.language();
+            assert_eq!(panel.results.as_ref().unwrap().rows.as_ptr(), found);
+            let all = seen();
+            let shown = rows(&all);
+            assert_eq!(shown[0].subtitle, "Quark · a.b/new");
+            let right: Vec<&str> = shown.iter().take(4).map(|r| r.right.as_str()).collect();
+            assert_eq!(
+                right,
+                ["Today 11:59", "Yesterday 12:00", "Tue 12:00", "Jan 91"]
+            );
+            assert_eq!(shown[MAX_ROWS].title, "4 more pages not shown");
+            assert_eq!(says(&all, "failed"), "Couldn’t read: Edge · a, Edge · b");
+            panel.event(acted("filter"));
+            seen();
+            for _ in 0..WHEN.len() {
+                panel.event(acted("when"));
+                seen();
+            }
+            panel.typed("nothing");
+            assert_eq!(says(&seen(), "state"), "No matching pages");
+            panel.loaded(Pages::new(Vec::new()));
+            assert_eq!(says(&seen(), "state"), "No browser history found");
+            let last = Local {
+                year: 2025,
+                month: 12,
+                day: 3,
+                ..Local::default()
+            };
+            let today = fake.local(NOW);
+            assert_eq!(when(&last, &today, &today), "Dec 3, 2025");
+        });
+    }
+
+    #[test]
     fn the_same_pages_are_dated_again_but_a_new_cutoff_changes_the_list() {
         let (mut panel, _asked, fake) = open();
         sent();
@@ -1030,7 +1154,7 @@ mod tests {
             for (i, row) in panel.rows()[..MAX_ROWS - 1].iter().enumerate() {
                 assert_eq!(row.url, format!("https://top/{i}"));
             }
-            assert_eq!(panel.rows()[MAX_ROWS - 1].item.title, last);
+            assert_eq!(panel.rows()[MAX_ROWS - 1].title, last);
             assert_eq!(panel.results.as_ref().unwrap().more, 1);
         }
     }
@@ -1103,7 +1227,7 @@ mod tests {
         panel.typed("priv");
         assert!(panel.rows().is_empty());
         panel.event(chosen("from", &b));
-        assert_eq!(panel.rows()[0].item.title, "Private");
+        assert_eq!(panel.rows()[0].title, "Private");
         panel.event(chosen("when", "week"));
         assert!(panel.rows().is_empty());
         panel.event(chosen("when", ALL));
@@ -1671,28 +1795,60 @@ mod tests {
             visit(&format!("https://{address}"), title, NOW - minutes * 60)
         };
         let first = vec![
-            page("trails.example/beginner", "三条适合新手的徒步路线", 4),
+            page(
+                "trails.example/beginner",
+                lang::tr!(
+                    "三条适合新手的徒步路线",
+                    "Three Hiking Trails for Beginners"
+                ),
+                4,
+            ),
             page(
                 "kitchen.example/tomato-eggs",
-                "番茄炒蛋：先炒蛋还是先炒番茄",
+                lang::tr!(
+                    "番茄炒蛋：先炒蛋还是先炒番茄",
+                    "Scrambled Eggs with Tomatoes: Which Goes First?"
+                ),
                 52,
             ),
             page(
                 "weather.example/weekend",
-                "周末天气：周六晴，周日有小雨",
+                lang::tr!(
+                    "周末天气：周六晴，周日有小雨",
+                    "Weekend Weather: Sunny Saturday, Light Rain on Sunday"
+                ),
                 1300,
             ),
             page(
                 "trails.example/shoes",
-                "徒步鞋怎么选：尺码、鞋底和防水",
+                lang::tr!(
+                    "徒步鞋怎么选：尺码、鞋底和防水",
+                    "Choosing Hiking Shoes: Size, Soles, and Waterproofing"
+                ),
                 1420,
             ),
-            page("library.example/new", "市图书馆本月新书", 3 * 1440),
+            page(
+                "library.example/new",
+                lang::tr!("市图书馆本月新书", "New at the City Library This Month"),
+                3 * 1440,
+            ),
         ];
         let second = vec![
-            page("notes.example/packing", "一日徒步要带什么：清单", 21),
-            page("trains.example/timetable", "山线列车时刻表", 95),
-            page("photos.example/ridge", "在山脊上拍日出", 2 * 1440 + 300),
+            page(
+                "notes.example/packing",
+                lang::tr!("一日徒步要带什么：清单", "What to Pack for a Day of Hiking"),
+                21,
+            ),
+            page(
+                "trains.example/timetable",
+                lang::tr!("山线列车时刻表", "Mountain Line Timetable"),
+                95,
+            ),
+            page(
+                "photos.example/ridge",
+                lang::tr!("在山脊上拍日出", "Photographing Sunrise from the Ridge"),
+                2 * 1440 + 300,
+            ),
         ];
         panel.loaded(Pages::new(vec![
             (source("Chrome", ""), Some(first)),
@@ -1714,9 +1870,9 @@ mod tests {
         }
         shots.take(sent());
         shots.save("recent", "");
-        panel.typed("徒步");
+        panel.typed(lang::tr!("徒步", "hiking"));
         shots.take(sent());
-        shots.save("search", "徒步");
+        shots.save("search", lang::tr!("徒步", "hiking"));
         panel.typed("");
         panel.event(acted("when"));
         shots.take(sent());

@@ -162,6 +162,17 @@ mod plugin {
             }
         }
 
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
+        fn language(&mut self, language: &str, _: &mut Host) {
+            lang::told(language);
+            if let Some(panel) = &self.open {
+                lock(panel).language();
+            }
+        }
+
         fn quit(&mut self, host: &mut Host) {
             self.close();
             // They stop when the panel is gone, and take their copies along.

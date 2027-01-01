@@ -10,6 +10,7 @@ use homeassistant::address::Address;
 use homeassistant::http::{asked, head, value};
 use homeassistant::kept::{Account, Key};
 use homeassistant::socket::{accept, frame, url_base64};
+use lang::tr;
 use serde_json::{json, Value};
 
 pub const CODE: &str = "the code";
@@ -286,14 +287,14 @@ impl House {
     }
 }
 
-/// A house as people have them.
+/// A house as people have them, with names in the language in use: the store's pictures are of it.
 pub fn furnished() -> House {
     let house = House::new();
     let areas = [
-        ("living", "客厅"),
-        ("bed", "卧室"),
-        ("kitchen", "厨房"),
-        ("hall", "玄关"),
+        ("living", tr!("客厅", "Living Room")),
+        ("bed", tr!("卧室", "Bedroom")),
+        ("kitchen", tr!("厨房", "Kitchen")),
+        ("hall", tr!("玄关", "Hallway")),
     ];
     let areas = areas.map(|(id, name)| json!({"area_id": id, "name": name}));
     let light = |name: &str, bright: u8| {
@@ -302,110 +303,144 @@ pub fn furnished() -> House {
     };
     let sensor = |name: &str, class: &str, unit: &str| json!({"friendly_name": name, "device_class": class, "unit_of_measurement": unit});
     let all = [
-        ("light.main", "living", "on", light("客厅主灯", 178)),
-        ("light.floor", "living", "on", light("客厅落地灯", 77)),
+        (
+            "light.main",
+            "living",
+            "on",
+            light(tr!("客厅主灯", "Living Room Main Light"), 178),
+        ),
+        (
+            "light.floor",
+            "living",
+            "on",
+            light(tr!("客厅落地灯", "Living Room Floor Lamp"), 77),
+        ),
         (
             "light.tv",
             "living",
             "off",
-            json!({"friendly_name": "客厅电视灯带"}),
+            json!({"friendly_name": tr!("客厅电视灯带", "Living Room TV Light Strip")}),
         ),
         (
             "climate.living",
             "living",
             "cool",
-            json!({"friendly_name": "客厅空调", "supported_features": 385, "temperature": 24, "current_temperature": 24.5,
+            json!({"friendly_name": tr!("客厅空调", "Living Room Air Conditioner"), "supported_features": 385, "temperature": 24, "current_temperature": 24.5,
                 "hvac_modes": ["off", "cool", "heat", "dry", "fan_only"], "min_temp": 16, "max_temp": 30, "target_temp_step": 1}),
         ),
         (
             "cover.curtain",
             "living",
             "open",
-            json!({"friendly_name": "客厅窗帘", "device_class": "curtain", "supported_features": 15, "current_position": 60}),
+            json!({"friendly_name": tr!("客厅窗帘", "Living Room Curtains"), "device_class": "curtain", "supported_features": 15, "current_position": 60}),
         ),
         (
             "media_player.speaker",
             "living",
             "playing",
-            json!({"friendly_name": "客厅音箱", "supported_features": 16437, "volume_level": 0.35,
-                "media_title": "月光", "media_artist": "德彪西"}),
+            json!({"friendly_name": tr!("客厅音箱", "Living Room Speaker"), "supported_features": 16437, "volume_level": 0.35,
+                "media_title": tr!("月光", "Mars"), "media_artist": tr!("德彪西", "Holst")}),
         ),
         (
             "sensor.living_t",
             "living",
             "24.5",
-            sensor("客厅温度", "temperature", "°C"),
+            sensor(
+                tr!("客厅温度", "Living Room Temperature"),
+                "temperature",
+                "°C",
+            ),
         ),
         (
             "sensor.living_h",
             "living",
             "52",
-            sensor("客厅湿度", "humidity", "%"),
+            sensor(tr!("客厅湿度", "Living Room Humidity"), "humidity", "%"),
         ),
         (
             "binary_sensor.balcony",
             "living",
             "off",
-            json!({"friendly_name": "客厅阳台门", "device_class": "door"}),
+            json!({"friendly_name": tr!("客厅阳台门", "Living Room Balcony Door"), "device_class": "door"}),
         ),
-        ("light.bed", "bed", "off", light("卧室灯", 0)),
+        (
+            "light.bed",
+            "bed",
+            "off",
+            light(tr!("卧室灯", "Bedroom Light"), 0),
+        ),
         (
             "fan.bed",
             "bed",
             "on",
-            json!({"friendly_name": "卧室风扇", "supported_features": 1, "percentage": 33, "percentage_step": 33.3}),
+            json!({"friendly_name": tr!("卧室风扇", "Bedroom Fan"), "supported_features": 1, "percentage": 33, "percentage_step": 33.3}),
         ),
         (
             "sensor.bed_t",
             "bed",
             "23.1",
-            sensor("卧室温度", "temperature", "°C"),
+            sensor(tr!("卧室温度", "Bedroom Temperature"), "temperature", "°C"),
         ),
-        ("light.kitchen", "kitchen", "on", light("厨房灯", 255)),
+        (
+            "light.kitchen",
+            "kitchen",
+            "on",
+            light(tr!("厨房灯", "Kitchen Light"), 255),
+        ),
         (
             "switch.kettle",
             "kitchen",
             "off",
-            json!({"friendly_name": "厨房热水壶"}),
+            json!({"friendly_name": tr!("厨房热水壶", "Kitchen Kettle")}),
         ),
         (
             "lock.door",
             "hall",
             "locked",
-            json!({"friendly_name": "玄关大门"}),
+            json!({"friendly_name": tr!("玄关大门", "Hallway Front Door")}),
         ),
         (
             "binary_sensor.hall",
             "hall",
             "on",
-            json!({"friendly_name": "玄关有人", "device_class": "motion"}),
+            json!({"friendly_name": tr!("玄关有人", "Hallway Motion"), "device_class": "motion"}),
         ),
         (
             "switch.printer",
             "",
             "unavailable",
-            json!({"friendly_name": "打印机插座"}),
+            json!({"friendly_name": tr!("打印机插座", "Printer Plug")}),
         ),
         (
             "scene.film",
             "",
             "2026-12-24T20:00:00+00:00",
-            json!({"friendly_name": "看电影"}),
+            json!({"friendly_name": tr!("看电影", "Movie Time")}),
         ),
         (
             "scene.night",
             "",
             "unknown",
-            json!({"friendly_name": "晚安"}),
+            json!({"friendly_name": tr!("晚安", "Good Night")}),
         ),
-        ("script.leave", "", "off", json!({"friendly_name": "出门"})),
+        (
+            "script.leave",
+            "",
+            "off",
+            json!({"friendly_name": tr!("出门", "Leave Home")}),
+        ),
         (
             "automation.sunset",
             "",
             "on",
-            json!({"friendly_name": "日落开灯"}),
+            json!({"friendly_name": tr!("日落开灯", "Lights On at Sunset")}),
         ),
-        ("sensor.power", "", "412", sensor("全屋用电", "power", "W")),
+        (
+            "sensor.power",
+            "",
+            "412",
+            sensor(tr!("全屋用电", "Home Power Use"), "power", "W"),
+        ),
     ];
     let listed = all.each_ref().map(|(id, area, ..)| match *area {
         "" => json!({"ei": id}),

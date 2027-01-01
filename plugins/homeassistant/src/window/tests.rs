@@ -655,7 +655,7 @@ fn a_sentence_goes_to_assist_and_a_refusal_is_told(cx: &mut TestAppContext) {
     t.done();
     assert_eq!(house.state().calls[0]["text"], "打开主灯");
     let said = t.read(|b| b.said.clone().unwrap());
-    assert_eq!(said, ("Assist：已打开客厅灯".into(), false));
+    assert!(!said.is_wrong() && said.says() == "Assist：已打开客厅灯");
     t.typed("主灯");
     t.keys("ctrl-j");
     t.done();
@@ -663,8 +663,8 @@ fn a_sentence_goes_to_assist_and_a_refusal_is_told(cx: &mut TestAppContext) {
     house.state().refuses = Some("Not today".into());
     t.keys("enter");
     t.done();
-    let (said, wrong) = t.read(|b| b.said.clone().unwrap());
-    assert!(wrong && said.contains("没有执行，Not today"));
+    let said = t.read(|b| b.said.clone().unwrap());
+    assert!(said.is_wrong() && said.says().contains("没有执行，Not today"));
     // Enter that opened the panel gives nobody anything.
     let before = house.state().calls.len();
     let text = "把灯都关了";
@@ -743,7 +743,7 @@ fn an_address_is_typed_in_finaltools_box(cx: &mut TestAppContext) {
     t.typed("我 家");
     assert!(t.read(|b| b.sign_in.state().wrong.is_none()));
     t.keys("enter");
-    let wrong = t.read(|b| b.sign_in.state().wrong.clone().unwrap());
+    let wrong = t.read(|b| b.sign_in.state().wrong.unwrap());
     assert!(wrong.contains("看不懂这个地址"));
     // Esc stops the waiting, and not the panel.
     let address = house.address.to_string();
@@ -784,7 +784,7 @@ fn a_token_is_pasted_in_a_field_that_hides_it(cx: &mut TestAppContext) {
     let secret = format!("eyJ{}", "x".repeat(180));
     t.typed(&secret);
     t.keys("enter");
-    let wrong = t.read(|b| b.sign_in.state().wrong.clone().unwrap());
+    let wrong = t.read(|b| b.sign_in.state().wrong.unwrap());
     assert!(wrong.contains("像是一个令牌") && !wrong.contains(&secret));
     t.typed(&house.address.to_string());
     t.click("token");
@@ -854,4 +854,43 @@ fn what_was_set_last_is_done_when_the_panel_closes(cx: &mut TestAppContext) {
     sent();
     t.tell(|_, cx| cx.notify());
     assert!(sent().is_empty(), "the next tree would be the next panel's");
+}
+
+#[gpui::test]
+fn it_is_drawn_in_english_too(cx: &mut TestAppContext) {
+    lang::with(lang::Lang::En, || {
+        let (house, folder) = at_home();
+        house.set("light.main", "on", json!({"friendly_name": "客厅主灯"}));
+        let mut t = open(&folder, None, cx);
+        t.ready();
+        t.wait(|v| v.home.get("light.main").is_some_and(|e| e.is_on()));
+        let sums = |t: &mut Test, at: At, brief: bool| {
+            t.read(|b| {
+                let link = b.link.clone().unwrap();
+                let view = link.view();
+                let (name, more) = b.sums_up(&view.home, &view.home.overview(), &at, brief);
+                (name.to_string(), more)
+            })
+        };
+        let living = || At::Area("living".into());
+        assert_eq!(sums(&mut t, living(), true).1, "1 on");
+        assert_eq!(sums(&mut t, living(), false).1, "1 light on");
+        for at in [
+            At::Favorites,
+            At::Nowhere,
+            At::Started,
+            At::Sensors,
+            At::All,
+        ] {
+            assert!(!lang::has_chinese(&sums(&mut t, at.clone(), true).0));
+            t.tell(|b, cx| b.go(at, cx));
+        }
+        t.typed("locks");
+        assert_eq!(t.shown().1, ["lock.door"]);
+        // The other language is there as soon as it is chosen.
+        lang::with(lang::Lang::Zh, || {
+            assert_eq!(sums(&mut t, living(), true).1, "1 灯亮");
+            t.tell(|_, cx| cx.notify());
+        });
+    });
 }

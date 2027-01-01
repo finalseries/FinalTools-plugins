@@ -20,6 +20,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_numerics::{Matrix3x2, Vector2};
 
+use lang::{tr, trf, Lang, Text};
+
 use crate::dial::{part, Face, Shown};
 use crate::line::{Card, Pill};
 use crate::measure::Stage;
@@ -47,9 +49,6 @@ const CORNER: f32 = 14.0;
 pub const EDGE: f32 = 22.0;
 /// The last line on both sides, by its middle.
 pub const FOOT: f32 = 274.0;
-/// The buttons for the results before and for the line: left, top, width and height.
-const PAST: [f32; 4] = [WIDE - EDGE - 48.0, FOOT - 12.0, 48.0, 24.0];
-const CHECK: [f32; 4] = [WIDE - EDGE - 74.0, FOOT - 12.0, 74.0, 24.0];
 /// Between two buttons.
 const APART: f32 = 8.0;
 /// The height at which the road ends, far away.
@@ -101,6 +100,9 @@ const SECOND: i16 = 741;
 const INK: [(i16, i16); 2] = [(46, 1487), (-10, 710)];
 
 type Colour = (u32, f32);
+
+const DOWNLOAD: Text = Text::new("下载", "Download");
+const UPLOAD: Text = Text::new("上传", "Upload");
 
 /// In the place of a number that is not known.
 const NOTHING: &str = "–";
@@ -427,12 +429,12 @@ impl Sheet<'_> {
                 _ => x + by,
             };
             let (label, sign) = if own == Stage::Up {
-                ("上传", "↑")
+                (UPLOAD, "↑")
             } else {
-                ("下载", "↓")
+                (DOWNLOAD, "↓")
             };
             self.write(sign, &painter.small, side, (x, 31.0), &arrow);
-            self.write(label, &painter.small, side, (inner(13.0), 31.0), &name);
+            self.write(&label, &painter.small, side, (inner(13.0), 31.0), &name);
             let (number, unit) = mbps.map_or((NOTHING.into(), ""), speed_digits);
             let white = self.plain((WHITE, strength))?;
             self.write(&number, &painter.large, side, (x, 64.0), &white);
@@ -448,9 +450,11 @@ impl Sheet<'_> {
         let painter = self.painter;
         let pale = self.plain((WHITE, 0.6))?;
         let paler = self.plain((WHITE, 0.45))?;
-        let jitter = shown.jitter.map(|ms| format!("　抖动 {}", ms_text(ms)));
+        let jitter = shown
+            .jitter
+            .map(|ms| trf!("　抖动 {}", "  Jitter {}", ms_text(ms)));
         let latency = shown.latency.map(|ms| {
-            let latency = format!("延迟 {}", ms_text(ms));
+            let latency = trf!("延迟 {}", "Latency {}", ms_text(ms));
             latency + &jitter.unwrap_or_default()
         });
         let note = latency.as_ref().map_or(FOOT, |_| FOOT - 20.0);
@@ -553,11 +557,7 @@ impl Sheet<'_> {
         let (x, y) = (MIDDLE.x, MIDDLE.y);
         if let (Some(mbps), Some((stage, _))) = (shown.now(), shown.runs) {
             let (number, unit) = speed_digits(mbps);
-            let name = if stage == Stage::Up {
-                "上传"
-            } else {
-                "下载"
-            };
+            let name = if stage == Stage::Up { UPLOAD } else { DOWNLOAD };
             self.text(&number, &painter.huge, (x, y - 3.0), &white);
             let under = format!("{name} {unit}");
             self.text(&under, &painter.tiny, (x, y + 36.0), &pale);
@@ -567,7 +567,7 @@ impl Sheet<'_> {
             self.go(&white)?;
         }
         if shown.runs.is_some() {
-            self.text("停止", &painter.tiny, (x, y + 104.0), &pale);
+            self.text(tr!("停止", "Stop"), &painter.tiny, (x, y + 104.0), &pale);
         } else {
             self.text(&shown.title, &painter.title, (x, y + 88.0), &white);
             self.text(&shown.hint, &painter.tiny, (x, y + 108.0), &pale);
@@ -726,18 +726,26 @@ impl Sheet<'_> {
 
 /// The buttons under the dial.
 pub fn pills(shown: &Shown) -> Vec<Pill> {
-    let pill = |id, label, place| Pill {
+    // To its right end, which is this far from the side.
+    let pill = |id, label, right, wide| Pill {
         id,
         label,
         strong: false,
-        place,
+        place: [WIDE - EDGE - right - wide, FOOT - 12.0, wide, 24.0],
     };
-    let [left, top, wide, high] = CHECK;
-    let moved = [left - PAST[2] - APART, top, wide, high];
+    // No wider than the dial leaves room for.
+    let (check, past) = match lang::current() {
+        Lang::Zh => (74.0, 48.0),
+        Lang::En => (112.0, 58.0),
+    };
+    let line = |right| pill("line", tr!("检查线路", "Check Connection"), right, check);
     match (shown.can_check, shown.can_past) {
         (false, _) => Vec::new(),
-        (true, false) => vec![pill("line", "检查线路", CHECK)],
-        (true, true) => vec![pill("line", "检查线路", moved), pill("past", "历史", PAST)],
+        (true, false) => vec![line(0.0)],
+        (true, true) => vec![
+            line(past + APART),
+            pill("past", tr!("历史", "History"), 0.0, past),
+        ],
     }
 }
 
@@ -753,6 +761,32 @@ fn round_box([left, top, wide, high]: [f32; 4], far: f32) -> D2D1_ROUNDED_RECT {
         radiusX: far,
         radiusY: far,
     }
+}
+
+/// How wide a text is, drawn in Segoe UI of this size: for the tests of what has room.
+#[cfg(test)]
+pub fn measured(text: &str, size: f32, bold: bool) -> f32 {
+    let text: Vec<u16> = text.encode_utf16().collect();
+    let weight = if bold {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    // SAFETY: plain calls of DirectWrite, which needs no COM for its factory; the structures live through them.
+    unsafe {
+        let writing: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+        let format = writing
+            .CreateTextFormat(w!("Segoe UI"), None, weight, style, stretch, size, w!("en"))
+            .unwrap();
+        format
+            .SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)
+            .unwrap();
+        let layout = writing.CreateTextLayout(&text, &format, 0.0, 0.0).unwrap();
+        layout.GetMetrics(&mut metrics).unwrap();
+    }
+    metrics.widthIncludingTrailingWhitespace
 }
 
 fn whole(far: f32) -> D2D1_ELLIPSE {

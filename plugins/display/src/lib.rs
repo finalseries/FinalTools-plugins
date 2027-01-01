@@ -144,6 +144,17 @@ mod plugin {
             }
         }
 
+        fn started(&mut self, host: &mut Host) {
+            lang::told(&host.language());
+        }
+
+        fn language(&mut self, language: &str, _: &mut Host) {
+            lang::told(language);
+            if let Some(open) = &self.open {
+                open.panel().language();
+            }
+        }
+
         fn theme(&mut self, _: bool, _: &mut Host) {
             if let Some(open) = &self.open {
                 open.panel().theme();

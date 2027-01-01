@@ -1,6 +1,8 @@
 //! The servers a test may be made with. They answer the same two addresses: `GET /__down?bytes=N` with N bytes, and
 //! `POST /__up?bytes=N`, which takes N bytes and forgets them.
 
+use lang::Text;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server {
     /// As the panel calls it.
@@ -57,65 +59,78 @@ pub fn place(ray: &str) -> Option<String> {
     is_code.then(|| code.into())
 }
 
-/// The city of a data centre, for those a person reading Chinese is likely to be sent to.
-pub fn city(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "TPE" => "台北",
-        "KHH" => "高雄",
-        "HKG" => "香港",
-        "MFM" => "澳门",
-        "PEK" | "PKX" => "北京",
-        "SHA" | "PVG" => "上海",
-        "CAN" => "广州",
-        "SZX" => "深圳",
-        "CTU" | "TFU" => "成都",
-        "NRT" | "HND" => "东京",
-        "KIX" => "大阪",
-        "FUK" => "福冈",
-        "OKA" => "冲绳",
-        "ICN" => "首尔",
-        "SIN" => "新加坡",
-        "KUL" => "吉隆坡",
-        "JHB" => "新山",
-        "BKK" => "曼谷",
-        "HAN" => "河内",
-        "SGN" => "胡志明市",
-        "MNL" => "马尼拉",
-        "CGK" => "雅加达",
-        "BOM" => "孟买",
-        "DEL" => "新德里",
-        "DXB" => "迪拜",
-        "SYD" => "悉尼",
-        "MEL" => "墨尔本",
-        "AKL" => "奥克兰",
-        "LAX" => "洛杉矶",
-        "SJC" => "圣何塞",
-        "SFO" => "旧金山",
-        "SEA" => "西雅图",
-        "DEN" => "丹佛",
-        "DFW" => "达拉斯",
-        "ORD" => "芝加哥",
-        "ATL" => "亚特兰大",
-        "MIA" => "迈阿密",
-        "IAD" => "华盛顿",
-        "EWR" | "JFK" => "纽约",
-        "BOS" => "波士顿",
-        "YVR" => "温哥华",
-        "YYZ" => "多伦多",
-        "LHR" => "伦敦",
-        "MAN" => "曼彻斯特",
-        "CDG" => "巴黎",
-        "AMS" => "阿姆斯特丹",
-        "FRA" => "法兰克福",
-        "MUC" => "慕尼黑",
-        "ZRH" => "苏黎世",
-        "VIE" => "维也纳",
-        "MXP" => "米兰",
-        "MAD" => "马德里",
-        "ARN" => "斯德哥尔摩",
-        "DME" => "莫斯科",
-        _ => return None,
-    })
+/// The codes of a city's data centres, and its name.
+type City = (&'static [&'static str], Text);
+
+/// The cities that a person reading Chinese is likely to be sent to.
+#[rustfmt::skip]
+const CITIES: &[City] = &[
+    (&["TPE"], Text::new("台北", "Taipei")),
+    (&["KHH"], Text::new("高雄", "Kaohsiung")),
+    (&["HKG"], Text::new("香港", "Hong Kong")),
+    (&["MFM"], Text::new("澳门", "Macao")),
+    (&["PEK", "PKX"], Text::new("北京", "Beijing")),
+    (&["SHA", "PVG"], Text::new("上海", "Shanghai")),
+    (&["CAN"], Text::new("广州", "Guangzhou")),
+    (&["SZX"], Text::new("深圳", "Shenzhen")),
+    (&["CTU", "TFU"], Text::new("成都", "Chengdu")),
+    (&["NRT", "HND"], Text::new("东京", "Tokyo")),
+    (&["KIX"], Text::new("大阪", "Osaka")),
+    (&["FUK"], Text::new("福冈", "Fukuoka")),
+    (&["OKA"], Text::new("冲绳", "Okinawa")),
+    (&["ICN"], Text::new("首尔", "Seoul")),
+    (&["SIN"], Text::new("新加坡", "Singapore")),
+    (&["KUL"], Text::new("吉隆坡", "Kuala Lumpur")),
+    (&["JHB"], Text::new("新山", "Johor Bahru")),
+    (&["BKK"], Text::new("曼谷", "Bangkok")),
+    (&["HAN"], Text::new("河内", "Hanoi")),
+    (&["SGN"], Text::new("胡志明市", "Ho Chi Minh City")),
+    (&["MNL"], Text::new("马尼拉", "Manila")),
+    (&["CGK"], Text::new("雅加达", "Jakarta")),
+    (&["BOM"], Text::new("孟买", "Mumbai")),
+    (&["DEL"], Text::new("新德里", "New Delhi")),
+    (&["DXB"], Text::new("迪拜", "Dubai")),
+    (&["SYD"], Text::new("悉尼", "Sydney")),
+    (&["MEL"], Text::new("墨尔本", "Melbourne")),
+    (&["AKL"], Text::new("奥克兰", "Auckland")),
+    (&["LAX"], Text::new("洛杉矶", "Los Angeles")),
+    (&["SJC"], Text::new("圣何塞", "San Jose")),
+    (&["SFO"], Text::new("旧金山", "San Francisco")),
+    (&["SEA"], Text::new("西雅图", "Seattle")),
+    (&["DEN"], Text::new("丹佛", "Denver")),
+    (&["DFW"], Text::new("达拉斯", "Dallas")),
+    (&["ORD"], Text::new("芝加哥", "Chicago")),
+    (&["ATL"], Text::new("亚特兰大", "Atlanta")),
+    (&["MIA"], Text::new("迈阿密", "Miami")),
+    (&["IAD"], Text::new("华盛顿", "Washington, D.C.")),
+    (&["EWR", "JFK"], Text::new("纽约", "New York")),
+    (&["BOS"], Text::new("波士顿", "Boston")),
+    (&["YVR"], Text::new("温哥华", "Vancouver")),
+    (&["YYZ"], Text::new("多伦多", "Toronto")),
+    (&["LHR"], Text::new("伦敦", "London")),
+    (&["MAN"], Text::new("曼彻斯特", "Manchester")),
+    (&["CDG"], Text::new("巴黎", "Paris")),
+    (&["AMS"], Text::new("阿姆斯特丹", "Amsterdam")),
+    (&["FRA"], Text::new("法兰克福", "Frankfurt")),
+    (&["MUC"], Text::new("慕尼黑", "Munich")),
+    (&["ZRH"], Text::new("苏黎世", "Zurich")),
+    (&["VIE"], Text::new("维也纳", "Vienna")),
+    (&["MXP"], Text::new("米兰", "Milan")),
+    (&["MAD"], Text::new("马德里", "Madrid")),
+    (&["ARN"], Text::new("斯德哥尔摩", "Stockholm")),
+    (&["DME"], Text::new("莫斯科", "Moscow")),
+];
+
+/// The city of a data centre.
+pub fn city(code: &str) -> Option<Text> {
+    let found = CITIES.iter().find(|(codes, _)| codes.contains(&code));
+    found.map(|(_, name)| *name)
+}
+
+/// The city that was kept with a result by its Chinese name, as results were until 0.2.0.
+pub fn kept_as(name: &str) -> Option<Text> {
+    let all = CITIES.iter().map(|(_, name)| *name);
+    all.into_iter().find(|city| city.both()[0] == name)
 }
 
 #[cfg(test)]
@@ -143,6 +158,8 @@ mod tests {
         for none in ["", "a6ee7650eed34a01", "a-tpe", "a-TPEX"] {
             assert_eq!(place(none), None);
         }
-        assert_eq!((city("KHH"), city("TST")), (Some("高雄"), None));
+        assert_eq!(city("KHH").map(Text::both), Some(["高雄", "Kaohsiung"]));
+        assert_eq!(kept_as("高雄"), city("KHH"));
+        assert_eq!((city("TST"), kept_as("TST")), (None, None));
     }
 }

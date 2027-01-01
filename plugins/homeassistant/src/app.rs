@@ -14,6 +14,7 @@ use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{App, Application, AsyncApp, QuitMode, WindowHandle};
+use lang::tr;
 use own_window::hosted::{self, LARGE};
 
 use crate::link::Link;
@@ -36,6 +37,8 @@ pub enum Ask {
     Typed(String),
     Event(Event),
     Theme(bool),
+    /// The person chose another language.
+    Language,
     /// Nobody is signed in any more: that was done in the settings.
     SignedOut,
     /// The panel was closed.
@@ -135,7 +138,13 @@ fn start() {
 }
 
 fn failed(remote: &Remote) {
-    remote.notify("没能打开 Home Assistant，请再试一次", Level::Warning);
+    remote.notify(
+        tr!(
+            "没能打开 Home Assistant，请再试一次",
+            "Couldn’t open Home Assistant. Try again"
+        ),
+        Level::Warning,
+    );
     remote.close();
 }
 
@@ -160,6 +169,8 @@ impl Desk {
                 theme::set_dark(dark);
                 self.tell(cx, |_, cx| cx.notify());
             }
+            // The page for a token is told again with it.
+            Ask::Language => self.tell(cx, |_, cx| cx.notify()),
             Ask::SignedOut => self.tell(cx, |board, cx| board.signed_off(cx)),
             Ask::Leave => self.leave(cx).await,
             Ask::End(_done) => {

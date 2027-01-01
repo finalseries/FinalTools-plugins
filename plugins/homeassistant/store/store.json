@@ -1,6 +1,6 @@
 {
-  "version": "0.3.0",
-  "released": "2026-12-31",
+  "version": "0.4.0",
+  "released": "2027-01-01",
   "summary": "打「ha 客厅灯」按 Enter，灯就开了",
   "features": [
     "打设备名或区域就找到它，按 Enter 开关",
@@ -13,9 +13,7 @@
     "开锁、开大门和车库门要再确认一次"
   ],
   "changes": [
-    "「退出登录」搬到「管理中心 › 我的扩展 › Home Assistant」，也看得到登录的是哪一台",
-    "这一页需要比 0.17.0 更新的 FinalTools；旧版的「退出登录」还在面板左下角的菜单里",
-    "原来的登录和收藏照旧"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "needs": "你自己的 Home Assistant（2024.4 或更新），这台电脑连得到它",
   "network": "只连接你的那一台 Home Assistant；在浏览器里登录，插件看不到密码",
@@ -27,5 +25,32 @@
     { "file": "find.png", "title": "打字就找到" },
     { "file": "one.png", "title": "细调一个设备" },
     { "file": "all.png", "title": "所有实体" }
-  ]
+  ],
+  "en": {
+    "summary": "Type “ha living room light”, press Enter, and the light is on",
+    "features": [
+      "Type a device or an area to find it, and press Enter to turn it on or off",
+      "Set brightness, color temperature, temperature, volume, and how far curtains are open",
+      "Run scenes, scripts, automations, and buttons",
+      "Opens with the devices and sensors of your whole home by area, updated live",
+      "See all entities in one list that you can search and filter by kind",
+      "Add the devices you use most to your favorites and see them first",
+      "Hand a sentence to Assist in Home Assistant",
+      "Asks again before it unlocks a door or opens a gate or garage door"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "Your own Home Assistant (2024.4 or later) that this PC can reach",
+    "network": "Connects only to your own Home Assistant. You sign in with your browser, and the extension never sees your password",
+    "running": "Ends when you close the panel. Doesn’t run in the background",
+    "cost": "Free",
+    "note": "Not an official Home Assistant product. No cameras, history graphs, or notifications yet. Alarms, and locks that need a code, only show their state",
+    "shots": [
+      { "file": "window-en.png", "title": "The devices in your home" },
+      { "file": "find-en.png", "title": "Type to find a device" },
+      { "file": "one-en.png", "title": "Fine-tune one device" },
+      { "file": "all-en.png", "title": "All entities" }
+    ]
+  }
 }

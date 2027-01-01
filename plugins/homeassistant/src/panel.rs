@@ -13,6 +13,7 @@ use ft_plugin_guest::core::ui::{
     MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
+use lang::{tr, trf, Text};
 use shown_pictures::Pictures;
 
 use crate::home::{Call, Entity, Home, Kind, What};
@@ -152,7 +153,10 @@ impl Panel {
     pub fn renewed(&mut self) {
         if let Some(account) = self.sign_in.take() {
             if !self.folder.keep_account(&account) {
-                let text = "没能保存登录信息，下次要再登录一次";
+                let text = tr!(
+                    "没能保存登录信息，下次要再登录一次",
+                    "Couldn’t save your sign-in. You’ll need to sign in again next time"
+                );
                 self.remote.notify(text, Level::Warning);
             }
             self.link = Some(self.desktop.link(account.clone()));
@@ -208,7 +212,10 @@ impl Panel {
     fn choose(&mut self, how: impl FnOnce(&mut Chosen)) {
         how(&mut self.chosen);
         if !self.folder.keep_chosen(&self.chosen) {
-            self.said = Some(Said::Wrong("没能保存，下次打开会是原来的样子".into()));
+            self.said = Some(Said::Wrong(Text::new(
+                "没能保存，下次打开会是原来的样子",
+                "Couldn’t save this. It’ll be back to how it was next time",
+            )));
         }
     }
 
@@ -384,7 +391,10 @@ impl Panel {
             "browser" => {
                 let address = self.account.as_ref().map(|a| a.address.to_string());
                 if address.is_some_and(|a| !(self.desktop.ways().browse)(&a)) {
-                    self.remote.notify("没能打开浏览器", Level::Error);
+                    self.remote.notify(
+                        tr!("没能打开浏览器", "Couldn’t open your browser"),
+                        Level::Error,
+                    );
                 }
             }
             _ => {}
@@ -432,7 +442,7 @@ impl Panel {
                 self.address = account.address.to_string();
                 self.first = self.address.clone();
                 let wrong = Trouble::SignedOut.says();
-                self.sign_in.wrong(Some(wrong.into()));
+                self.sign_in.wrong(Some(wrong));
             }
         }
         if let Some(page) = &self.token {
@@ -440,7 +450,11 @@ impl Panel {
         }
         let icon = self.picture("switch-on");
         let state = self.sign_in.state();
-        let mut all = vec![text("title", TextStyle::Title, "连接你的 Home Assistant")];
+        let mut all = vec![text(
+            "title",
+            TextStyle::Title,
+            tr!("连接你的 Home Assistant", "Connect Your Home Assistant"),
+        )];
         if let Some(wrong) = &state.wrong {
             all.push(text("wrong", TextStyle::Body, wrong));
         }
@@ -449,10 +463,10 @@ impl Panel {
             waits => {
                 let says = match waits {
                     Waits::Person(_) if state.wrong.is_some() => {
-                        "在浏览器里打开这个网址登录。登录后这里会自己继续"
+                        tr!("在浏览器里打开这个网址登录。登录后这里会自己继续", "Open this address in a browser and sign in. This page continues by itself")
                     }
-                    Waits::Person(_) => "请在刚打开的浏览器页面里登录。登录后这里会自己继续",
-                    _ => "正在连接…",
+                    Waits::Person(_) => tr!("请在刚打开的浏览器页面里登录。登录后这里会自己继续", "Sign in on the page that just opened in your browser. This page continues by itself"),
+                    _ => tr!("正在连接…", "Connecting…"),
                 };
                 all.push(text("waits", TextStyle::Body, says));
                 // Without a browser the person takes the address from here.
@@ -465,15 +479,19 @@ impl Panel {
                     all.push(node("page", page));
                 }
                 all.push(node("coming", Ui::Progress { value: None }));
-                all.push(actions(vec![action("give-up", "取消", "ctrl+u")]));
+                all.push(actions(vec![action(
+                    "give-up",
+                    tr!("取消", "Cancel"),
+                    "ctrl+u",
+                )]));
                 return column(all);
             }
         }
         let seen = state.seen.as_deref();
         let says = match seen {
-            None => "正在找这个网络里的 Home Assistant…",
-            Some([]) => "这个网络里没有找到，请填它的地址",
-            Some(_) => "点它，然后在浏览器里登录。密码只交给你自己的 Home Assistant",
+            None => tr!("正在找这个网络里的 Home Assistant…", "Looking for Home Assistant on this network…"),
+            Some([]) => tr!("这个网络里没有找到，请填它的地址", "Nothing found on this network. Enter its address"),
+            Some(_) => tr!("点它，然后在浏览器里登录。密码只交给你自己的 Home Assistant", "Click yours, then sign in with your browser. Only your own Home Assistant gets your password"),
         };
         all.push(text("hint", TextStyle::Hint, says));
         let rows = seen.unwrap_or_default().iter().enumerate();
@@ -482,7 +500,7 @@ impl Panel {
             icon: Some(icon),
             title: cut(&seen.name, MAX_NAME),
             subtitle: cut(&seen.address.place(), MAX_NAME),
-            right: "登录".into(),
+            right: tr!("登录", "Sign In").into(),
             buttons: Vec::new(),
         });
         let rows: Vec<_> = rows.collect();
@@ -496,9 +514,9 @@ impl Panel {
         };
         all.push(node("address", address));
         all.push(actions(vec![
-            action("typed", "登录这个地址", ""),
-            action("token", "用长期访问令牌", "ctrl+t"),
-            action("again", "重新找", "ctrl+r"),
+            action("typed", tr!("登录这个地址", "Sign In to This Address"), ""),
+            action("token", tr!("用长期访问令牌", "Use Access Token"), "ctrl+t"),
+            action("again", tr!("重新找", "Search Again"), "ctrl+r"),
         ]));
         column(all)
     }
@@ -509,15 +527,27 @@ impl Panel {
             Status::Ready => {}
             Status::Connecting if view.known => {}
             Status::Connecting => {
-                all.push(text("status", TextStyle::Hint, "正在连接 Home Assistant…"));
+                all.push(text(
+                    "status",
+                    TextStyle::Hint,
+                    tr!("正在连接 Home Assistant…", "Connecting to Home Assistant…"),
+                ));
                 all.push(node("coming", Ui::Progress { value: None }));
             }
             Status::Not(trouble) => {
                 let says = match view.known {
-                    true => format!("{}。下面是断开前的状态，正在重新连接", trouble.says()),
-                    false => format!("{}。会自动再试", trouble.says()),
+                    true => trf!(
+                        "{}。下面是断开前的状态，正在重新连接",
+                        "{}. Reconnecting. Below are the last known states",
+                        trouble.says()
+                    ),
+                    false => trf!(
+                        "{}。会自动再试",
+                        "{}. FinalTools will try again",
+                        trouble.says()
+                    ),
                 };
-                let retry = button("retry", "现在再试");
+                let retry = button("retry", tr!("现在再试", "Try Again"));
                 all.push(row(
                     "trouble",
                     vec![text("status", TextStyle::Hint, &says), retry],
@@ -525,18 +555,21 @@ impl Panel {
             }
         }
         match &self.said {
-            Some(Said::Wrong(said)) => all.push(text("said", TextStyle::Body, &cut(said, 300))),
-            Some(Said::Assist(said)) => {
-                let said = format!("Assist：{}", cut(said, 2000));
-                all.push(text("said", TextStyle::Body, &said));
+            Some(said) => {
+                let most = if said.is_wrong() { 300 } else { 2000 };
+                all.push(text("said", TextStyle::Body, &cut(&said.says(), most)));
             }
-            None if view.thinking => all.push(text("said", TextStyle::Hint, "Assist 正在想…")),
+            None if view.thinking => all.push(text(
+                "said",
+                TextStyle::Hint,
+                tr!("Assist 正在想…", "Assist is thinking…"),
+            )),
             None => {}
         }
         if !view.known {
             all.push(actions(vec![
-                action("retry", "现在再试", ""),
-                action("browser", "在浏览器打开", "ctrl+b"),
+                action("retry", tr!("现在再试", "Try Again"), ""),
+                action("browser", tr!("在浏览器打开", "Open in Browser"), "ctrl+b"),
             ]));
             return column(all);
         }
@@ -546,17 +579,25 @@ impl Panel {
                     .home
                     .get(&call.entity)
                     .map_or(&*call.entity, |e| e.name());
-                let asks = format!("要{}「{}」吗？", call.label, cut(name, MAX_NAME));
-                let sure = format!("确认{}", call.label);
+                let asks = trf!(
+                    "要{}「{}」吗？",
+                    "{} “{}”?",
+                    call.label,
+                    cut(name, MAX_NAME)
+                );
+                let sure = trf!("确认{}", "{}", call.label);
                 all.push(text("asks", TextStyle::Title, &asks));
                 all.push(text(
                     "hint",
                     TextStyle::Hint,
-                    "会让人进得来，所以再按一次才执行",
+                    tr!(
+                        "会让人进得来，所以再按一次才执行",
+                        "This could let someone in. Press again to confirm"
+                    ),
                 ));
                 all.push(actions(vec![
                     action("sure", &sure, ""),
-                    action("back", "不要", ""),
+                    action("back", tr!("不要", "Cancel"), ""),
                 ]));
                 return column(all);
             }
@@ -581,7 +622,10 @@ impl Panel {
             self.areas = home.areas.iter().map(|a| a.id.clone()).collect();
             let shown = self.within(home, &chosen);
             if shown.is_empty() && chosen == FAVORITES {
-                let hint = "还没有收藏。点一个设备的「更多」，就能收藏它";
+                let hint = tr!(
+                    "还没有收藏。点一个设备的「更多」，就能收藏它",
+                    "No favorites yet. Click More on a device to add it"
+                );
                 all.push(text("none", TextStyle::Hint, hint));
             }
             let from = Ui::Select {
@@ -609,30 +653,49 @@ impl Panel {
         if !words.is_empty() {
             let label = first.map(|e| match e.press() {
                 Some(call) => format!("{} {}", call.label, cut(e.name(), 30)),
-                None => format!("查看 {}", cut(e.name(), 30)),
+                None => trf!("查看 {}", "View {}", cut(e.name(), 30)),
             });
             own.push(match label {
                 Some(label) => action("first", &label, ""),
-                None => action(ASSIST, "让 Assist 执行", "ctrl+j"),
+                None => action(ASSIST, tr!("让 Assist 执行", "Ask Assist"), "ctrl+j"),
             });
             if first.is_some() {
-                own.push(action(ASSIST, "让 Assist 执行这句话", "ctrl+j"));
+                own.push(action(
+                    ASSIST,
+                    tr!("让 Assist 执行这句话", "Ask Assist Instead"),
+                    "ctrl+j",
+                ));
             }
             rows.push(ListRow {
                 id: ASSIST.into(),
                 icon: Some(self.picture(icons::ASSIST)),
-                title: format!("让 Home Assistant 执行「{}」", cut(&words, 60)),
-                subtitle: "交给它的语音助理 Assist".into(),
+                title: trf!(
+                    "让 Home Assistant 执行「{}」",
+                    "Ask Home Assistant: “{}”",
+                    cut(&words, 60)
+                ),
+                subtitle: tr!(
+                    "交给它的语音助理 Assist",
+                    "Goes to Assist, its voice assistant"
+                )
+                .into(),
                 right: String::new(),
                 buttons: Vec::new(),
             });
         }
-        own.push(action("browser", "在浏览器打开", "ctrl+b"));
+        own.push(action(
+            "browser",
+            tr!("在浏览器打开", "Open in Browser"),
+            "ctrl+b",
+        ));
         if !rows.is_empty() {
             all.push(node("list", Ui::List { rows }));
         }
         if more > 0 {
-            let more = format!("还有 {more} 个，再打几个字就能找到");
+            let more = trf!(
+                "还有 {more} 个，再打几个字就能找到",
+                "{more} more. Keep typing to narrow it down"
+            );
             all.push(text("more", TextStyle::Hint, &more));
         }
         all.push(actions(own));
@@ -640,22 +703,30 @@ impl Panel {
 
     /// What there is to choose from, and which one it is.
     fn places(&self, home: &Home) -> (Vec<RowButton>, String) {
-        let mut all = vec![option(FAVORITES, "收藏")];
+        let mut all = vec![option(FAVORITES, tr!("收藏", "Favorites"))];
         let overview = std::cell::LazyCell::new(|| home.overview());
+        let between = match lang::current() {
+            lang::Lang::Zh => "　",
+            lang::Lang::En => " · ",
+        };
         for (at, area) in home.areas.iter().enumerate().take(MAX_SELECT - 4) {
             let (warm, lights) = overview.glance(home, area);
             let mut name = cut(&area.name, MAX_NAME);
             if let Some(warm) = warm {
-                name += &format!("　{warm}");
+                name += &format!("{between}{warm}");
             }
             if lights > 0 {
-                name += &format!("　{lights} 灯亮");
+                name += between;
+                name += &lit(lights);
             }
             all.push(option(&format!("{AREA}{at}"), &name));
         }
-        all.push(option(NOWHERE, "没有区域"));
-        all.push(option(STARTED, "场景、脚本和自动化"));
-        all.push(option(SENSORS, "传感器"));
+        all.push(option(NOWHERE, tr!("没有区域", "No Area")));
+        all.push(option(
+            STARTED,
+            tr!("场景、脚本和自动化", "Scenes, Scripts, and Automations"),
+        ));
+        all.push(option(SENSORS, tr!("传感器", "Sensors")));
         // An area is the same one wherever it is in the list by now.
         let known = self.from.as_ref().and_then(|f| match f.strip_prefix(AREA) {
             Some(id) => {
@@ -703,7 +774,7 @@ impl Panel {
         let mut buttons = Vec::new();
         let mut add = |id: &str, call: Option<Call>| {
             if let Some(call) = call {
-                buttons.push(option(id, call.label));
+                buttons.push(option(id, &call.label));
             }
         };
         match entity.kind() {
@@ -718,11 +789,11 @@ impl Panel {
             }
             Kind::Climate if entity.target().is_some() => {
                 buttons.push(option("colder", "−"));
-                buttons.push(option("warmer", "＋"));
+                buttons.push(option("warmer", tr!("＋", "+")));
             }
             _ => {}
         }
-        buttons.push(option("more", "更多"));
+        buttons.push(option("more", tr!("更多", "More")));
         let area = view.home.area_of(entity).to_owned();
         let more = entity.more();
         let about = match (area.is_empty(), more) {
@@ -763,7 +834,7 @@ impl Panel {
         match entity.kind() {
             Kind::Light | Kind::Switch | Kind::Fan | Kind::Climate => {
                 if press.is_some() {
-                    all.push(toggle("press", "打开", entity.is_on()));
+                    all.push(toggle("press", tr!("打开", "On"), entity.is_on()));
                 }
             }
             Kind::Cover => {
@@ -806,7 +877,7 @@ impl Panel {
             let children = vec![
                 button("do-colder", "−"),
                 text("target", TextStyle::Title, &target),
-                button("do-warmer", "＋"),
+                button("do-warmer", tr!("＋", "+")),
             ];
             all.push(row("warmth-row", children));
         }
@@ -814,7 +885,7 @@ impl Panel {
         if !modes.is_empty() {
             let on = modes.iter().find(|m| m.2).map(|m| m.0.clone());
             let choice = Ui::Choice {
-                label: "模式".into(),
+                label: tr!("模式", "Mode").into(),
                 options: modes.iter().map(|m| option(&m.0, m.1)).collect(),
                 chosen: on.unwrap_or_default(),
                 enabled: true,
@@ -823,18 +894,34 @@ impl Panel {
             all.push(node("mode", choice));
         }
         if entity.enable().is_some() {
-            all.push(toggle("enable", "自动运行", entity.is_on()));
+            all.push(toggle(
+                "enable",
+                tr!("自动运行", "Run automatically"),
+                entity.is_on(),
+            ));
         }
         let favorite = self.chosen.favorites.contains(&entity.id);
-        all.push(toggle("favorite", "收藏", favorite));
+        all.push(toggle("favorite", tr!("收藏", "Favorite"), favorite));
         let mut own = Vec::new();
         if let Some(call) = press {
-            own.push(action("press", call.label, ""));
+            own.push(action("press", &call.label, ""));
         }
-        own.push(action("back", "返回", "ctrl+u"));
-        own.push(action("browser", "在浏览器打开", "ctrl+b"));
+        own.push(action("back", tr!("返回", "Back"), "ctrl+u"));
+        own.push(action(
+            "browser",
+            tr!("在浏览器打开", "Open in Browser"),
+            "ctrl+b",
+        ));
         all.push(actions(own));
     }
+}
+
+/// How many of the lights in an area are on.
+pub fn lit(lights: usize) -> String {
+    trf!(
+        zh: ("{lights} 灯亮"),
+        en: ("{} on", lang::count(lights, "light", "lights"))
+    )
 }
 
 /// A row's id names its entity, whatever is before it in the list by then.
@@ -894,7 +981,7 @@ fn button(id: &str, label: &str) -> Node {
 fn buttons<const N: usize>(id: &str, calls: [(&str, Option<Call>); N]) -> Option<Node> {
     let calls = calls.into_iter();
     let all: Vec<Node> = calls
-        .filter_map(|(id, call)| Some(button(id, call?.label)))
+        .filter_map(|(id, call)| Some(button(id, &call?.label)))
         .collect();
     (!all.is_empty()).then(|| row(id, all))
 }

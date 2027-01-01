@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
+use lang::{tr, trf, Text};
 use serde_json::{json, Map, Value};
 
 use crate::win::simplified;
@@ -42,6 +43,9 @@ const WANTED: [&str; 28] = [
 
 pub const UNAVAILABLE: &str = "unavailable";
 const UNKNOWN: &str = "unknown";
+
+const TURN_ON: Text = Text::new("开", "Turn On");
+const TURN_OFF: Text = Text::new("关", "Turn Off");
 
 /// What an entity is to a person. In the order in which they are listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -103,23 +107,36 @@ impl Kind {
         }
     }
 
-    fn labels(self) -> (&'static str, &'static str) {
+    /// The id, the name, and the name of more than one.
+    fn labels(self) -> (&'static str, Text, &'static str) {
         match self {
-            Kind::Light => ("light", "灯"),
-            Kind::Switch => ("switch", "开关"),
-            Kind::Fan => ("fan", "风扇"),
-            Kind::Climate => ("climate", "空调"),
-            Kind::Cover => ("cover", "窗帘和门"),
-            Kind::Media => ("media", "播放器"),
-            Kind::Lock => ("lock", "锁"),
-            Kind::Alarm => ("alarm", "警报"),
-            Kind::Scene => ("scene", "场景"),
-            Kind::Script => ("script", "脚本"),
-            Kind::Button => ("button", "按钮"),
-            Kind::Automation => ("automation", "自动化"),
-            Kind::Binary => ("binary", "门窗和感应"),
-            Kind::Sensor => ("sensor", "传感器"),
-            Kind::Other => ("other", "其他"),
+            Kind::Light => ("light", Text::new("灯", "Light"), "Lights"),
+            Kind::Switch => ("switch", Text::new("开关", "Switch"), "Switches"),
+            Kind::Fan => ("fan", Text::new("风扇", "Fan"), "Fans"),
+            Kind::Climate => ("climate", Text::new("空调", "Climate"), "Climate"),
+            Kind::Cover => ("cover", Text::new("窗帘和门", "Cover"), "Covers"),
+            Kind::Media => (
+                "media",
+                Text::new("播放器", "Media player"),
+                "Media players",
+            ),
+            Kind::Lock => ("lock", Text::new("锁", "Lock"), "Locks"),
+            Kind::Alarm => ("alarm", Text::new("警报", "Alarm"), "Alarms"),
+            Kind::Scene => ("scene", Text::new("场景", "Scene"), "Scenes"),
+            Kind::Script => ("script", Text::new("脚本", "Script"), "Scripts"),
+            Kind::Button => ("button", Text::new("按钮", "Button"), "Buttons"),
+            Kind::Automation => (
+                "automation",
+                Text::new("自动化", "Automation"),
+                "Automations",
+            ),
+            Kind::Binary => (
+                "binary",
+                Text::new("门窗和感应", "Binary sensor"),
+                "Binary sensors",
+            ),
+            Kind::Sensor => ("sensor", Text::new("传感器", "Sensor"), "Sensors"),
+            Kind::Other => ("other", Text::new("其他", "Other"), "Other"),
         }
     }
 
@@ -128,7 +145,13 @@ impl Kind {
     }
 
     pub fn name(self) -> &'static str {
-        self.labels().1
+        self.labels().1.s()
+    }
+
+    /// The name of more than one.
+    pub fn names(self) -> &'static str {
+        let (_, name, names) = self.labels();
+        Text::new(name.both()[0], names).s()
     }
 
     pub fn of_id(id: &str) -> Option<Kind> {
@@ -157,7 +180,7 @@ pub struct Call {
     pub service: &'static str,
     pub data: Value,
     /// What it does, as a button says it.
-    pub label: &'static str,
+    pub label: Text,
     /// It lets somebody in: the person is asked once more.
     pub careful: bool,
 }
@@ -245,7 +268,7 @@ impl Entity {
         ["garage", "gate", "door"].contains(&self.text("device_class"))
     }
 
-    fn call(&self, service: &'static str, label: &'static str, data: Value) -> Call {
+    fn call(&self, service: &'static str, label: Text, data: Value) -> Call {
         Call {
             entity: self.id.clone(),
             domain: self.domain().into(),
@@ -256,7 +279,7 @@ impl Entity {
         }
     }
 
-    fn plain(&self, service: &'static str, label: &'static str) -> Call {
+    fn plain(&self, service: &'static str, label: Text) -> Call {
         self.call(service, label, json!({}))
     }
 
@@ -267,12 +290,12 @@ impl Entity {
         }
         let on = self.state == "on";
         match self.kind() {
-            Kind::Light | Kind::Switch | Kind::Fan if on => Some(self.plain("turn_off", "关")),
-            Kind::Light | Kind::Switch | Kind::Fan => Some(self.plain("turn_on", "开")),
+            Kind::Light | Kind::Switch | Kind::Fan if on => Some(self.plain("turn_off", TURN_OFF)),
+            Kind::Light | Kind::Switch | Kind::Fan => Some(self.plain("turn_on", TURN_ON)),
             Kind::Climate => match self.state.as_str() {
-                "off" if self.can(256) => Some(self.plain("turn_on", "开")),
+                "off" if self.can(256) => Some(self.plain("turn_on", TURN_ON)),
                 "off" => None,
-                _ if self.can(128) => Some(self.plain("turn_off", "关")),
+                _ if self.can(128) => Some(self.plain("turn_off", TURN_OFF)),
                 _ => None,
             },
             Kind::Cover => match self.state.as_str() {
@@ -281,11 +304,15 @@ impl Entity {
                 _ => self.close(),
             },
             Kind::Media => match self.state.as_str() {
-                "playing" | "buffering" if self.can(1) => Some(self.plain("media_pause", "暂停")),
-                "playing" | "buffering" if self.can(4096) => Some(self.plain("media_stop", "停止")),
-                "off" | "standby" if self.can(128) => Some(self.plain("turn_on", "开")),
+                "playing" | "buffering" if self.can(1) => {
+                    Some(self.plain("media_pause", Text::new("暂停", "Pause")))
+                }
+                "playing" | "buffering" if self.can(4096) => {
+                    Some(self.plain("media_stop", Text::new("停止", "Stop")))
+                }
+                "off" | "standby" if self.can(128) => Some(self.plain("turn_on", TURN_ON)),
                 "paused" | "idle" | "on" if self.can(16384) => {
-                    Some(self.plain("media_play", "播放"))
+                    Some(self.plain("media_play", Text::new("播放", "Play")))
                 }
                 _ => None,
             },
@@ -293,15 +320,17 @@ impl Entity {
             Kind::Lock => match self.state.as_str() {
                 "locked" => Some(Call {
                     careful: true,
-                    ..self.plain("unlock", "开锁")
+                    ..self.plain("unlock", Text::new("开锁", "Unlock"))
                 }),
-                "unlocked" | "open" | "jammed" => Some(self.plain("lock", "上锁")),
+                "unlocked" | "open" | "jammed" => {
+                    Some(self.plain("lock", Text::new("上锁", "Lock")))
+                }
                 _ => None,
             },
-            Kind::Scene => Some(self.plain("turn_on", "启用")),
-            Kind::Script => Some(self.plain("turn_on", "执行")),
-            Kind::Button => Some(self.plain("press", "按下")),
-            Kind::Automation => Some(self.plain("trigger", "执行")),
+            Kind::Scene => Some(self.plain("turn_on", Text::new("启用", "Activate"))),
+            Kind::Script => Some(self.plain("turn_on", Text::new("执行", "Run"))),
+            Kind::Button => Some(self.plain("press", Text::new("按下", "Press"))),
+            Kind::Automation => Some(self.plain("trigger", Text::new("执行", "Run"))),
             Kind::Alarm | Kind::Binary | Kind::Sensor | Kind::Other => None,
         }
     }
@@ -311,37 +340,38 @@ impl Entity {
         let can = self.kind() == Kind::Cover && self.is_there() && self.can(1) && !all;
         can.then(|| Call {
             careful: self.is_door(),
-            ..self.plain("open_cover", "打开")
+            ..self.plain("open_cover", Text::new("打开", "Open"))
         })
     }
 
     pub fn close(&self) -> Option<Call> {
         let can = self.kind() == Kind::Cover && self.is_there() && self.can(2);
-        (can && self.state != "closed").then(|| self.plain("close_cover", "关上"))
+        (can && self.state != "closed")
+            .then(|| self.plain("close_cover", Text::new("关上", "Close")))
     }
 
     pub fn stop(&self) -> Option<Call> {
         let can = self.kind() == Kind::Cover && self.is_there() && self.can(8);
-        can.then(|| self.plain("stop_cover", "停"))
+        can.then(|| self.plain("stop_cover", Text::new("停", "Stop")))
     }
 
     /// An automation that runs by itself, or no longer does.
     pub fn enable(&self) -> Option<Call> {
         let can = self.kind() == Kind::Automation && self.is_there();
         can.then(|| match self.state == "on" {
-            true => self.plain("turn_off", "停用"),
-            false => self.plain("turn_on", "启用"),
+            true => self.plain("turn_off", Text::new("停用", "Disable")),
+            false => self.plain("turn_on", Text::new("启用", "Enable")),
         })
     }
 
     pub fn previous(&self) -> Option<Call> {
         self.skips(16)
-            .then(|| self.plain("media_previous_track", "上一首"))
+            .then(|| self.plain("media_previous_track", Text::new("上一首", "Previous")))
     }
 
     pub fn next(&self) -> Option<Call> {
         self.skips(32)
-            .then(|| self.plain("media_next_track", "下一首"))
+            .then(|| self.plain("media_next_track", Text::new("下一首", "Next")))
     }
 
     fn skips(&self, feature: u64) -> bool {
@@ -408,14 +438,34 @@ impl Entity {
         let dial = dials.find(|d| d.what == what)?;
         let value = value.clamp(dial.min, dial.max);
         Some(match what {
-            What::Brightness if value == 0 => self.plain("turn_off", "关"),
-            What::Brightness => self.call("turn_on", "亮度", json!({"brightness_pct": value})),
-            What::Warmth => self.call("turn_on", "色温", json!({"color_temp_kelvin": value})),
-            What::Speed => self.call("set_percentage", "风速", json!({"percentage": value})),
-            What::Position => self.call("set_cover_position", "位置", json!({"position": value})),
+            What::Brightness if value == 0 => self.plain("turn_off", TURN_OFF),
+            What::Brightness => self.call(
+                "turn_on",
+                Text::new("亮度", "Brightness"),
+                json!({"brightness_pct": value}),
+            ),
+            What::Warmth => self.call(
+                "turn_on",
+                Text::new("色温", "Color temperature"),
+                json!({"color_temp_kelvin": value}),
+            ),
+            What::Speed => self.call(
+                "set_percentage",
+                Text::new("风速", "Speed"),
+                json!({"percentage": value}),
+            ),
+            What::Position => self.call(
+                "set_cover_position",
+                Text::new("位置", "Position"),
+                json!({"position": value}),
+            ),
             What::Volume => {
                 let level = f64::from(value) / 100.;
-                self.call("volume_set", "音量", json!({"volume_level": level}))
+                self.call(
+                    "volume_set",
+                    Text::new("音量", "Volume"),
+                    json!({"volume_level": level}),
+                )
             }
         })
     }
@@ -440,7 +490,8 @@ impl Entity {
         // Without what a sum of tenths leaves behind.
         let target = (target.max(min).min(max) * 100.).round() / 100.;
         let data = json!({"temperature": target});
-        (target != now).then(|| self.call("set_temperature", "温度", data))
+        (target != now)
+            .then(|| self.call("set_temperature", Text::new("温度", "Temperature"), data))
     }
 
     /// The ways it can work, each with its name and whether it is the one.
@@ -455,14 +506,46 @@ impl Entity {
 
     pub fn set_mode(&self, wanted: &str) -> Option<Call> {
         let has = self.modes().iter().any(|(m, _, on)| m == wanted && !on);
-        has.then(|| self.call("set_hvac_mode", "模式", json!({"hvac_mode": wanted})))
+        has.then(|| {
+            self.call(
+                "set_hvac_mode",
+                Text::new("模式", "Mode"),
+                json!({"hvac_mode": wanted}),
+            )
+        })
+    }
+
+    /// Whether a word in small letters is for what it is, in either language.
+    fn is_called(&self, word: &str) -> bool {
+        let (_, name, names) = self.kind().labels();
+        // What people call those with a technical name, as far as it is known to be one.
+        let more = match (self.kind(), self.class()) {
+            (Kind::Climate, _) if self.list("hvac_modes").any(|m| m == "cool") => {
+                "thermostats air conditioners"
+            }
+            (Kind::Climate, _) => "thermostats",
+            (Kind::Cover, "curtain") => "curtains",
+            (Kind::Cover, "blind" | "shade") => "blinds shades",
+            (Kind::Cover | Kind::Binary, "door") => "doors",
+            (Kind::Cover, "garage") | (Kind::Binary, "garage_door") => "garage doors",
+            (Kind::Cover, "gate") => "gates",
+            (Kind::Binary, "window") => "windows",
+            (Kind::Binary, "motion" | "moving") => "motion",
+            _ => "",
+        };
+        let begins = |own: &str| {
+            let first = own.get(..word.len());
+            first.is_some_and(|f| f.eq_ignore_ascii_case(word))
+        };
+        let [zh, _] = name.both();
+        zh.contains(word) || names.split(' ').chain(more.split(' ')).any(begins)
     }
 
     /// How it is, in a word or two.
     pub fn says(&self) -> String {
         match self.state.as_str() {
-            UNAVAILABLE => return "离线".into(),
-            UNKNOWN if !self.kind().is_started() => return "未知".into(),
+            UNAVAILABLE => return tr!("离线", "Unavailable").into(),
+            UNKNOWN if !self.kind().is_started() => return tr!("未知", "Unknown").into(),
             _ => {}
         }
         let state = self.state.as_str();
@@ -471,12 +554,16 @@ impl Entity {
             Kind::Light if state == "on" => {
                 let bright = self.number("brightness").filter(|b| *b > 0.);
                 let bright = bright.map(|b| format!("{:.0}%", (b / 2.55).max(1.)));
-                bright.unwrap_or("开".into())
+                bright.unwrap_or(tr!("开", "On").into())
             }
-            Kind::Fan if state == "on" => percent("percentage", 100.).unwrap_or("开".into()),
-            Kind::Light | Kind::Switch | Kind::Fan => on_off(state, "开", "关"),
-            Kind::Automation => on_off(state, "已启用", "已停用"),
-            Kind::Script if state == "on" => "执行中".into(),
+            Kind::Fan if state == "on" => {
+                percent("percentage", 100.).unwrap_or(tr!("开", "On").into())
+            }
+            Kind::Light | Kind::Switch | Kind::Fan => {
+                on_off(state, tr!("开", "On"), tr!("关", "Off"))
+            }
+            Kind::Automation => on_off(state, tr!("已启用", "Enabled"), tr!("已停用", "Disabled")),
+            Kind::Script if state == "on" => tr!("执行中", "Running").into(),
             Kind::Scene | Kind::Script | Kind::Button => String::new(),
             Kind::Climate => {
                 let mode = mode(state).unwrap_or(state).to_owned();
@@ -486,63 +573,76 @@ impl Entity {
                 }
             }
             Kind::Cover => match (state, percent("current_position", 100.)) {
-                ("open", Some(at)) if at != "100%" => format!("开 {at}"),
-                ("open", _) => "开着".into(),
-                ("closed", _) => "关着".into(),
-                ("opening", _) => "正在打开".into(),
-                ("closing", _) => "正在关上".into(),
+                ("open", Some(at)) if at != "100%" => trf!("开 {at}", "Open {at}"),
+                ("open", _) => tr!("开着", "Open").into(),
+                ("closed", _) => tr!("关着", "Closed").into(),
+                ("opening", _) => tr!("正在打开", "Opening").into(),
+                ("closing", _) => tr!("正在关上", "Closing").into(),
                 _ => state.into(),
             },
             Kind::Media => match state {
-                "playing" => "播放中",
-                "paused" => "已暂停",
-                "buffering" => "缓冲中",
-                "idle" | "on" => "空闲",
-                "off" | "standby" => "关",
+                "playing" => tr!("播放中", "Playing"),
+                "paused" => tr!("已暂停", "Paused"),
+                "buffering" => tr!("缓冲中", "Buffering"),
+                "idle" | "on" => tr!("空闲", "Idle"),
+                "off" | "standby" => tr!("关", "Off"),
                 other => other,
             }
             .into(),
             Kind::Lock => match state {
-                "locked" => "已上锁",
-                "unlocked" => "没锁",
-                "locking" => "正在上锁",
-                "unlocking" => "正在开锁",
-                "jammed" => "卡住了",
-                "open" => "开着",
-                "opening" => "正在打开",
+                "locked" => tr!("已上锁", "Locked"),
+                "unlocked" => tr!("没锁", "Unlocked"),
+                "locking" => tr!("正在上锁", "Locking"),
+                "unlocking" => tr!("正在开锁", "Unlocking"),
+                "jammed" => tr!("卡住了", "Jammed"),
+                "open" => tr!("开着", "Open"),
+                "opening" => tr!("正在打开", "Opening"),
                 other => other,
             }
             .into(),
             Kind::Alarm => match state {
-                "disarmed" => "未布防",
-                "armed_home" => "在家布防",
-                "armed_away" => "离家布防",
-                "armed_night" => "夜间布防",
-                "armed_vacation" => "度假布防",
-                "armed_custom_bypass" => "已布防",
-                "arming" => "正在布防",
-                "pending" => "等待撤防",
-                "disarming" => "正在撤防",
-                "triggered" => "警报响了",
+                "disarmed" => tr!("未布防", "Disarmed"),
+                "armed_home" => tr!("在家布防", "Armed home"),
+                "armed_away" => tr!("离家布防", "Armed away"),
+                "armed_night" => tr!("夜间布防", "Armed night"),
+                "armed_vacation" => tr!("度假布防", "Armed vacation"),
+                "armed_custom_bypass" => tr!("已布防", "Armed"),
+                "arming" => tr!("正在布防", "Arming"),
+                "pending" => tr!("等待撤防", "Pending"),
+                "disarming" => tr!("正在撤防", "Disarming"),
+                "triggered" => tr!("警报响了", "Triggered"),
                 other => other,
             }
             .into(),
             Kind::Binary => {
                 let (on, off) = match self.text("device_class") {
-                    "door" | "window" | "garage_door" | "opening" => ("开着", "关着"),
-                    "motion" | "occupancy" | "presence" | "moving" => ("有动静", "没动静"),
-                    "moisture" => ("有水", "没有水"),
-                    "smoke" | "gas" | "carbon_monoxide" | "safety" | "tamper" => ("警报", "正常"),
-                    "problem" => ("有问题", "正常"),
-                    "battery" => ("电量低", "正常"),
-                    "battery_charging" => ("充电中", "没在充电"),
-                    "connectivity" => ("已连接", "已断开"),
-                    "plug" | "power" => ("有电", "没电"),
-                    "lock" => ("没锁", "已上锁"),
-                    "running" => ("运行中", "没在运行"),
-                    "vibration" | "sound" => ("有", "没有"),
-                    "update" => ("有更新", "已是最新"),
-                    _ => ("是", "否"),
+                    "door" | "window" | "garage_door" | "opening" => {
+                        (tr!("开着", "Open"), tr!("关着", "Closed"))
+                    }
+                    "motion" | "occupancy" | "presence" | "moving" => {
+                        (tr!("有动静", "Detected"), tr!("没动静", "Clear"))
+                    }
+                    "moisture" => (tr!("有水", "Wet"), tr!("没有水", "Dry")),
+                    "smoke" | "gas" | "carbon_monoxide" | "tamper" => {
+                        (tr!("警报", "Detected"), tr!("正常", "Clear"))
+                    }
+                    "safety" => (tr!("警报", "Unsafe"), tr!("正常", "Safe")),
+                    "problem" => (tr!("有问题", "Problem"), tr!("正常", "OK")),
+                    "battery" => (tr!("电量低", "Low"), tr!("正常", "Normal")),
+                    "battery_charging" => {
+                        (tr!("充电中", "Charging"), tr!("没在充电", "Not charging"))
+                    }
+                    "connectivity" => (tr!("已连接", "Connected"), tr!("已断开", "Disconnected")),
+                    "plug" => (tr!("有电", "Plugged in"), tr!("没电", "Unplugged")),
+                    "power" => (tr!("有电", "Power detected"), tr!("没电", "No power")),
+                    "lock" => (tr!("没锁", "Unlocked"), tr!("已上锁", "Locked")),
+                    "running" => (tr!("运行中", "Running"), tr!("没在运行", "Not running")),
+                    "vibration" | "sound" => (tr!("有", "Detected"), tr!("没有", "Clear")),
+                    "update" => (
+                        tr!("有更新", "Update available"),
+                        tr!("已是最新", "Up-to-date"),
+                    ),
+                    _ => (tr!("是", "On"), tr!("否", "Off")),
                 };
                 on_off(state, on, off)
             }
@@ -552,10 +652,10 @@ impl Entity {
                     (Ok(value), Some(digits)) => format!("{value:.digits$}"),
                     (Ok(value), None) if !unit.is_empty() => read(value, state),
                     _ => match state {
-                        "on" => "开".into(),
-                        "off" => "关".into(),
-                        "home" => "在家".into(),
-                        "not_home" => "外出".into(),
+                        "on" => tr!("开", "On").into(),
+                        "off" => tr!("关", "Off").into(),
+                        "home" => tr!("在家", "Home").into(),
+                        "not_home" => tr!("外出", "Away").into(),
                         other => time(other).unwrap_or(other.into()),
                     },
                 };
@@ -582,11 +682,15 @@ impl Entity {
             }
             Kind::Climate if here => {
                 let now = self.number("current_temperature")?;
-                Some(format!("现在 {}°", short(now)))
+                Some(trf!("现在 {}°", "Now {}°", short(now)))
             }
-            Kind::Lock if !self.text("code_format").is_empty() => {
-                Some("要密码，请在 Home Assistant 里操作".into())
-            }
+            Kind::Lock if !self.text("code_format").is_empty() => Some(
+                tr!(
+                    "要密码，请在 Home Assistant 里操作",
+                    "Needs a code, so use Home Assistant"
+                )
+                .into(),
+            ),
             _ => None,
         }
     }
@@ -603,13 +707,13 @@ fn on_off(state: &str, on: &str, off: &str) -> String {
 
 fn mode(mode: &str) -> Option<&'static str> {
     Some(match mode {
-        "off" => "关",
-        "heat" => "制热",
-        "cool" => "制冷",
-        "heat_cool" => "冷暖",
-        "auto" => "自动",
-        "dry" => "除湿",
-        "fan_only" => "送风",
+        "off" => tr!("关", "Off"),
+        "heat" => tr!("制热", "Heat"),
+        "cool" => tr!("制冷", "Cool"),
+        "heat_cool" => tr!("冷暖", "Heat/Cool"),
+        "auto" => tr!("自动", "Auto"),
+        "dry" => tr!("除湿", "Dry"),
+        "fan_only" => tr!("送风", "Fan only"),
         _ => return None,
     })
 }
@@ -682,11 +786,11 @@ impl What {
 
     pub fn name(self) -> &'static str {
         match self {
-            What::Brightness => "亮度",
-            What::Warmth => "色温",
-            What::Speed => "风速",
-            What::Position => "打开",
-            What::Volume => "音量",
+            What::Brightness => tr!("亮度", "Brightness"),
+            What::Warmth => tr!("色温", "Color temperature"),
+            What::Speed => tr!("风速", "Speed"),
+            What::Position => tr!("打开", "Position"),
+            What::Volume => tr!("音量", "Volume"),
         }
     }
 
@@ -975,7 +1079,10 @@ impl Home {
     fn without_area<'a>(name: &'a str, area: &str, begins: bool) -> &'a str {
         let end = name.char_indices().nth(area.chars().count());
         let rest = begins.then(|| end.map_or("", |(at, _)| &name[at..]));
+
+        // One language: what may stand between the area and the rest of the name.
         let rest = rest.map(|r| r.trim_start_matches([' ', '-', '的', '·']));
+
         rest.filter(|r| !r.is_empty()).unwrap_or(name)
     }
 
@@ -1080,10 +1187,9 @@ impl Home {
                 }
             };
             let has = |w: &&str| {
-                let kind = entity.kind().name();
                 name.contains(*w)
                     || area.contains(*w)
-                    || kind.contains(*w)
+                    || entity.is_called(w)
                     || entity.id.contains(*w)
             };
             let rank = if name == text || full == whole || own == text {
@@ -1455,7 +1561,14 @@ pub mod tests {
             json!({"temperature": 23.5})
         );
         let modes: Vec<_> = climate.modes().into_iter().map(|m| (m.1, m.2)).collect();
-        assert_eq!(modes, [("关", false), ("制冷", true), ("制热", false)]);
+        assert_eq!(
+            modes,
+            [
+                (tr!("关", "Off"), false),
+                (tr!("制冷", "Cool"), true),
+                (tr!("制热", "Heat"), false)
+            ]
+        );
         assert!(climate.set_mode("cool").is_none() && climate.set_mode("dry").is_none());
         assert_eq!(
             climate.set_mode("heat").unwrap().data,
@@ -1510,12 +1623,12 @@ pub mod tests {
             ),
             ("sensor.a", "52", json!({"unit_of_measurement": "%"}), "52%"),
             ("sensor.a", "007", json!({}), "007"),
-            ("sensor.a", "unknown", json!({}), "未知"),
+            ("sensor.a", "unknown", json!({}), tr!("未知", "Unknown")),
             (
                 "binary_sensor.a",
                 "on",
                 json!({"device_class": "door"}),
-                "开着",
+                tr!("开着", "Open"),
             ),
             (
                 "binary_sensor.a",
@@ -1524,16 +1637,176 @@ pub mod tests {
                 "没有水",
             ),
             ("cover.a", "open", json!({"current_position": 60}), "开 60%"),
-            ("cover.a", "open", json!({"current_position": 100}), "开着"),
+            (
+                "cover.a",
+                "open",
+                json!({"current_position": 100}),
+                tr!("开着", "Open"),
+            ),
             ("scene.a", "2026-12-25T00:00:00+00:00", json!({}), ""),
-            ("person.a", "not_home", json!({}), "外出"),
-            ("lock.a", "unavailable", json!({}), "离线"),
+            ("person.a", "not_home", json!({}), tr!("外出", "Away")),
+            (
+                "lock.a",
+                "unavailable",
+                json!({}),
+                tr!("离线", "Unavailable"),
+            ),
         ] {
             assert_eq!(entity(id, state, attributes).says(), says, "{id} {state}");
         }
         let mut exact = entity("sensor.a", "3.14159", json!({"unit_of_measurement": "V"}));
         exact.precision = Some(1);
         assert_eq!(exact.says(), "3.1 V");
+    }
+
+    #[test]
+    fn every_state_and_every_button_is_in_english_too() {
+        let states = [
+            "on",
+            "off",
+            "unavailable",
+            "unknown",
+            "open",
+            "closed",
+            "opening",
+            "closing",
+            "playing",
+            "paused",
+            "buffering",
+            "idle",
+            "standby",
+            "locked",
+            "unlocked",
+            "locking",
+            "unlocking",
+            "jammed",
+            "disarmed",
+            "armed_home",
+            "armed_away",
+            "armed_night",
+            "armed_vacation",
+            "armed_custom_bypass",
+            "arming",
+            "pending",
+            "disarming",
+            "triggered",
+            "heat",
+            "cool",
+            "heat_cool",
+            "auto",
+            "dry",
+            "fan_only",
+            "home",
+            "not_home",
+            "2026-12-25T08:30:00+00:00",
+        ];
+        let classes = [
+            "",
+            "door",
+            "motion",
+            "moisture",
+            "smoke",
+            "safety",
+            "problem",
+            "battery",
+            "battery_charging",
+            "connectivity",
+            "plug",
+            "power",
+            "lock",
+            "running",
+            "sound",
+            "update",
+        ];
+        let domains = [
+            "light",
+            "switch",
+            "fan",
+            "climate",
+            "cover",
+            "media_player",
+            "lock",
+            "alarm_control_panel",
+            "scene",
+            "script",
+            "button",
+            "automation",
+            "binary_sensor",
+            "sensor",
+            "weather",
+        ];
+        lang::with(lang::Lang::En, || {
+            for (domain, state) in domains.iter().flat_map(|d| states.map(|s| (*d, s))) {
+                for class in classes {
+                    let has = json!({"supported_features": 0xffff, "device_class": class,
+                        "temperature": 20, "current_temperature": 21.5, "percentage": 40,
+                        "current_position": 30, "volume_level": 0.5, "brightness": 100,
+                        "supported_color_modes": ["brightness"], "friendly_name": "x",
+                        "hvac_modes": ["off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"]});
+                    let one = entity(&format!("{domain}.a"), state, has);
+                    let acts = [
+                        one.press(),
+                        one.open(),
+                        one.close(),
+                        one.stop(),
+                        one.enable(),
+                        one.next(),
+                        one.previous(),
+                    ];
+                    let mut all = vec![one.says(), one.more().unwrap_or_default()];
+                    all.extend(acts.into_iter().flatten().map(|c| c.label.to_string()));
+                    all.extend(one.dials().iter().map(|d| d.what.name().to_string()));
+                    all.extend(one.modes().iter().map(|m| m.1.to_string()));
+                    all.extend([one.kind().name().into(), one.kind().names().into()]);
+                    for text in all {
+                        assert!(
+                            !lang::has_chinese(&text),
+                            "{domain} {state} {class}: {text}"
+                        );
+                    }
+                }
+            }
+            let code = entity("lock.a", "locked", json!({"code_format": "x"}));
+            assert!(!lang::has_chinese(&code.more().unwrap()));
+            let cool = json!({"supported_features": 1, "temperature": 24});
+            assert_eq!(entity("climate.a", "cool", cool).says(), "Cool 24°");
+            let at = crate::win::clock(1_709_164_800).unwrap();
+            assert!(at.starts_with("Feb 2"), "{at}");
+        });
+    }
+
+    #[test]
+    fn a_kind_is_found_by_its_name_in_either_language() {
+        let mut home = Home::default();
+        home.tell(&json!({"a": {
+            "light.a": {"s": "on", "a": {"friendly_name": "Ada"}},
+            "cover.b": {"s": "open", "a": {"friendly_name": "Bea", "device_class": "curtain"}},
+            "cover.c": {"s": "open", "a": {"friendly_name": "Cy", "device_class": "garage"}},
+            "binary_sensor.d": {"s": "on", "a": {"friendly_name": "Dot", "device_class": "motion"}},
+            "binary_sensor.e": {"s": "on", "a": {"friendly_name": "Eve", "device_class": "battery"}},
+            "binary_sensor.f": {"s": "on", "a": {"friendly_name": "Fay", "device_class": "window"}},
+            "climate.g": {"s": "off", "a": {"friendly_name": "Gus", "hvac_modes": ["off", "heat"]}},
+        }}));
+        for lang in [lang::Lang::Zh, lang::Lang::En] {
+            lang::with(lang, || {
+                for (text, found) in [
+                    ("灯", &["light.a"][..]),
+                    ("lights", &["light.a"]),
+                    ("Lights ada", &["light.a"]),
+                    ("窗帘", &["cover.b", "cover.c"]),
+                    ("covers", &["cover.b", "cover.c"]),
+                    ("curtains", &["cover.b"]),
+                    ("doors", &["cover.c"]),
+                    // Only what it is for, not every sensor that is on or off.
+                    ("motion", &["binary_sensor.d"]),
+                    ("windows", &["binary_sensor.f"]),
+                    ("thermostat", &["climate.g"]),
+                    ("conditioner", &[]),
+                ] {
+                    assert_eq!(ids(home.find(text, &[], false)), found, "{text}");
+                }
+            });
+        }
     }
 
     #[test]
@@ -1703,7 +1976,10 @@ pub mod tests {
             "light.none": {"+": {"s": "on"}}}, "r": ["scene.film"]}),
         );
         let main = home.get("light.main").unwrap();
-        assert_eq!((main.says(), main.name()), ("关".into(), "客厅主灯"));
+        assert_eq!(
+            (main.says(), main.name()),
+            (tr!("关", "Off").into(), "客厅主灯")
+        );
         assert_eq!(main.number("brightness"), None);
         assert_eq!(home.all().count(), 4);
         home.tell(&json!({"c": {"light.main": {"+": {"a": {"brightness": 26}}}}}));

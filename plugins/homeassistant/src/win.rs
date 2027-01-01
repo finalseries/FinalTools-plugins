@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lang::Lang;
 use windows::core::{w, HSTRING, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::{DNS_REQUEST_PENDING, ERROR_SUCCESS, FILETIME, SYSTEMTIME};
 use windows::Win32::NetworkManagement::Dns::*;
@@ -165,7 +166,11 @@ pub fn simplified(text: &str) -> String {
     new.unwrap_or_else(|| text.into())
 }
 
-/// A time in seconds since 1970 by the person's clock: `12-24 09:01`.
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// A time in seconds since 1970 by the person's clock: `12-24 09:01`, or `Dec 24, 09:01`.
 pub fn clock(at: i64) -> Option<String> {
     // Tenths of a microsecond since 1601.
     let ticks = u64::try_from(at.checked_add(11_644_473_600)?.checked_mul(10_000_000)?).ok()?;
@@ -186,7 +191,13 @@ pub fn clock(at: i64) -> Option<String> {
         wMinute: minute,
         ..
     } = here;
-    Some(format!("{month:02}-{day:02} {hour:02}:{minute:02}"))
+    Some(match lang::current() {
+        Lang::Zh => format!("{month:02}-{day:02} {hour:02}:{minute:02}"),
+        Lang::En => {
+            let month = MONTHS.get(usize::from(month).wrapping_sub(1))?;
+            format!("{month} {day}, {hour:02}:{minute:02}")
+        }
+    })
 }
 
 /// True inside as soon as Enter is not held down, as long as anybody still wants to know.

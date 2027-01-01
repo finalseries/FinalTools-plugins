@@ -312,10 +312,10 @@ impl Desk for Monitors {
         let names = match places.iter().find(|p| p.monitor == here) {
             Some(from) => place::named(&areas, first, &from.area),
             None => (0..areas.len())
-                .map(|i| (i, format!("屏幕 {}", i + 1)))
+                .map(|i| (i, place::Place::Any(i + 1)))
                 .collect(),
         };
-        let screen = |(at, place): (usize, String)| {
+        let screen = |(at, place): (usize, place::Place)| {
             let (id, plain) = (self.open[at].id, Screen::default());
             let Some(t): Option<&Target> = about[at] else {
                 return Screen { id, place, ..plain };
@@ -326,7 +326,7 @@ impl Desk for Monitors {
                 id,
                 place,
                 logo: maker::logo(maker, model.as_deref()),
-                model,
+                model: t.model.clone(),
                 path: t.path.clone(),
                 built_in: t.built_in,
                 spec: t.spec.clone(),

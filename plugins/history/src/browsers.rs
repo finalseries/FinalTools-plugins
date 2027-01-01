@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use lang::Text;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +16,7 @@ pub enum Engine {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Browser {
-    pub name: &'static str,
+    pub name: Text,
     pub engine: Engine,
     /// Where its profiles are.
     data: Place,
@@ -31,7 +32,7 @@ enum Place {
 
 const fn chromium(name: &'static str, data: &'static str) -> Browser {
     Browser {
-        name,
+        name: Text::same(name),
         engine: Engine::Chromium,
         data: Place::Local(data),
     }
@@ -39,7 +40,7 @@ const fn chromium(name: &'static str, data: &'static str) -> Browser {
 
 const fn opera(name: &'static str, data: &'static str) -> Browser {
     Browser {
-        name,
+        name: Text::same(name),
         engine: Engine::Chromium,
         data: Place::Roaming(data),
     }
@@ -47,7 +48,7 @@ const fn opera(name: &'static str, data: &'static str) -> Browser {
 
 const fn firefox(name: &'static str, data: &'static str) -> Browser {
     Browser {
-        name,
+        name: Text::same(name),
         engine: Engine::Firefox,
         data: Place::Roaming(data),
     }
@@ -64,7 +65,7 @@ pub static BROWSERS: &[Browser] = &[
     chromium("Vivaldi", r"Vivaldi\User Data"),
     opera("Opera", r"Opera Software\Opera Stable"),
     opera("Opera GX", r"Opera Software\Opera GX Stable"),
-    chromium("夸克", r"Quark\User Data"),
+    Browser { name: Text::new("夸克", "Quark"), ..chromium("Quark", r"Quark\User Data") },
     chromium("ego lite", r"Citro Labs\ego lite\User Data"),
     chromium("Yandex", r"Yandex\YandexBrowser\User Data"),
     chromium("Chromium", r"Chromium\User Data"),

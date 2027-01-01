@@ -19,12 +19,14 @@ pub enum Typed {
 pub fn read(text: &str) -> Typed {
     let text: String = text.trim().chars().map(narrow).collect();
     let text = text.to_ascii_lowercase();
+    // One language: what may be typed is the same in both.
     match text.as_str() {
-        "off" | "关屏" | "关闭屏幕" => return Typed::Off,
+        "off" | "turn off" | "screen off" | "关屏" | "关闭屏幕" => return Typed::Off,
         "hdr" => return Typed::Hdr(None),
         _ => {}
     }
     if let Some(way) = text.strip_prefix("hdr") {
+        // One language: as above.
         return match way.trim_start() {
             "on" | "开" | "开启" => Typed::Hdr(Some(true)),
             "off" | "关" | "关闭" => Typed::Hdr(Some(false)),
@@ -57,6 +59,7 @@ pub fn read(text: &str) -> Typed {
 
 /// The plain form of what an input method writes wide, and of the other minus signs.
 fn narrow(c: char) -> char {
+    // One language: the letters of an input method.
     match c {
         '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '−' | '–' | '—' => '-',
@@ -90,6 +93,7 @@ mod tests {
             ("HDR on", Typed::Hdr(Some(true))),
             ("hdr关", Typed::Hdr(Some(false))),
             ("off", Typed::Off),
+            ("Turn off", Typed::Off),
             ("关屏", Typed::Off),
         ];
         for (text, to) in cases {
