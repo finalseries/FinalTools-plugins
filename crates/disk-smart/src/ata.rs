@@ -40,9 +40,49 @@ pub fn attributes(answer: &[u8]) -> Option<Vec<Attribute>> {
     (once && !all.is_empty()).then_some(all)
 }
 
+/// Whether the disk has platters that turn, in a `DEVICE_SEEK_PENALTY_DESCRIPTOR`.
+pub fn turns(answer: &[u8]) -> Option<bool> {
+    let size = u32::from_le_bytes(*answer.get(4..)?.first_chunk()?);
+    (size >= 9).then_some(*answer.get(8)? != 0)
+}
+
+/// How much of an SSD's life is used, in percent, by the standard's own page of device statistics (07h). None when the disk
+/// does not say that it has it and that it holds.
+pub fn used(page: &[u8]) -> Option<u8> {
+    let page: &[u8; 512] = page.try_into().ok()?;
+    let holds = page[15] & 0xc0 == 0xc0;
+    (page[2] == 7 && page[..2] != [0, 0] && holds).then_some(page[8])
+}
+
+/// The count of a hard disk's sectors in the raw value. What is above it is something else with some makers, and all ones
+/// is none.
+pub fn count(of: &Attribute) -> Option<u16> {
+    (of.raw[..4] != [0xff; 4]).then_some(u16::from_le_bytes([of.raw[0], of.raw[1]]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_used_is_taken_only_when_the_disk_says_it_holds() {
+        let mut page = [0; 512];
+        (page[0], page[2], page[8], page[15]) = (1, 7, 12, 0xc0);
+        assert_eq!(used(&page), Some(12));
+        for (at, wrong) in [(0, 0), (2, 5), (15, 0x80), (15, 0x40)] {
+            let mut odd = page;
+            odd[at] = wrong;
+            assert_eq!(used(&odd), None);
+        }
+        assert_eq!(used(&page[..511]), None);
+    }
+
+    #[test]
+    fn a_disk_that_turns_says_so() {
+        let of = |turns| [12, 0, 0, 0, 12, 0, 0, 0, turns, 0, 0, 0];
+        assert_eq!((turns(&of(1)), turns(&of(0))), (Some(true), Some(false)));
+        assert_eq!((turns(&of(1)[..8]), turns(&[0; 12])), (None, None));
+    }
 
     fn answer(ids: &[u8]) -> Vec<u8> {
         let mut all = vec![0; 516];

@@ -1,10 +1,13 @@
 //! What is to be said of a disk that answered so (docs/disk-health-design.md, 4). A disk is only ever called well when its
 //! whole health log is there: a temperature, or that it does not expect to fail, is not enough.
 
+use cdi_rules::Reading;
+
+use crate::ask;
 use crate::ask::{Bus, Lack, Query};
+use crate::ata::{self, Attribute};
 use crate::nvme::{self, Health};
 use crate::worker::Report;
-use crate::{ask, ata};
 
 /// The one that counts most comes last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,6 +36,12 @@ pub enum Finding {
     /// A warning that has no name here, in bits.
     Other(u8),
     MediaErrors(u128),
+    /// Sectors of a hard disk that could not be read again at all.
+    Lost(u16),
+    /// Ones it could not read, and waits to try once more.
+    Waiting(u16),
+    /// Bad ones that others stand in for.
+    Moved(u16),
     /// In percent of what its maker expects.
     UsedUp(u8),
 }
@@ -57,6 +66,10 @@ pub enum Unknown {
     NotAsked,
     /// It does not expect to fail, which is all it said.
     OnlyExpects,
+    /// Its attributes are there, but not whether it is a hard disk or an SSD, for which they mean different things.
+    Kind,
+    /// Its attributes are there, and nobody knows what this maker means by them.
+    Maker,
     Lack(Lack),
 }
 
@@ -67,9 +80,61 @@ pub struct Verdict {
     pub findings: Vec<Finding>,
     /// Only where that is the grade.
     pub unknown: Option<Unknown>,
+    /// Of NVMe.
     pub health: Option<Health>,
+    /// Of SATA.
+    pub sata: Option<Sata>,
     /// As of [`nvme::limits`].
     pub limits: (Option<i32>, Option<i32>),
+}
+
+/// What a disk on SATA says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sata {
+    pub attributes: Vec<Attribute>,
+    /// It has platters that turn.
+    pub turns: bool,
+    /// How much of its life is used, in percent, if it is an SSD.
+    pub used: Option<u8>,
+    /// By the standard's own page, and not by what its maker is known to mean.
+    pub standard: bool,
+    pub reading: Reading,
+}
+
+/// What every disk has one of, for where they are shown side by side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Numbers {
+    /// Only of what wears out by being written to.
+    pub used: Option<u8>,
+    pub temperature: Option<i32>,
+    /// In bytes.
+    pub written: Option<u128>,
+    pub hours: Option<u128>,
+}
+
+impl Verdict {
+    pub fn numbers(&self) -> Option<Numbers> {
+        match (&self.health, &self.sata) {
+            (Some(of), _) => Some(Numbers {
+                used: Some(of.used),
+                temperature: of.temperature,
+                written: nvme::bytes(of.units_written),
+                hours: Some(of.hours),
+            }),
+            (None, Some(of)) => Some(Numbers {
+                used: of.used,
+                temperature: of.reading.temperature,
+                written: of.reading.written.map(gib),
+                hours: of.reading.hours.map(Into::into),
+            }),
+            (None, None) => None,
+        }
+    }
+}
+
+/// In bytes.
+pub fn gib(n: u32) -> u128 {
+    u128::from(n) << 30
 }
 
 pub fn verdict(of: &Report) -> Verdict {
@@ -114,6 +179,7 @@ pub fn verdict(of: &Report) -> Verdict {
                 findings,
                 unknown,
                 health,
+                sata: None,
                 limits,
             }
         }
@@ -121,19 +187,92 @@ pub fn verdict(of: &Report) -> Verdict {
             None => none(Unknown::NotAsked, limits),
             Some(Err(why)) => none(Unknown::Lack(why), limits),
             Some(Ok(said)) => match ata::fails(said) {
-                Some(true) => Verdict {
-                    grade: Grade::Backup,
-                    findings: vec![Finding::ExpectsToFail],
-                    unknown: None,
-                    health: None,
-                    limits,
-                },
-                Some(false) => none(Unknown::OnlyExpects, limits),
+                Some(fails) => {
+                    let turns = data(Query::Seeks).and_then(Result::ok).and_then(ata::turns);
+                    let used = data(Query::AtaStatistics(7)).and_then(Result::ok);
+                    let sata = ata::attributes(said).zip(said.get(4..516));
+                    sata_verdict(of, fails, sata, turns, used.and_then(ata::used), limits)
+                }
                 None => none(Unknown::Lack(Lack::Unreasonable), limits),
             },
         },
         bus @ ask::Bus::Other(_) => none(Unknown::Bus(bus), limits),
     }
+}
+
+/// `page`: its attributes, and the bytes they were in.
+fn sata_verdict(
+    of: &Report,
+    fails: bool,
+    page: Option<(Vec<Attribute>, &[u8])>,
+    turns: Option<bool>,
+    standard: Option<u8>,
+    limits: (Option<i32>, Option<i32>),
+) -> Verdict {
+    let has_page = page.is_some();
+    let sata = page.zip(turns).and_then(|((attributes, page), turns)| {
+        let (model, firmware) = (&of.identity.model, &of.identity.firmware);
+        let page = page.try_into().ok()?;
+        let ssd = !turns;
+        let reading = cdi_rules::read(&cdi_rules::Disk {
+            model,
+            firmware,
+            ssd,
+            page,
+        })?;
+        let left = reading.life.filter(|_| reading.known);
+        let used = standard.or(left.map(|l| 100 - l)).filter(|_| ssd);
+        Some(Sata {
+            attributes,
+            turns,
+            used,
+            standard: standard.is_some(),
+            reading,
+        })
+    });
+    let mut findings = Vec::new();
+    findings.extend(fails.then_some(Finding::ExpectsToFail));
+    let mut whole = false;
+    if let Some(sata) = &sata {
+        // These three are the same with every maker of hard disks. An SSD may mean anything by them.
+        let sectors = |id: u8| {
+            let of = sata.attributes.iter().find(|a| a.id == id && sata.turns);
+            of.and_then(ata::count)
+        };
+        let (moved, waiting, lost) = (sectors(0x05), sectors(0xc5), sectors(0xc6));
+        whole = match sata.turns {
+            true => moved.is_some() && waiting.is_some(),
+            false => sata.used.is_some(),
+        };
+        let some = |n: Option<u16>| n.filter(|n| *n > 0);
+        findings.extend(some(lost).map(Finding::Lost));
+        findings.extend(some(waiting).map(Finding::Waiting));
+        findings.extend(some(moved).map(Finding::Moved));
+        let temperature = sata.reading.temperature;
+        findings.extend(hot(temperature, limits).then_some(Finding::Temperature(temperature)));
+        findings.extend(sata.used.filter(|u| *u >= 100).map(Finding::UsedUp));
+    }
+    let (grade, unknown) = match (findings.first(), &sata) {
+        (Some(first), _) => (first.grade(), None),
+        (None, _) if whole => (Grade::Clear, None),
+        (None, Some(sata)) if !sata.turns => (Grade::Unknown, Some(Unknown::Maker)),
+        (None, None) if has_page => (Grade::Unknown, Some(Unknown::Kind)),
+        _ => (Grade::Unknown, Some(Unknown::OnlyExpects)),
+    };
+    Verdict {
+        grade,
+        findings,
+        unknown,
+        health: None,
+        sata,
+        limits,
+    }
+}
+
+/// By what the disk itself takes for too much.
+fn hot(temperature: Option<i32>, limits: (Option<i32>, Option<i32>)) -> bool {
+    let least = limits.0.into_iter().chain(limits.1).min();
+    temperature.zip(least).is_some_and(|(is, at)| is >= at)
 }
 
 fn none(why: Unknown, limits: (Option<i32>, Option<i32>)) -> Verdict {
@@ -142,14 +281,14 @@ fn none(why: Unknown, limits: (Option<i32>, Option<i32>)) -> Verdict {
         findings: Vec::new(),
         unknown: Some(why),
         health: None,
+        sata: None,
         limits,
     }
 }
 
 fn findings(of: &Health, limits: (Option<i32>, Option<i32>)) -> Vec<Finding> {
     let warns = |bit: u8| of.warning & bit != 0;
-    let least = limits.0.into_iter().chain(limits.1).min();
-    let hot = of.temperature.zip(least).is_some_and(|(is, at)| is >= at);
+    let hot = hot(of.temperature, limits);
     let known = nvme::SPARE_LOW
         | nvme::TEMPERATURE
         | nvme::UNRELIABLE
@@ -350,5 +489,105 @@ mod tests {
             (of.grade, of.findings),
             (Grade::Backup, vec![Finding::ExpectsToFail])
         );
+    }
+
+    /// A disk on SATA with these attributes: number, value and raw.
+    fn sata(model: &str, turns: bool, fails: bool, all: &[(u8, u8, u32)]) -> Report {
+        let mut said = vec![0; 516];
+        said[0] = fails.into();
+        for (i, (id, now, raw)) in all.iter().enumerate() {
+            let to = &mut said[6 + 12 * i..][..12];
+            (to[0], to[3], to[4]) = (*id, *now, *now);
+            to[5..9].copy_from_slice(&raw.to_le_bytes());
+        }
+        let sum = said[4..].iter().fold(0_u8, |sum, b| sum.wrapping_add(*b));
+        said[515] = sum.wrapping_neg();
+        let seeks = vec![12, 0, 0, 0, 12, 0, 0, 0, turns.into(), 0, 0, 0];
+        let all = vec![(Query::Predict, Ok(said)), (Query::Seeks, Ok(seeks))];
+        report(model, Bus::Sata, all)
+    }
+
+    const TURNS: [(u8, u8, u32); 5] = [
+        (0x05, 100, 0),
+        (0x09, 80, 18000),
+        (0xc2, 35, 35),
+        (0xc5, 100, 0),
+        (0xc6, 100, 0),
+    ];
+
+    #[test]
+    fn a_hard_disk_is_judged_by_its_sectors() {
+        let of = verdict(&sata("ST4000DM004", true, false, &TURNS));
+        assert_eq!((of.grade, of.findings.len()), (Grade::Clear, 0));
+        let numbers = of.numbers().unwrap();
+        let said = (numbers.used, numbers.temperature, numbers.hours);
+        assert_eq!(said, (None, Some(35), Some(18000)));
+
+        let mut bad = TURNS;
+        (bad[0].2, bad[3].2, bad[4].2) = (16, 8, 2);
+        let of = verdict(&sata("ST4000DM004", true, true, &bad));
+        let all = [
+            Finding::ExpectsToFail,
+            Finding::Lost(2),
+            Finding::Waiting(8),
+            Finding::Moved(16),
+        ];
+        assert_eq!((of.grade, of.findings), (Grade::Backup, all.to_vec()));
+        // All ones is no count, and without those counts it is not well.
+        bad = TURNS;
+        bad[3].2 = u32::MAX;
+        let of = verdict(&sata("ST4000DM004", true, false, &bad));
+        assert_eq!(of.unknown, Some(Unknown::OnlyExpects));
+    }
+
+    #[test]
+    fn an_ssd_is_judged_by_its_life_and_not_by_a_hard_disks_numbers() {
+        let all = [
+            (0x05, 100, 9),
+            (0x09, 98, 9000),
+            (0x0c, 99, 800),
+            (0xb1, 95, 80),
+            (0xb3, 100, 0),
+            (0xb5, 100, 0),
+            (0xb6, 100, 0),
+            (0xb7, 100, 0),
+            (0xbb, 100, 0),
+            (0xbe, 65, 35),
+            (0xc5, 100, 9),
+            (0xf1, 99, 4_000_000_000),
+        ];
+        let model = "Samsung SSD 870 EVO 1TB";
+        let of = verdict(&sata(model, false, false, &all));
+        assert_eq!((of.grade, of.findings.len()), (Grade::Clear, 0));
+        let said = of.sata.as_ref().unwrap();
+        assert_eq!((said.used, said.standard), (Some(5), false));
+        assert_eq!(of.numbers().unwrap().written, Some(gib(1907)));
+
+        // The standard's own page goes before what the maker is known to mean.
+        let mut page = vec![0; 512];
+        (page[0], page[2], page[8], page[15]) = (1, 7, 104, 0xc0);
+        let mut both = sata(model, false, false, &all);
+        let (query, took, data) = (Query::AtaStatistics(7), 1, Ok(page));
+        both.answers.push(Answer { query, took, data });
+        let of = verdict(&both);
+        assert_eq!(of.findings, [Finding::UsedUp(104)]);
+        assert!(of.sata.unwrap().standard);
+    }
+
+    #[test]
+    fn what_nobody_knows_the_meaning_of_is_not_judged() {
+        let unknown = |of: &Report| {
+            let of = verdict(of);
+            (of.grade, of.unknown.unwrap())
+        };
+        let mut of = sata("Some SSD", false, false, &TURNS);
+        assert_eq!(unknown(&of), (Grade::Unknown, Unknown::Maker));
+        of.answers.pop();
+        assert_eq!(unknown(&of), (Grade::Unknown, Unknown::Kind));
+        let Ok(said) = &mut of.answers[0].data else {
+            panic!()
+        };
+        said[40] ^= 1;
+        assert_eq!(unknown(&of), (Grade::Unknown, Unknown::OnlyExpects));
     }
 }

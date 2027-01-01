@@ -41,17 +41,20 @@ pub enum Query {
     NvmeController,
     /// The same of this disk alone, which few have.
     NvmeDisk,
+    /// Whether the disk has platters that turn: it then takes time to seek.
+    Seeks,
     /// A page of the device statistics of SATA.
     AtaStatistics(u8),
 }
 
 impl Query {
     /// Without those whose answers have a place of their own in a report.
-    pub const ALL: [Query; 8] = [
+    pub const ALL: [Query; 9] = [
         Query::Temperature,
         Query::Predict,
         Query::NvmeController,
         Query::NvmeDisk,
+        Query::Seeks,
         // Which there are, then general, errors, temperature and what is left of an SSD.
         Query::AtaStatistics(0),
         Query::AtaStatistics(1),
@@ -67,9 +70,7 @@ impl Query {
             _ if !by_hand => &[],
             Bus::Sata => &[
                 Query::Predict,
-                Query::AtaStatistics(0),
-                Query::AtaStatistics(1),
-                Query::AtaStatistics(5),
+                Query::Seeks,
                 Query::AtaStatistics(7),
                 Query::Temperature,
             ],
@@ -82,6 +83,7 @@ impl Query {
         Some(match self {
             Query::Name => (0, None),
             Query::Temperature => (52, None),
+            Query::Seeks => (7, None),
             Query::Size | Query::Predict => return None,
             // `ProtocolTypeNvme`, `NVMeDataTypeLogPage`, `NVME_LOG_PAGE_HEALTH_INFO`
             Query::NvmeController => (49, Some([3, 2, 2, 0])),
