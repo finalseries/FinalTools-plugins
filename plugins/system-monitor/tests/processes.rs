@@ -17,6 +17,7 @@ use person::{has_word, pause, until, Person, Place, LONG};
 use sample::{again, Made, Sample};
 use serde_json::json;
 use system_monitor::clipboard;
+use system_monitor::metrics::sys::{card, plug};
 use system_monitor::processes::field::{Field, ALL, COLUMNS};
 use system_monitor::words::{self, Word};
 use windows::core::{w, Owned};
@@ -266,8 +267,17 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
     // What it is, and what there is of its file and its window, comes a little later.
     person.waits_for(TITLE, LONG);
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2"])]);
-    // Of each card only where there is one.
-    let mut all = Vec::new();
+    // Of each card only where there are several, and only of those there are.
+    let cards = plug::cards().expect("the cards").into_iter();
+    let cards = cards.filter(|c| !card::is_software(c).expect("which it is"));
+    let cards = match cards.count() {
+        1 => 0,
+        many => many,
+    };
+    let has = |f: &Field| match f {
+        Field::OfCard(n) => usize::from(*n) < cards,
+        _ => true,
+    };
     for (view, rows) in [
         (words::VIEW_GROUPS, vec![members.to_string(), own.clone()]),
         (words::VIEW_LIST, vec![own.clone()]),
@@ -288,15 +298,12 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
                 .map(|l| l.split('\t').collect())
                 .collect();
             assert_eq!(lines.len(), 2, "{text}");
-            let has = |f: &Field| !f.is_of_one_card() || lines[0].contains(&&*t(f.name()));
-            all = ALL.into_iter().filter(has).collect();
             let fields: Vec<_> = COLUMNS
                 .iter()
                 .filter(|f| !f.is_private())
                 .filter(|f| has(f))
                 .collect();
             let count = fields.len();
-            assert!(count >= 17, "{text}");
             assert_eq!((lines[0].len(), lines[1].len()), (count, count), "{text}");
             let mut name = "a[U+202E]b <电脑名称> <IP 地址> x.exe".to_owned();
             if row != own {
@@ -321,6 +328,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
 
     // One field at a time, with the keyboard alone.
     person.key(ENTER);
+    let all: Vec<_> = ALL.into_iter().filter(has).collect();
     let count = all.len();
     for (n, field) in all.into_iter().enumerate() {
         let name = words::IS.with(&[&field.name().text(), ""]);

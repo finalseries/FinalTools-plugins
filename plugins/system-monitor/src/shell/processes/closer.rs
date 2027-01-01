@@ -87,12 +87,14 @@ impl Closer {
                 self.note(snapshot.read, point);
             }
             Found::Gone => self.fate = Fate::Ended(snapshot.clock),
-            Found::Unsure(_) if self.fate == Fate::Here => {
+            Found::Unsure(_) => {
+                // Each time, so that what comes after it does not stand for all of that.
                 self.note(snapshot.read, Err(Why::Lack(Lack::Unknown)));
-                self.of = Arc::new(self.of.without_now(Some(Lack::Unknown)));
-                self.fate = Fate::Unsure(snapshot.clock);
+                if self.fate == Fate::Here {
+                    self.of = Arc::new(self.of.without_now(Some(Lack::Unknown)));
+                    self.fate = Fate::Unsure(snapshot.clock);
+                }
             }
-            Found::Unsure(_) => {}
         }
     }
 
@@ -103,10 +105,13 @@ impl Closer {
     }
 
     /// Nothing is known of any process, because of `lack` or since it is still to come.
-    pub fn wait(&mut self, lack: Option<Lack>, last: Option<Read>) {
+    pub fn wait(&mut self, lack: Option<Lack>, last: Option<Read>, now: Instant) {
         // What comes after it does not stand for the time until then.
         if let (Some(lack), Some(last), false) = (lack, last, self.has_ended()) {
-            self.note(last, Err(Why::Lack(lack)));
+            // Of an answer that does not come there is no reading of its own: it is missing up to now.
+            let is_new = self.lately.last().is_none_or(|known| last.at > known);
+            let at = if is_new { last.at } else { now };
+            self.note(Read { at, ..last }, Err(Why::Lack(lack)));
         }
         self.of = Arc::new(self.of.without_now(lack));
     }
@@ -736,5 +741,62 @@ impl Shell {
             .when(of.is_cut(), |d| {
                 d.children(self.in_line(&cut, true, colors))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::processes::tests::{entry, snapshot};
+
+    /// What was not known meanwhile stays a gap, and is no part of what was read after it.
+    #[test]
+    fn what_was_not_known_is_a_gap_in_its_curve() {
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_secs(n);
+        let read = |n| Read {
+            at: at(n),
+            slept: 0,
+            gap: Duration::from_secs(15),
+        };
+        let seen = |n, is_sure: bool| {
+            let mut of = entry(7, "a.exe", 0);
+            if !is_sure {
+                of.of.id.created = None;
+            }
+            let mut all = snapshot(vec![of]);
+            let own = Arc::get_mut(&mut all).unwrap();
+            (own.at, own.read) = (at(n), read(n));
+            all
+        };
+        let known = |closer: &Closer, n| {
+            let all = closer
+                .lately
+                .stretches(0, Duration::from_secs(60), at(n), None);
+            let of = all.iter().filter(|s| s.what.is_ok());
+            of.map(|s| (s.from, s.to)).collect::<Vec<_>>()
+        };
+        let mut closer = Closer::new(Arc::new(entry(7, "a.exe", 0)));
+        for n in 1..=2 {
+            closer.follow(&seen(n, true));
+        }
+        for n in 3..=5 {
+            closer.follow(&seen(n, false));
+        }
+        closer.follow(&seen(6, true));
+        let last = known(&closer, 6).pop();
+        assert_eq!(last, Some((at(5), at(6))), "not sure of it");
+
+        // Refused, and then no answer at all.
+        let denied = Some(Lack::Denied);
+        closer.wait(denied, Some(read(7)), at(7));
+        for n in 8..=10 {
+            closer.wait(Some(Lack::NoAnswer), Some(read(7)), at(n));
+        }
+        closer.follow(&seen(11, true));
+        let last = known(&closer, 11).pop();
+        assert_eq!(last, Some((at(10), at(11))), "not read");
     }
 }

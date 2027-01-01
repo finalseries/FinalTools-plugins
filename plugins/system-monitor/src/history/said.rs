@@ -394,8 +394,8 @@ mod tests {
         let now = time::now();
         let clock = |of: i64| minute(of).get(11..).unwrap_or_default().to_owned();
         assert_eq!(day(now, now), words::TODAY_AT.with(&[&clock(now)]));
-        // Just before this day began, however long ago that is.
-        let before = now - local(now).rem_euclid(86_400_000) - 1;
+        // About noon of the day before, so that it is that day also where the clocks were set since.
+        let before = now - local(now).rem_euclid(86_400_000) - 43_200_000;
         assert_eq!(
             day(before, now),
             words::YESTERDAY_AT.with(&[&clock(before)])

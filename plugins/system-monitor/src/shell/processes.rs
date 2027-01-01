@@ -356,7 +356,7 @@ impl Shell {
         if let Some(closer) = &mut processes.closer {
             match processes.table.snapshot() {
                 Some(snapshot) => closer.follow(snapshot),
-                None => closer.wait(lack, last),
+                None => closer.wait(lack, last, now),
             }
         }
         self.told_lost(lost, was, cx);

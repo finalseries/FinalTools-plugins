@@ -66,9 +66,11 @@ impl Faces {
         };
         let faces = all.entry(program.clone()).or_default();
         // Each process says it for itself, mostly the same.
-        let is_it = |f: &&Face| Arc::ptr_eq(&f.from, about) || icon_of(&f.from) == Some(icon);
-        if let Some(face) = faces.iter().find(is_it) {
-            return face.made.clone();
+        let is_it = |f: &Face| Arc::ptr_eq(&f.from, about) || icon_of(&f.from) == Some(icon);
+        if let Some(n) = faces.iter().position(is_it) {
+            // The last that was known is at the end, also when that one was there before.
+            faces[n..].rotate_left(1);
+            return faces.last()?.made.clone();
         }
         let made = icon.as_ref().and_then(drawn);
         faces.push(Face {
@@ -154,6 +156,13 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &unknown));
         let second = faces.of(&place, &of(Some(2))).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
+        let unknown = faces.of(&place, &Shown::Reading).unwrap();
+        assert!(Arc::ptr_eq(&second, &unknown));
+        // The one before is back.
+        let back = faces.of(&place, &of(Some(1))).unwrap();
+        assert!(Arc::ptr_eq(&first, &back));
+        let unknown = faces.of(&place, &Shown::Reading).unwrap();
+        assert!(Arc::ptr_eq(&first, &unknown));
     }
 
     #[test]
