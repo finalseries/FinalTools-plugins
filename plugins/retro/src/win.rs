@@ -29,29 +29,37 @@ pub fn has_drive(letter: char) -> bool {
     number < 26 && all & 1 << number != 0
 }
 
-/// The letter of the drive that a path is on. None: it is another computer's.
-fn letter(place: &Path) -> Option<char> {
-    use std::path::{Component, Prefix};
+fn prefix(place: &Path) -> Option<std::path::Prefix<'_>> {
     match place.components().next() {
-        Some(Component::Prefix(on)) => match on.kind() {
-            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.into()),
-            _ => None,
-        },
+        Some(std::path::Component::Prefix(on)) => Some(on.kind()),
+        _ => None,
+    }
+}
+
+/// The letter of the drive that a path is on.
+fn letter(place: &Path) -> Option<char> {
+    use std::path::Prefix;
+    match prefix(place)? {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.into()),
         _ => None,
     }
 }
 
 /// Whether it is on the network, where to ask for anything may take long.
 pub fn is_far(place: &Path) -> bool {
+    use std::path::Prefix;
     use windows::Win32::Storage::FileSystem::GetDriveTypeW;
     /// `DRIVE_REMOTE`.
     const FAR: u32 = 4;
-    let Some(letter) = letter(place) else {
+    if let Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..)) = prefix(place) {
         return true;
-    };
-    let root = windows::core::HSTRING::from(format!("{letter}:\\"));
-    // SAFETY: the name lives through the call.
-    unsafe { GetDriveTypeW(&root) == FAR }
+    }
+    // A drive without a letter is one of this computer.
+    letter(place).is_some_and(|letter| {
+        let root = windows::core::HSTRING::from(format!("{letter}:\\"));
+        // SAFETY: the name lives through the call.
+        unsafe { GetDriveTypeW(&root) == FAR }
+    })
 }
 
 /// Whether a folder is known not to be there. One of the network is not asked: to wait for it would hold up the page.
@@ -379,6 +387,18 @@ impl Drop for Alarm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_on_the_network_is_told_by_its_path() {
+        for far in [r"\\nas\games", r"\\?\UNC\nas\games\gba"] {
+            assert!(is_far(Path::new(far)) && !is_gone(Path::new(far)));
+        }
+        let volume = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\games";
+        for near in [volume, "games"] {
+            assert!(!is_far(Path::new(near)));
+        }
+        assert!(!is_far(&std::env::temp_dir()) && !is_gone(&std::env::temp_dir()));
+    }
     use std::time::Duration;
 
     #[test]
