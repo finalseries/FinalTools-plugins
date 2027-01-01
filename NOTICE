@@ -35,6 +35,11 @@ Jeffrey Pfau and contributors, under the Mozilla Public License 2.0; its files a
 crates/mgba-core/upstream, unchanged, and crates/mgba-core/UPSTREAM.md says from where.
 No game and no console's BIOS is in this repository or in any package.
 
+What the SMART attributes of a disk on SATA mean, for plugins/disk-health, is by the rules
+of CrystalDiskInfo (https://github.com/hiyohiyo/CrystalDiskInfo), Copyright (c) 2008-2023
+hiyohiyo, MIT License; they are in crates/cdi-rules/upstream, unchanged, and
+crates/cdi-rules/UPSTREAM.md says from where. See plugins/disk-health/LICENSE-CrystalDiskInfo.
+
 Two of the handhelds that plugins/retro can show around a game,
 plugins/retro/src/view/shells/gba.png and gb.png, are by mezzb, from
 https://github.com/libretro/common-overlays, under the Creative Commons Attribution 4.0

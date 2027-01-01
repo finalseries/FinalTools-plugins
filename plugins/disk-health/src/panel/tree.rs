@@ -154,7 +154,7 @@ fn card(disk: &Disk, large: bool) -> Dial {
     let level = level(grade);
     // While it is asked again, what was seen before stays, paler.
     let seen = disk.seen.as_ref().filter(|_| disk.trouble.is_none());
-    let health = seen.and_then(|s| s.verdict.health.as_ref());
+    let numbers = seen.and_then(|s| s.verdict.numbers());
     let capacity = disk.seen.as_ref().and_then(|s| s.report.size);
     let capacity = capacity.map_or(String::new(), |s| words::size(s.into()));
     let place = [words::letters(&disk.letters), capacity];
@@ -168,25 +168,36 @@ fn card(disk: &Disk, large: bool) -> Dial {
         halo: (level != Level::Info).then_some(level),
         ..Dial::default()
     };
-    match health {
-        Some(health) => {
-            let (value, mark) = (health.used.min(100), None);
-            dial.rings = vec![Ring { value, level, mark }];
-            (dial.value, dial.unit) = match health.used {
-                255 => (">254".into(), "%".into()),
-                used => (used.to_string(), "%".into()),
+    match numbers {
+        Some(numbers) => {
+            let degrees = numbers.temperature.map(|t| format!("{t} °C"));
+            let third = match numbers.used {
+                Some(_) => ("累计写入", numbers.written.map(words::size), Level::Info),
+                None => ("通电时间", numbers.hours.map(words::hours), Level::Info),
             };
-            dial.label = "已用寿命".into();
-            let written = disk_smart::nvme::bytes(health.units_written).map(words::size);
             let lines = [
                 ("结论", Some(words::grade(grade).into()), level),
                 (
                     "温度",
-                    health.temperature.map(|t| format!("{t} °C")),
+                    degrees.filter(|_| numbers.used.is_some()),
                     Level::Info,
                 ),
-                ("累计写入", written, Level::Info),
+                third,
             ];
+            let (value, unit, label) = match (numbers.used, numbers.temperature) {
+                (Some(255), _) => (">254".into(), "%", "已用寿命"),
+                (Some(used), _) => (used.to_string(), "%", "已用寿命"),
+                // One that does not wear out by being written to, or does not say how much.
+                (None, Some(degrees)) => (degrees.to_string(), "°C", "温度"),
+                (None, None) => (String::new(), "", words::grade(grade)),
+            };
+            let ring = |used: u8| Ring {
+                value: used.min(100),
+                level,
+                mark: None,
+            };
+            dial.rings = numbers.used.map(ring).into_iter().collect();
+            (dial.value, dial.unit, dial.label) = (value, unit.into(), label.into());
             let line = |(left, right, level): (&str, Option<String>, Level)| {
                 let left = left.into();
                 Some(DialLine {
@@ -214,7 +225,7 @@ fn card(disk: &Disk, large: bool) -> Dial {
             strong: false,
             glow: None,
         };
-        dial.buttons = match health {
+        dial.buttons = match numbers {
             None if disk.may_be_asked() => {
                 vec![button("check", "检查", true), button("open", "详情", true)]
             }
@@ -222,7 +233,7 @@ fn card(disk: &Disk, large: bool) -> Dial {
         };
     } else {
         // A small one has one line under its number.
-        if health.is_some() {
+        if numbers.is_some() {
             dial.note = words::grade(grade).into();
         }
         if dial.value.is_empty() {
@@ -362,13 +373,16 @@ fn question() -> Vec<Node> {
 
 fn rows(disk: &Disk) -> Vec<ListRow> {
     let seen = disk.seen.as_ref();
-    let health = seen.and_then(|s| Some((s.verdict.health.as_ref()?, s.verdict.limits.0)));
-    let facts = health.map_or(Vec::new(), |(h, at)| words::facts(h, at));
-    let all = facts.into_iter().chain(words::about(disk)).enumerate();
+    let facts = seen.map_or(Vec::new(), |s| words::facts(&s.verdict));
+    let all = facts
+        .into_iter()
+        .chain(words::about(disk))
+        .chain(seen.map_or(Vec::new(), |s| words::attributes(&s.verdict)))
+        .enumerate();
     let row = |(n, (name, is, about)): (usize, words::Fact)| ListRow {
         id: format!("fact{n}"),
         icon: None,
-        title: name.into(),
+        title: name,
         subtitle: about,
         right: is,
         buttons: Vec::new(),
