@@ -1,8 +1,9 @@
 //! What is said, in words.
 
 use disk_smart::ask::{Bus, Lack};
+use disk_smart::ata::{self, Attribute};
 use disk_smart::nvme::{self, Health};
-use disk_smart::verdict::{Finding, Grade, Unknown, Verdict};
+use disk_smart::verdict::{gib, Finding, Grade, Sata, Unknown, Verdict};
 
 use super::state::{Disk, Now, Trouble};
 
@@ -31,6 +32,9 @@ pub fn finding(of: Finding) -> String {
         Finding::BackupFailed => "断电保护失效，突然断电时可能丢失还没写完的内容".into(),
         Finding::Other(bits) => format!("硬盘报告了一个含义不明的警告（代码 {bits:02X}h）"),
         Finding::MediaErrors(n) => format!("累计有 {} 次没能正确读写数据", grouped(n)),
+        Finding::Lost(n) => format!("有 {n} 个扇区已经读不出来，里面的内容可能丢失"),
+        Finding::Waiting(n) => format!("有 {n} 个扇区暂时无法稳定读取"),
+        Finding::Moved(n) => format!("有 {n} 个坏扇区已经由备用扇区代替"),
         Finding::UsedUp(used) => format!("用量已达到厂商估计的寿命（{}）", percent(used)),
     }
 }
@@ -47,6 +51,12 @@ pub fn advice(of: &Verdict) -> &'static str {
             "这不表示硬盘已经坏了。确认重要的文件有备份，可以开始考虑换新的。"
         }
         Grade::Attend => "确认重要的文件有备份，过几天再检查一次，看看数字有没有增加。",
+        Grade::Clear if of.sata.as_ref().is_some_and(|s| s.turns) => {
+            "没有发现坏扇区，硬盘也没有预测故障。这只代表检查的那一刻，重要的文件仍然要有备份。"
+        }
+        Grade::Clear if of.sata.is_some() => {
+            "寿命还没用完，硬盘也没有预测故障。这只代表检查的那一刻，重要的文件仍然要有备份。"
+        }
         Grade::Clear => "硬盘报告的各项都没有问题。这只代表检查的那一刻，重要的文件仍然要有备份。",
         Grade::Unknown => of.unknown.map_or("", unknown),
     }
@@ -61,6 +71,8 @@ fn unknown(why: Unknown) -> &'static str {
         Unknown::OnlyExpects => {
             "硬盘没有预测自己会出故障，但没有读到更详细的健康数据，不能断定没有问题。"
         }
+        Unknown::Kind => "分不清它是机械硬盘还是固态硬盘，同样的数字意思不一样，所以不下结论。",
+        Unknown::Maker => "还不认识这个厂商的记录方式，读不出寿命，所以不下结论。",
         Unknown::Lack(why) => lack(why),
     }
 }
@@ -98,7 +110,7 @@ pub fn brief(disk: &Disk) -> &'static str {
         Unknown::NotAsked => "未检查",
         Unknown::Virtual => "虚拟硬盘",
         Unknown::Bus(_) => "读不到健康数据",
-        Unknown::OnlyExpects => "无法判断",
+        Unknown::OnlyExpects | Unknown::Kind | Unknown::Maker => "无法判断",
         Unknown::Lack(why) => lack(why),
     };
     match (disk.now, disk.trouble, &disk.seen) {
@@ -179,13 +191,94 @@ pub fn letters(of: &[char]) -> String {
 }
 
 /// A name, its number and what it means.
-pub type Fact = (&'static str, String, String);
+pub type Fact = (String, String, String);
 
-/// What the log says, the most telling first.
-pub fn facts(of: &Health, warns_at: Option<i32>) -> Vec<Fact> {
+pub fn hours(n: u128) -> String {
+    format!("{} 小时", grouped(n))
+}
+
+/// What the disk says, the most telling first.
+pub fn facts(of: &Verdict) -> Vec<Fact> {
+    let warns_at = of.limits.0.or(of.limits.1);
+    match (&of.health, &of.sata) {
+        (Some(health), _) => log(health, warns_at),
+        (None, Some(sata)) => attributes_say(sata, warns_at),
+        (None, None) => Vec::new(),
+    }
+}
+
+fn hot(warns_at: Option<i32>) -> String {
+    warns_at.map_or(String::new(), |at| format!("到 {at} °C 硬盘会警告"))
+}
+
+/// Only what is there: with each maker it is something else.
+fn attributes_say(of: &Sata, warns_at: Option<i32>) -> Vec<Fact> {
+    let count = |id: u8| {
+        let of = of.attributes.iter().find(|a| a.id == id && of.turns);
+        of.and_then(ata::count).map(|n| format!("{n} 个"))
+    };
+    let about = |n: u32| format!("约 {}", size(gib(n)));
+    let reading = &of.reading;
+    let source = match of.standard {
+        true => "硬盘按标准报告的",
+        false => "按厂商的记录方式换算",
+    };
+    let all = [
+        ("已用寿命", of.used.map(percent), source.into()),
+        (
+            "温度",
+            reading.temperature.map(|t| format!("{t} °C")),
+            hot(warns_at),
+        ),
+        ("读不出的扇区", count(0xc6), String::new()),
+        ("待处理的扇区", count(0xc5), "暂时无法稳定读取".into()),
+        ("已代替的坏扇区", count(0x05), "由备用扇区代替".into()),
+        ("累计写入", reading.written.map(about), String::new()),
+        ("累计读取", reading.read.map(about), String::new()),
+        (
+            "写入闪存",
+            reading.nand.map(about),
+            "比累计写入多是正常的".into(),
+        ),
+        (
+            "通电时间",
+            reading.hours.map(|n| hours(n.into())),
+            String::new(),
+        ),
+        (
+            "通电次数",
+            reading.starts.map(|n| format!("{} 次", grouped(n.into()))),
+            String::new(),
+        ),
+    ];
+    let there =
+        |(name, is, about): (&'static str, Option<String>, String)| Some((name.into(), is?, about));
+    all.into_iter().filter_map(there).collect()
+}
+
+/// The attributes as they came, for who knows them.
+pub fn attributes(of: &Verdict) -> Vec<Fact> {
+    let Some(of) = &of.sata else {
+        return Vec::new();
+    };
+    let row = |a: &Attribute| {
+        let name = cdi_rules::name(&of.reading.key, a.id).unwrap_or("厂商自定义");
+        let raw = a
+            .raw
+            .iter()
+            .rev()
+            .fold(0_u128, |all, b| all << 8 | u128::from(*b));
+        let about = format!("现在 {} · 最差 {}", a.now, a.worst);
+        (format!("{:02X} {name}", a.id), raw.to_string(), about)
+    };
+    of.attributes.iter().map(row).collect()
+}
+
+/// What the health log of NVMe says.
+fn log(of: &Health, warns_at: Option<i32>) -> Vec<Fact> {
     let units = |n| nvme::bytes(n).map_or("超出可以计算的范围".into(), size);
     let times = |n| format!("{} 次", grouped(n));
-    let hot = warns_at.map_or(String::new(), |at| format!("到 {at} °C 硬盘会警告"));
+    let hot = hot(warns_at);
     let least = match of.spare {
         None | Some((_, 0)) => String::new(),
         Some((_, least)) => format!("低于 {least}% 硬盘会警告"),
@@ -208,11 +301,7 @@ pub fn facts(of: &Health, warns_at: Option<i32>) -> Vec<Fact> {
         ("数据错误", times(of.media_errors), "没能正确读写数据的次数"),
         ("累计写入", units(of.units_written), ""),
         ("累计读取", units(of.units_read), ""),
-        (
-            "通电时间",
-            format!("{} 小时", grouped(of.hours)),
-            "可能没算省电状态",
-        ),
+        ("通电时间", hours(of.hours), "可能没算省电状态"),
         ("通电次数", times(of.power_cycles), ""),
         ("异常断电", times(of.unsafe_shutdowns), "没有正常关机就断电"),
         (
@@ -221,15 +310,15 @@ pub fn facts(of: &Health, warns_at: Option<i32>) -> Vec<Fact> {
             "包括不影响数据的小错误",
         ),
     ];
-    all.map(|(name, is, about)| (name, is, about.to_string()))
+    all.map(|(name, is, about)| (name.to_string(), is, about.to_string()))
         .into()
 }
 
 pub fn about(disk: &Disk) -> Vec<Fact> {
     let mut all = Vec::new();
-    let mut put = |name, is: String| {
+    let mut put = |name: &str, is: String| {
         if !is.is_empty() {
-            all.push((name, is, String::new()));
+            all.push((name.to_string(), is, String::new()));
         }
     };
     if let Some(seen) = &disk.seen {
@@ -271,14 +360,16 @@ pub fn summary(disk: &Disk) -> String {
     if disk.trouble.is_none() && seen.verdict.unknown.is_some() {
         put("原因", advice(&seen.verdict));
     }
-    let health = seen.verdict.health.as_ref();
-    let facts = health.map_or(Vec::new(), |h| facts(h, seen.verdict.limits.0));
+    let facts = facts(&seen.verdict);
     let about = about(disk)
         .into_iter()
-        .filter(|(name, ..)| !["盘符", "磁盘编号"].contains(name));
+        .filter(|(name, ..)| !["盘符", "磁盘编号"].contains(&name.as_str()));
     facts
         .into_iter()
         .chain(about)
-        .for_each(|(name, is, _)| put(name, &is));
+        .for_each(|(name, is, _)| put(&name, &is));
+    for (name, is, about) in attributes(&seen.verdict) {
+        put(&name, &format!("{is}（{about}）"));
+    }
     lines.join("\r\n")
 }

@@ -475,6 +475,108 @@ fn two_at_once_and_one_at_a_controller() {
     assert_eq!(next(&[]), None);
 }
 
+/// A disk on SATA, asked by hand, with these attributes: number, value and raw.
+fn sata(model: &str, gb: u64, turns: bool, all: &[(u8, u8, u32)]) -> Report {
+    let mut said = vec![0; 516];
+    for (i, (id, now, raw)) in all.iter().enumerate() {
+        let to = &mut said[6 + 12 * i..][..12];
+        (to[0], to[3], to[4]) = (*id, *now, *now);
+        to[5..9].copy_from_slice(&raw.to_le_bytes());
+    }
+    let sum = said[4..].iter().fold(0_u8, |sum, b| sum.wrapping_add(*b));
+    said[515] = sum.wrapping_neg();
+    let seeks = vec![12, 0, 0, 0, 12, 0, 0, 0, turns.into(), 0, 0, 0];
+    let all = vec![(Query::Predict, Ok(said)), (Query::Seeks, Ok(seeks))];
+    report(model, Bus::Sata, gb, all)
+}
+
+fn hard_disk(waiting: u32) -> Report {
+    let all = [
+        (0x05, 100, 0),
+        (0x09, 80, 18000),
+        (0x0c, 100, 300),
+        (0xc2, 35, 35),
+        (0xc5, 100, waiting),
+        (0xc6, 100, 0),
+    ];
+    sata("ST4000DM004", 4000, true, &all)
+}
+
+fn sata_ssd() -> Report {
+    let all = [
+        (0x05, 100, 0),
+        (0x09, 98, 9000),
+        (0x0c, 99, 800),
+        (0xb1, 95, 80),
+        (0xb3, 100, 0),
+        (0xb5, 100, 0),
+        (0xb6, 100, 0),
+        (0xb7, 100, 0),
+        (0xbb, 100, 0),
+        (0xbe, 65, 35),
+        (0xf1, 99, 4_000_000_000),
+    ];
+    sata("Samsung SSD 870 EVO 1TB", 1000, false, &all)
+}
+
+#[test]
+fn a_hard_disk_has_no_life_that_is_used() {
+    let mut shown = Shown::new(|f| f.add("Turning", 'E', Says::Report(hard_disk(8))));
+    let dial = shown.dial("ST4000DM004");
+    let value = (dial.value.as_str(), dial.unit.as_str(), dial.label.as_str());
+    assert_eq!((value, dial.rings.len()), (("35", "°C", "温度"), 0));
+    let lines: Vec<_> = dial.lines.iter().map(|l| l.right.as_str()).collect();
+    assert_eq!(lines, ["需留意", "18,000 小时"]);
+    shown.act("first");
+    assert_eq!(shown.says("finding0"), "有 8 个扇区暂时无法稳定读取");
+    assert_eq!(shown.fact("待处理的扇区"), "8 个");
+    assert_eq!((shown.fact("已用寿命"), shown.fact("累计写入")), ("", ""));
+    assert_eq!(shown.fact("05 重新分配扇区数"), "0");
+
+    shown.fake.says("Turning", Says::Report(hard_disk(0)));
+    shown.act("check");
+    assert_eq!(shown.says("verdict"), "未见告警");
+    assert!(shown.says("advice").starts_with("没有发现坏扇区"));
+}
+
+#[test]
+fn an_ssd_on_sata_has_its_makers_numbers() {
+    let mut shown = Shown::new(|f| f.add("Ssd", 'E', Says::Report(sata_ssd())));
+    let dial = shown.dial("Samsung SSD 870 EVO 1TB");
+    assert_eq!((dial.value.as_str(), judged(dial)), ("5", "未见告警"));
+    shown.act("first");
+    assert_eq!(shown.fact("累计写入"), "约 2 TB");
+    // What a hard disk means by it is not said of an SSD.
+    assert_eq!(shown.fact("已代替的坏扇区"), "");
+    shown.act("copy");
+    let copied = shown.fake.copied.lock().unwrap().join("");
+    assert!(
+        copied.contains("：80（现在 95 · 最差 95）") && copied.contains("已用寿命：5%"),
+        "{copied}"
+    );
+}
+
+/// The standard's own page says so, and there is nothing else of it.
+#[test]
+fn an_ssd_that_is_used_up_does_not_expect_to_fail() {
+    let mut used = vec![0; 512];
+    (used[0], used[2], used[8], used[15]) = (1, 7, 104, 0xc0);
+    let mut of = sata_ssd();
+    for answer in &mut of.answers {
+        if answer.query == Query::Predict {
+            answer.data = Err(Lack::NotProvided);
+        }
+    }
+    of.answers.push(Answer {
+        query: Query::AtaStatistics(7),
+        took: 1,
+        data: Ok(used),
+    });
+    let shown = Shown::new(|f| f.add("Ssd", 'E', Says::Report(of)));
+    let dial = shown.dial("Samsung SSD 870 EVO 1TB");
+    assert_eq!((dial.value.as_str(), judged(dial)), ("104", "需留意"));
+}
+
 /// Nobody knows what it hangs on: it is asked alone.
 #[test]
 fn a_controller_without_a_name_may_be_any() {
@@ -760,6 +862,7 @@ fn store_shots() {
         let good = nvme("Samsung SSD 990 PRO 2TB", 2000, |l| l[5] = 3);
         f.add("Samsung SSD 990 PRO 2TB", 'C', Says::Report(good));
         f.add("WD Blue SN570 500GB", 'D', Says::Report(worn));
+        f.add("ST4000DM004", 'F', Says::Report(hard_disk(8)));
         f.add(
             "Portable SSD T7",
             'E',
@@ -772,6 +875,9 @@ fn store_shots() {
     shown.act("back");
     shown.press("WD Blue SN570 500GB", "open");
     shoot(&shown, "worn");
+    shown.act("back");
+    shown.press("ST4000DM004", "open");
+    shoot(&shown, "sectors");
     let mut shown = Shown::new(|f| f.add("ST4000DM004", 'F', Says::Lack(Lack::Asleep)));
     shown.press("ST4000DM004", "check");
     shoot(&shown, "wake");
