@@ -42,8 +42,7 @@ pub fn change(program: &Path, from: &Path, to: To, go: &Go, tell: &dyn Fn(f32)) 
             (format!("-{}×{}", size.0, size.1), scale(size)?)
         }
         To::Turned(degrees) => {
-            let turned = turned(size, degrees);
-            if turned.0.max(turned.1) > SIDE {
+            if side_turned(pictures, size, degrees) > SIDE {
                 return Err(Failed::TooLarge);
             }
             let turn = match degrees {
@@ -107,6 +106,17 @@ fn through<'a>(
 pub fn even(size: (u32, u32)) -> (u32, u32) {
     let even = |side: u32| (side / 2 * 2).max(2);
     (even(size.0), even(size.1))
+}
+
+/// The longer side of these pictures when they are turned. `size` is as they are seen.
+fn side_turned(pictures: &Stream, size: (u32, u32), degrees: u16) -> u32 {
+    // Onto another side they keep their dots, whatever shape those have.
+    let size = match pictures.size() {
+        Some((dots, _)) if degrees.is_multiple_of(90) => dots,
+        _ => size,
+    };
+    let (wide, high) = turned(size, degrees);
+    wide.max(high)
 }
 
 /// The size of what has it in it, turned.
@@ -364,6 +374,18 @@ mod tests {
         assert_eq!(turned((1920, 1080), 270), (1080, 1920));
         let (wide, high) = turned((7680, 4320), 45);
         assert!(wide > SIDE && high > SIDE);
+        for (said, straight, tilted) in [
+            ("5760x2880 [SAR 3:2 DAR 3:1]", 5760, 8146),
+            ("8200x2000 [SAR 1:2 DAR 41:20]", 8200, 4312),
+        ] {
+            let mut about = About::default();
+            about.add(&format!("0: Video: h264, yuv420p, {said}, 30 fps"));
+            let (pictures, size) = (about.pictures.as_ref().unwrap(), about.size().unwrap());
+            for degrees in [90, 180, 270] {
+                assert_eq!(side_turned(pictures, size, degrees), straight);
+            }
+            assert_eq!(side_turned(pictures, size, 45), tilted);
+        }
     }
 
     #[test]
