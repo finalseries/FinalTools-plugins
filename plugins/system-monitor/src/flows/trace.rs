@@ -290,7 +290,8 @@ mod tests {
         let trace = Trace::begin(&name);
         if !crate::system::is_elevated() {
             assert_eq!(trace.err(), Some(Lack::Administrator));
-            println!("no administrator: only looked that it is refused");
+            // There it is never to pass without having counted anything.
+            assert!(std::env::var_os("CI").is_none(), "no administrator");
             return;
         }
         let trace = trace.unwrap();
