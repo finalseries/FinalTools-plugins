@@ -396,7 +396,7 @@ mod tests {
     /// Two of one process and one port, each at another address of this computer.
     #[test]
     fn udp_of_one_address_is_not_of_another() {
-        let here = Here::of(["192.0.2.1", "192.0.2.2"].map(|a| a.parse().unwrap()));
+        let here = Here::of(["192.0.2.1", "192.0.2.2"].map(|a| (a.parse().unwrap(), 24)));
         let there = end("198.51.100.7", 443);
         let mut tally = Tally::default();
         let mut add = |id, long, first: &str, second: &End| {
@@ -408,12 +408,15 @@ mod tests {
         // To everybody near, one way or the other.
         add(43, 3, "224.0.0.251", &there);
         add(43, 4, "192.0.2.255", &there);
+        // One it has only just got is not known yet, and is still not that of the others.
+        add(43, 1000, "192.0.2.3", &there);
         let rows = tally.by_row();
         for (own, all, near) in [
             ("192.0.2.1", 107, 7),
             ("192.0.2.2", 27, 7),
-            ("192.0.2.3", 7, 7),
-            ("0.0.0.0", 127, 7),
+            ("192.0.2.3", 1007, 7),
+            ("192.0.2.4", 7, 7),
+            ("0.0.0.0", 1127, 7),
         ] {
             let row = key(true, 7, end(own, 5353), None);
             for of in [rows.of(&row), rows.others(&row)[&there]] {
@@ -425,7 +428,7 @@ mod tests {
     #[test]
     fn between_two_addresses_of_this_computer_nothing_leaves_it() {
         let (one, two) = (end("192.0.2.1", 1), end("192.0.2.2", 2));
-        let here = Here::of([one.address, two.address]);
+        let here = Here::of([one.address, two.address].map(|of| (of, 24)));
         let mut tally = Tally::default();
         let mut add = |id, first: &End, second: &End| {
             let event = Event::read(id, &written(7, 10, first, second)).unwrap();

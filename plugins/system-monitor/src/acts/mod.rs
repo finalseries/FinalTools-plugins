@@ -15,7 +15,7 @@ mod startup;
 use crate::heat::setup;
 use crate::heat::sys::{run_as_administrator, NotRun};
 use crate::metrics::identity::Identity;
-pub use ends::NoEnd;
+pub use ends::{NoEnd, Others};
 pub use startup::{NoSwitch, Switch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,8 +106,8 @@ pub enum Outcome {
     Before,
     /// All have ended, some of them by themselves.
     Mixed,
-    /// Of the processes, this one stood in the way, by its place among them. And whether others were ended or asked to end.
-    Process(u16, NoEnd, bool),
+    /// Of the processes, this one stood in the way, by its place among them. And what became of the others.
+    Process(u16, NoEnd, Others),
     /// Windows did not do it, by its number.
     Failed(u32),
     /// It did not say what it has done.
@@ -134,8 +134,8 @@ impl Outcome {
         if let Outcome::Failed(number) = self {
             return OF_WINDOWS | number & 0xffff;
         }
-        if let Outcome::Process(at, why, is_begun) = self {
-            return ends::code(at, why, is_begun);
+        if let Outcome::Process(at, why, others) = self {
+            return ends::code(at, why, others);
         }
         let own = CODES.iter().find(|(of, _)| *of == self);
         own.map_or(1, |(_, code)| *code)

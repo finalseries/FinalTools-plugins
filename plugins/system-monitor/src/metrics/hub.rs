@@ -1,7 +1,7 @@
 //! Has everything read once an interval, each source by itself (SM-REQ-327): what does not answer holds up nothing but
 //! what depends on it. There is one for all pages, which never waits: no device is asked twice because two of them show it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -193,6 +193,7 @@ pub struct Hub {
     traffic: Source<Traffic>,
     /// The same as the service counts it, which is exact. None when it does not.
     counted: Option<Arc<Now>>,
+    met: Met,
     devices: Source<Devices>,
     disks: BTreeMap<Plugged, Source<Disk>>,
     volumes: BTreeMap<OnDisks, Source<Space>>,
@@ -261,6 +262,7 @@ impl Hub {
             network: Source::new(move |gap| network.read(gap), to()),
             processes: Source::new(move |gap| processes.read(gap), to()),
             counted: None,
+            met: Met::default(),
             traffic: Source::new(move |gap| traffic.read(&whom.known(), gap), to()),
             devices: Source::new(move |_| devices(only.as_deref()), to()),
             disks: BTreeMap::new(),
@@ -463,6 +465,7 @@ impl Hub {
         };
         self.latest.set(&list.all);
         let all: Vec<Identity> = list.all.iter().map(|p| p.id).collect();
+        self.met.meet(&all, clock(), ticks());
         let known = all.into_iter().filter(Identity::is_known);
         self.details.want(known, |details| details.is_due(), now);
     }
@@ -650,12 +653,9 @@ impl Hub {
     pub fn traffic_of(&self, id: &Identity, now: Instant) -> Shown<f64> {
         if let Some(all) = &self.counted {
             // Windows says it by the number alone, which another may have had a moment ago.
-            let is_its = id
-                .created
-                .is_some_and(|at| all.is_all_of(at, clock(), ticks()));
-            return match is_its {
-                true => Shown::Value(all.owner(id.pid).both()),
-                false => Shown::Reading,
+            return match self.met.0.get(id) {
+                Some(began) if all.is_all_of(*began) => Shown::Value(all.owner(id.pid).both()),
+                _ => Shown::Reading,
             };
         }
         let all = self.traffic.shown(now);
@@ -686,6 +686,26 @@ impl Hub {
     /// Its command line may be another by now, which only it decides (SM-EDGE-313).
     pub fn read_again(&mut self, id: &Identity, now: Instant) {
         self.details.again(id, now);
+    }
+}
+
+/// Since when each process is known to be there, by the clock that nobody sets ([`ticks`]).
+#[derive(Default)]
+struct Met(HashMap<Identity, u64>);
+
+impl Met {
+    /// `all` are those that are there now, which is at `clock` by the time of day.
+    fn meet(&mut self, all: &[Identity], clock: u64, ticks: u64) {
+        // Of those that were there before anybody looked only the time of day says since when. It is gone by this once, and
+        // not again: it can be set while a process runs.
+        let is_first = self.0.is_empty();
+        let before = std::mem::take(&mut self.0);
+        let began = |id: &Identity| {
+            let age = id.created.map_or(0, |at| clock.saturating_sub(at) / 10_000);
+            ticks.saturating_sub(if is_first { age } else { 0 })
+        };
+        let met = |id: &Identity| (*id, before.get(id).copied().unwrap_or_else(|| began(id)));
+        self.0 = all.iter().map(met).collect();
     }
 }
 
@@ -772,6 +792,8 @@ impl Hub {
 mod tests {
     use std::sync::mpsc::{channel, Receiver};
 
+    use crate::metrics::identity::Sequence;
+
     use super::*;
 
     const EVERY: Duration = Duration::from_millis(300);
@@ -825,6 +847,30 @@ mod tests {
             .disks
             .values()
             .all(|d| d.shown(Instant::now()).value().is_some()));
+    }
+
+    #[test]
+    fn since_when_one_is_there_does_not_change_with_the_time_of_day() {
+        let id = |pid: u32, created| Identity {
+            pid,
+            created: Some(created),
+            sequence: Sequence::Known(pid.into()),
+        };
+        // In ten millionths of a second, and the other in thousandths.
+        let (second, hour) = (10_000_000, 36_000_000_000);
+        let (day, old, new) = (24 * hour, id(1, 23 * hour), id(2, 24 * hour + second));
+        let mut met = Met::default();
+        met.meet(&[old], day, 90_000_000);
+        assert_eq!(met.0[&old], 90_000_000 - 3_600_000);
+        // It is set back by an hour: what began since is known from now on, whatever it says.
+        met.meet(&[old, new], day - hour, 90_002_000);
+        assert_eq!((met.0[&old], met.0[&new]), (86_400_000, 90_002_000));
+        met.meet(&[new], day - hour, 90_003_000);
+        assert_eq!((met.0.len(), met.0[&new]), (1, 90_002_000));
+        // The same at the first look: it is not there for longer than is known.
+        let mut met = Met::default();
+        met.meet(&[new], day - hour, 90_003_000);
+        assert_eq!(met.0[&new], 90_003_000);
     }
 
     #[test]

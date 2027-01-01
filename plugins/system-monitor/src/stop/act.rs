@@ -207,8 +207,8 @@ pub fn act(
     finish(ends, asked)
 }
 
-/// What was not begun with is not, since this program closes.
-fn closing(mut ends: Vec<End>) -> Vec<End> {
+/// What was not begun with is not, since this program closes. What is known of any of them stays.
+pub(super) fn closing(mut ends: Vec<End>) -> Vec<End> {
     for end in &mut ends {
         if *end == End::NotDone(NotDone::Others) {
             *end = End::NotDone(NotDone::Closing);

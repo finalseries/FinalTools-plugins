@@ -137,7 +137,8 @@ impl Stopper {
             // What Windows asks once the window is gone nobody expects.
             let ends = match goes_on() {
                 true => beyond::act(&plan, owner),
-                false => beyond::undone(&plan, NotDone::Closing),
+                false if is_beyond => beyond::undone(&plan, NotDone::Closing),
+                false => act::closing(ends),
             };
             let all = plan.targets.iter().zip(&ends);
             let still = all.filter(|(_, end)| **end == End::NotYet);

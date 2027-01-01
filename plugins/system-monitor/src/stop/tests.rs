@@ -231,7 +231,7 @@ fn one_that_was_there_is_not_new_when_less_was_read_of_it() {
 /// The same as the program does it that Windows has asked about, with the rights there are.
 #[test]
 fn whoever_is_told_to_end_some_ends_these_and_no_others() {
-    use crate::acts::{ends::end_all, NoEnd, Outcome};
+    use crate::acts::{ends::end_all, NoEnd, Others, Outcome};
     let (mut one, mut two, mut other) = (waits(), waits(), waits());
     let ids = vec![id(one.0.id()), id(two.0.id())];
 
@@ -239,7 +239,7 @@ fn whoever_is_told_to_end_some_ends_these_and_no_others() {
     let mut wrong = ids.clone();
     wrong[1].created = Some(1);
     wrong.push(id(std::process::id()));
-    let own = Outcome::Process(2, NoEnd::Kept(Kept::Own), false);
+    let own = Outcome::Process(2, NoEnd::Kept(Kept::Own), Others::Untouched);
     assert_eq!(end_all(wrong), own);
     assert!(runs(&mut one) && runs(&mut two));
 

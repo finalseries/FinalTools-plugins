@@ -96,11 +96,11 @@ impl Now {
         self.of(self.tally.outside)
     }
 
-    /// Whether all of it with the number of a process that began then is of that one, and nothing of another that had its
-    /// number before. `created` is as Windows writes it, and `now` and `ticks` are the same moment by both clocks.
-    pub fn is_all_of(&self, created: u64, now: u64, ticks: u64) -> bool {
-        let began = ticks.saturating_sub(self.at) + self.over.as_millis() as u64 + LATE;
-        created <= now.saturating_sub(began.saturating_mul(10_000))
+    /// Whether all of it with the number of a process is of that one, and nothing of another that had its number before.
+    /// `began` is when it was there at the latest, as [`Now::at`] is told.
+    pub fn is_all_of(&self, began: u64) -> bool {
+        let over = u64::try_from(self.over.as_millis()).unwrap_or(u64::MAX);
+        self.at.saturating_sub(over).saturating_sub(LATE) >= began
     }
 
     /// Of a process, by its number.
@@ -158,12 +158,9 @@ mod tests {
             at: 50_000,
             is_short: false,
         };
-        // It was heard a second ago, over three, and may have been two late.
-        let clock = 1_000_000_000_u64;
-        let at = |before: u64| clock - before * 10_000;
-        assert!(now.is_all_of(at(6000), clock, 51_000));
-        assert!(!now.is_all_of(at(5999), clock, 51_000));
-        assert!(!now.is_all_of(clock, clock, 51_000));
+        // It is of three seconds, and may have been two late.
+        assert!(now.is_all_of(0) && now.is_all_of(45_000));
+        assert!(!now.is_all_of(45_001) && !now.is_all_of(60_000));
     }
 
     #[test]

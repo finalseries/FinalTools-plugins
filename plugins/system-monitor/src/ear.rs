@@ -100,12 +100,12 @@ mod tests {
             let ends = End::all(&name, "D:P(A;;GA;;;WD)").unwrap();
             let (to, began) = channel();
             let (left, goes) = channel();
-            std::thread::spawn(move || {
+            let (over, waits) = channel::<()>();
+            let other = std::thread::spawn(move || {
                 assert!(ends[0].waits() && (said.is_empty() || ends[0].says(said)));
                 to.send(()).unwrap();
-                // As long as the test takes.
-                std::thread::park();
-                drop(ends);
+                // As long as the test takes: until the other side of it is let go of.
+                let _ = waits.recv();
             });
             let open = move || open(&name, own).ok_or(Lack::NoAnswer);
             let ear = Ear::begin(open, move |pipe, _| {
@@ -117,6 +117,8 @@ mod tests {
             assert!(goes.recv_timeout(Duration::from_millis(300)).is_err());
             drop(ear);
             assert_eq!(goes.recv_timeout(Duration::from_secs(5)), Ok(true));
+            drop(over);
+            other.join().unwrap();
         }
     }
 }

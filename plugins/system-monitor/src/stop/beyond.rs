@@ -4,7 +4,7 @@
 
 use super::act::{End, NotDone};
 use super::plan::{Listing, Plan};
-use crate::acts::{self, Act, NoEnd, Outcome};
+use crate::acts::{self, Act, NoEnd, Others, Outcome};
 use crate::metrics::identity::Identity;
 use crate::source::Lack;
 
@@ -26,7 +26,7 @@ fn none(plan: &Plan, at: Option<usize>, why: NotDone) -> Vec<End> {
 }
 
 fn is_begun(outcome: Outcome) -> bool {
-    !matches!(outcome, Outcome::Process(_, _, false))
+    !matches!(outcome, Outcome::Process(_, _, Others::Untouched))
 }
 
 /// `is_gone` is asked once that program has ended.
@@ -39,7 +39,7 @@ fn told(plan: &Plan, outcome: Outcome, is_gone: impl Fn(&Identity) -> bool) -> V
         Outcome::Mixed => return all(End::Gone),
         Outcome::StillAtIt => all(End::NotYet),
         Outcome::Unknown => all(End::Unsaid),
-        Outcome::Process(at, why, is_begun) => {
+        Outcome::Process(at, why, others) => {
             let place = usize::from(at);
             let at = Some(place);
             let mut ends = match why {
@@ -59,9 +59,15 @@ fn told(plan: &Plan, outcome: Outcome, is_gone: impl Fn(&Identity) -> bool) -> V
                 NoEnd::Refused => ends.len(),
                 _ => place.min(ends.len()),
             };
-            for end in ends[..asked].iter_mut().filter(|_| is_begun) {
+            let rest = match others {
+                Others::Untouched => End::NotDone(NotDone::Others),
+                Others::Asked => End::NotYet,
+                // It was asked to end or refused, and only the first that was refused is known.
+                Others::Mixed => End::Unsaid,
+            };
+            for end in &mut ends[..asked] {
                 if *end == End::NotDone(NotDone::Others) {
-                    *end = End::NotYet;
+                    *end = rest;
                 }
             }
             ends
@@ -154,26 +160,50 @@ mod tests {
         }
         assert_eq!(of(Outcome::StillAtIt), [End::NotYet, gone, gone]);
         assert_eq!(of(Outcome::Unknown), [End::Unsaid, gone, gone]);
-        let kept = |is_begun| Outcome::Process(0, NoEnd::Kept(Kept::Critical), is_begun);
+        let kept = |others| Outcome::Process(0, NoEnd::Kept(Kept::Critical), others);
         let why = End::NotDone(NotDone::Kept(Kept::Critical));
-        assert_eq!(of(kept(true)), [why, gone, gone]);
-        assert_eq!(of(kept(false)), [why, before, before]);
+        assert_eq!(of(kept(Others::Asked)), [why, gone, gone]);
+        assert_eq!(of(kept(Others::Untouched)), [why, before, before]);
         let no = End::NotDone(NotDone::Declined);
         assert_eq!(of(Outcome::Refused), [no, before, before]);
 
         let nobody = |_: &Identity| false;
         let others = End::NotDone(NotDone::Others);
-        let refused = told(&plan, Outcome::Process(1, NoEnd::Refused, false), nobody);
+        let refused = told(
+            &plan,
+            Outcome::Process(1, NoEnd::Refused, Others::Untouched),
+            nobody,
+        );
         assert_eq!(refused, [others, End::Refused(Lack::Denied), others]);
         // One it was never asked about is nobody's.
-        let odd = told(&plan, Outcome::Process(9, NoEnd::Refused, false), nobody);
+        let odd = told(
+            &plan,
+            Outcome::Process(9, NoEnd::Refused, Others::Untouched),
+            nobody,
+        );
         assert_eq!(odd, [others; 3]);
         // Those that were asked before one stood in the way are still waited for, and those after it were not asked.
         let (not_yet, unsure) = (End::NotYet, End::NotDone(NotDone::Unsure(Lack::Unknown)));
-        let some = told(&plan, Outcome::Process(1, NoEnd::Unsure, true), nobody);
+        let some = told(
+            &plan,
+            Outcome::Process(1, NoEnd::Unsure, Others::Asked),
+            nobody,
+        );
         assert_eq!(some, [not_yet, unsure, others]);
-        let refused = told(&plan, Outcome::Process(1, NoEnd::Refused, true), nobody);
+        let refused = told(
+            &plan,
+            Outcome::Process(1, NoEnd::Refused, Others::Asked),
+            nobody,
+        );
         assert_eq!(refused, [not_yet, End::Refused(Lack::Denied), not_yet]);
+        // Where more than one was refused nobody is said to be still at it who may only have been refused.
+        let of = |why| told(&plan, Outcome::Process(1, why, Others::Mixed), nobody);
+        let unsaid = End::Unsaid;
+        assert_eq!(
+            of(NoEnd::Refused),
+            [unsaid, End::Refused(Lack::Denied), unsaid]
+        );
+        assert_eq!(of(NoEnd::Unsure), [unsaid, unsure, others]);
         assert_eq!(told(&plan, Outcome::Unknown, nobody), [End::Unsaid; 3]);
         for (outcome, why) in [
             (Outcome::Refused, NotDone::Declined),

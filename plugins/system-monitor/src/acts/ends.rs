@@ -33,6 +33,17 @@ pub enum NoEnd {
     Refused,
 }
 
+/// What became of those that did not stand in the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Others {
+    /// None was begun with.
+    Untouched,
+    /// Each that was begun with was ended, or asked to end.
+    Asked,
+    /// The same, but Windows refused one or more of them, too. Which is not said.
+    Mixed,
+}
+
 const CODES: [(NoEnd, u32); 8] = [
     (NoEnd::Kept(Kept::Critical), 1),
     (NoEnd::Kept(Kept::Kernel), 2),
@@ -45,25 +56,32 @@ const CODES: [(NoEnd, u32); 8] = [
 ];
 /// Before which one it was and why.
 const OF_ONE: u32 = 0x1000_0000;
-const BEGUN: u32 = 0x0800_0000;
+const ASKED: u32 = 0x0800_0000;
+const MIXED: u32 = 0x0400_0000;
 
-pub fn code(at: u16, why: NoEnd, is_begun: bool) -> u32 {
+pub fn code(at: u16, why: NoEnd, others: Others) -> u32 {
     let of = CODES.iter().find(|(of, _)| *of == why);
-    let begun = if is_begun { BEGUN } else { 0 };
-    OF_ONE | begun | of.map_or(0, |(_, code)| *code) << 16 | u32::from(at)
+    let others = match others {
+        Others::Untouched => 0,
+        Others::Asked => ASKED,
+        Others::Mixed => MIXED,
+    };
+    OF_ONE | others | of.map_or(0, |(_, code)| *code) << 16 | u32::from(at)
 }
 
 pub fn of_code(code: u32) -> Option<Outcome> {
-    let why = (code & 0x07ff_0000) >> 16;
+    let others = match code & (ASKED | MIXED) {
+        0 => Others::Untouched,
+        ASKED => Others::Asked,
+        MIXED => Others::Mixed,
+        _ => return None,
+    };
+    let why = (code & 0x03ff_0000) >> 16;
     let (why, _) = CODES
         .iter()
         .filter(|_| code & 0xf000_0000 == OF_ONE)
         .find(|(_, of)| *of == why)?;
-    Some(Outcome::Process(
-        (code & 0xffff) as u16,
-        *why,
-        code & BEGUN != 0,
-    ))
+    Some(Outcome::Process((code & 0xffff) as u16, *why, others))
 }
 
 pub fn written(all: &[Identity]) -> String {
@@ -131,10 +149,19 @@ fn may_reach_all() {
 /// The first that stood in the way, or how it went.
 fn outcome(ends: &[End]) -> Outcome {
     let is_begun = ends.iter().any(|e| matches!(e, End::Ended | End::NotYet));
+    let refused_but = |n| {
+        let mut all = ends.iter().enumerate();
+        all.any(|(at, end)| at != n && matches!(end, End::Refused(_)))
+    };
     let first = |why_of: fn(&End) -> Option<NoEnd>| {
         let mut all = ends.iter().enumerate();
         let (n, why) = all.find_map(|(n, end)| Some((n, why_of(end)?)))?;
-        Some(Outcome::Process(u16::try_from(n).ok()?, why, is_begun))
+        let others = match is_begun {
+            false => Others::Untouched,
+            true if refused_but(n) => Others::Mixed,
+            true => Others::Asked,
+        };
+        Some(Outcome::Process(u16::try_from(n).ok()?, why, others))
     };
     // Because of these nobody after it was begun with. That Windows refused one stops nothing once others were ended.
     let stops = first(|end| match end {
@@ -229,30 +256,45 @@ mod tests {
     #[test]
     fn what_stood_in_the_way_is_told() {
         for (why, _) in CODES {
-            for (at, is_begun) in [(0, true), (7, false), (u16::MAX, true)] {
-                let of = Outcome::Process(at, why, is_begun);
-                assert_eq!(of_code(code(at, why, is_begun)), Some(of));
+            for (at, others) in [
+                (0, Others::Asked),
+                (7, Others::Untouched),
+                (u16::MAX, Others::Mixed),
+            ] {
+                let of = Outcome::Process(at, why, others);
+                assert_eq!(of_code(code(at, why, others)), Some(of));
             }
         }
-        for other in [0, 1, OF_ONE, 0x2000_0005, 0xc000_0005, 0x1009_0000] {
+        for other in [
+            0,
+            1,
+            OF_ONE,
+            0x2000_0005,
+            0xc000_0005,
+            0x1009_0000,
+            0x1c01_0000,
+        ] {
             assert_eq!(of_code(other), None, "{other:x}");
         }
         let others = End::NotDone(NotDone::Others);
         let critical = End::NotDone(NotDone::Kept(Kept::Critical));
         let of = |ends: &[End]| outcome(ends);
-        let why = |at, is_begun| Outcome::Process(at, NoEnd::Kept(Kept::Critical), is_begun);
-        assert_eq!(of(&[others, critical]), why(1, false));
+        let why = |at, others| Outcome::Process(at, NoEnd::Kept(Kept::Critical), others);
+        assert_eq!(of(&[others, critical]), why(1, Others::Untouched));
         let refused = End::Refused(Lack::Denied);
         assert_eq!(
             of(&[End::Ended, refused]),
-            Outcome::Process(1, NoEnd::Refused, true)
+            Outcome::Process(1, NoEnd::Refused, Others::Asked)
         );
         assert_eq!(
             of(&[refused, others]),
-            Outcome::Process(0, NoEnd::Refused, false)
+            Outcome::Process(0, NoEnd::Refused, Others::Untouched)
         );
         // The one after which nobody was asked any more, and not the one before.
-        assert_eq!(of(&[refused, End::NotYet, critical, others]), why(2, true));
+        let some = [refused, End::NotYet, critical, others];
+        assert_eq!(of(&some), why(2, Others::Mixed));
+        let two = Outcome::Process(0, NoEnd::Refused, Others::Mixed);
+        assert_eq!(of(&[refused, refused, End::Ended]), two);
         // Whether it was ended by this or by itself is told apart.
         assert_eq!(of(&[End::Ended, End::Ended]), Outcome::Done);
         assert_eq!(of(&[End::Before, End::Before]), Outcome::Before);
