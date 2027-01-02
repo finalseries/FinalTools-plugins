@@ -197,6 +197,11 @@ impl<S: Source> Tree<S> {
     }
 
     fn ask(&mut self, one: usize) -> Vec<usize> {
+        // What is in a box for a password says what is typed there, and need not say that it is secret.
+        if self.all[one].facts.secret {
+            self.all[one].parts = Some(Vec::new());
+            return Vec::new();
+        }
         let Some(said) = self.source.parts(&self.all[one].node) else {
             return Vec::new();
         };
@@ -277,7 +282,7 @@ impl<S: Source> Tree<S> {
     }
 
     /// From the window to `last`. Of several that take up the same place there is one: the one with a name, and of those
-    /// the innermost.
+    /// the innermost. A box for a password is never left out for what it is in.
     fn levels(&self, last: usize) -> Vec<usize> {
         let mut up = vec![last];
         while let Some(parent) = self.all[up[up.len() - 1]].parent {
@@ -291,7 +296,8 @@ impl<S: Source> Tree<S> {
             }
             match levels.last_mut() {
                 Some(below) if self.all[*below].facts.rect == facts.rect => {
-                    if self.all[*below].facts.name.is_empty() && !facts.name.is_empty() {
+                    let below_is = &self.all[*below].facts;
+                    if below_is.name.is_empty() && !below_is.secret && !facts.name.is_empty() {
                         *below = one;
                     }
                 }
@@ -537,5 +543,31 @@ mod tests {
         let texts = tree.texts(0, &place, 1_000, |_| true, || left.replace(0) > 0);
         assert_eq!(texts, ["window", "Save", "Name", "Ada"]);
         assert_eq!(tree.source().asked, [0]);
+    }
+
+    #[test]
+    fn nothing_in_a_box_for_a_password_is_found() {
+        let mut secret = facts(0, 200, 100, 220, "");
+        secret.secret = true;
+        let mut away = facts(0, 2000, 100, 2020, "");
+        away.secret = true;
+        let mut tree = app(&[
+            (0, 1, facts(0, 200, 100, 220, "Sign in")),
+            (1, 2, secret),
+            (2, 3, facts(0, 200, 100, 220, "hunter2")),
+            (2, 4, facts(10, 205, 90, 215, "hunter2")),
+            (0, 5, away),
+            (5, 6, facts(0, 400, 100, 420, "hunter2")),
+        ]);
+        let levels = tree.at(50, 210, || true).unwrap();
+        let last = levels[levels.len() - 1];
+        assert!(tree.facts(last).secret);
+        let place = tree.facts(0).rect;
+        assert!(tree
+            .texts(last, &place, 1_000, |_| true, || true)
+            .is_empty());
+        let levels = tree.at(50, 410, || true).unwrap();
+        assert_eq!(names(&tree, &levels), ["window"]);
+        assert_eq!(tree.source().asked, [0, 1]);
     }
 }

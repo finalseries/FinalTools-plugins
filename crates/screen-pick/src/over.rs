@@ -282,7 +282,11 @@ fn answer(shared: &Shared, all: &[Window], to: isize, uia: &Uia) {
             let _ = read.to.send(texts.unwrap_or_default());
             continue;
         }
-        let Some(at) = at else { continue };
+        let Some(at) = at else {
+            // Over no window there is nothing to ask until the pointer is somewhere else.
+            (done, again) = (None, false);
+            continue;
+        };
         let (tree, since) = trees.entry(at.window).or_insert_with(|| look(at.window));
         let Some(tree) = tree else {
             (done, again) = (Some(at), false);
@@ -922,6 +926,49 @@ mod tests {
             at: Some(at),
             ..Level::default()
         }
+    }
+
+    /// The thread that asks rests while there is nothing to ask, wherever the pointer was before.
+    #[test]
+    fn over_no_window_nothing_is_done() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{FILETIME, HANDLE};
+        use windows::Win32::System::Threading::GetThreadTimes;
+
+        let shared = Arc::new(Shared::default());
+        let all = vec![Window {
+            handle: 0,
+            rect: rect(0, 0, 100, 100),
+            process: 0,
+        }];
+        let helper = shared.clone();
+        let thread = std::thread::spawn(move || ask(&helper, &all, 0));
+        let spent = || {
+            let mut times = [FILETIME::default(); 4];
+            let [made, ended, kernel, user] = &mut times;
+            // SAFETY: the thread is there as long as its handle, and all four are written to.
+            unsafe { GetThreadTimes(HANDLE(thread.as_raw_handle()), made, ended, kernel, user) }
+                .unwrap();
+            let long = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            Duration::from_nanos(100 * (long(times[2]) + long(times[3])))
+        };
+        let goes = |at| {
+            shared.desk().at = at;
+            shared.bell.notify_all();
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        goes(Some(Where {
+            window: 0,
+            x: 1,
+            y: 1,
+        }));
+        let before = spent();
+        goes(None);
+        let spent = spent() - before;
+        shared.desk().is_over = true;
+        shared.bell.notify_all();
+        thread.join().unwrap();
+        assert!(spent < Duration::from_millis(200), "{spent:?}");
     }
 
     fn aim() -> (Aim, Vec<Window>) {
