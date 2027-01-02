@@ -5,7 +5,7 @@ mod linked;
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +20,7 @@ use crate::hands::Held;
 use crate::kept::Folder;
 use crate::link::Link;
 use crate::picture::{pack, unpack, Picture};
+use crate::share::{Newer, One, Others, Who};
 use crate::sound::{self, First, Tube};
 use crate::win::{stay_awake, Alarm};
 pub use linked::words;
@@ -35,20 +36,22 @@ const WRITES: u64 = 120 * SECOND;
 const HAND: f64 = 0.06;
 /// How much faster or slower the game goes to have as much. Nobody hears it.
 const BEND: f64 = 0.01;
-/// The largest save that other emulators write: 128 KB, and a clock.
-const SAVE: u64 = 132 << 10;
 /// How often the last save is tried again, and how long after: whoever has the file does not have it for long.
 const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_millis(150);
 
 const UNREAD: Text = Text::new("读不出这个存档", "Couldn’t read this save");
-const UNREADABLE: Text = Text::new(
+pub const UNREADABLE: Text = Text::new(
     "读不出这个游戏的存档。为了不弄丢它，先不开始",
     "Couldn’t read this game’s save. The game didn’t start, to keep the save safe",
 );
 const LOST: Text = Text::new(
     "读不出上次停下的地方。为了不弄丢它，先不开始。可以在「···」里选「从头开始」",
     "Couldn’t read where you left off. The game didn’t start, to keep your progress safe. To play from the beginning, choose Start Over in the “···” menu"
+);
+const NOT_GIVEN: Text = Text::new(
+    "进度已经存好，但没能放一份给别的模拟器。下次打开会再试",
+    "Your progress is saved, but it couldn’t be shared with other emulators. It’s tried again next time",
 );
 
 /// Where a game begins.
@@ -66,8 +69,22 @@ pub struct Order {
     pub id: String,
     pub from: From,
     pub folder: Folder,
+    /// Who else may have saved something of it.
+    pub others: Arc<Others>,
     /// The other person, for a game for two. Then it is switched on, wherever it was left.
     pub link: Option<Link>,
+}
+
+impl Order {
+    /// For what it saved elsewhere.
+    pub fn one(&self) -> One {
+        One {
+            path: self.path.clone(),
+            id: self.id.clone(),
+            folder: self.folder.clone(),
+            others: self.others.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +93,8 @@ pub enum State {
     Loads,
     Goes,
     Stands,
+    /// It did not begin, as somebody else went on with it: [`Now::newer`]. Nothing was done about that.
+    Asks,
     /// It could not begin. [`Now::trouble`] says why.
     Fails,
 }
@@ -95,6 +114,9 @@ pub struct Now {
     /// For how long it was played, in seconds.
     pub seconds: u64,
     pub trouble: Option<Text>,
+    pub newer: Option<Newer>,
+    /// Whose save it began with, when that was newer than the one that was here.
+    pub taken: Option<Who>,
     /// What is waited for of the other person, if that is to be said.
     pub waits: Option<Text>,
     /// The two do not play together any more, and why.
@@ -150,7 +172,20 @@ impl Play {
                     }
                 }
             });
-            match Table::new(order, &now, &pipe, write, hands) {
+            let table = match looks_elsewhere(&order, &now) {
+                Ok(true) => Table::new(order, &now, &pipe, write, hands),
+                Ok(false) => {
+                    drop(write);
+                    let _ = writer.join();
+                    return;
+                }
+                Err(words) => {
+                    // Or the one that writes would wait for more.
+                    drop(write);
+                    Err(words)
+                }
+            };
+            match table {
                 Ok(table) => {
                     let sound = sound::begin(pipe.clone(), table.rate);
                     // As the thread that plays the sound: with less it has to wait on a busy computer, and there is a gap.
@@ -185,6 +220,11 @@ impl Play {
             State::Fails => None,
             _ => now.trouble.take(),
         }
+    }
+
+    /// Whose save it began with, to be said once.
+    pub fn taken(&self) -> Option<Who> {
+        lock(&self.shared).taken.take()
     }
 
     pub fn loud(&self, volume: u8) {
@@ -281,8 +321,7 @@ struct Moment {
 /// The game with all that belongs to it.
 struct Table<'a, H> {
     seat: linked::Seat,
-    id: String,
-    folder: Folder,
+    one: One,
     /// Samples a second in the tube. The game's own are made into as many.
     rate: u32,
     hands: H,
@@ -309,21 +348,38 @@ enum Next {
     End,
 }
 
-/// What the game saved until now, here or with another emulator, and [`Game::late`] with it.
+/// Before the game is switched on: whether it was saved elsewhere since. What is newer for certain is taken, and it goes on. Not
+/// when it is to go on from where it was left here, which would be older then: that is for the window, as is what nobody can
+/// know. False: it is to be asked.
+fn looks_elsewhere(order: &Order, shared: &Shared) -> Result<bool, Text> {
+    // The two showed each other what they have. And a spot is what the person wants, whatever was saved since.
+    if order.link.is_some() || matches!(order.from, From::Spot(_)) {
+        return Ok(true);
+    }
+    let one = order.one();
+    let Some(newer) = one.newer().map_err(|_| UNREADABLE)? else {
+        return Ok(true);
+    };
+    // One that cannot be read is there all the same.
+    let was_left = || !matches!(order.folder.left(&order.id), Ok(None));
+    if newer.sure && (order.from == From::Start || !was_left()) {
+        one.take(&newer, &newer.theirs[0]).map_err(|_| UNREADABLE)?;
+        lock(shared).taken = Some(newer.theirs[0].who);
+        return Ok(true);
+    }
+    let mut now = lock(shared);
+    (now.state, now.newer) = (State::Asks, Some(newer));
+    Ok(false)
+}
+
+/// What the game saved until now, and [`Game::late`] with it.
 pub fn saved(order: &Order) -> Result<(Vec<u8>, i64), Text> {
-    let Opened { game, saved, .. } = open(order)?;
+    let (game, saved) = open(order)?;
     Ok((saved, game.late()))
 }
 
-struct Opened {
-    game: Game,
-    saved: Vec<u8>,
-    /// How much of that is written down here.
-    asked: Vec<u8>,
-}
-
 /// The game with what it saved.
-fn open(order: &Order) -> Result<Opened, Text> {
+fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
     let Order {
         path, id, folder, ..
     } = order;
@@ -338,38 +394,18 @@ fn open(order: &Order) -> Result<Opened, Text> {
             "This file is a different game now, so it didn’t start",
         ));
     }
-    let kept = folder.save(id).map_err(|_| UNREADABLE)?;
-    // One of another emulator is not written down here yet: nothing was asked for it.
-    let (saved, asked) = match kept.is_empty() {
-        true => (beside(path).map_err(|_| UNREADABLE)?, Vec::new()),
-        false => (kept.clone(), kept),
-    };
+    let saved = folder.save(id).map_err(|_| UNREADABLE)?;
     let game = Game::open(rom, &saved).ok_or(Text::new(
         "这个文件不是能玩的游戏",
         "This file isn’t a game that can be played",
     ))?;
-    Ok(Opened { game, saved, asked })
+    Ok((game, saved))
 }
 
 /// Whether the game of this order can go to a moment. An error says why it cannot even be opened.
 pub fn fits(order: &Order, moment: &[u8]) -> Result<bool, Text> {
-    let mut game = open(order)?.game;
+    let mut game = open(order)?.0;
     Ok(game.go_to(moment, false))
-}
-
-/// What another emulator saved beside the game's file, for one that was never played here. Empty when there is none, an error
-/// when it is there and cannot be read.
-fn beside(path: &Path) -> io::Result<Vec<u8>> {
-    let path = path.with_extension("sav");
-    let size = match std::fs::metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        about => about?.len(),
-    };
-    if (1..=SAVE).contains(&size) {
-        std::fs::read(path)
-    } else {
-        Ok(Vec::new())
-    }
 }
 
 impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
@@ -380,11 +416,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         write: Sender<Job>,
         hands: H,
     ) -> Result<Self, Text> {
-        let Opened {
-            mut game,
-            saved,
-            asked,
-        } = open(&order)?;
+        let (mut game, saved) = open(&order)?;
         let link = order.link.take();
         if link
             .as_ref()
@@ -420,15 +452,14 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         Ok(Table {
             rate,
             seat,
-            id: id.clone(),
-            folder: folder.clone(),
+            one: order.one(),
             saves: Arc::new(Saves {
                 folder: folder.clone(),
                 id: id.clone(),
                 aside: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
             }),
-            asked,
+            asked: saved,
             hands,
             shared,
             tube,
@@ -455,8 +486,15 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             };
         }
         let (saves, last) = (self.saves, self.seat.end());
+        let (one, shared) = (self.one, self.shared.clone());
         if !last.is_empty() {
-            let _ = self.write.send(Box::new(move || saves.last(&last)));
+            let _ = self.write.send(Box::new(move || {
+                saves.last(&last)?;
+                if one.give().is_err() {
+                    lock(&shared).trouble.get_or_insert(NOT_GIVEN);
+                }
+                Ok(())
+            }));
         }
     }
 
@@ -604,7 +642,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             return;
         };
         let picture = Picture::of(self.seat.own());
-        let (id, folder) = (self.id.clone(), self.folder.clone());
+        let (id, folder) = (self.one.id.clone(), self.one.folder.clone());
         let _ = self
             .write
             .send(Box::new(move || folder.put_left(&id, &moment, &picture)));
@@ -625,7 +663,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
                         continue;
                     };
                     let (packed, picture) = (moment.packed.clone(), moment.picture.clone());
-                    let (id, folder) = (self.id.clone(), self.folder.clone());
+                    let (id, folder) = (self.one.id.clone(), self.one.folder.clone());
                     // Whoever wanted it is told, and says so.
                     let _ = self.write.send(Box::new(move || {
                         let moment = unpack(&packed);
@@ -675,6 +713,7 @@ pub mod tests {
     use crate::kept::Face;
     use crate::tiny;
     use mgba_core::button;
+    use std::path::Path;
 
     pub struct Test {
         pub own: Temporary,
@@ -706,6 +745,7 @@ pub mod tests {
                 id: self.id(),
                 from,
                 folder: self.folder(),
+                others: Default::default(),
                 link: None,
             };
             Play::new(order, 0, move || *held.lock().unwrap())
@@ -752,6 +792,7 @@ pub mod tests {
             id: test.id(),
             from: From::Start,
             folder: test.folder(),
+            others: Default::default(),
             link: None,
         };
         let (shared, tube) = (Shared::default(), Tube::default());
@@ -828,6 +869,86 @@ pub mod tests {
         assert_eq!(other[0], 40);
     }
 
+    #[test]
+    fn a_game_that_was_left_asks_before_it_goes_on_elsewhere() {
+        let test = Test::new();
+        play_once(&test, From::Start);
+        // What is played ends with the same in the folder that the person can open.
+        let open = test.folder().saves().join("Game.sav");
+        assert_eq!(std::fs::read(&open).unwrap()[0], 0);
+        std::fs::write(&open, vec![40; 0x8000]).unwrap();
+        let play = test.play(From::Left);
+        let now = until(&play, |n| n.state != State::Loads);
+        assert_eq!(now.state, State::Asks);
+        assert!(now.newer.unwrap().sure);
+        assert_eq!(play.end(), None);
+        assert_eq!(test.folder().save(&test.id()).unwrap()[0], 0);
+        // A spot is gone to whatever there is, and from the beginning there is nothing to lose.
+        assert_eq!(play_once(&test, From::Spot(7)).state, State::Fails);
+        let now = play_once(&test, From::Start);
+        assert_eq!((now.state, now.taken), (State::Goes, Some(Who::Folder)));
+        assert_eq!(test.folder().save(&test.id()).unwrap()[0], 41);
+    }
+
+    /// With a RetroArch of its own, whose `cores` has mGBA's: its file with the settings is written here.
+    #[test]
+    #[ignore = "starts the RetroArch in FT_RETROARCH"]
+    fn retroarch_goes_on_with_it_and_back() {
+        let program = std::env::var_os("FT_RETROARCH").expect("FT_RETROARCH is a program");
+        let test = Test::new();
+        let others = crate::share::tests::retroarch(Path::new(&program));
+        let play = || {
+            let order = Order {
+                path: test.own.0.join("Game.gba"),
+                id: test.id(),
+                from: From::Start,
+                folder: test.folder(),
+                others: others.clone(),
+                link: None,
+            };
+            let play = Play::new(order, 0, || Some(Held::default()));
+            let now = until(&play, |n| n.number > 5 || n.state == State::Fails);
+            assert_eq!(play.end(), None);
+            now.taken
+        };
+        // Nothing is seen or heard of it, and it keeps nothing of this.
+        let quiet = test.own.0.join("quiet.cfg");
+        let words = ["video", "audio", "input", "joypad"];
+        let words = words.map(|w| match w {
+            "joypad" => "input_joypad_driver = \"null\"\n".into(),
+            w => format!("{w}_driver = \"null\"\n"),
+        });
+        let words = words.concat() + "config_save_on_exit = \"false\"\n";
+        std::fs::write(&quiet, words).unwrap();
+        let own = Path::new(&program).parent().unwrap();
+        let there = own.join("saves/mGBA/Game.srm");
+        let _ = std::fs::remove_file(&there);
+        let mut count = 0;
+        for _ in 0..2 {
+            play();
+            assert_eq!(test.folder().save(&test.id()).unwrap()[0], count);
+            assert_eq!(std::fs::read(&there).unwrap()[0], count);
+            // What was written by both within a moment is told apart all the same, as it is another.
+            let done = std::process::Command::new(&program)
+                .arg("-L")
+                .arg(own.join("cores/mgba_libretro.dll"))
+                .arg(format!("--appendconfig={}", quiet.display()))
+                .arg("--max-frames=120")
+                .arg(test.own.0.join("Game.gba"))
+                .current_dir(own)
+                .status()
+                .unwrap();
+            assert!(done.success(), "{done:?}");
+            let theirs = std::fs::read(&there).unwrap();
+            println!("{} bytes, {}", theirs.len(), theirs[0]);
+            // It was switched on there once more, with ours in it.
+            assert_eq!(theirs[0], count + 1);
+            count += 2;
+        }
+        assert_eq!(play(), Some(Who::RetroArch));
+        let _ = std::fs::remove_file(&there);
+    }
+
     /// Has a file as another program does that lets nobody else at it.
     fn grab(path: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
@@ -846,6 +967,7 @@ pub mod tests {
                 id: id.clone(),
                 from: From::Start,
                 folder: test.folder(),
+                others: Default::default(),
                 link: None,
             };
             let play = Play::new(order, 0, || Some(Held::default()));

@@ -152,6 +152,8 @@ pub struct EmuDeck {
     pub games: PathBuf,
     /// With the scripts that start the emulators.
     pub tools: Option<PathBuf>,
+    /// What the emulators save, a folder for each.
+    pub saves: Option<PathBuf>,
 }
 
 impl EmuDeck {
@@ -208,6 +210,7 @@ impl EmuDeck {
         Some(EmuDeck {
             games: place("$romsPath")?,
             tools: place("$toolsPath"),
+            saves: place("$savesPath"),
             own,
         })
     }
@@ -341,7 +344,7 @@ mod tests {
     fn emudeck_says_where_its_games_are() {
         let own = Temporary::new();
         let settings =
-            "$mode=\"expert\"\r\n$romsPath=\"C:\\Emulation\\roms\"\r\n$toolsPath=\"C:\\x\"";
+            "$mode=\"expert\"\r\n$romsPath=\"C:\\Emulation\\roms\"\r\n$toolsPath=\"C:\\x\"\r\n$savesPath=\"C:\\y\"";
         put(&own.0, "EmuDeck/settings.ps1", settings.as_bytes());
         let variable = |name: &str| (name == "APPDATA").then(|| own.0.clone());
         let emudeck = EmuDeck::find(variable).unwrap();
@@ -350,6 +353,7 @@ mod tests {
             Path::new("C:\\Emulation\\roms\\gba")
         );
         assert_eq!(emudeck.tools.as_deref(), Some(Path::new("C:\\x")));
+        assert_eq!(emudeck.saves.as_deref(), Some(Path::new("C:\\y")));
         assert_eq!(emudeck.own, own.0.join("EmuDeck"));
         // One that says nothing is not in the way of the older one, and both ways of writing are read.
         let two = |name: &str| match name {

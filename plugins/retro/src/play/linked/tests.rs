@@ -46,6 +46,7 @@ impl Two {
                 id: test.id(),
                 from: From::Left,
                 folder: test.folder(),
+                others: Default::default(),
                 link: links[n].take(),
             };
             Some(Play::new(order, 0, move || *held.lock().unwrap()))

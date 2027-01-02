@@ -17,6 +17,7 @@ mod stage;
 #[cfg(test)]
 mod tests;
 pub mod theme;
+mod which;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,11 +45,13 @@ use crate::picture::{dusk, Picture};
 use crate::play::{fits, From, Order, Play, State};
 use crate::settings;
 use crate::setup::Setup;
+use crate::share::{give_all, Others};
 use crate::wall::{Look, Spot, Wall, NEAR};
 use crate::when;
 use crate::win::Place;
 use faces::Faces;
 use photo::Photos;
+use which::Then;
 
 /// How long what was done is said.
 const SAID: Duration = Duration::from_secs(3);
@@ -101,6 +104,8 @@ pub enum Page {
     Needs,
     /// Another person is waited for, to play with.
     Link,
+    /// The game was played elsewhere too, and it is asked with which save it goes on.
+    Which,
 }
 
 pub struct Game {
@@ -154,6 +159,7 @@ struct Session {
     /// `None` for one whose spots are looked at before it begins.
     play: Option<Play>,
     game: usize,
+    from: From,
     /// How many seconds of it are written down already.
     counted: u64,
     past: Vec<Arc<Picture>>,
@@ -218,6 +224,7 @@ pub struct Board {
     folder: Folder,
     kept: Kept,
     setup: Setup,
+    others: Arc<Others>,
     /// The folder that has one for every console: EmuDeck's, or the person's own. None when there is no such one yet.
     roms: Option<PathBuf>,
     /// Looks whether the person did what the page about it asks for.
@@ -297,6 +304,7 @@ pub struct Board {
     sorting: sorting::Sorting,
     needs: Option<needs::Needs>,
     linking: Option<link::Linking>,
+    which: Option<which::Which>,
     /// Looks what the other person does.
     link_looks: Task<()>,
     _tasks: [Task<()>; 2],
@@ -333,7 +341,13 @@ impl Board {
             y: 0.,
             zoom: 1.,
         };
+        let others = Others::of(begin.setup.clone());
+        if !begin.test {
+            let (folder, others) = (folder.clone(), others.clone());
+            std::thread::spawn(move || give_all(&folder, &others));
+        }
         let mut board = Board {
+            others,
             remote: begin.remote,
             stand,
             folder,
@@ -397,6 +411,7 @@ impl Board {
             sorting: Default::default(),
             needs: None,
             linking: None,
+            which: None,
             link_looks: Task::ready(()),
             _tasks: [hears, asks],
         };
@@ -413,7 +428,7 @@ impl Board {
         let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
         let within = matches!(
             self.page,
-            Page::Consoles | Page::Sort | Page::Needs | Page::Link
+            Page::Consoles | Page::Sort | Page::Needs | Page::Link | Page::Which
         ) || self.page == Page::Results && self.only.is_some();
         let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
@@ -922,6 +937,7 @@ impl Board {
             id: self.games[game].id.to_string(),
             from,
             folder: self.folder.clone(),
+            others: self.others.clone(),
             link: None,
         }
     }
@@ -975,6 +991,7 @@ impl Board {
         self.session = Some(Session {
             play: Some(play),
             game,
+            from,
             counted: 0,
             past: Vec::new(),
             cut: 0,
@@ -1017,6 +1034,7 @@ impl Board {
         };
         let Some(play) = &session.play else { return };
         let trouble = play.trouble();
+        let taken = play.taken();
         let now = play.now();
         let apart = now.apart.filter(|_| now.state == State::Stands);
         if self.page == Page::Play {
@@ -1031,6 +1049,14 @@ impl Board {
                 State::Fails => {
                     let game = session.game;
                     return self.fails(game, now.trouble, cx);
+                }
+                State::Asks => {
+                    let (game, then) = (session.game, Then::Play(session.from));
+                    self.session = None;
+                    if let Some(newer) = now.newer {
+                        self.settle(game, newer, then, cx);
+                    }
+                    return;
                 }
                 State::Stands => {
                     let new = now.seconds - session.counted;
@@ -1047,6 +1073,9 @@ impl Board {
         }
         if let Some(why) = apart {
             self.went_apart(why, cx);
+        }
+        if let Some(who) = taken {
+            self.say(move || who.taken().s(), cx);
         }
         // After that: what could not be written down is what has to be read.
         if let Some(words) = trouble {
@@ -1099,13 +1128,13 @@ impl Board {
             play.stand();
             let began = Instant::now();
             let mut now = play.now();
-            while !matches!(now.state, State::Stands | State::Fails)
+            while !matches!(now.state, State::Stands | State::Fails | State::Asks)
                 && began.elapsed() < Duration::from_millis(400)
             {
                 std::thread::sleep(Duration::from_millis(2));
                 now = play.now();
             }
-            if now.state != State::Fails {
+            if !matches!(now.state, State::Fails | State::Asks) {
                 let id = self.games[session.game].id.clone();
                 let kept = self.kept.game(&id);
                 kept.played = when::now();
@@ -1120,6 +1149,7 @@ impl Board {
         let trouble = self.end_session();
         self.page = Page::Wall;
         self.only = None;
+        self.which = None;
         if let Some(games) = self.later.take() {
             self.take(games);
         }
@@ -1155,6 +1185,7 @@ impl Board {
         self.session = Some(Session {
             play: None,
             game,
+            from: From::Left,
             counted: 0,
             past: left.into_iter().collect(),
             cut: 0,
@@ -1531,6 +1562,7 @@ impl Board {
             Page::Sort => self.key_sort(key, cx),
             Page::Needs => self.key_needs(key, cx),
             Page::Link => self.key_link(key, cx),
+            Page::Which => self.key_which(key, cx),
         }
     }
 

@@ -20,6 +20,7 @@ use crate::find::EmuDeck;
 use crate::kept::{Folder, Front};
 use crate::mail::Mail;
 use crate::setup::Setup;
+use crate::share::{give_all, Others};
 use crate::view::{front, parts::Icons, theme, Begin, Board};
 use crate::Retro;
 
@@ -198,6 +199,9 @@ impl Desk {
 
     async fn show_es_de(&mut self, remote: Remote, program: PathBuf, cx: &mut AsyncApp) {
         theme::set_dark(remote.dark());
+        // What was saved here is for the emulators that ES-DE opens as well.
+        let folder = Folder::new(remote.data_dir());
+        std::thread::spawn(move || give_all(&folder, &Others::of(Setup::here(&folder))));
         let own = remote.clone();
         let window = cx.update(|cx| {
             cx.set_reduce_motion(!hosted::moves());

@@ -13,13 +13,14 @@ use lang::{tr, trf, Text};
 use super::pages::title;
 use super::parts::{self, icon, main, other, On};
 use super::stage::{layer, round};
+use super::which::Then;
 use super::{lock, theme, Board, Page};
 use crate::edition::{check, Make};
 use crate::find;
 use crate::kept::Known;
 use crate::link::code::Code;
 use crate::link::{to_id, End, Link, Offer, Phase};
-use crate::play::{saved, words, From};
+use crate::play::{saved, words, From, UNREADABLE};
 use crate::when;
 use crate::win::Place;
 
@@ -221,7 +222,25 @@ impl Board {
         })
     }
 
+    /// Whether the save that is brought is the one that is wanted. If not, what was asked for is done when that is settled.
+    fn has_save(&mut self, then: Then, cx: &mut Context<Self>) -> bool {
+        let own = self.linking.as_ref().map(|l| l.game.clone());
+        let Some(game) = self.games.iter().position(|g| Some(&g.id) == own.as_ref()) else {
+            // That is said by what comes after.
+            return true;
+        };
+        match self.order(game, From::Start).one().newer() {
+            Ok(None) => return true,
+            Ok(Some(newer)) => self.settle(game, newer, then, cx),
+            Err(_) => self.say(|| UNREADABLE.s(), cx),
+        }
+        false
+    }
+
     pub(super) fn open_room(&mut self, cx: &mut Context<Self>) {
+        if !self.has_save(Then::Room, cx) {
+            return;
+        }
         let link = self.offer().map(Link::open);
         self.links_by(false, link, cx);
     }
@@ -248,6 +267,9 @@ impl Board {
             }
             None => return self.say(|| NO_INVITATION.s(), cx),
         };
+        if !self.has_save(Then::Join(text.into()), cx) {
+            return;
+        }
         let link = self.offer().and_then(|offer| {
             let link = Link::join(offer, &code);
             link.ok_or(NO_INVITATION)
