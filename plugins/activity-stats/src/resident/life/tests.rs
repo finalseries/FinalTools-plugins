@@ -570,13 +570,73 @@ fn a_pause_outlives_a_first_page_without_an_answer() {
     first.writes(File::Run, Ok(()));
     let again = Trial::kept(Kept {
         installed: true,
-        ..trial.disk.clone()
+        ..first.disk.clone()
     });
     assert_eq!(again.state(), State::Paused);
 
     first.says(ToResident::Continue);
     first.written(Ok(()));
     assert_eq!(first.again().state(), State::Recording);
+}
+
+/// The same where nothing was paused: what was agreed to before is not agreed to any more.
+#[test]
+fn who_says_no_at_the_first_page_is_not_recorded_by_what_was_said_before() {
+    let end = |trial: &mut Trial, by_closing: bool| match by_closing {
+        true => trial.closes(),
+        false => trial.says(ToResident::NotNow),
+    };
+    for by_closing in [false, true] {
+        let mut first = Trial::open(
+            Kept {
+                installed: false,
+                ..kept(State::Recording)
+            },
+            Some(true),
+        );
+        end(&mut first, by_closing);
+        first.writes(File::State, Err(Failure::Denied));
+        first.writes(File::Run, Ok(()));
+        let again = Trial::kept(Kept {
+            installed: true,
+            ..first.disk.clone()
+        });
+        assert_eq!(again.state(), State::Paused, "{by_closing}");
+    }
+}
+
+/// AS-REQ-114: of two times the later one counts, and not one that is still to come.
+#[test]
+fn what_was_told_last_counts_whichever_file_has_it() {
+    const HOUR: i64 = 3_600_000;
+    let now = 100 * 24 * HOUR;
+    for (in_run, in_state, is_told) in [
+        (now - 30 * HOUR, now - HOUR, 0),
+        (now - HOUR, now - 30 * HOUR, 0),
+        (now - 30 * HOUR, now - 25 * HOUR, 1),
+        (now + 30 * HOUR, now - HOUR, 0),
+    ] {
+        let mut found = kept(State::Recording);
+        found.consent = match found.consent {
+            Read::Value(of) => Read::Value(Consent {
+                told_not_saved: Some(in_state),
+                ..of
+            }),
+            other => other,
+        };
+        found.run = Read::Value(Run {
+            ended: Some(EndedBy::Person),
+            told: vec![(Problem::NotSaved, in_run)],
+            ..Run::default()
+        });
+        let hands = Fake {
+            clock: now,
+            ..Fake::default()
+        };
+        let mut trial = Trial::with(hands, found, Some(true), true);
+        trial.writes(File::Run, Err(Failure::Denied));
+        assert_eq!(trial.life.hands.told.len(), is_told, "{in_run} {in_state}");
+    }
 }
 
 /// AS-REQ-114: nobody has answered the first page, and it is the same problem all the same.

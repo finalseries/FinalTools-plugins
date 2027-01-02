@@ -6,6 +6,7 @@
 
 mod person;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -143,8 +144,7 @@ fn to_close_the_first_page_is_no() {
 fn what_is_paused_stays_paused() {
     let (place, person) = recording("paused");
     let resident = person.resident;
-    let began = Instant::now();
-    chooses(resident, 1);
+    let began = chooses(resident, 1);
     person.waits_for(&is(State::Paused), seconds(5));
     let took = began.elapsed();
     println!("paused after {took:?}, with the menu");
@@ -329,6 +329,7 @@ fn it_does_not_run_where_it_must_not() {
     for (wish, words) in [
         ("administrator", words::ELEVATED),
         ("rights-unknown", words::RIGHTS_UNKNOWN),
+        ("old-windows", words::TOO_OLD),
     ] {
         let place = Place::new(wish);
         place.wish(wish);
@@ -337,13 +338,6 @@ fn it_does_not_run_where_it_must_not() {
         told_and_closed(run, words);
         assert!(!place.data("").exists(), "{wish}");
     }
-    let place = Place::new("old");
-    place.wish("old-windows");
-    let mut run = place.launch(&exe(), Some(true));
-    let _ = run.offer(|h| h.open(None), Duration::from_millis(300));
-    let process = run.pid();
-    until("the message", LONG, || windows(process).first().copied());
-    assert!(!place.data("").exists());
 }
 
 /// AS-REQ-107, C3: all of it is gone in time, from wherever that is asked for.
@@ -360,7 +354,7 @@ fn it_ends_in_time() {
         // It counts from when it is to end.
         let mut began = Instant::now();
         match way {
-            "menu" => chooses(resident, 2),
+            "menu" => began = chooses(resident, 2),
             "window" => person.presses(words::END),
             "FinalTools" => quits(person.run(), resident),
             _ => {
@@ -394,9 +388,15 @@ fn the_end_of_the_session_is_kept() {
     let asks = |message| {
         let (w, l) = (WPARAM(0), LPARAM(0));
         // SAFETY: a message without pointers.
-        unsafe { SendMessageTimeoutW(window, message, w, l, SMTO_NORMAL, 5000, None) };
+        let mut answer = 0;
+        let to = Some(&raw mut answer);
+        // SAFETY: a message without pointers, and the place of the answer outlives the call.
+        let done = unsafe { SendMessageTimeoutW(window, message, w, l, SMTO_NORMAL, 5000, to) };
+        assert_ne!(done.0, 0, "{}", std::io::Error::last_os_error());
+        answer
     };
-    asks(WM_QUERYENDSESSION);
+    // With any other answer Windows would not go on.
+    assert_eq!(asks(WM_QUERYENDSESSION), 1);
     assert!(kept(&place, "run.json").contains("\"Session\""));
     // It was called off: it goes on, and what is broken off now is told.
     asks(WM_ENDSESSION);
@@ -563,56 +563,6 @@ const LOG_WORDS: &[&str] = &[
 /// Everything that is kept is a number or a word that this program itself gives, whatever the account and the computer are
 /// called, and has nothing of what was `said`.
 fn has_only_its_own(place: &Place, said: &str) {
-    fn words_in(of: &serde_json::Value, all: &mut Vec<String>) {
-        match of {
-            serde_json::Value::String(word) => all.push(word.clone()),
-            serde_json::Value::Array(of) => of.iter().for_each(|v| words_in(v, all)),
-            serde_json::Value::Object(of) => of.values().for_each(|v| words_in(v, all)),
-            _ => {}
-        }
-    }
-    /// Every name a value has, with those it is in before it.
-    fn names_in(of: &serde_json::Value, before: &str, all: &mut Vec<String>) {
-        match of {
-            serde_json::Value::Array(of) => of.iter().for_each(|v| names_in(v, before, all)),
-            serde_json::Value::Object(of) => {
-                for (name, value) in of {
-                    let name = format!("{before}{name}");
-                    names_in(value, &format!("{name}."), all);
-                    all.push(name);
-                }
-            }
-            _ => {}
-        }
-    }
-    let own_names = |file: &str| -> &[&str] {
-        match file {
-            "state.json" => &["state", "told_staying", "asked_to_stay", "told_not_saved"],
-            "settings.json" => &["appearance", "with_host"],
-            "run.json" => &[
-                "login",
-                "alive",
-                "ended",
-                "recorded",
-                "paused",
-                "broken",
-                "broken.from",
-                "broken.to",
-                "broken.recorded",
-                "told",
-            ],
-            "window.json" => &[
-                "area",
-                "area.x",
-                "area.y",
-                "area.width",
-                "area.height",
-                "maximized",
-                "page",
-            ],
-            _ => &[],
-        }
-    };
     let files = place.all_files();
     assert!(!files.is_empty());
     for file in files {
@@ -631,26 +581,55 @@ fn has_only_its_own(place: &Place, said: &str) {
             assert_eq!(other, None, "{name}");
             continue;
         }
-        let content = serde_json::from_str(&text).unwrap();
-        let mut names = Vec::new();
-        names_in(&content, "", &mut names);
-        for of in names {
-            let is_own = of == "version" || own_names(name).contains(&&*of);
-            assert!(is_own, "{name}: {of}");
+        let content: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for (of, value) in content.as_object().unwrap() {
+            assert!(is_expected(name, of, value), "{name}: {of} {value}");
         }
-        let mut all = Vec::new();
-        words_in(&content, &mut all);
-        let is_sign_in = |w: &str| w.split('-').all(|n| i64::from_str_radix(n, 16).is_ok());
-        for word in all {
-            let is_own = match name {
-                "state.json" => word == "Recording",
-                "settings.json" => word == "System",
-                "run.json" => is_sign_in(&word),
-                "window.json" => word == "page-overview" || word == "page-settings",
-                _ => false,
-            };
-            assert!(is_own, "{name}: {word}");
+    }
+}
+
+/// What each file may have, by the name it is under. Every other name is a mistake.
+fn is_expected(file: &str, name: &str, value: &serde_json::Value) -> bool {
+    let is_one_of = |all: &[&str]| value.as_str().is_some_and(|w| all.contains(&w));
+    let is_number_or_none = value.is_null() || value.is_i64();
+    // All of an object, by what is in it.
+    let holds = |all: &[(&str, bool)]| {
+        let of = value.as_object();
+        of.is_some_and(|of| {
+            of.len() == all.len() && all.iter().all(|(n, is)| *is && of.contains_key(*n))
+        })
+    };
+    let of = |inner: &str| &value[inner];
+    match (file, name) {
+        (_, "version") => value == 1,
+        ("state.json", "state") => is_one_of(&["Recording"]),
+        ("state.json", "told_staying" | "asked_to_stay") => value.is_boolean(),
+        ("state.json", "told_not_saved") => is_number_or_none,
+        ("settings.json", "appearance") => is_one_of(&["System"]),
+        ("settings.json", "with_host") => value.is_boolean(),
+        ("run.json", "login") => value.as_str().is_some_and(|w| {
+            let parts: Vec<_> = w.split('-').collect();
+            parts.len() == 3 && parts.iter().all(|n| u64::from_str_radix(n, 16).is_ok())
+        }),
+        ("run.json", "alive") => value.is_i64(),
+        ("run.json", "ended") => value.is_null() || is_one_of(&["Person", "Host", "Session"]),
+        ("run.json", "recorded" | "paused") => value.is_boolean(),
+        ("run.json", "broken") => {
+            value.is_null()
+                || holds(&[
+                    ("from", of("from").is_null() || of("from").is_i64()),
+                    ("to", of("to").is_i64()),
+                    ("recorded", of("recorded").is_boolean()),
+                ])
         }
+        // Nothing was the matter.
+        ("run.json", "told") => value.as_array().is_some_and(Vec::is_empty),
+        ("window.json", "area") => {
+            holds(&["x", "y", "width", "height"].map(|n| (n, of(n).is_number())))
+        }
+        ("window.json", "maximized") => value.is_boolean(),
+        ("window.json", "page") => is_one_of(&["page-overview", "page-settings"]),
+        _ => false,
     }
 }
 
@@ -699,9 +678,19 @@ fn the_log_is_short_and_says_nothing_of_the_person() {
     let lines: Vec<_> = shown.lines().map(str::to_owned).collect();
     assert_eq!(place.said("copied.txt"), lines);
 
+    let read = || {
+        logs()
+            .into_iter()
+            .map(|f| (f.clone(), std::fs::read(f).unwrap()))
+    };
+    let before: Vec<_> = read().collect();
     person.presses(words::LOG_CLEAR);
     person.answers(words::LOG_ASK, words::CANCEL);
-    assert!(!logs().is_empty());
+    let after: HashMap<_, _> = read().collect();
+    for (file, was) in before {
+        let is = after.get(&file).expect("each is there");
+        assert!(is.starts_with(&was), "{file:?}");
+    }
     person.presses(words::LOG_CLEAR);
     person.answers(words::LOG_ASK, words::LOG_CONFIRM);
     person.waits_for(&words::LOG_CLEARED.text(), LONG);

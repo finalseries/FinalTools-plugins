@@ -258,6 +258,8 @@ impl From<io::Error> for Failure {
             Some(112 | 39) => Failure::Full,
             Some(5 | 19) => Failure::Denied,
             Some(32 | 33) => Failure::Busy,
+            // What this program itself finds has no number of Windows'.
+            None if e.kind() == ErrorKind::PermissionDenied => Failure::Denied,
             code => Failure::Other(code.unwrap_or(-1)),
         }
     }
@@ -369,18 +371,24 @@ fn put(folder: &Folder, job: &Job) -> io::Result<()> {
 
 /// Only once the answer itself is kept.
 fn marks(mark: &Path, job: &Job) -> io::Result<()> {
-    if job.installs && !is_marked(mark) {
-        if let Some(own) = mark.parent() {
-            std::fs::create_dir_all(own)?;
-        }
-        std::fs::File::create_new(mark)?;
+    if !job.installs || is_marked(mark) {
+        return Ok(());
     }
-    Ok(())
+    let (folder, name) = place_of(mark).ok_or(ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(folder.path())?;
+    let held = folder.held()?.ok_or(ErrorKind::NotFound)?;
+    held.make(name).map(drop)
 }
 
-/// Only a file says so, and nothing else that may have the name.
+fn place_of(mark: &Path) -> Option<(Folder, &str)> {
+    Some((Folder::new(mark.parent()?), mark.file_name()?.to_str()?))
+}
+
+/// Only a file says so, and nothing else that may have the name. Nor does one that is in another folder, to which this one only
+/// leads.
 fn is_marked(mark: &Path) -> bool {
-    std::fs::symlink_metadata(mark).is_ok_and(|of| of.is_file())
+    let held = place_of(mark).and_then(|(folder, _)| folder.held().ok()?);
+    held.is_some() && std::fs::symlink_metadata(mark).is_ok_and(|of| of.is_file())
 }
 
 /// Nothing that is there is written over, and nothing gets another name in a folder that this one only leads to.
@@ -594,6 +602,44 @@ mod tests {
         std::fs::write(&mark, "somebody else's").unwrap();
         write(&folder, &mark, &job()).unwrap();
         assert_eq!(std::fs::read(&mark).unwrap(), b"somebody else's");
+    }
+
+    #[test]
+    fn what_the_folder_of_the_mark_leads_to_does_not_count() {
+        let temp = Temp::new();
+        let (own, other, way) = (temp.0.join("own"), temp.0.join("other"), temp.0.join("way"));
+        std::fs::create_dir(&other).unwrap();
+        leads(&way, &other);
+        let (folder, mark) = (Folder::new(&own), way.join(INSTALLED));
+        let job = Job {
+            installs: true,
+            ..job(File::State, 1, b"{}")
+        };
+        assert!(write(&folder, &mark, &job).is_err());
+        assert!(!other.join(INSTALLED).exists());
+        std::fs::write(other.join(INSTALLED), "").unwrap();
+        assert!(!Kept::read(&folder, &mark).installed);
+        std::fs::remove_dir(&way).unwrap();
+        // One that is not there yet is made.
+        write(&folder, &mark, &job).unwrap();
+        assert!(Kept::read(&folder, &mark).installed);
+    }
+
+    #[test]
+    fn why_it_could_not_be_written_is_known_with_and_without_a_number() {
+        let of = |code| Failure::from(io::Error::from_raw_os_error(code));
+        assert_eq!(
+            [of(112), of(5), of(32)],
+            [Failure::Full, Failure::Denied, Failure::Busy]
+        );
+        assert_eq!(
+            Failure::from(io::Error::from(ErrorKind::PermissionDenied)).code(),
+            5
+        );
+        assert_eq!(
+            Failure::from(io::Error::from(ErrorKind::InvalidData)).code(),
+            -1
+        );
     }
 
     #[test]

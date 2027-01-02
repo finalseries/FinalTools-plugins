@@ -225,7 +225,10 @@ impl Folder {
         if let Some(held) = self.held()? {
             return Ok(held);
         }
-        let made = match self.above {
+        // What it is in stays where it is until this one is there and held itself.
+        let above = self.above.as_deref();
+        let _above = above.map(|a| Held::new(a, None)).transpose()?;
+        let made = match above {
             Some(_) => fs::create_dir(&self.path),
             None => system::make_private(&self.path, &[]),
         };

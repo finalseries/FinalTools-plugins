@@ -540,8 +540,11 @@ impl Shell {
         }
     }
 
+    /// It is told of though the last one was called the same.
     fn is_done(&mut self, word: Word) {
-        self.done = Some(word.into());
+        if let Some(before) = self.done.replace(word.into()) {
+            self.told.remove(&before.text());
+        }
     }
 
     /// What is to be told, the most pressing first.

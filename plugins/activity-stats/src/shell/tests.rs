@@ -141,9 +141,21 @@ pub fn wait(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     std::thread::sleep(READY + Duration::from_millis(20));
 }
 
-/// There are no frames here: the windows of `tests` have them.
+/// The screen asks for two frames: with the second the first is there.
+pub fn frames(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+}
+
+#[track_caller]
 pub fn drawn(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
-    shell.update(cx, |s, _| s.is_drawn(s.asked));
+    frames(cx);
+    assert!(shell.update(cx, |s, _| s
+        .asking
+        .as_ref()
+        .is_some_and(|a| a.ready.is_some())));
 }
 
 /// All that a screen reader has of the window in English, of which nothing may be Chinese.
@@ -500,6 +512,22 @@ fn what_was_done_is_not_read_out_on_another_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| s.go(Page::Privacy, window, cx));
     assert_eq!(said(cx), "");
+
+    // The same once more is something new, though nobody has dismissed what was said of the one before. Another program only sees
+    // that by another text.
+    let mut before = String::new();
+    for _ in 0..3 {
+        shell.update(cx, |s, cx| {
+            s.is_done(words::INFO_COPIED);
+            s.read_out(cx);
+        });
+        let now = said(cx);
+        assert_eq!(now.trim_end(), &*words::INFO_COPIED.text());
+        assert_ne!(now, before);
+        before = now;
+        cx.executor().advance_clock(NEWS_STAY * 2);
+        cx.run_until_parked();
+    }
 
     // What is done by then is not told of either, and how much there is of the log is asked for all the same.
     for (stays, done) in [(false, None), (true, Some(words::LOG_CLEARED.text()))] {

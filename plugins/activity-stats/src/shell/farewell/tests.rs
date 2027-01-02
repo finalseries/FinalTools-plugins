@@ -7,7 +7,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use super::*;
 use crate::disk::tests::Temp;
 use crate::disk::Step as Doing;
-use crate::shell::tests::{in_english, in_time};
+use crate::shell::tests::{frames, in_english, in_time};
 
 type Said = Rc<Cell<Option<bool>>>;
 
@@ -39,8 +39,15 @@ fn open(
     (this, cx, said)
 }
 
+#[track_caller]
+fn drawn(this: &Entity<Farewell>, cx: &mut VisualTestContext) {
+    frames(cx);
+    assert!(this.update(cx, |t, _| t.ready.is_some()));
+}
+
+#[track_caller]
 fn wait(this: &Entity<Farewell>, cx: &mut VisualTestContext) {
-    this.update(cx, |t, _| t.is_drawn());
+    drawn(this, cx);
     std::thread::sleep(READY + Duration::from_millis(20));
 }
 
@@ -84,7 +91,11 @@ fn enter_keeps_the_data_and_removes(cx: &mut TestAppContext) {
     let (this, cx, said) = open(folder.clone(), cx);
     assert_eq!(at(&this, cx), CANCEL);
     go_to(&this, cx, REMOVE);
-    this.update(cx, |t, _| t.is_drawn());
+    assert!(
+        this.update(cx, |t, _| t.ready.is_none()),
+        "nobody has seen it"
+    );
+    drawn(&this, cx);
     key(cx, "enter");
     assert_eq!(said.get(), None, "too early");
     wait(&this, cx);
@@ -101,7 +112,7 @@ fn another_key_does_not_make_an_early_press_count(cx: &mut TestAppContext) {
     let folder = Folder::new(temp.0.join("data"));
     let (this, cx, said) = open(folder, cx);
     go_to(&this, cx, REMOVE);
-    this.update(cx, |t, _| t.is_drawn());
+    drawn(&this, cx);
     cx.simulate_keystrokes("enter");
     std::thread::sleep(READY + Duration::from_millis(20));
     cx.simulate_keystrokes("a");

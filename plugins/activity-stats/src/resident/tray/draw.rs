@@ -259,6 +259,9 @@ pub unsafe fn draws(window: HWND, l: LPARAM) -> LRESULT {
         };
         // All of it is to be as it was found.
         let before = SaveDC(of.hDC);
+        if before == 0 {
+            return LRESULT(0);
+        }
         let is_chosen = of.itemState.0 & ODS_SELECTED.0 != 0;
         let brush = CreateSolidBrush(if is_chosen { CHOSEN } else { BEHIND });
         FillRect(of.hDC, &of.rcItem, brush);

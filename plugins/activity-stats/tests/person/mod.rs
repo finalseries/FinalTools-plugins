@@ -186,6 +186,16 @@ pub fn is_message_of(window: HWND, words: Word) -> bool {
     message_of(window).starts_with(words.split("{}").next().unwrap())
 }
 
+/// Whether the process is there. That nobody can say is not that it has ended.
+pub fn runs(process: HANDLE) -> bool {
+    // SAFETY: a handle that is none gives an error.
+    match unsafe { WaitForSingleObject(process, 0) } {
+        WAIT_TIMEOUT => true,
+        WAIT_OBJECT_0 => false,
+        other => panic!("{other:?}: {}", std::io::Error::last_os_error()),
+    }
+}
+
 pub fn process_of(window: HWND) -> u32 {
     let mut of = 0;
     // SAFETY: a number that outlives the call.
@@ -816,8 +826,7 @@ impl Person {
     }
 
     pub fn is_there(&self) -> bool {
-        // SAFETY: the handle lives.
-        unsafe { WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT }
+        runs(self.process)
     }
 
     pub fn run(&mut self) -> &mut Run {

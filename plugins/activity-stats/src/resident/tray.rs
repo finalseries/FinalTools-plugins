@@ -109,7 +109,12 @@ impl Tray {
                 ..Default::default()
             };
             RegisterClassW(&class);
-            TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+            // Without it nobody would hear that the taskbar was made anew, and that the icon is gone with it (AS-SAFE-17).
+            let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if taskbar == 0 {
+                return None;
+            }
+            TASKBAR.set(taskbar);
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 CLASS,

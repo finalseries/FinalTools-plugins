@@ -258,10 +258,16 @@ impl<H: Hands> Life<H> {
         }
         let mut told = run.map(|r| r.told).unwrap_or_default();
         let not_saved = Problem::NotSaved;
-        if let Some(at) = consent.told_not_saved {
-            if !told.iter().any(|(p, _)| *p == not_saved) {
-                told.push((not_saved, at));
-            }
+        // Either file may be the older one. The last time counts, if the clock has come to it.
+        let times = told.iter().filter(|(p, _)| *p == not_saved);
+        let times: Vec<_> = times
+            .map(|(_, at)| *at)
+            .chain(consent.told_not_saved)
+            .collect();
+        let last = times.iter().filter(|at| **at <= minute(clock)).max();
+        if let Some(at) = last.or(times.iter().max()) {
+            told.retain(|(p, _)| *p != not_saved);
+            told.push((not_saved, *at));
         }
         // Whether there are these is known by now. Of the others it shows later.
         told.retain(|(p, _)| {
@@ -450,7 +456,10 @@ impl<H: Hands> Life<H> {
                 }
                 // To somebody who was asked before it is no answer.
                 if std::mem::take(&mut self.now.welcome) {
+                    // They may have agreed once, and that the file still says so must not count when this cannot be kept in it.
+                    self.run.paused = true;
                     self.save(File::State);
+                    self.save(File::Run);
                 }
             }
             ToResident::Pause => self.switch_to(State::Paused),

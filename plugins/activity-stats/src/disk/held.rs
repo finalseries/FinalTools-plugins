@@ -45,7 +45,7 @@ fn leads_elsewhere() -> io::Error {
 }
 
 /// The path of what is open, without any way to another folder in it.
-fn place(of: &File) -> io::Result<PathBuf> {
+pub fn place(of: &File) -> io::Result<PathBuf> {
     let mut path = vec![0; 1 << 15];
     // SAFETY: the handle is open, and the buffer outlives the call.
     let long = unsafe {

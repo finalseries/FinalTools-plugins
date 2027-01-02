@@ -279,10 +279,11 @@ impl Shell {
         if std::mem::replace(&mut self.notices_are_long, is_long) != is_long {
             cx.notify();
         }
+        // Whatever comes of it, it is of this time only.
+        let read = std::mem::take(&mut self.controls.get_mut().read);
         let Some((region, at)) = self.controls.get_mut().arrived(window) else {
             return;
         };
-        let read = std::mem::take(&mut self.controls.get_mut().read);
         if !read && !window.last_input_was_keyboard() {
             return;
         }

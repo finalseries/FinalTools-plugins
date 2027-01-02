@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -331,13 +331,12 @@ pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     if !is(&|d| d.is_protected() && d.is_of_one(&account)) {
-        let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
-        let mut empty = true;
-        let is_ours = names.any(|n| {
-            empty = false;
-            own.iter().any(|o| n == *o)
-        });
-        if is_ours || empty {
+        // That it cannot be said what is in it is not that there is nothing.
+        let names = std::fs::read_dir(folder)?
+            .map(|e| Ok(e?.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let is_ours = names.iter().any(|n| own.iter().any(|o| n == *o));
+        if is_ours || names.is_empty() {
             restrict(&held, &wanted)?;
         }
     }
@@ -378,7 +377,10 @@ fn restrict(folder: &Held, to: &Descriptor) -> windows::core::Result<()> {
 
 /// One of the two pipes the other process of this program is spoken to by. It is taken out of its place, so that nothing else
 /// writes into it, and no program started from here holds it open.
+/// Only the first who asks gets it.
 pub fn take_pipe(of: STD_HANDLE) -> Option<File> {
+    static TAKES: Mutex<()> = Mutex::new(());
+    let _one = TAKES.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: the handle is the process's own, taken out of its place before the one `File` that closes it is made, also when
     // the last step fails.
     unsafe {
@@ -476,8 +478,9 @@ pub fn claim(name: &str, tells: bool) -> Instance {
         let taken = match CreateMutexW(Some(&attributes), false, &mutex) {
             Ok(mut mutex) => {
                 let taken = GetLastError() == ERROR_ALREADY_EXISTS;
-                if taken {
-                    // Or this one would be there itself for whoever comes next.
+                if taken || event.is_err() {
+                    // Or this one would be there itself for whoever comes next: one that is there already, or that nobody
+                    // could tell.
                     mutex.free();
                 }
                 taken
@@ -494,17 +497,17 @@ pub fn claim(name: &str, tells: bool) -> Instance {
                 Ok(()) => Instance::Told,
                 Err(_) => Instance::NotTold,
             }
-        } else {
+        } else if let Ok(event) = event {
             let (tx, rx) = channel();
-            if let Ok(event) = event {
-                let event = event.0 as usize;
-                std::thread::spawn(move || {
-                    while WaitForSingleObject(HANDLE(event as _), INFINITE) == WAIT_OBJECT_0
-                        && tx.send(()).is_ok()
-                    {}
-                });
-            }
+            let event = event.0 as usize;
+            std::thread::spawn(move || {
+                while WaitForSingleObject(HANDLE(event as _), INFINITE) == WAIT_OBJECT_0
+                    && tx.send(()).is_ok()
+                {}
+            });
             Instance::First(rx)
+        } else {
+            Instance::NotTold
         }
     }
 }
@@ -848,6 +851,19 @@ mod tests {
         assert!(matches!(claim(&name, false), Instance::Told));
         let short = std::time::Duration::from_millis(300);
         assert!(shown.recv_timeout(short).is_err());
+    }
+
+    #[test]
+    fn one_that_could_not_be_told_is_not_the_first() {
+        let name = format!("as-test-{}-deaf", std::process::id());
+        let event = HSTRING::from(format!(r"Local\{name}-{}-show", account().unwrap()));
+        // Something else has the name.
+        // SAFETY: the text lives through the call, and the handle is closed once.
+        let mut other = unsafe { CreateMutexW(None, false, &event) }.unwrap();
+        assert!(matches!(claim(&name, true), Instance::NotTold));
+        // SAFETY: as above.
+        unsafe { other.free() };
+        assert!(matches!(claim(&name, true), Instance::First(_)));
     }
 
     #[test]

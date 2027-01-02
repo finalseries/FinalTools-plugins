@@ -4,11 +4,13 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::disk::{held, Content, Folder};
+use crate::status::{Problem, State};
 
 /// The folder it is in.
 pub const FOLDER: &str = "log";
@@ -99,7 +101,8 @@ pub struct Summary {
 
 pub struct Log {
     folder: Folder,
-    file: Option<File>,
+    /// With where it is, whatever it was reached by.
+    file: Option<(File, PathBuf)>,
 }
 
 fn name(number: u64) -> String {
@@ -129,20 +132,24 @@ impl Log {
     /// The file to write to: the last one until it is full, then another, and the oldest go. It fails where the folder is a way
     /// to another, or others may read what is in it: nothing is written or removed there.
     fn file(&mut self) -> std::io::Result<&mut File> {
-        // The other process writes to it as well, and others may have been let in since the last line.
+        // The other process writes to it as well, and since the last line others may have been let in, or it was moved away.
         let goes_on = match &self.file {
-            Some(file) => file.metadata()?.len() < LENGTH && held::is_own(file)?,
+            Some((file, at)) => {
+                file.metadata()?.len() < LENGTH && held::is_own(file)? && held::place(file)? == *at
+            }
             None => false,
         };
         if !goes_on {
             self.file = None;
-            self.file = Some(match self.next() {
+            let file = match self.next() {
                 // The other process was faster.
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => self.next(),
                 next => next,
-            }?);
+            }?;
+            let at = held::place(&file)?;
+            self.file = Some((file, at));
         }
-        Ok(self.file.as_mut().expect("opened above"))
+        Ok(&mut self.file.as_mut().expect("opened above").0)
     }
 
     fn next(&self) -> std::io::Result<File> {
@@ -234,6 +241,53 @@ impl Log {
     }
 }
 
+/// Whether that is a number as it is written here, and one of these.
+fn is_in(value: &str, all: impl std::ops::RangeBounds<i64>) -> bool {
+    let number = value.parse::<i64>().ok();
+    number.is_some_and(|n| all.contains(&n) && n.to_string() == value)
+}
+
+/// As [`crate::time::text`] writes it.
+fn is_time(text: &str) -> bool {
+    const PARTS: [(usize, &str, i64, i64); 6] = [
+        (4, "-", 1970, 9999),
+        (2, "-", 1, 12),
+        (2, " ", 1, 31),
+        (2, ":", 0, 23),
+        (2, ":", 0, 59),
+        (2, "", 0, 59),
+    ];
+    let mut rest = text;
+    let fits = PARTS.iter().all(|(long, then, from, to)| {
+        let Some((digits, after)) = rest.split_at_checked(*long) else {
+            return false;
+        };
+        let is_digits = digits.bytes().all(|b| b.is_ascii_digit());
+        let is_it = is_digits && digits.parse().is_ok_and(|n| (*from..=*to).contains(&n));
+        let after = after.strip_prefix(then);
+        rest = after.unwrap_or_default();
+        is_it && after.is_some()
+    });
+    fits && rest.is_empty()
+}
+
+/// Whether `value` may be what an event of that name has under `key`.
+fn is_sound(kind: &str, key: &str, value: &str) -> bool {
+    match (kind, key) {
+        // It may be from before an update.
+        (_, "version") => {
+            value.split('.').count() == 3 && value.split('.').all(|n| is_in(n, 0..=999))
+        }
+        (_, "kept" | "there") => is_in(value, 0..=1),
+        (_, "page") => is_in(value, 0..=9),
+        (_, "is") => is_in(value, 0..State::ALL.len() as i64),
+        ("problem", "code") => Problem::ALL.iter().any(|p| p.code().to_string() == value),
+        ("not-written", "file") => is_in(value, 0..=2),
+        (_, "code") => is_in(value, i64::from(i32::MIN)..=i64::from(i32::MAX)),
+        _ => is_in(value, 0..=i64::from(u32::MAX)),
+    }
+}
+
 /// Whether a line is one that [`Event::line`] gives: a time, a name and numbers.
 pub fn is_line(line: &str) -> bool {
     const KINDS: [(&str, &[&str]); 14] = [
@@ -252,11 +306,9 @@ pub fn is_line(line: &str) -> bool {
         ("panic", &["file", "line"]),
         ("trial", &["n"]),
     ];
-    let is_number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let Some((time, what)) = line.split_once("Z ") else {
         return false;
     };
-    let is_time = time.len() == 19 && time.split(['-', ' ', ':']).all(is_number);
     let mut words = what.split(' ');
     let kind = words.next().unwrap_or_default();
     let Some((_, keys)) = KINDS.iter().find(|(k, _)| *k == kind) else {
@@ -264,19 +316,12 @@ pub fn is_line(line: &str) -> bool {
     };
     let has_keys = keys.iter().all(|key| {
         let of = words.next().and_then(|w| w.split_once('='));
-        of.is_some_and(|(k, value)| {
-            let is_sound = match *key {
-                // It may be from before an update.
-                "version" => value.split('.').count() == 3 && value.split('.').all(is_number),
-                _ => is_number(value.trim_start_matches('-')),
-            };
-            k == *key && is_sound
-        })
+        of.is_some_and(|(k, value)| k == *key && is_sound(kind, key, value))
     });
     // Only to make it long.
     let rest = words.collect::<String>();
     let is_done = rest.is_empty() || kind == "trial" && rest.bytes().all(|b| b == b'x');
-    is_time && has_keys && is_done
+    is_time(time) && has_keys && is_done
 }
 
 enum Ask {
@@ -404,13 +449,13 @@ mod tests {
         for n in 0..(20_000_000 / line) {
             log.write(Event::PageFailed(1), n as i64 * 1000);
         }
-        log.write(Event::PageFailed(77), 0);
+        log.write(Event::PageFailed(7), 0);
         let summary = log.summary().unwrap();
         assert!(summary.bytes <= 10_000_000, "{summary:?}");
         assert!(summary.bytes > 8_000_000, "{summary:?}");
         assert_eq!(summary.files, FILES);
         let last = log.last().unwrap();
-        assert!(last.ends_with("page-failed page=77"));
+        assert!(last.ends_with("page-failed page=7"));
         assert_eq!(last.lines().count(), LAST);
         // Another process goes on where this one was.
         let mut log = Log::new(Folder::new(&temp.0));
@@ -538,6 +583,23 @@ mod tests {
         assert_eq!(count(), 3, "nor is another made");
     }
 
+    /// It is still a file of this account's alone then, and nothing would ever remove it.
+    #[test]
+    fn what_was_moved_away_is_not_gone_on_with() {
+        let temp = Temp::new();
+        let (log, other) = (temp.0.join("log"), temp.0.join("other"));
+        std::fs::create_dir(&log).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let mut of = Log::new(Folder::new(&log));
+        of.write(Event::Started(false), 0);
+        let was = std::fs::read(log.join(name(1))).unwrap();
+        std::fs::rename(log.join(name(1)), other.join(name(1))).unwrap();
+        of.write(Event::Ended, 0);
+        assert_eq!(std::fs::read(other.join(name(1))).unwrap(), was);
+        assert!(of.last().unwrap().ends_with("ended"));
+        assert_eq!(of.last().unwrap().lines().count(), 1);
+    }
+
     /// The two processes of the program do so.
     #[test]
     fn two_that_write_at_once_do_not_write_over_each_other() {
@@ -566,7 +628,7 @@ mod tests {
             Event::WindowEndedByForce,
             Event::PageFailed(3),
             Event::State(1),
-            Event::Problem(7, true),
+            Event::Problem(Problem::ALL[0].code(), true),
             Event::NotWritten(0, 112),
             Event::FrameNotSaved(5),
             Event::Panic(source(r"C:\Users\somebody\src\a.rs"), 12),
@@ -583,6 +645,18 @@ mod tests {
             "2026-12-28 09:30:05Z state",
             r"2026-12-28 09:30:05Z panic at=C:\Users\somebody\a.rs:1",
             "2026-12-28 09:30:05Z panic file=somebody/a.rs line=1",
+            // Somebody's number, such as that of a telephone or an account.
+            "1234567890123456789Z ended",
+            "2026-13-28 09:30:05Z ended",
+            "2026-12-28 09:30:60Z ended",
+            "2026-12-28 09-30-05Z ended",
+            "2026-12-28 09:30:05 Z ended",
+            "2026-12-28 09:30:05Z state is=8613800138000",
+            "2026-12-28 09:30:05Z problem code=9999 there=1",
+            "2026-12-28 09:30:05Z not-written file=0 code=8613800138000",
+            "2026-12-28 09:30:05Z panic file=8613800138000 line=1",
+            "2026-12-28 09:30:05Z page-failed page=007",
+            "2026-12-28 09:30:05Z started version=1.2.13800138000 kept=1",
             "somebody was hereZ ended",
         ] {
             assert!(!is_line(line), "{line}");

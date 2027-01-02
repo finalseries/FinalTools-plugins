@@ -292,7 +292,7 @@ impl Shell {
             )
             .child(faced(shown, Kind::Main, colors))
         });
-        let attention = self.attention().filter(|_| !is_low);
+        let attention = if is_low { None } else { self.attention() };
         let end = (!is_low).then(|| self.end_button(cx));
         let is = div()
             .id("state")
