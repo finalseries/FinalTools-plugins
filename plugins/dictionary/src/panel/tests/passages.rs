@@ -509,3 +509,57 @@ fn all_of_it_is_in_english_too() {
     let all = serde_json::to_string(&page).unwrap();
     assert!(!all.contains(crate::terms::han), "{all}");
 }
+
+#[test]
+fn what_an_earlier_program_still_tells_is_not_taken_for_the_next_ones() {
+    let mut desk = claude();
+    desk.chose(SENTENCE);
+    let first = desk.started()[0].number;
+    // Closed in the middle of it, and opened again at once.
+    desk.chose(SENTENCE);
+    let started = desk.started();
+    assert_eq!(started.len(), 2);
+    assert_ne!(started[1].number, first);
+    assert!(!desk.rig.panel.told(first, Told::Words("旧的".into())));
+    assert!(!desk.rig.panel.told(first, Told::Lost(Lost::SignedOut)));
+    desk.says("失败的请求可以放心重试。");
+    assert_eq!(desk.reads("said0"), "失败的请求可以放心重试。");
+}
+
+#[test]
+fn another_chosen_in_the_settings_meanwhile_leaves_nothing_hanging() {
+    let mut desk = Desk::having(&[Who::Claude, Who::ChatGpt], &Kept::default());
+    desk.settings();
+    desk.chose(SENTENCE);
+    desk.says("失败");
+    desk.set("by", Value::Chosen("program.chatgpt".into()));
+    desk.set("by", Value::Chosen("program.claude".into()));
+    // Nobody is at it any more, and Enter asks again.
+    assert!(desk.actions()[0].enabled);
+    assert_eq!(desk.questions().len(), 1);
+    desk.enter();
+    assert_eq!(desk.questions().len(), 2);
+    desk.says("失败的请求可以放心重试。");
+    desk.told(Told::Done);
+    assert_eq!(desk.reads("said0"), "失败的请求可以放心重试。");
+}
+
+#[test]
+fn a_program_that_waits_has_no_say_in_what_an_api_was_asked() {
+    let mut desk = claude();
+    desk.settings();
+    desk.set("key.gemini", Value::Text("AIzaSy0123456789".into()));
+    desk.text(SENTENCE);
+    let waits = desk.started().last().unwrap().number;
+    desk.act("by.key.gemini");
+    assert!(desk.questions().is_empty());
+    assert!(!desk.rig.panel.told(waits, Told::Lost(Lost::SignedOut)));
+    desk.take();
+    assert!(!desk.actions()[0].enabled, "the API is still at it");
+
+    // Without its key it is nobody to ask.
+    desk.set("key.gemini", Value::Text(String::new()));
+    assert!(desk.reads("under").contains("Claude"));
+    desk.enter();
+    assert_eq!(desk.questions().len(), 1);
+}

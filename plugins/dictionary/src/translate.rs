@@ -160,7 +160,7 @@ impl Ask {
     pub fn shape(&self) -> Shape {
         let long = self.text.chars().count();
         // It would be taken for the line between two parts.
-        if self.text.contains(BETWEEN) {
+        if self.text.lines().any(|line| is_between(line.trim())) {
             return Shape::Plain;
         }
         match self.way {
@@ -225,6 +225,11 @@ pub struct Said {
     pub words: Vec<Word>,
 }
 
+/// Whether `line` is [`BETWEEN`], which a model may make shorter or longer.
+fn is_between(line: &str) -> bool {
+    line.len() >= 3 && line.chars().all(|c| c == '=')
+}
+
 /// `done`: no more will come.
 pub fn read(shape: Shape, answer: &str, done: bool) -> Said {
     if shape == Shape::Plain {
@@ -236,12 +241,11 @@ pub fn read(shape: Shape, answer: &str, done: bool) -> Said {
             words: Vec::new(),
         };
     }
-    let between = |line: &str| line.len() >= 3 && line.chars().all(|c| c == '=');
     let mut parts = vec![String::new()];
     let mut lines = answer.lines().peekable();
     while let Some(line) = lines.next() {
         let bare = line.trim();
-        if between(bare) {
+        if is_between(bare) {
             parts.push(String::new());
         } else if done
             || lines.peek().is_some()
@@ -350,8 +354,10 @@ mod tests {
         let long = ask(&"明天的会改到三点。".repeat(50), Way::Away, Lang::Chinese);
         assert_eq!(long.shape(), Shape::Plain);
         // The sign between two parts is in the text itself.
-        let signs = ask("标题\n=====\n明天的会改到三点", Way::Away, Lang::Chinese);
-        assert_eq!(signs.shape(), Shape::Plain);
+        for sign in ["=====", "===", " ======== "] {
+            let text = format!("标题\n{sign}\n明天的会改到三点");
+            assert_eq!(ask(&text, Way::Away, Lang::Chinese).shape(), Shape::Plain);
+        }
 
         let home = ask("It is safe to retry.", Way::Home, Lang::Chinese);
         assert_eq!(home.shape(), Shape::Words(Tongue::English));

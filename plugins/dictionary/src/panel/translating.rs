@@ -120,6 +120,8 @@ impl Panel {
         let (chosen, instead) = (self.chosen(), self.talk.instead);
         let ways = chosen.ways(programs);
         let by = chosen.by(programs);
+        // Its key may have been taken away since.
+        let instead = instead.filter(|one| ways.contains(one));
         (ways, by.and(instead).or(by))
     }
 
@@ -289,11 +291,23 @@ impl Panel {
         self.talk.tone = 0;
     }
 
+    /// Ends the program, and with it what it was asked: nobody would answer that any more.
+    fn end_line(&mut self) {
+        self.talk.line = None;
+        self.talk
+            .running
+            .take_if(|r| matches!(r.by, By::Program(_)));
+    }
+
     pub(super) fn closed_passage(&mut self) {
         self.drop_passage();
-        let Talk { programs, done, .. } = std::mem::take(&mut self.talk);
         // The numbers go on: one that was let go of may still have something to tell.
-        let number = self.talk.number;
+        let Talk {
+            programs,
+            done,
+            number,
+            ..
+        } = std::mem::take(&mut self.talk);
         self.talk = Talk {
             programs,
             done,
@@ -320,11 +334,11 @@ impl Panel {
     pub(super) fn tend_passage(&mut self) {
         let by = self.ways().1.filter(|_| self.open);
         let Some(By::Program(who)) = by else {
-            self.talk.line = None;
+            self.end_line();
             return;
         };
         if self.talk.line.as_ref().is_some_and(|line| line.who != who) {
-            self.talk.line = None;
+            self.end_line();
         }
         let wanted = matches!(self.page(), Page::Passage { .. });
         if wanted && self.talk.line.is_none() && self.talk.broken != Some(who) {
@@ -372,6 +386,7 @@ impl Panel {
                 let Some(own) = self.kept.translate.key(who).map(String::from) else {
                     return;
                 };
+                self.talk.line = None;
                 let question = format!("{}\n\n{question}", translate::MANNER);
                 let body = api::request(who, translate::model(who), &[], &question);
                 let request = self.begin(Job::Translate(key.0.clone(), by));
@@ -398,7 +413,7 @@ impl Panel {
         if let Some(key) = self.ask_for() {
             self.talk.done.retain(|(of, _)| *of != key);
             // It remembers what it said, and would say that again.
-            self.talk.line = None;
+            self.end_line();
             self.translate();
         }
     }
