@@ -66,7 +66,7 @@ impl Make {
     /// Whether it is the same game, in whatever edition.
     fn is_like(&self, other: &Make) -> bool {
         // Without a code one of them may have been changed by somebody.
-        let by_name = || self.title().is_some() && self.title() == other.title();
+        let by_name = || self.title().is_some_and(|name| other.title() == Some(name));
         self.is_by_code(other).unwrap_or_else(by_name)
     }
 
