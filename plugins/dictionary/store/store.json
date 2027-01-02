@@ -1,6 +1,6 @@
 {
   "version": "0.5.0",
-  "released": "2027-01-02",
+  "released": "2027-01-03",
   "summary": "复制一句话或一个词，呼出就能翻译",
   "category": "ask",
   "online": true,
@@ -23,7 +23,7 @@
   "news": {
     "kind": "feature",
     "since": "0.5.0",
-    "date": "2027-01-02",
+    "date": "2027-01-03",
     "title": "复制一句话，回车就翻译",
     "lead": "「查词」现在叫「翻译」，整句话也能译。",
     "cover": {
