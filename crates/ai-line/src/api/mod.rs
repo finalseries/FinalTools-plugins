@@ -9,7 +9,7 @@ mod responses;
 pub use anthropic::parts;
 
 use ft_plugin_guest::core::protocol::Header;
-use lang::{tr, trf};
+use lang::{tr, trf, Spoken, Text};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use crate::shot::{Asked, Shot};
 use crate::who::Who;
-use lang::Spoken;
 
 /// A question that was answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -106,6 +105,23 @@ enum Refusal {
 /// A key goes into an HTTP header, so it is printable ASCII without spaces.
 pub fn key_ok(key: &str) -> bool {
     (8..=512).contains(&key.len()) && key.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+/// Why `key` cannot be one for `who`.
+pub fn key_fault(who: Who, key: &str) -> Option<Spoken> {
+    match Who::of_key(key) {
+        Some(other) if other != who => Some(Spoken::of(|| trf!(
+            "这是 {}；这里要填 {}",
+            "This looks like your {}. Enter your {} here instead.",
+            other.key_name(),
+            who.key_name()
+        ))),
+        _ if key_ok(key) => None,
+        _ => Some(Text::new(
+            "这不像一个密钥：不能有空格和中文，至少 8 个字符",
+            "This doesn’t look like an API key. A key has at least 8 characters, no spaces, and only English letters, numbers, and symbols."
+        ).into()),
+    }
 }
 
 pub fn endpoint(who: Who) -> &'static str {

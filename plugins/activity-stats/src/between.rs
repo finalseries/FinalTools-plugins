@@ -47,6 +47,17 @@ pub enum ToResident {
     Stay,
     /// The person has read how the program ended the last time.
     Read,
+    /// The person has read what could not be saved the last time.
+    ReadLost,
+    /// The person has that copy put in the place of what cannot be used, or begins anew.
+    Choose(Option<u64>),
+    /// The person has read where the old ones are.
+    ReadKept,
+    /// The person says that the clock is right.
+    ClockIsRight,
+    /// The answers to what is asked when something would be lost: to go on, or to end all the same.
+    Return,
+    Abandon,
     /// The person closes the window, which is an answer to the first page, too (AS-REQ-104).
     Closes,
     /// The person ends all of it.

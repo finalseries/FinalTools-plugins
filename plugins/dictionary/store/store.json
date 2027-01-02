@@ -1,76 +1,146 @@
 {
-  "version": "0.4.0",
-  "released": "2027-01-01",
-  "summary": "复制英文或日语词，呼出就看到意思",
+  "version": "0.5.0",
+  "released": "2027-01-02",
+  "summary": "复制一句话或一个词，呼出就能翻译",
   "category": "ask",
   "online": true,
   "features": [
-    "复制英文词再打开 FinalTools，第一行就是音标和意思；直接打一个英文词也行",
-    "日语也能查：食べました 会还原成 食べる，附假名、声调和意思",
-    "打「fy 单词」看意思、音标和例句，按 Enter 听发音，英音美音都有",
-    "打「fy 无处不在」找英文怎么说，按 Ctrl+J 换成日语，选好按 Enter 贴回原来的窗口",
-    "代码里的名字会拆开查：user_quota_exceeded 会查 quota 和 exceed",
-    "本机带 18 万条英文词和短语、3 万个日语词，断网也能查",
-    "FinalTools 用英文界面时可以查中文：爱 → ài, to love；打 love 列出中文说法和拼音，断网也能查",
-    "按 Ctrl+S 收藏，可以导出成表格，用 Excel 或 Anki 打开"
+    "复制一句话再打开 FinalTools，按 Enter 就翻译，不用选语言：外文译成中文，中文译成英文",
+    "译成外文时有一般、随意一点、正式一点三种语气，选好按 Enter 贴回原处",
+    "按 Ctrl+J 换成日语或别的常用语言，共 16 种，在设置里勾",
+    "译成中文时，下面列出句子里的难词，点一下看词典",
+    "复制一个英文或日语词，第一行就是读音和意思；打「tr」加空格和单词，还能看例句、听发音",
+    "中文也能找外文：打「tr 无处不在」列出英文说法，按 Ctrl+J 换成日语",
+    "本机带 18 万条英文词和短语、3 万个日语词，查词断网也能用；代码里的名字会拆开查",
+    "按 Ctrl+S 收藏单词，可以导出成表格，用 Excel 或 Anki 打开"
   ],
   "changes": [
-    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
+    "「查词」改名叫「翻译」，能翻译整句话了；收藏和查过的词都还在",
+    "复制一句话再打开 FinalTools，第一行就是翻译，按 Enter 才发送",
+    "译成外文时有三种语气可选；译成中文时列出难词",
+    "关键字改成「tr」、「翻译」或「translate」，不再用「fy」"
   ],
   "news": {
-    "kind": "new",
-    "since": "0.1.0",
-    "date": "2026-12-31",
-    "title": "复制一个词，意思就来了",
-    "lead": "复制英文或日语词，再打开 FinalTools，第一行就是意思。",
+    "kind": "feature",
+    "since": "0.5.0",
+    "date": "2027-01-02",
+    "title": "复制一句话，回车就翻译",
+    "lead": "「查词」现在叫「翻译」，整句话也能译。",
     "cover": {
       "file": "news-cover.png",
       "background": "#21466B",
       "ink": "light"
     },
+    "points": [
+      "外文译成中文，中文译成外文",
+      "三种语气，选好贴回原处",
+      "按 Enter 才会发送"
+    ],
+    "before": "只能查一个词；翻译一句话，要用别的工具。",
+    "now": "复制一句话，打开 FinalTools，按 Enter。",
+    "sections": [
+      {
+        "title": "写给别人的话",
+        "text": "复制你写的中文，按 Enter，译成英文的三种语气：一般、随意一点、正式一点。选一个再按 Enter，就贴回原处。",
+        "shot": "sentence.png"
+      },
+      {
+        "title": "看懂外文",
+        "text": "复制一句外文，会自己认出来，译成中文。下面列出句子里的难词，点一下看词典。",
+        "shot": "reading.png"
+      },
+      {
+        "title": "换成别的语言",
+        "text": "译好以后按 Ctrl+J，就换成下一种常用语言，下次也记得。常用语言在设置里勾，共 16 种。"
+      },
+      {
+        "title": "谁来翻译",
+        "text": "用你电脑上登录的 Claude、ChatGPT 或 Grok，也可以用自己的 API 密钥，在设置里换。按 Enter 才发送，只发给你选的那一家。"
+      }
+    ],
+    "steps": [
+      "复制一句话",
+      "打开 FinalTools，在第一行按 Enter",
+      "再按 Enter，贴回或复制译文"
+    ],
+    "requires": "FinalTools 0.19.0 或更新；登录过 Claude Code、Codex 或 Grok CLI，或有 API 密钥",
     "en": {
-      "title": "Copy a word, see what it means",
-      "lead": "Copy a Chinese or Japanese word, open FinalTools, and its meaning is on the first line."
+      "title": "Copy a sentence, press Enter, it’s translated",
+      "lead": "Dictionary is now Translate, and it does whole sentences.",
+      "points": [
+        "From and into other languages",
+        "Three tones, pasted where you were",
+        "Sent only when you press Enter"
+      ],
+      "before": "It only looked up words. A whole sentence needed another tool.",
+      "now": "Copy a sentence, open FinalTools, and press Enter.",
+      "sections": [
+        {
+          "title": "Write to other people",
+          "text": "Copy what you wrote and press Enter for three versions: neutral, casual, and formal. Pick one and press Enter again to paste it where you were."
+        },
+        {
+          "title": "Read what they wrote",
+          "text": "Copy a sentence in another language. It’s recognized and put into English, with the harder Chinese or Japanese words listed below. Click one to look it up."
+        },
+        {
+          "title": "Switch languages",
+          "text": "Press Ctrl+J to go to your next usual language. It’s remembered for next time. Choose from 16 languages in settings."
+        },
+        {
+          "title": "Who translates",
+          "text": "Claude, ChatGPT, or Grok as signed in on your PC, or your own API key. Change it in settings. Text goes only to the one you chose, when you press Enter."
+        }
+      ],
+      "steps": [
+        "Copy a sentence",
+        "Open FinalTools and press Enter on the first line",
+        "Press Enter again to paste or copy the translation"
+      ],
+      "requires": "FinalTools 0.19.0 or later, and Claude Code, Codex, or Grok CLI signed in, or an API key"
     }
   },
-  "needs": "第一行直接看意思、贴回原窗口，要 FinalTools 0.19.0 或更新；直接打日语、用英文界面，要比 0.20.0 新的版本。旧版打「fy」照样能查",
-  "network": "例句、发音、新词和中文找外文会把要查的词发给有道词典；在设置里关掉「联网查词」就不发送",
+  "needs": "翻译句子要登录过 Claude Code、Codex 或 Grok CLI，或有 API 密钥；查词不用。FinalTools 0.19.0 或更新，直接打日语、用英文界面要 0.21.0",
+  "network": "按 Enter 后，句子发给翻译它的那一家（Anthropic、OpenAI、xAI 或 Google）；例句、发音、新词和中文找外文会把那个词发给有道词典。两样都能在设置里关掉",
   "running": "关掉面板就停止，不在后台运行",
-  "cost": "免费，不用账号",
-  "note": "不是有道的产品。用的是有道网站的接口，万一停了，本机的词照样能查",
+  "cost": "扩展免费。翻译句子算在你的 Claude、ChatGPT 或 Grok 订阅里，用 API 密钥时另外计费；查词不用账号",
+  "note": "不是有道、Anthropic、OpenAI、xAI 或 Google 的产品。有道的接口万一停了，本机的词照样能查",
   "shots": [
+    { "file": "sentence.png", "title": "三种语气，选一个贴回去" },
+    { "file": "reading.png", "title": "看懂外文，难词列在下面" },
     { "file": "word.png", "title": "意思、音标和例句" },
     { "file": "chinese.png", "title": "中文找英文，选好贴回去" },
-    { "file": "japanese.png", "title": "日语词的假名、声调和意思" },
-    { "file": "code.png", "title": "代码里的名字拆开查" },
-    { "file": "saved.png", "title": "最近查过的和收藏的" }
+    { "file": "japanese.png", "title": "日语词的假名、声调和意思" }
   ],
   "en": {
-    "summary": "Copy a Chinese or Japanese word, open FinalTools, and see what it means",
+    "summary": "Copy a sentence or a word, open FinalTools, and translate it",
     "features": [
-      "Copy a Chinese word, then open FinalTools: the first line shows its pinyin and what it means. You can also just type the word",
-      "Japanese works too: 食べました is traced back to 食べる, with its kana, pitch accent, and meaning",
-      "Type “fy” and a Chinese or Japanese word for its meanings and examples. Press Enter to hear it",
-      "Type “fy” and an English word to list the Chinese for it, with pinyin. Press Enter to paste your choice into the window you came from",
-      "Names in code are taken apart: user_quota_exceeded looks up quota and exceed",
-      "Works offline with 180,000 English words and phrases, 30,000 Japanese words, and a Chinese–English dictionary",
-      "Show the full entry of an English word for its phonetics, its meanings in Chinese, and examples. Hear it in British or American English",
+      "Copy a sentence, open FinalTools, and press Enter. There’s no language to pick: other languages go into English, and English goes into Chinese",
+      "Going into another language, you get a neutral, a casual, and a formal version. Press Enter to paste your choice where you were",
+      "Press Ctrl+J for Japanese or another of your usual languages. Choose from 16 in settings",
+      "Going from Chinese or Japanese into English, the harder words are listed below. Click one to look it up",
+      "Copy a Chinese or Japanese word, and the first line shows how it’s said and what it means. Type “tr”, a space, and a word for examples and audio",
+      "Type “tr” and an English word to list the Chinese for it, with pinyin",
+      "Looking up words works offline, with 180,000 English words and phrases, 30,000 Japanese words, and a Chinese–English dictionary. Names in code are taken apart",
       "Press Ctrl+S to star a word. Export your starred words as a table for Excel or Anki"
     ],
     "changes": [
-      "Now in English, whenever FinalTools is"
+      "Dictionary is now called Translate and does whole sentences. Your starred and recent words are still here",
+      "Copy a sentence and open FinalTools: translating it is the first line, and it’s sent only when you press Enter",
+      "Three tones going into another language, and the harder words listed going into English",
+      "The keyword is now “tr” or “translate”, no longer “fy”"
     ],
-    "needs": "The first line and pasting back need FinalTools 0.19.0 or later. Typing Chinese or Japanese directly and the English interface need a version newer than 0.20.0. In earlier versions, “fy” still works",
-    "network": "For examples, audio, and words that aren’t on this PC, the word you look up is sent to Youdao Dictionary. Turn off “Look up words online” in settings to send nothing",
+    "needs": "For sentences, Claude Code, Codex, or Grok CLI signed in, or an API key. FinalTools 0.19.0 or later, or 0.21.0 for the English interface and for typing Chinese or Japanese directly",
+    "network": "On Enter, a sentence goes to Anthropic, OpenAI, xAI, or Google, whichever you use. For examples, audio, and words not on this PC, the word goes to Youdao Dictionary. Both can be turned off in settings",
     "running": "Stops when you close the panel. It doesn’t run in the background",
-    "cost": "Free, with no account",
-    "note": "Not a Youdao product. It uses the Youdao website’s interface. If that ever stops working, the words on this PC still do",
+    "cost": "The extension is free. Sentences count toward your Claude, ChatGPT, or Grok plan, or are billed to your API key. Looking up words needs no account",
+    "note": "Not a product of Youdao, Anthropic, OpenAI, xAI, or Google. If Youdao’s interface ever stops working, the words on this PC still do",
     "shots": [
+      { "file": "sentence-en.png", "title": "Three tones. Pick one and paste it" },
+      { "file": "reading-en.png", "title": "Read it, with the harder words below" },
       { "file": "word-en.png", "title": "Find the Chinese, then paste it back" },
       { "file": "chinese-en.png", "title": "Pinyin and meaning in Chinese" },
-      { "file": "japanese-en.png", "title": "Kana, pitch accent, and meaning in Japanese" },
-      { "file": "code-en.png", "title": "Names in code are taken apart" },
-      { "file": "saved-en.png", "title": "Words you looked up and starred" }
+      { "file": "japanese-en.png", "title": "Kana, pitch accent, and meaning in Japanese" }
     ]
   }
 }

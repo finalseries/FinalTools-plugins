@@ -17,12 +17,12 @@ use lang::{tr, trf, Lang};
 use super::kept::Way;
 use super::{looks, Asked, Asking, By, Panel, Past, Talk, AUTO, STOPPED, WHAT};
 use crate::answer;
-use crate::api::Turn;
 use crate::app::{Step, Why};
-use crate::cli::{self, Offer};
 use crate::route::Route;
-use crate::shot::Shot;
-use crate::who::Who;
+use ai_line::api::Turn;
+use ai_line::cli::{self, Offer};
+use ai_line::shot::Shot;
+use ai_line::who::Who;
 
 /// Characters of a question as the name of its talk, more than there is room for.
 const MAX_NAME: usize = 40;

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::api::parts;
 
-use super::{command_in, manner, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
+use super::{command_in, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
 
 /// Its own word for the model that is fast and good enough for a question in passing.
 pub const MODEL: &str = "sonnet";
@@ -21,6 +21,12 @@ pub fn start(program: &Path, folder: &Path, wish: &Wish) -> Option<(Command, Box
     } else {
         &wish.model
     };
+    // No name at all is none of them.
+    let tools = if wish.task.searches() {
+        "WebSearch"
+    } else {
+        ""
+    };
     let mut command = command_in(program, folder);
     command
         .args(["-p", "--verbose", "--no-session-persistence"])
@@ -30,11 +36,11 @@ pub fn start(program: &Path, folder: &Path, wish: &Wish) -> Option<(Command, Box
             "stream-json",
             "--include-partial-messages",
         ])
-        // None of the person's servers, hooks and rules, and no tool but the one that searches.
+        // None of the person's servers, hooks and rules, and no tool but the one that searches, if any.
         .args(["--strict-mcp-config", "--setting-sources", ""])
-        .args(["--tools", "WebSearch", "--allowedTools", "WebSearch"])
+        .args(["--tools", tools, "--allowedTools", tools])
         .args(["--model", model, "--effort", wish.effort()])
-        .args(["--system-prompt", &manner(), "--settings"])
+        .args(["--system-prompt", &wish.task.manner(), "--settings"])
         .arg(settings)
         .env("DISABLE_AUTOUPDATER", "1")
         .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0")

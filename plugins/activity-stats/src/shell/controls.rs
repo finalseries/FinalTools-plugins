@@ -27,6 +27,8 @@ pub enum Region {
     Notices,
     Page,
     Question,
+    /// What is chosen from in a question, above its answers.
+    Choices,
 }
 
 struct Seen {
@@ -171,7 +173,7 @@ pub enum Kind {
 impl Shell {
     /// Those behind a question are not reached by the keyboard, or a screen reader, while there is one.
     pub(super) fn is_reached(&self, region: Option<Region>) -> bool {
-        self.asking.is_none() || region == Some(Region::Question)
+        self.asking.is_none() || matches!(region, Some(Region::Question | Region::Choices))
     }
 
     /// What is put into it can be pressed, with a pointer, the keyboard or a screen reader.

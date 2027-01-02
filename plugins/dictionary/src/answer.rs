@@ -5,6 +5,7 @@ use ft_plugin_guest::core::protocol::Answer;
 
 use crate::kinds::{Accent, Asked, Entry, Lang, Tongue};
 use crate::panel::gist;
+use crate::translate::{By, Into};
 use crate::{chinese, japanese, terms, view};
 
 /// What Enter does on the row of a word that is here.
@@ -58,6 +59,35 @@ pub fn answer(
             ..Answer::default()
         }),
         _ => None,
+    }
+}
+
+/// The row of a passage: what it is put into, and by whom if there is anybody.
+pub fn passage(to: Into, by: Option<By>, lang: Lang) -> Answer {
+    let name = to.name(lang);
+    let (text, enter) = match by.map(|by| by.who().name()) {
+        Some(who) => (
+            lang.say(
+                format!("按 Enter 交给 {who} 翻译"),
+                format!("Press Enter to translate with {who}"),
+            ),
+            lang.say("翻译", "Translate"),
+        ),
+        None => (
+            lang.say(
+                "还没有能翻译句子的 AI，按 Enter 看怎么设置",
+                "No AI to translate sentences yet. Press Enter to see how to set one up",
+            )
+            .into(),
+            lang.say("怎么设置", "Set Up"),
+        ),
+    };
+    Answer {
+        title: lang.say(format!("翻译成{name}"), format!("Translate into {name}")),
+        text,
+        enter: enter.into(),
+        offer: true,
+        ..Answer::default()
     }
 }
 

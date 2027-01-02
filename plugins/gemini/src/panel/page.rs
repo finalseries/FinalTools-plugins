@@ -242,7 +242,7 @@ impl Panel {
             ("key", Some(who), Value::Text(key)) => {
                 let key = key.trim();
                 if !key.is_empty() {
-                    key_fault(who, key).map_or(Ok(()), |fault| Err(fault.to_string()))?;
+                    api::key_fault(who, key).map_or(Ok(()), |fault| Err(fault.to_string()))?;
                 }
                 self.set_key(who, key.into());
                 let talk = &mut self.talks[who as usize];

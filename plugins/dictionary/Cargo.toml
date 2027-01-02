@@ -1,11 +1,11 @@
 [package]
 name = "dictionary"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "查词, the FinalTools plug-in: what an English or Japanese word means, how it is said, and either for a Chinese one. In English, what a Chinese word means."
+description = "翻译, the FinalTools plug-in: what an English or Japanese word means, how it is said, either for a Chinese one, and a whole sentence in another language."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `dictionary.exe`.
 [[bin]]
@@ -13,6 +13,7 @@ name = "dictionary-plugin"
 path = "src/main.rs"
 
 [dependencies]
+ai-line = { path = "../../crates/ai-line", version = "0.1.0" }
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 lang = { path = "../../crates/lang", version = "0.1.0" }
 # The words that come with the plug-in are deflated in pieces.

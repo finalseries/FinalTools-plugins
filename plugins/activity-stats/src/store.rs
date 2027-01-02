@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::disk::{Content, Folder};
-use crate::status::{Broken, Problem, Settings, State};
+use crate::status::{Broken, Problem, Settings, Span, State};
 
 pub const STATE: &str = "state.json";
 pub const SETTINGS: &str = "settings.json";
@@ -90,6 +90,9 @@ pub struct Consent {
     /// When they were told that how far the program got cannot be written, as that cannot be in the file it is of.
     #[serde(default)]
     pub told_not_saved: Option<i64>,
+    /// Something was recorded once. When it is not there at a start, that is not the first one (AS-EDGE-208).
+    #[serde(default)]
+    pub had_stats: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +118,9 @@ pub struct Run {
     /// What the person has not read yet of how it ended before (AS-REQ-129).
     #[serde(default)]
     pub broken: Option<Broken>,
+    /// From when to when something could not be saved when it ended, until the person has read of it (AS-EDGE-203).
+    #[serde(default)]
+    pub lost: Option<Span>,
     /// When the person was told of each problem there still is (AS-REQ-114), without the seconds as well.
     #[serde(default)]
     pub told: Vec<(Problem, i64)>,
@@ -244,7 +250,7 @@ impl Kept {
 }
 
 /// Why something could not be written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
     Full,
     Denied,
@@ -474,6 +480,7 @@ mod tests {
             told_staying: true,
             asked_to_stay: false,
             told_not_saved: Some(60_000),
+            had_stats: true,
         };
         let run = Run {
             login: Some("1-2".into()),
@@ -486,6 +493,7 @@ mod tests {
                 to: 60_000,
                 recorded: true,
             }),
+            lost: Some((0, 60_000)),
             told: vec![(Problem::NotSaved, 5)],
         };
         keeper.write(Job {

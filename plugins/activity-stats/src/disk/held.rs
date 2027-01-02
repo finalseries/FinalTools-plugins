@@ -189,6 +189,12 @@ fn itself(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Whether another program has it open and lets nobody remove it. Not when this account may not do that at all.
+pub fn is_busy(path: &Path) -> bool {
+    let busy = Some(ERROR_SHARING_VIOLATION.0 as i32);
+    itself(path).is_err_and(|e| e.raw_os_error() == busy)
+}
+
 /// Fails when a file is there in the place of a folder, or the other way round.
 fn to_delete(path: &Path, is_folder: bool) -> io::Result<File> {
     let file = itself(path)?;

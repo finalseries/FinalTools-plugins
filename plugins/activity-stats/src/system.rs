@@ -24,12 +24,13 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_HANDLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemInformation::{
-    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, OSVERSIONINFOW,
+    GetTickCount64, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, OSVERSIONINFOW,
 };
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
+use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::*;
@@ -552,6 +553,14 @@ pub fn screens() -> Vec<(u64, Screen)> {
     // SAFETY: the list outlives the call, and only `each` touches it meanwhile.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut all as isize)) };
     all
+}
+
+/// How long the computer has been on, in milliseconds, with the time it slept and without it. Nobody can set either.
+pub fn on_and_awake() -> (i64, i64) {
+    let mut awake = 0;
+    // SAFETY: the number outlives the call.
+    let (on, _) = unsafe { (GetTickCount64(), QueryUnbiasedInterruptTime(&mut awake)) };
+    (on as i64, (awake / 10_000) as i64)
 }
 
 /// The same point in time in the person's zone, as [`crate::time::text`] takes it.

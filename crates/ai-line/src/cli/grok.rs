@@ -6,13 +6,19 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use super::{command_in, manner, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
+use super::{command_in, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
 
 pub fn start(program: &Path, folder: &Path, wish: &Wish) -> Option<(Command, Box<dyn Tongue>)> {
     let profile = folder.join("grok-answer.md");
+    let tools = if wish.task.searches() {
+        "web_search"
+    } else {
+        // With none named it has all of them. This one only keeps a list for itself.
+        "todo_write"
+    };
     let text = format!(
-        "---\nname: answer\ndescription: Answers a question in a small panel.\ntools: web_search\n---\n{}\n",
-        manner()
+        "---\nname: answer\ndescription: Answers a question in a small panel.\ntools: {tools}\n---\n{}\n",
+        wish.task.manner()
     );
     std::fs::write(&profile, text).ok()?;
     let mut command = command_in(program, folder);

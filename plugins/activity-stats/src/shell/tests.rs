@@ -356,6 +356,133 @@ fn the_settings_are_asked_for(cx: &mut TestAppContext) {
     assert!(shell.update(cx, |s, _| s.colors().dark));
 }
 
+fn damaged(copies: &[u64]) -> Now {
+    let of = |number: &u64| Copied {
+        number: *number,
+        made: *number as i64 * 86_400_000,
+        days: *number,
+        keys: 1,
+        clicks: 20,
+        used: 3_700,
+    };
+    let mut now = agreed(State::Unable);
+    now.problems = vec![Problem::StatsDamaged];
+    now.stats.choice = Some(Choice {
+        copies: copies.iter().map(of).collect(),
+        failed: false,
+    });
+    now
+}
+
+/// AS-REQ-218, 219, AS-EDGE-209: what there is to choose, and nothing is done before that is confirmed.
+#[gpui::test]
+fn what_becomes_of_what_cannot_be_used_is_chosen(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(damaged(&[9, 5]), cx);
+    let does = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| {
+            s.notices()
+                .iter()
+                .flat_map(|n| n.does)
+                .copied()
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(does(cx), [Does::UseCopy, Does::StartAnew, Does::Later]);
+    press(&shell, cx, "stats-damaged-later");
+    assert_eq!(does(cx), [Does::Choose]);
+    press(&shell, cx, "stats-damaged-choose");
+
+    press(&shell, cx, "stats-damaged-use-copy");
+    let question = |cx: &mut VisualTestContext| asks(&shell, cx);
+    assert!(matches!(question(cx), Some(Question::UseCopy(all, 9)) if all.len() == 2));
+    assert_eq!(at(&shell, cx), controls::CANCEL);
+    key(cx, "enter");
+    assert_eq!((question(cx), stage.said()), (None, vec![]));
+    press(&shell, cx, "stats-damaged-use-copy");
+    press(&shell, cx, "copy-5");
+    assert!(matches!(question(cx), Some(Question::UseCopy(_, 5))));
+    wait(&shell, cx);
+    press(&shell, cx, controls::CONFIRM);
+    assert_eq!(stage.said(), [ToResident::Choose(Some(5))]);
+
+    press(&shell, cx, "stats-damaged-start-anew");
+    wait(&shell, cx);
+    press(&shell, cx, controls::CONFIRM);
+    assert_eq!(stage.said(), [ToResident::Choose(None)]);
+
+    // What was to be chosen from is there no more: nor is the question.
+    press(&shell, cx, "stats-damaged-start-anew");
+    tell(&shell, cx, agreed(State::Recording));
+    assert_eq!((question(cx), stage.said()), (None, vec![]));
+    tell(&shell, cx, damaged(&[]));
+    assert_eq!(does(cx), [Does::StartAnew, Does::Later]);
+}
+
+/// AS-REQ-213.
+#[gpui::test]
+fn who_would_lose_something_is_asked_and_goes_on_by_default(cx: &mut TestAppContext) {
+    let leaves = |from| {
+        let mut now = agreed(State::Recording);
+        now.leaves = Some((from, 120_000));
+        now
+    };
+    let stage = Stage::new();
+    // Also where the window comes up for it.
+    let (shell, cx) = stage.start(leaves(0), cx);
+    for by in ["enter", "escape"] {
+        tell(&shell, cx, leaves(0));
+        assert_eq!(asks(&shell, cx), Some(Question::Leave((0, 120_000))));
+        assert_eq!(at(&shell, cx), controls::CANCEL);
+        key(cx, by);
+        assert_eq!(asks(&shell, cx), None);
+        assert_eq!(stage.said(), [ToResident::Return], "{by}");
+        tell(&shell, cx, agreed(State::Recording));
+        assert_eq!(asks(&shell, cx), None);
+    }
+    tell(&shell, cx, leaves(0));
+    press(&shell, cx, controls::CONFIRM);
+    assert_eq!(stage.said(), [], "too early");
+    wait(&shell, cx);
+    press(&shell, cx, controls::CONFIRM);
+    assert_eq!(stage.said(), [ToResident::Abandon]);
+    // It was saved after all.
+    tell(&shell, cx, leaves(60_000));
+    assert!(asks(&shell, cx).is_some());
+    tell(&shell, cx, agreed(State::Recording));
+    assert_eq!((asks(&shell, cx), stage.said()), (None, vec![]));
+}
+
+#[gpui::test]
+fn what_is_told_of_the_statistics_is_answered(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let mut now = agreed(State::Recording);
+    now.problems = vec![Problem::StatsNotSaved, Problem::ClockDoubt];
+    now.lost = Some((0, 60_000));
+    now.stats.kept = Some("kept-1".into());
+    now.stats.unsaved = Some(60_000);
+    now.stats.why = Some(Failure::Full);
+    let (shell, cx) = stage.start(now, cx);
+    let all = shell.update(cx, |s, _| {
+        let all = s.notices();
+        all.iter()
+            .map(|n| n.whole().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    for part in [&*words::WHY_FULL.text(), &when(60_000), "data\\kept-1"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    for (name, says) in [
+        ("clock-doubt-clock-is-right", ToResident::ClockIsRight),
+        ("lost-dismiss", ToResident::ReadLost),
+        ("kept-dismiss", ToResident::ReadKept),
+    ] {
+        press(&shell, cx, name);
+        assert_eq!(stage.said(), [says]);
+    }
+}
+
 /// The answer that changes nothing is where the keyboard is, and the other one does not count at once (AS-SAFE-03).
 #[gpui::test]
 fn what_is_asked_is_not_done_by_mistake(cx: &mut TestAppContext) {
@@ -702,6 +829,20 @@ fn all_of_it_is_in_english(cx: &mut TestAppContext) {
         press(&shell, cx, "page-settings");
         press(&shell, cx, "log-clear");
         assert!(in_english(cx).contains("Clear the diagnostic log?"));
+        key(cx, "escape");
+        for (name, asks) in [
+            ("use-copy", "20 clicks, 1 hr 1 min"),
+            ("start-anew", "Start over?"),
+        ] {
+            tell(&shell, cx, damaged(&[9, 1]));
+            press(&shell, cx, &format!("stats-damaged-{name}"));
+            assert!(in_english(cx).contains(asks), "{name}");
+            key(cx, "escape");
+        }
+        let mut now = agreed(State::Recording);
+        now.leaves = Some((0, 60_000));
+        tell(&shell, cx, now);
+        assert!(in_english(cx).contains("Quit anyway?"));
     });
 }
 

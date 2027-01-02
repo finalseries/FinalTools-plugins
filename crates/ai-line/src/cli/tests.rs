@@ -104,6 +104,7 @@ fn claude_code_is_understood() {
 fn codex_is_understood() {
     let wish = Wish {
         who: Who::ChatGpt,
+        task: Task::Answer,
         model: "gpt-6.2-sol".into(),
         deep: false,
         wait: Duration::ZERO,
@@ -152,6 +153,10 @@ fn codex_is_understood() {
     let mut stopped = done(Value::Null);
     stopped["params"]["turn"]["status"] = json!("interrupted");
     assert_eq!(hear(&mut codex, &[stopped]).told, [Told::Cut]);
+    for kind in ["commandExecution", "fileChange", "mcpToolCall"] {
+        let told = hear(&mut codex, &[item(kind)]).told;
+        assert_eq!(told, [Told::Lost(Lost::Tools)], "{kind}");
+    }
     let asks = json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": {}});
     let heard = hear(&mut codex, &[asks]);
     assert_eq!(
@@ -415,6 +420,7 @@ fn one_that_is_not_there_says_so() {
     let (tell, told) = channel();
     let wish = Wish {
         who: Who::Claude,
+        task: Task::Answer,
         model: String::new(),
         deep: false,
         wait: Duration::ZERO,
@@ -456,6 +462,7 @@ fn the_programs_answer() {
         let (tell, told) = channel();
         let wish = Wish {
             who,
+            task: Task::Answer,
             model: std::env::var("FT_ASK_MODEL").unwrap_or_default(),
             deep: false,
             wait: Duration::ZERO,
@@ -503,4 +510,65 @@ fn a_picture_comes_before_the_question_as_each_takes_it() {
         asked["params"]["prompt"],
         json!([{"type": "image", "mimeType": "image/png", "data": "cGlj"}, {"type": "text", "text": "q"}])
     );
+}
+
+/// One that works on a text has no search, and takes a quick model where nobody chose one.
+#[test]
+fn codex_works_on_a_text_with_less() {
+    let wish = Wish {
+        who: Who::ChatGpt,
+        task: Task::Work("Say it backwards.".into()),
+        model: String::new(),
+        deep: false,
+        wait: Duration::ZERO,
+    };
+    let mut codex = codex::Codex::new(Path::new("here"), &wish);
+    let config = json!({"id": 4, "result": {"config": {"mcp_servers": {}}}});
+    let begin = hear(&mut codex, &[config]).say;
+    let params = &begin[0]["params"];
+    assert_eq!(params["baseInstructions"], "Say it backwards.");
+    assert_eq!(params["config"]["web_search"], "disabled");
+    let models = json!([
+        {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra"},
+        {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol"}]);
+    hear(&mut codex, &[json!({"id": 2, "result": {"data": models}})]);
+    assert_eq!(codex.ask("abc", None)["params"]["model"], "gpt-6.2-sol");
+}
+
+/// Whether one that is to work on a text has really nothing else, and how long it takes: FT_ASK_WHO names one.
+#[test]
+#[ignore = "asks the signed-in programs"]
+fn one_that_works_on_a_text_has_no_tools() {
+    let only = std::env::var("FT_ASK_WHO").ok();
+    for who in Who::ALL {
+        if only.as_ref().is_some_and(|o| o != who.id()) {
+            continue;
+        }
+        let Some(program) = find(who) else { continue };
+        let folder = Folder::new();
+        let (tell, told) = channel();
+        let wish = Wish {
+            who,
+            task: Task::Work("You list what you are asked for and say nothing else.".into()),
+            model: std::env::var("FT_ASK_MODEL").unwrap_or_default(),
+            deep: false,
+            wait: Duration::ZERO,
+        };
+        let began = Instant::now();
+        let live = start(program, folder.0.clone(), wish, move |t| {
+            tell.send(t).is_ok()
+        });
+        live.ask(
+            "The exact names of every tool or function you can call, or NONE.".into(),
+            None,
+        );
+        loop {
+            let told = told.recv_timeout(Duration::from_secs(60)).unwrap();
+            println!("{} {} ms: {told:?}", who.id(), began.elapsed().as_millis());
+            assert!(!matches!(told, Told::Lost(_) | Told::Looking));
+            if told == Told::Done {
+                break;
+            }
+        }
+    }
 }

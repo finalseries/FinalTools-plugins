@@ -1,6 +1,6 @@
 {
-  "version": "0.8.0",
-  "released": "2027-01-02",
+  "version": "0.9.0",
+  "released": "2027-01-03",
   "summary": "打一句话，直接在面板里看 AI 边写边答",
   "category": "ask",
   "online": true,
@@ -12,17 +12,19 @@
     "按 Ctrl+G 指着屏幕上的按钮、报错或任意一块问，不用先截图；密码框里的内容不读",
     "可以问很长的问题：输入框跟着变高，贴上的长文字收成一张小卡片",
     "也可以发到 Gemini、Claude、ChatGPT、Grok 的应用或网页，或者用自己的 API 密钥",
-    "复制一句外文再打开 FinalTools，按一下 Enter 就翻译成中文"
+    "没成功时会写明原因和怎么办，问题还在输入框里"
   ],
   "changes": [
     "按 Ctrl+G 指着屏幕问：点一下选中按钮、输入框或段落，或者拖动框出一块，再打问题",
     "发送前看得到会一起发出去的画面和文字，可以不发文字，也可以整个拿掉；不存进对话记录",
-    "选着应用或网页时，会自动换到能看画面、在面板里回答的那一家"
+    "选着应用或网页时，会自动换到能看画面、在面板里回答的那一家",
+    "翻译搬到「翻译」扩展里了：复制一句话，第一行就是，还能译成外文。这里不再出现「用 问 AI 翻译」",
+    "修好关掉面板马上再打开时，偶尔会自己退出的问题"
   ],
   "news": {
     "kind": "feature",
-    "since": "0.8.0",
-    "date": "2027-01-02",
+    "since": "0.9.0",
+    "date": "2027-01-03",
     "title": "看不懂哪里，指着它问",
     "lead": "指到屏幕上的按钮或报错，点一下就能问 AI。",
     "cover": {
@@ -128,12 +130,14 @@
       "Press Ctrl+G to point at a button, an error, or any area on your screen and ask about it, with no screenshot to take. Text in password boxes is never read",
       "Ask long questions: the text box grows as you type, and long text you paste folds into a small card",
       "Or send your question to the Gemini, Claude, ChatGPT, or Grok app or website, or use your own API key",
-      "Copy text in another language, open FinalTools, and press Enter to translate it"
+      "If something goes wrong, it tells you why and what to do. Your question stays in the text box"
     ],
     "changes": [
       "Press Ctrl+G to ask about your screen: click a button, box, or paragraph, or drag around an area, then type your question",
       "See the picture and text before they’re sent. Leave out the text or remove it all. Neither is kept in your chats",
-      "If you’ve chosen an app or website, it switches to an AI that answers in the panel and can see the picture"
+      "If you’ve chosen an app or website, it switches to an AI that answers in the panel and can see the picture",
+      "Translating has moved to the Translate extension: copy a sentence and it’s on the first line, now into other languages too. “Translate with Ask AI” no longer appears here",
+      "Fixed an occasional crash when you close the panel and open it again right away"
     ],
     "needs": "Claude Code, Codex, or Grok CLI, installed and signed in. Otherwise, an account signed in to one of the apps or websites, or an API key",
     "network": "Questions, and what you point at, go to the company you choose. Its own program handles sign-in and the connection. The extension itself connects to the company only when you use an API key",

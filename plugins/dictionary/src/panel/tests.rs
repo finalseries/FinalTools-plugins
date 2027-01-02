@@ -6,6 +6,9 @@ use ft_plugin_guest::{deliver, sent, Host, Plugin};
 
 use super::*;
 use crate::kinds::{Example, Sense, Word};
+use ai_line::shot::Shot;
+
+mod passages;
 
 fn en(word: &str) -> Term {
     Term::new(word, Tongue::English)
@@ -18,6 +21,26 @@ struct World {
     browsed: Mutex<Vec<String>>,
     played: Mutex<Vec<Vec<u8>>>,
     offline: AtomicBool,
+    jotted: Mutex<Option<Chosen>>,
+    programs: Mutex<Vec<Who>>,
+    /// Those that run, and those that did.
+    started: Mutex<Vec<Started>>,
+}
+
+/// A program, and what it was asked.
+#[derive(Clone)]
+struct Started {
+    number: u32,
+    who: Who,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+struct Asks(Arc<Mutex<Vec<String>>>);
+
+impl Live for Asks {
+    fn ask(&self, question: String, _: Option<Arc<Shot>>) {
+        self.0.lock().unwrap().push(question);
+    }
 }
 
 struct Fake(Arc<World>);
@@ -49,6 +72,25 @@ impl Desktop for Fake {
     }
     fn set_offline(&self, off: bool) {
         self.0.offline.store(off, Ordering::Relaxed);
+    }
+    fn jotted(&self) -> Option<Chosen> {
+        self.0.jotted.lock().unwrap().clone()
+    }
+    fn jot(&self, chosen: &Chosen) {
+        *self.0.jotted.lock().unwrap() = Some(chosen.clone());
+    }
+    fn programs(&self) -> Vec<Who> {
+        self.0.programs.lock().unwrap().clone()
+    }
+    fn start(&self, number: u32, who: Who, _: Duration) -> Box<dyn Live> {
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let started = Started {
+            number,
+            who,
+            asked: asked.clone(),
+        };
+        self.0.started.lock().unwrap().push(started);
+        Box::new(Asks(asked))
     }
 }
 
@@ -672,6 +714,14 @@ fn what_is_on_show_is_not_forgotten_for_what_comes_for_another() {
     assert_eq!(desk.pasted, ["everywhere"]);
 }
 
+fn nobody() -> view::Askable {
+    view::Askable {
+        ways: vec![],
+        first: None,
+    }
+}
+
+/// As long as there is nobody to translate it.
 #[test]
 fn a_sentence_goes_nowhere() {
     let mut desk = Desk::new();
@@ -681,9 +731,10 @@ fn a_sentence_goes_nowhere() {
         text: sentence.into(),
     });
     desk.wait(5000);
-    assert!(desk.reads("said").contains("不会发送出去"));
-    // The input box is empty once the panel is gone: the text has to be copied first, which is what Enter does.
-    assert!(desk.reads("ask").contains("按 Enter 复制，按 Esc"));
+    assert!(desk.reads("said").contains("要有一家 AI"));
+    assert!(desk
+        .reads("ask")
+        .contains("登录 Claude Code、Codex 或 Grok CLI"));
     assert_eq!(desk.actions()[0].label, "复制");
     desk.enter();
     assert_eq!(desk.copied(), [sentence]);
@@ -1110,10 +1161,7 @@ fn the_empty_panel_has_what_was_looked_up_and_starred() {
     let mut desk = Desk::new();
     assert_eq!(desk.trees, 0, "a text may come yet");
     desk.wait(40);
-    assert_eq!(
-        desk.reads("said"),
-        "打英文或日语看意思，打中文找英文或日语说法"
-    );
+    assert_eq!(desk.reads("said"), "打一个词看意思，打一句话翻译");
     assert!(desk.actions().is_empty());
 
     let mut kept = Kept::default();
@@ -1434,6 +1482,8 @@ fn texts_of_any_length_with_any_mark_fit() {
             lang,
             keeps: Keeps::Odd(kept::Odd::Newer),
             also: Some(&entry),
+            shown: None,
+            off: false,
             back: Some("返回"),
             wrote: true,
             all: true,
@@ -1492,12 +1542,25 @@ fn the_thread_does_what_is_due() {
             false
         }
         fn set_offline(&self, _: bool) {}
+        fn jotted(&self) -> Option<Chosen> {
+            None
+        }
+        fn jot(&self, _: &Chosen) {}
+        fn programs(&self) -> Vec<Who> {
+            vec![]
+        }
+        fn start(&self, _: u32, _: Who, _: Duration) -> Box<dyn Live> {
+            unreachable!("there is no program")
+        }
     }
     sent();
     let rig = Rig::default();
     let clock = Box::new(Real(std::time::Instant::now()));
-    let panel = Panel::new(Host::default().remote(), clock, rig.panel.books);
-    let timed = Timed::new(panel);
+    let mut back = None;
+    let timed = Timed::new(|way| {
+        back = Some(way());
+        Panel::new(Host::default().remote(), clock, rig.panel.books)
+    });
     let open = ToPlugin::Open {
         api: 2,
         record: Some(RecordOutcome::Empty),
@@ -1523,6 +1586,8 @@ fn the_thread_does_what_is_due() {
         assert!(std::time::Instant::now() < end, "the thread goes on");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // A program that still has something to say is told that nobody listens.
+    assert!(!back.unwrap().tell(1, Told::Done));
 }
 
 #[test]
@@ -1640,6 +1705,9 @@ fn store_shots() {
         desk.open();
         desk
     };
+    for (name, desk, typed) in passages::for_the_store(lang) {
+        shoot(&desk, name, typed);
+    }
     let mut desk = words(&Kept::default());
     for (name, typed, asked) in [
         ("word", "ubiquitous", "ubiquitous"),
@@ -1833,7 +1901,7 @@ fn what_is_open_goes_over_to_another_language() {
     assert!(desk.actions().iter().all(|a| a.id != "to"));
     desk.text("明天下午三点开会");
     all_english(&desk, &[]);
-    let page = view::settings_page(&Kept::default(), Keeps::Yes, Lang::English);
+    let page = view::settings_page(&Kept::default(), Keeps::Yes, &nobody(), Lang::English);
     page.check(0).unwrap();
     let all = serde_json::to_string(&page).unwrap();
     assert!(!all.contains(crate::terms::han), "{all}");
@@ -1842,7 +1910,7 @@ fn what_is_open_goes_over_to_another_language() {
         Keeps::Odd(kept::Odd::Newer),
         Keeps::Odd(kept::Odd::Broken),
     ] {
-        let page = view::settings_page(&Kept::default(), keeps, Lang::English);
+        let page = view::settings_page(&Kept::default(), keeps, &nobody(), Lang::English);
         let all = serde_json::to_string(&page).unwrap();
         assert!(!all.contains(crate::terms::han), "{all}");
     }
@@ -1974,14 +2042,14 @@ fn what_is_told_of_it_in_english_is_so() {
     assert!(!desk.rows("chinese").is_empty());
     assert!(desk.label("first").starts_with("Paste "));
     assert_eq!(first(&desk), "first");
-    for (manifest, text) in [
-        ("plugin.json", include_str!("../../plugin.json")),
-        ("store.json", include_str!("../../store/store.json")),
-    ] {
-        let said: serde_json::Value = serde_json::from_str(text).unwrap();
-        // That is only offered to one who has FinalTools in Chinese.
-        assert!(!said["en"].to_string().contains("Ctrl+J"), "{manifest}");
-    }
+    // Words go one way there, and have no language to change. Sentences do.
+    assert!(!desk.actions().iter().any(|a| a.id == "to"));
+    let [(_, sentence, _), _] = passages::for_the_store(Lang::English);
+    let next = sentence.actions().iter().find(|a| a.id == "next").unwrap();
+    assert_eq!(
+        (&*next.label, &*next.shortcut),
+        ("Change to Japanese", "ctrl+j")
+    );
 }
 
 /// What is said of a word that is not here, in each way it may end.
@@ -1994,7 +2062,7 @@ fn what_is_not_here_is_said_in_english() {
     assert_eq!(desk.reads("under"), says);
     all_english(&desk, &["苹果苹果"]);
     desk.text("");
-    let says = "Type a Chinese or Japanese word to see what it means, or an English word to see it in Chinese";
+    let says = "Type a word to look it up, or a sentence to translate it";
     assert_eq!(desk.reads("said"), says);
     desk.text("爱");
     desk.act("star");

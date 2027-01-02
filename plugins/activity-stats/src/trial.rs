@@ -3,6 +3,12 @@
 //!
 //!   state-unread, settings-unread   what the person chose cannot be read: another program has the file
 //!   save-fails     none of the files can be written: the disk is full
+//!   stats-full, stats-denied   what is recorded cannot be saved: the disk is full, or nobody may write to the folder
+//!   copies-fail    no copy of it can be made
+//!   quick          it is saved a moment after it was counted, and not most of a minute
+//!   types          a key is pressed twenty times a second; `typed.txt` has when, each before it is counted
+//!   press          one key is pressed so often at once, and once for each new content: its number, how often, and any word
+//!   clock          the computer shows another time: by so many milliseconds as the file says
 //!   delete-fails   where the window was cannot be deleted
 //!   no-input       there is nothing to record from
 //!   page-fails     the page that is shown breaks down as it is drawn
@@ -26,15 +32,20 @@
 
 use std::io::{Error, Write as _};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::diagnostics::{note, Event};
 use crate::disk::{Folder, Step};
+use crate::resident::book::{Ask, Books};
 use crate::resident::life::Event as Happens;
 use crate::resident::Way;
+use crate::stats::day::{Count, Keys, News, Totals};
+use crate::stats::when::When;
+use crate::stats::{copy, set};
 use crate::system::{Contrast, Look};
-use crate::{frame, store};
+use crate::{frame, store, system, time};
 
 fn place() -> Option<&'static PathBuf> {
     static PLACE: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -71,6 +82,25 @@ pub fn now() -> u128 {
     since.map_or(0, |d| d.as_micros())
 }
 
+pub fn is_quick() -> bool {
+    static QUICK: OnceLock<bool> = OnceLock::new();
+    *QUICK.get_or_init(|| wants("quick"))
+}
+
+/// By how much the computer shows another time, in milliseconds. It is looked for at the start, and in [`watch`].
+static APART: AtomicI64 = AtomicI64::new(0);
+
+pub fn apart() -> i64 {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(look_for_clock);
+    APART.load(Ordering::Relaxed)
+}
+
+fn look_for_clock() {
+    let apart = text("clock").and_then(|t| t.parse().ok());
+    APART.store(apart.unwrap_or(0), Ordering::Relaxed);
+}
+
 pub fn is_pseudo() -> bool {
     static PSEUDO: OnceLock<bool> = OnceLock::new();
     *PSEUDO.get_or_init(|| wants("pseudo"))
@@ -85,6 +115,9 @@ pub fn folder() -> Option<Folder> {
             Step::Read if name == store::SETTINGS && wants("settings-unread") => of(32),
             Step::Remove if name == frame::FILE && wants("delete-fails") => of(5),
             Step::Write if store::is_own(name) && wants("save-fails") => of(112),
+            Step::Write if set::is_own(name) && wants("stats-full") => of(112),
+            Step::Write if set::is_own(name) && wants("stats-denied") => of(5),
+            Step::Write if copy::is_own(name) && wants("copies-fail") => of(112),
             _ => None,
         }
     }))
@@ -124,14 +157,42 @@ pub fn look() -> Option<Look> {
         .then_some(look)
 }
 
+/// A key was pressed so often just now.
+fn press(key: u16, many: u64) -> News {
+    let mut news = News::default();
+    if let Some(when) = When::of(time::now(), system::local) {
+        let mut totals = Totals::default();
+        let hour = totals.hours.entry(when.hour()).or_default();
+        hour.more(Count::Keys, many);
+        news.days.insert(when.day, totals);
+        news.keys.insert(when.day, Keys::from([(key, many)]));
+    }
+    news
+}
+
 /// Looks for those that may come and go while the program runs.
-pub fn watch(way: Way) {
+pub fn watch(way: Way, books: Books) {
     std::thread::spawn(move || {
         let mut has_input = true;
+        let mut pressed = None;
         while !wants("quiet") {
             let has = !wants("no-input");
             if std::mem::replace(&mut has_input, has) != has {
                 way.send(Happens::Input(has));
+            }
+            look_for_clock();
+            if wants("types") {
+                say("typed.txt", &now().to_string());
+                books.ask(Ask::News(Box::new(press(30, 1))));
+            }
+            let asked = text("press");
+            if asked != pressed {
+                let words = asked.as_deref().unwrap_or_default();
+                let mut numbers = words.split(' ').map_while(|n| n.parse::<u64>().ok());
+                if let (Some(key), Some(many)) = (numbers.next(), numbers.next()) {
+                    books.ask(Ask::News(Box::new(press(key as u16, many))));
+                    pressed = asked;
+                }
             }
             once("flood", || {
                 (0..80_000).for_each(|n| note(Event::Trial(n)));

@@ -96,6 +96,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-line"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "lang",
+ "screen-pick",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "aiquota"
 version = "0.8.0"
 dependencies = [
@@ -1007,8 +1019,9 @@ dependencies = [
 
 [[package]]
 name = "dictionary"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "ai-line",
  "ft-plugin-guest",
  "ft-plugin-run",
  "lang",
@@ -1690,8 +1703,9 @@ dependencies = [
 
 [[package]]
 name = "gemini"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
+ "ai-line",
  "ft-plugin-guest",
  "ft-plugin-run",
  "lang",

@@ -14,6 +14,8 @@ struct Fake {
     killed: usize,
     told: Vec<Notice>,
     jobs: Vec<(File, u64, String, bool, bool)>,
+    /// What was asked of the one who saves.
+    books: Vec<Ask>,
     asked: Vec<bool>,
     opened: usize,
     closed: usize,
@@ -43,6 +45,9 @@ impl Hands for Fake {
         self.jobs
             .push((job.file, job.number, text, job.sets_aside, job.installs));
     }
+    fn books(&mut self, ask: Ask) {
+        self.books.push(ask);
+    }
     fn clock(&self) -> i64 {
         self.clock
     }
@@ -64,6 +69,7 @@ fn kept(state: State) -> Kept {
             told_staying: true,
             asked_to_stay: true,
             told_not_saved: None,
+            had_stats: false,
         }),
         settings: Read::None,
         run: Read::Value(Run {
@@ -88,6 +94,10 @@ struct Trial {
     at: Instant,
     /// What is kept: what was found at the start, and of each file the last content that could be written.
     disk: Kept,
+    /// How many were asked of the one who saves, who answers at once. None when that takes long.
+    answered: Option<usize>,
+    /// What cannot be saved.
+    lost: Option<Span>,
 }
 
 impl Trial {
@@ -99,6 +109,8 @@ impl Trial {
             life,
             at,
             disk: kept,
+            answered: Some(0),
+            lost: None,
         }
     }
 
@@ -116,6 +128,21 @@ impl Trial {
 
     fn take(&mut self, event: Event) {
         self.life.take(event, self.at);
+        self.answers();
+    }
+
+    /// What was asked of the one who saves is done.
+    fn answers(&mut self) {
+        while let Some(n) = self.answered {
+            let Some(ask) = self.life.hands.books.get(n) else {
+                break;
+            };
+            let asks = *ask == Ask::Finish;
+            self.answered = Some(n + 1);
+            if asks {
+                self.life.take(Event::Finished(self.lost), self.at);
+            }
+        }
     }
 
     fn says(&mut self, what: ToResident) {
@@ -135,6 +162,7 @@ impl Trial {
             self.life.hands.clock += (due - self.at).as_millis() as i64;
             self.at = due;
             self.life.wait(due);
+            self.answers();
         }
         self.life.hands.clock += (until - self.at).as_millis() as i64;
         self.at = until;
@@ -362,6 +390,7 @@ fn a_notice_that_windows_does_not_take_is_no_reason_to_write() {
         told_staying: false,
         asked_to_stay: true,
         told_not_saved: None,
+        had_stats: false,
     });
     let mut trial = Trial::open(consent, Some(true));
     trial.life.hands.tells_nothing = true;
@@ -987,4 +1016,344 @@ fn settings_that_cannot_be_read_are_as_at_the_first_and_recording_goes_on() {
     trial.written(Ok(()));
     assert!(trial.life.now().problems.is_empty());
     assert_eq!(trial.last(File::Settings)["appearance"], "Dark");
+}
+
+/// From the one who saves, with these problems.
+fn of_stats(problems: &[Problem]) -> Stats {
+    Stats {
+        problems: problems.to_vec(),
+        had: true,
+        ..Stats::default()
+    }
+}
+
+fn says_stats(trial: &mut Trial, stats: Stats, since: Option<i64>) {
+    let since = Since {
+        totals: since,
+        any: since,
+    };
+    trial.take(Event::Stats(Box::new(stats), since));
+}
+
+/// AS-REQ-218: as long as what was recorded cannot be used nothing is, and the person's choice stays what it is.
+#[test]
+fn nothing_is_recorded_while_what_there_is_cannot_be_used() {
+    for problem in Problem::ALL.into_iter().filter(|p| p.stops_recording()) {
+        let mut trial = Trial::kept(kept(State::Recording));
+        assert_eq!(trial.life.hands.books, [Ask::Records(true)]);
+        let (on, off) = match problem {
+            Problem::NoInput => (Event::Input(false), Event::Input(true)),
+            _ => (
+                Event::Stats(Box::new(of_stats(&[problem])), Since::default()),
+                Event::Stats(Box::new(of_stats(&[])), Since::default()),
+            ),
+        };
+        trial.take(on);
+        assert_eq!(trial.face(), (State::Unable, true), "{problem:?}");
+        assert_eq!(trial.life.hands.told, [Notice::Problem(problem)]);
+        assert_eq!(trial.last(File::Run)["recorded"], false);
+        assert_eq!(trial.life.hands.books.last(), Some(&Ask::Records(false)));
+        // To pause it is possible, and to go on with it makes nothing better.
+        trial.take(Event::Icon(Press::Switch(State::Paused)));
+        assert_eq!(trial.state(), State::Paused);
+        trial.take(Event::Icon(Press::Switch(State::Recording)));
+        assert_eq!(trial.state(), State::Unable);
+        assert_eq!(trial.life.hands.books.len(), 2);
+        trial.take(off);
+        assert_eq!(trial.face(), (State::Recording, false), "{problem:?}");
+        assert_eq!(trial.life.hands.books.last(), Some(&Ask::Records(true)));
+    }
+}
+
+/// AS-REQ-211: what cannot be saved is recorded on, and told of once in 24 hours.
+#[test]
+fn what_cannot_be_saved_is_told_and_recorded_on() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    for problem in [Problem::StatsNotSaved, Problem::StatsChanged] {
+        trial.life.hands.told.clear();
+        says_stats(&mut trial, of_stats(&[problem]), Some(0));
+        assert_eq!(trial.face(), (State::Recording, true));
+        says_stats(&mut trial, of_stats(&[problem]), Some(0));
+        trial.passes(Duration::from_secs(23 * 3600));
+        assert_eq!(trial.life.hands.told, [Notice::Problem(problem)]);
+        trial.passes(Duration::from_secs(2 * 3600));
+        assert_eq!(trial.life.hands.told.len(), 2);
+        says_stats(&mut trial, of_stats(&[]), None);
+        assert_eq!(trial.face(), (State::Recording, false));
+    }
+    assert_eq!(trial.life.hands.books, [Ask::Records(true)]);
+}
+
+/// What came after the last save is what may be missing when it is broken off (AS-REQ-129).
+#[test]
+fn what_is_not_saved_yet_may_be_missing() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 10 * 60_000;
+    let since = 3 * 60_000 + 5;
+    says_stats(&mut trial, of_stats(&[]), Some(since));
+    trial.passes(BEAT);
+    assert_eq!(trial.last(File::Run)["alive"], 3 * 60_000);
+    trial.take(Event::Icon(Press::Switch(State::Paused)));
+    assert_eq!(trial.last(File::Run)["recorded"], true, "it is not saved");
+    trial.written(Ok(()));
+    let broken = trial.again().life.now().broken.unwrap();
+    assert_eq!((broken.from, broken.recorded), (Some(3 * 60_000), true));
+    says_stats(&mut trial, of_stats(&[]), None);
+    trial.passes(BEAT);
+    assert_eq!(trial.last(File::Run)["alive"], 12 * 60_000);
+    assert_eq!(trial.last(File::Run)["recorded"], false);
+}
+
+/// AS-EDGE-208: that there was something is known at the next start, also when the plug-in was installed anew.
+#[test]
+fn that_something_was_recorded_is_kept() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    says_stats(&mut trial, of_stats(&[]), None);
+    assert_eq!(trial.last(File::State)["had_stats"], true);
+    trial.written(Ok(()));
+    let count = trial.life.hands.jobs.len();
+    says_stats(&mut trial, of_stats(&[]), Some(1));
+    assert_eq!(trial.life.hands.jobs.len(), count, "only once");
+    let mut trial = Trial::open(
+        Kept {
+            installed: false,
+            ..trial.disk.clone()
+        },
+        Some(true),
+    );
+    assert!(trial.life.now().welcome);
+    trial.says(ToResident::Start { with_host: false });
+    assert_eq!(trial.last(File::State)["had_stats"], true);
+}
+
+/// AS-REQ-213: whoever ends it is asked only when something would be lost, and to go on is always possible.
+#[test]
+fn who_ends_it_is_asked_when_something_would_be_lost() {
+    let lost = Some((60_000, 120_000));
+    for has_window in [true, false] {
+        let begin = || {
+            let mut trial = match has_window {
+                true => Trial::open(kept(State::Recording), Some(true)),
+                false => Trial::kept(kept(State::Recording)),
+            };
+            trial.lost = lost;
+            trial.take(Event::Icon(Press::End));
+            // The window comes up for it where there is none.
+            assert_eq!(trial.life.hands.started.len(), 1);
+            assert_eq!(trial.life.now().leaves, lost);
+            assert!(!trial.life.is_over() && trial.life.due().is_some());
+            assert!(!trial.life.hands.said.contains(&ToWindow::Quit));
+            trial
+        };
+        let mut trial = begin();
+        trial.says(ToResident::Return);
+        assert_eq!(trial.life.now().leaves, None);
+        assert_eq!(trial.face().0, State::Recording);
+        assert_eq!(trial.last(File::Run)["ended"], serde_json::Value::Null);
+        // To close the window is to go on as well.
+        trial.take(Event::Icon(Press::End));
+        assert_eq!(trial.life.now().leaves, lost);
+        trial.closes();
+        assert_eq!(trial.life.now().leaves, None);
+        assert!(!trial.life.is_over());
+
+        let mut trial = begin();
+        trial.says(ToResident::Abandon);
+        assert_eq!(trial.last(File::Run)["ended"], "Person");
+        assert!(trial.life.hands.said.contains(&ToWindow::Quit));
+        trial.take(Event::Gone(1));
+        assert!(trial.life.is_over());
+        // Who was asked is not told of it once more.
+        trial.life.lost(Some(lost));
+        assert_eq!(trial.last(File::Run)["lost"], serde_json::Value::Null);
+
+        // It can be saved after all: then there is nothing to ask.
+        let mut trial = begin();
+        trial.lost = None;
+        says_stats(&mut trial, of_stats(&[]), None);
+        assert_eq!(trial.last(File::Run)["ended"], "Person");
+    }
+}
+
+/// As long as the question is there it is tried again, and no longer: the single keys have their time.
+#[test]
+fn it_is_tried_again_while_the_person_is_asked() {
+    let asks = |trial: &Trial, what: Ask| {
+        let books = trial.life.hands.books.iter();
+        books.filter(|a| **a == what).count()
+    };
+    let begin = || {
+        let mut trial = Trial::open(kept(State::Recording), Some(true));
+        trial.lost = Some((60_000, 120_000));
+        trial.take(Event::Icon(Press::End));
+        trial.passes(SAVES_AGAIN * 2);
+        assert_eq!(asks(&trial, Ask::Finish), 3);
+        trial
+    };
+    let mut trial = begin();
+    trial.says(ToResident::Return);
+    assert_eq!(trial.life.hands.books.last(), Some(&Ask::GoesOn));
+    trial.passes(SAVES_AGAIN * 4);
+    assert_eq!(asks(&trial, Ask::Finish), 3);
+    assert_eq!(asks(&trial, Ask::GoesOn), 1);
+
+    let mut trial = begin();
+    trial.lost = None;
+    trial.passes(SAVES_AGAIN);
+    assert_eq!(trial.last(File::Run)["ended"], "Person");
+}
+
+/// AS-REQ-213: the single keys wait for up to an hour, and are lost as well when nobody can save them in time.
+#[test]
+fn single_keys_that_are_not_saved_are_asked_about() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 50 * 60_000;
+    let since = Since {
+        totals: None,
+        any: Some(60_000),
+    };
+    trial.take(Event::Stats(Box::new(of_stats(&[])), since));
+    trial.passes(BEAT);
+    let alive = trial.last(File::Run)["alive"].as_i64().unwrap();
+    assert!(alive >= 50 * 60_000, "{alive}: all else is there");
+    trial.answered = None;
+    trial.take(Event::Icon(Press::End));
+    trial.passes(SAVES);
+    let (from, to) = trial.life.now().leaves.expect("it is asked");
+    assert!(from == 60_000 && to >= 50 * 60_000);
+    assert!(!trial.life.is_over());
+
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 50 * 60_000;
+    trial.take(Event::Stats(Box::new(of_stats(&[])), since));
+    trial.life.lost(None);
+    let run = trial.last(File::Run);
+    assert_eq!(run["lost"], serde_json::json!([60_000, 50 * 60_000]));
+}
+
+#[test]
+fn the_one_who_saves_is_not_waited_for_for_long() {
+    // With nothing recorded there is nothing to wait for.
+    let mut trial = Trial::kept(kept(State::Paused));
+    trial.answered = None;
+    trial.take(Event::Icon(Press::End));
+    assert!(trial.life.is_over());
+
+    for (since, is_asked) in [(None, false), (Some(60_000), true)] {
+        let mut trial = Trial::kept(kept(State::Recording));
+        trial.life.hands.clock = 180_000;
+        says_stats(&mut trial, of_stats(&[]), since);
+        trial.answered = None;
+        trial.take(Event::Icon(Press::End));
+        // Nor is it asked twice by somebody who cannot wait.
+        trial.take(Event::Icon(Press::End));
+        let asks = trial.life.hands.books.iter();
+        assert_eq!(asks.filter(|a| **a == Ask::Finish).count(), 1);
+        trial.take(Event::Icon(Press::Open));
+        assert!(trial.life.hands.started.is_empty() && !trial.life.is_over());
+        trial.passes(SAVES);
+        assert_eq!(trial.life.is_over(), !is_asked);
+        let leaves = is_asked.then_some((60_000, 180_000));
+        assert_eq!(trial.life.now().leaves, leaves);
+    }
+}
+
+/// The same where it does not stay without its window.
+#[test]
+fn to_close_the_window_asks_as_well_where_that_ends_it() {
+    let mut trial = Trial::open(kept(State::Recording), Some(false));
+    trial.lost = Some((0, 60_000));
+    trial.closes();
+    assert!(!trial.life.is_over());
+    assert_eq!(trial.life.hands.started.len(), 2, "to ask it");
+    assert!(trial.life.hands.started[1].now.leaves.is_some());
+    trial.lost = None;
+    trial.says(ToResident::Return);
+    trial.closes();
+    assert!(trial.life.is_over());
+    assert_eq!(trial.last(File::Run)["ended"], "Person");
+
+    // Who opens it again meanwhile does not want to end it.
+    let mut trial = Trial::open(kept(State::Recording), Some(false));
+    trial.answered = None;
+    trial.closes();
+    trial.take(Event::Open);
+    assert_eq!(trial.life.hands.started.len(), 2);
+    trial.take(Event::Finished(None));
+    trial.passes(SAVES * 2);
+    assert!(!trial.life.is_over());
+
+    // Without a window nobody can be asked: the next start says it.
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.lost = Some((0, 60_000));
+    trial.life.hands.no_window = true;
+    trial.take(Event::Icon(Press::End));
+    assert!(trial.life.is_over());
+    trial.life.lost(Some(trial.lost));
+    trial.written(Ok(()));
+    let mut next = trial.again();
+    assert_eq!(next.life.now().lost, trial.lost);
+    assert_eq!(next.life.now().broken, None);
+    next.take(Event::Icon(Press::Open));
+    next.says(ToResident::ReadLost);
+    assert_eq!(next.life.now().lost, None);
+    assert_eq!(next.last(File::Run)["lost"], serde_json::Value::Null);
+}
+
+/// AS-EDGE-203: FinalTools and Windows ask nobody, and what was lost is told at the next start.
+#[test]
+fn what_is_lost_when_others_end_it_is_told_later() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.lost = Some((60_000, 120_000));
+    trial.take(Event::Quit);
+    assert_eq!(trial.life.hands.books.last(), Some(&Ask::Finish));
+    assert_eq!(trial.life.now().leaves, None);
+    assert_eq!(trial.last(File::Run)["ended"], "Host");
+    trial.life.lost(Some(trial.lost));
+    trial.written(Ok(()));
+    let mut next = trial.again();
+    assert_eq!(next.life.now().lost, trial.lost);
+    // Both are told when it happens again.
+    next.life.lost(Some(Some((180_000, 240_000))));
+    next.life.session(true);
+    let run = next.last(File::Run);
+    assert_eq!(run["lost"], serde_json::json!([60_000, 240_000]));
+    assert_eq!(run["ended"], "Session");
+    // Called off: it goes on, and nothing is lost by that.
+    next.life.session(false);
+    let run = next.last(File::Run);
+    assert_eq!(run["lost"], serde_json::json!([60_000, 120_000]));
+    assert_eq!(run["ended"], serde_json::Value::Null);
+
+    // Nobody has said what was saved.
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 300_000;
+    says_stats(&mut trial, of_stats(&[]), Some(60_001));
+    trial.life.lost(None);
+    let run = trial.last(File::Run);
+    assert_eq!(run["lost"], serde_json::json!([60_000, 300_000]));
+}
+
+#[test]
+fn what_the_person_chooses_goes_to_the_one_who_saves() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.life.hands.books.clear();
+    trial.answered = Some(0);
+    for what in [
+        ToResident::Choose(Some(3)),
+        ToResident::Choose(None),
+        ToResident::ReadKept,
+        ToResident::ClockIsRight,
+        ToResident::Abandon,
+    ] {
+        trial.says(what);
+    }
+    let asked = [
+        Ask::Choose(Some(3)),
+        Ask::Choose(None),
+        Ask::ReadKept,
+        Ask::ClockIsRight,
+    ];
+    assert_eq!(trial.life.hands.books, asked);
+    assert!(!trial.life.is_over(), "nobody was asked");
 }

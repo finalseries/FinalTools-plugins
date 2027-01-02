@@ -1,6 +1,6 @@
 //! How a question gets to an app or a page of its maker's, where the person is signed in.
 
-use crate::who::Who;
+use ai_line::who::Who;
 
 /// Bytes of a link to a page. A Chinese character is nine of them.
 const MAX_LINK: usize = 8_000;
