@@ -363,6 +363,9 @@ fn rounded([x, y, wide, high]: [f32; 4], round: f32) -> D2D1_ROUNDED_RECT {
 }
 
 impl Picture {
+    // Not in line: with this loop in `png` six times over, rustc 1.100 never came to the end of the release build
+    // (`lto = true`, one codegen unit), which only tools/pack.sh makes.
+    #[inline(never)]
     fn has(&self, of: Section) -> bool {
         let all = Section::ALL.iter().zip(&self.wanted);
         all.into_iter().any(|(s, is)| *s == of && *is)
