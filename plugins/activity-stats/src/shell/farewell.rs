@@ -1,0 +1,590 @@
+//! The window that comes up when the person is about to remove the plug-in: whether their data is to stay. Nothing is started
+//! for it but this: nothing is written, and until the person has said so twice nothing is deleted (AS-REQ-134).
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui::accesskit::Action;
+use gpui::prelude::*;
+use gpui::{
+    div, px, relative, rems, AnyElement, App, Bounds, Context, FocusHandle, KeyDownEvent, Pixels,
+    Role, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
+};
+
+use super::controls::{as_chosen, faced, round, Kind};
+use super::view::words_of;
+use super::{presses, scroll_by, Armed, Down, Next, PageDown, PageUp, Previous, Up, READY};
+use super::{Dismiss, End, Home};
+use crate::disk::Folder;
+use crate::frame::{middle, Screen};
+use crate::mail::Mail;
+use crate::own_data;
+use crate::system::{self, Look, News};
+use crate::theme::{color, display, font, palette, Palette};
+use crate::words::{self, Word};
+
+/// What cannot be deleted is named, up to so many.
+const NAMED: usize = 20;
+
+const KEEP: &str = "keep";
+const DELETE: &str = "delete";
+const CANCEL: &str = "cancel";
+const REMOVE: &str = "remove";
+const DONE: &str = "done";
+const SURE: &str = "sure";
+
+pub enum Letter {
+    /// The data was deleted, but for these.
+    Deleted(own_data::Left),
+    Look,
+    Show,
+}
+
+/// Whether the plug-in is to be removed. It is said once, and is the last thing of all.
+type Answer = Box<dyn FnOnce(bool)>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Asking,
+    /// The data is to be deleted, and that is asked once more.
+    Sure,
+    Deleting,
+    /// Something is left, which the person is told before the program goes.
+    Left(own_data::Left),
+}
+
+pub struct Start {
+    pub folder: Folder,
+    pub shown_as: String,
+    pub look: Look,
+    pub mail: Mail<Letter>,
+    pub answer: Answer,
+}
+
+pub struct Farewell {
+    folder: Folder,
+    shown_as: String,
+    look: Look,
+    mail: Mail<Letter>,
+    answer: Option<Answer>,
+    deletes: bool,
+    step: Step,
+    /// When an answer counts: it could be read by then. None as long as it was not drawn.
+    ready: Option<Instant>,
+    armed: Armed,
+    controls: RefCell<HashMap<&'static str, FocusHandle>>,
+    /// What the keyboard was at in the last frame.
+    at: Option<&'static str>,
+    scroll: ScrollHandle,
+    dressed: Cell<Option<bool>>,
+    _active: Subscription,
+}
+
+/// Opens it.
+pub fn open(start: Start, cx: &mut App) {
+    let usual = (600., 660.);
+    let least = (420., 320.);
+    let screens = system::screens();
+    let only: Vec<Screen> = screens.iter().map(|(_, s)| *s).collect();
+    let (bounds, display) = match middle(usual, least, &only) {
+        Some((at, a)) => {
+            let bounds = Bounds::new(
+                gpui::point(px(a.x), px(a.y)),
+                gpui::size(px(a.width), px(a.height)),
+            );
+            (bounds, Some(gpui::DisplayId::new(screens[at].0)))
+        }
+        None => {
+            let size = gpui::size(px(usual.0), px(usual.1));
+            (Bounds::centered(None, size, cx), None)
+        }
+    };
+    #[cfg(not(feature = "trial"))]
+    let focus = true;
+    #[cfg(feature = "trial")]
+    let focus = !crate::trial::wants("behind");
+    let options = WindowOptions {
+        focus,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: display,
+        titlebar: Some(TitlebarOptions {
+            title: Some(words::REMOVE_TITLE.text()),
+            ..Default::default()
+        }),
+        window_min_size: Some(gpui::size(px(least.0), px(least.1))),
+        ..Default::default()
+    };
+    let opening = cx.open_window(options, |window, cx| {
+        cx.new(|cx| Farewell::new(start, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        if opening.await.is_err() {
+            // Without an answer FinalTools asks in its own words.
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
+impl Farewell {
+    pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Farewell {
+        let mut this = Farewell {
+            folder: start.folder,
+            shown_as: start.shown_as,
+            look: start.look,
+            mail: start.mail.clone(),
+            answer: Some(start.answer),
+            deletes: false,
+            step: Step::Asking,
+            ready: None,
+            armed: Armed::default(),
+            controls: RefCell::default(),
+            at: None,
+            scroll: ScrollHandle::new(),
+            dressed: Cell::new(None),
+            // What was pressed before it came back is no answer to it.
+            _active: cx.observe_window_activation(window, |this, window, _| {
+                if window.is_window_active() {
+                    this.wait_again();
+                }
+            }),
+        };
+        this.dress(window);
+        this.shows_something_new(CANCEL, window, cx);
+        if let Some(own) = system::handle(window) {
+            let to = start.mail.clone();
+            system::listen(own, move |news| {
+                if matches!(news, News::Look) {
+                    to.send(Letter::Look);
+                }
+            });
+        }
+        let own = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let may = own.update(cx, |this, cx| this.leaves(window, cx));
+            may.unwrap_or(true)
+        });
+        let letters = start.mail;
+        cx.spawn_in(window, async move |this, cx| loop {
+            let letter = letters.next().await;
+            let taken = this.update_in(cx, |this, window, cx| this.take(letter, window, cx));
+            if taken.is_err() {
+                return;
+            }
+        })
+        .detach();
+        this
+    }
+
+    fn colors(&self) -> Palette {
+        palette(0, &self.look)
+    }
+
+    fn dress(&self, window: &mut Window) {
+        window.set_rem_size(px(16. * self.look.text));
+        let dark = self.colors().dark;
+        if self.dressed.replace(Some(dark)) != Some(dark) {
+            own_window::dress(window, dark, include_bytes!("../window.png"));
+        }
+    }
+
+    fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
+        match letter {
+            Letter::Deleted(left) if left.is_empty() => self.say(true, window),
+            Letter::Deleted(left) => {
+                self.step = Step::Left(left);
+                self.scroll.set_offset(gpui::Point::default());
+                self.shows_something_new(DONE, window, cx);
+            }
+            Letter::Look => {
+                self.look = Look::now();
+                self.dress(window);
+            }
+            Letter::Show => {
+                if let Some(own) = system::handle(window) {
+                    system::bring_forward(own);
+                }
+                self.wait_again();
+            }
+        }
+        cx.notify();
+    }
+
+    /// As if it had just come up. What has not been drawn waits for that all the same.
+    fn wait_again(&mut self) {
+        self.ready = self.ready.map(|_| Instant::now() + READY);
+        self.armed = Armed::default();
+    }
+
+    /// It counts from when it can be seen: the second frame begins when the first is there.
+    fn shows_something_new(
+        &mut self,
+        at: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ready = None;
+        self.armed = Armed::default();
+        window.focus(&self.handle(at, cx), cx);
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |this, _, _| this.is_drawn());
+            cx.notify();
+        });
+    }
+
+    fn is_drawn(&mut self) {
+        self.ready.get_or_insert_with(|| Instant::now() + READY);
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// The last thing. The host ends the process then.
+    fn say(&mut self, go: bool, window: &mut Window) {
+        if let Some(answer) = self.answer.take() {
+            answer(go);
+        }
+        window.remove_window();
+    }
+
+    /// The window is to close. Whether it does so at once.
+    fn leaves(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.step {
+            // The data is still there, and so is the plug-in.
+            Step::Asking | Step::Sure => self.say(false, window),
+            // The program goes all the same: the data is not there any more.
+            Step::Left(_) => self.say(true, window),
+            Step::Deleting => cx.notify(),
+        }
+        self.answer.is_none()
+    }
+
+    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !(self.armed.take() && self.is_ready()) || self.step != Step::Asking {
+            return;
+        }
+        if !self.deletes {
+            return self.say(true, window);
+        }
+        self.step = Step::Sure;
+        self.scroll.set_offset(gpui::Point::default());
+        self.shows_something_new(CANCEL, window, cx);
+        cx.notify();
+    }
+
+    fn delete(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if !(self.armed.take() && self.is_ready()) || self.step != Step::Sure {
+            return;
+        }
+        self.step = Step::Deleting;
+        let (mail, folder) = (self.mail.clone(), self.folder.clone());
+        std::thread::spawn(move || mail.send(Letter::Deleted(own_data::delete(&folder))));
+        cx.notify();
+    }
+
+    fn handle(&self, name: &'static str, cx: &mut App) -> FocusHandle {
+        let mut controls = self.controls.borrow_mut();
+        let handle = controls.entry(name).or_insert_with(|| cx.focus_handle());
+        handle.clone()
+    }
+
+    fn focused(&self, window: &Window) -> Option<&'static str> {
+        let controls = self.controls.borrow();
+        let mut all = controls.iter();
+        all.find(|(_, h)| h.is_focused(window)).map(|(n, _)| *n)
+    }
+
+    fn control(
+        &self,
+        name: &'static str,
+        label: Word,
+        kind: Kind,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Farewell, &mut Window, &mut Context<Farewell>) + 'static,
+    ) -> Stateful<gpui::Div> {
+        let colors = self.colors();
+        let handle = self.handle(name, cx);
+        let (does, to) = (Rc::new(does), handle.clone());
+        let read = does.clone();
+        let pressed = cx.listener(move |this, _: &(), window, cx| {
+            let is_ready = this.is_ready();
+            this.armed.at_once(is_ready);
+            read(this, window, cx);
+        });
+        let role = match kind {
+            Kind::Choice(_) => Role::RadioButton,
+            _ => Role::Button,
+        };
+        div()
+            .id(name)
+            .role(role)
+            .aria_label(label.text())
+            .track_focus(&handle.tab_stop(true))
+            .relative()
+            .max_w_full()
+            .p(rems(0.06))
+            .rounded(rems(0.7))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .focus(|d| d.border_color(color(colors.focus)))
+            .cursor_pointer()
+            // The press counts by when it began, and a key that is held down is not one.
+            .capture_any_mouse_down(cx.listener(|this, event, _, _| {
+                let is_ready = this.is_ready();
+                this.armed.pointer_down(event, is_ready);
+            }))
+            .capture_any_mouse_up(cx.listener(|this, event, _, _| this.armed.pointer_up(event)))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, _| {
+                let is_ready = this.is_ready();
+                this.armed.key_down(event, is_ready);
+                if event.is_held && presses(&event.keystroke) {
+                    window.prevent_default();
+                }
+            }))
+            .capture_key_up(cx.listener(|this, event, _, _| this.armed.key_up(event)))
+            .on_click(cx.listener(move |this, _, window, cx| does(this, window, cx)))
+            .on_a11y_action(Action::Click, move |_, window, cx| pressed(&(), window, cx))
+            .on_a11y_action(Action::Focus, move |_, window, cx| window.focus(&to, cx))
+            .child(match kind {
+                Kind::Choice(is_chosen) => div()
+                    .px(rems(0.3))
+                    .py(rems(0.15))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(round(is_chosen, colors))
+                    .child(label.text()),
+                _ => faced(label.text(), kind, colors),
+            })
+            .when_some(as_chosen(kind), |d, chosen| d.aria_toggled(chosen.into()))
+    }
+
+    fn cancel(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let (label, kind) = (words::CANCEL, Kind::Button);
+        self.control(CANCEL, label, kind, cx, |this, window, _| {
+            this.say(false, window)
+        })
+    }
+
+    fn heading(&self, name: &'static str, words: SharedString) -> AnyElement {
+        div()
+            .id(name)
+            .role(Role::Heading)
+            .aria_level(1)
+            .aria_label(words.clone())
+            .map(|d| match name {
+                "title" => d
+                    .font(display())
+                    .text_size(rems(1.25))
+                    .line_height(relative(1.35)),
+                _ => d.pt_2(),
+            })
+            .font_weight(gpui::FontWeight::BOLD)
+            .child(words)
+            .into_any_element()
+    }
+
+    fn line(&self, name: &'static str, words: SharedString) -> AnyElement {
+        div().child(words_of(name, words)).into_any_element()
+    }
+
+    /// What is asked, and all that belongs to it. Each is a child of what is scrolled, so that it can be found there.
+    fn asking(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let colors = self.colors();
+        let mut all = vec![self.heading("title", words::REMOVE_TITLE.text())];
+        all.push(self.heading("data", words::REMOVE_DATA.text()));
+        let keep = words::REMOVE_KEEP_WHAT.with(&[&self.shown_as]);
+        let choices = [
+            (KEEP, words::REMOVE_KEEP, keep, false),
+            (
+                DELETE,
+                words::REMOVE_DELETE,
+                words::REMOVE_DELETE_WHAT.text(),
+                true,
+            ),
+        ];
+        for (name, label, what, deletes) in choices {
+            let kind = Kind::Choice(self.deletes == deletes);
+            let choice = self.control(name, label, kind, cx, move |this, _, cx| {
+                this.deletes = deletes;
+                cx.notify();
+            });
+            let what_of = div()
+                .pl(rems(1.9))
+                .text_xs()
+                .text_color(color(colors.faint))
+                .child(words_of(
+                    SharedString::from(format!("{name}-what")),
+                    what.clone(),
+                ));
+            let both = div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(div().flex().child(choice.aria_description(what)))
+                .child(what_of);
+            all.push(both.into_any_element());
+        }
+        all
+    }
+
+    fn told_what_is_left(&self, left: &own_data::Left) -> Vec<AnyElement> {
+        let mut all = vec![self.heading("title", words::REMOVE_LEFT.text())];
+        let is_unsure = left.is_unsure;
+        let left = &left.names;
+        let what = words::REMOVE_LEFT_WHAT.with(&[&self.shown_as]);
+        all.push(self.line("left-what", what));
+        let named = left.iter().take(NAMED).enumerate().map(|(n, name)| {
+            let name = match name.is_empty() {
+                true => self.shown_as.clone(),
+                false => shown(name),
+            };
+            let id = SharedString::from(format!("left-{n}"));
+            div().pl_4().child(words_of(id, name.into()))
+        });
+        all.push(
+            div()
+                .flex_none()
+                .children(named.collect::<Vec<_>>())
+                .into_any_element(),
+        );
+        if left.len() > NAMED {
+            let more = (left.len() - NAMED).to_string();
+            all.push(self.line("left-more", words::REMOVE_LEFT_MORE.with(&[&more])));
+        }
+        if is_unsure {
+            all.push(self.line("left-unsure", words::REMOVE_LEFT_UNSURE.text()));
+        }
+        all
+    }
+
+    /// The choice the keyboard has come to is brought into sight. The answers always are.
+    fn follow(&mut self, window: &Window) {
+        let at = self.focused(window);
+        if std::mem::replace(&mut self.at, at) == at {
+            return;
+        }
+        let last = self.scroll.children_count();
+        match at {
+            Some(KEEP) if last > 1 => self.scroll.scroll_to_item(last - 2),
+            Some(DELETE) if last > 1 => self.scroll.scroll_to_item(last - 1),
+            _ => {}
+        }
+    }
+
+    fn move_by(&self, by: impl Fn(Pixels) -> Pixels, cx: &mut Context<Self>) {
+        scroll_by(&self.scroll, by);
+        cx.notify();
+    }
+}
+
+/// A name that is on the disk, which another program may have given: nothing in it may have the rest of the line turned round or
+/// look like a line of its own.
+fn shown(name: &str) -> String {
+    const LONG: usize = 200;
+    let is_odd = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let mut out: String = name.chars().take(LONG).collect();
+    if out.len() < name.len() {
+        out.push('…');
+    }
+    out.replace(is_odd, "\u{fffd}")
+}
+
+impl Render for Farewell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        self.follow(window);
+        let (inside, buttons) = match &self.step {
+            Step::Asking => {
+                // Nothing is deleted by it yet: where that was chosen it is asked once more.
+                let label = match self.deletes {
+                    true => words::REMOVE_GOES_ON,
+                    false => words::REMOVE,
+                };
+                let remove = self.control(REMOVE, label, Kind::Main, cx, Farewell::remove);
+                (self.asking(cx), vec![self.cancel(cx), remove])
+            }
+            Step::Sure => {
+                let what = words::REMOVE_SURE_WHAT.with(&[&self.shown_as]);
+                let inside = vec![
+                    self.heading("title", words::REMOVE_SURE.text()),
+                    self.line("sure-what", what),
+                ];
+                let (label, kind) = (words::REMOVE_SURE_YES, Kind::Ends);
+                let sure = self.control(SURE, label, kind, cx, Farewell::delete);
+                (inside, vec![self.cancel(cx), sure])
+            }
+            Step::Deleting => (
+                vec![self.line("deleting", words::REMOVE_DELETING.text())],
+                Vec::new(),
+            ),
+            Step::Left(left) => {
+                let done = self.control(DONE, words::DONE, Kind::Main, cx, |this, window, _| {
+                    this.say(true, window)
+                });
+                (self.told_what_is_left(left), vec![done])
+            }
+        };
+        let line = window.rem_size() * 3.;
+        div()
+            .id("farewell")
+            .role(Role::Dialog)
+            .aria_label(words::REMOVE_TITLE.text())
+            .key_context("Farewell")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color(colors.paper))
+            .text_color(color(colors.text))
+            .font(font())
+            .text_size(rems(0.8125))
+            .line_height(relative(1.5))
+            .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &Previous, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.leaves(window, cx);
+            }))
+            .on_action(cx.listener(move |this, _: &Down, _, cx| this.move_by(|_| -line, cx)))
+            .on_action(cx.listener(move |this, _: &Up, _, cx| this.move_by(|_| line, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_by(|h| -h * 0.8, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_by(|h| h * 0.8, cx)))
+            .on_action(cx.listener(|this, _: &Home, _, cx| this.move_by(|_| px(1e6), cx)))
+            .on_action(cx.listener(|this, _: &End, _, cx| this.move_by(|_| px(-1e6), cx)))
+            .child(
+                div()
+                    .id("text")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(inside),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(color(colors.line))
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .children(buttons),
+            )
+    }
+}
