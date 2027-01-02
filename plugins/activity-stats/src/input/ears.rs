@@ -111,7 +111,7 @@ impl Ears {
             // SAFETY: a call by value.
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
             let (pass, tell) = (Box::new(pass), Box::new(tell));
-            let mut thread = Thread::new(time, Windows, orders, own, pass, tell);
+            let mut thread = Thread::new(time, Windows::new(), orders, own, pass, tell);
             thread.window = Window::new();
             // From the first time it looks for messages it can be woken by them, with a window and without.
             pump();
@@ -276,20 +276,53 @@ extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
 
 /// What Windows has for it. The tests have something else.
 trait Desk {
-    /// All that was done and not read yet, one after the other, and when that was, in milliseconds since the computer is on.
-    fn reads(&mut self, now: i64) -> Vec<(i64, RAWINPUT)>;
+    /// All that was done and not read yet, one after the other.
+    fn reads(&mut self) -> Vec<RAWINPUT>;
+    /// The same of what was done until `now`, with when that was, in milliseconds since the computer is on.
+    fn reads_with_times(&mut self, now: i64) -> Vec<(i64, RAWINPUT)>;
     /// Where the pointer is.
     fn pointer(&self) -> Option<(i32, i32)>;
     /// See [`is_own_desktop`].
     fn is_own(&self) -> bool;
 }
 
-struct Windows;
+struct Windows(Vec<u64>);
+
+const HEADER: u32 = size_of::<RAWINPUTHEADER>() as u32;
+
+impl Windows {
+    fn new() -> Windows {
+        Windows(vec![0; 8 * 1024])
+    }
+}
 
 impl Desk for Windows {
-    /// One by one: many at a time come without the time.
-    fn reads(&mut self, now: i64) -> Vec<(i64, RAWINPUT)> {
-        const HEADER: u32 = size_of::<RAWINPUTHEADER>() as u32;
+    fn reads(&mut self) -> Vec<RAWINPUT> {
+        let mut all = Vec::new();
+        loop {
+            // Each is copied as if it was the longest, which is not to go beyond the end.
+            let mut size = (size_of_val(&self.0[..]) - size_of::<RAWINPUT>()) as u32;
+            let from = self.0.as_mut_ptr();
+            // SAFETY: the buffer is longer than said, and on the boundary for what comes into it.
+            let count = unsafe { GetRawInputBuffer(Some(from.cast()), &mut size, HEADER) };
+            if count == 0 || count == u32::MAX {
+                return all;
+            }
+            let mut at = from.cast::<RAWINPUT>();
+            for _ in 0..count {
+                // SAFETY: Windows has put so many of them there, each with its length, and the next on the boundary after it.
+                unsafe {
+                    all.push(*at);
+                    let long = (*at).header.dwSize as usize;
+                    at = at.byte_add(long.next_multiple_of(8));
+                }
+            }
+        }
+    }
+
+    /// One by one, as many at a time come without the time. Windows takes a tenth of a millisecond for each, and other programs
+    /// have to wait for some of that: this is not for what is done all the time (AS-REQ-322, 323).
+    fn reads_with_times(&mut self, now: i64) -> Vec<(i64, RAWINPUT)> {
         let mut all = Vec::new();
         let mut message = MSG::default();
         // SAFETY: the places outlive the calls, and their length is said. What the message brings is let go of by Windows when
@@ -304,6 +337,10 @@ impl Desk for Windows {
                 DispatchMessageW(&message);
                 if long != u32::MAX && long > 0 {
                     all.push((since_on(now, message.time), it));
+                }
+                // As much may be done meanwhile as is read.
+                if (message.time.wrapping_sub(now as u32) as i32) > 0 {
+                    break;
                 }
             }
         }
@@ -480,9 +517,8 @@ impl<T: Time, D: Desk> Thread<T, D> {
     fn does(&mut self, order: Order) {
         match order {
             Order::Starts if !self.records => {
-                let now = self.time.now().clocks;
-                self.desk.reads(now.on);
-                (self.records, self.read) = (true, now);
+                self.desk.reads();
+                (self.records, self.read) = (true, self.time.now().clocks);
                 self.begins_anew();
                 // Whoever hears of it forgot it when it ended.
                 self.told = None;
@@ -523,7 +559,7 @@ impl<T: Time, D: Desk> Thread<T, D> {
         self.begins_anew();
         self.asks_no_more();
         self.refused = Deaf::default();
-        self.desk.reads(self.time.now().clocks.on);
+        self.desk.reads();
     }
 
     /// Nothing is known of what it was at. It asks Windows again when that is due.
@@ -665,20 +701,36 @@ impl<T: Time, D: Desk> Thread<T, D> {
         self.batch = Some(Batch { since, at, when });
     }
 
+    /// When it is to stop, if somebody has asked that.
+    fn is_to_end(&self) -> Option<Times> {
+        self.end.or_else(|| self.shared.stops().front().copied())
+    }
+
     /// Counts all that there is by now. When it is to stop each that was done before that is counted, and none that was done
     /// after (AS-SAFE-08), however late this is.
     fn reads(&mut self) {
         let now = self.time.now();
-        let all = self.desk.reads(now.clocks.on);
+        let minute = |of: Clocks| of.shown.div_euclid(60_000);
+        let end = self.is_to_end();
+        // Only then it matters when each was done.
+        let all = if end.is_some() || minute(self.read) != minute(now.clocks) {
+            self.desk.reads_with_times(now.clocks.on)
+        } else {
+            let all = self.desk.reads();
+            let read = self.time.now().clocks.on;
+            // Who asks it to stop after this, or in the same moment, does so after all of that.
+            if self.is_to_end().is_some_and(|end| end.clocks.on < read) {
+                // It took long enough for some of it to be from after that, and nobody can tell which.
+                return;
+            }
+            all.into_iter().map(|it| (now.clocks.on, it)).collect()
+        };
         self.read = now.clocks;
         let Some((last, _)) = all.last().copied().filter(|_| self.is_here) else {
             return;
         };
         let is_mouse = |(_, it): &(i64, RAWINPUT)| it.header.dwType == RIM_TYPEMOUSE.0;
         let pointer = all.iter().any(is_mouse).then(|| self.desk.pointer());
-        // Who asks it to stop from now on does so after all that was read, and waits for nothing of what follows.
-        let asked = self.shared.stops().front().copied();
-        let end = self.end.or(asked);
         // The clock may have been set since it was asked to.
         let by = end.unwrap_or(now);
         let mut has_moved = false;
@@ -697,7 +749,8 @@ impl<T: Time, D: Desk> Thread<T, D> {
             has_moved |= unsafe { hears(&mut self.counter, &it, on) };
         }
         // Where the pointer was when it was to stop nobody knows any more.
-        if let Some(pointer) = pointer.flatten().filter(|_| has_moved && end.is_none()) {
+        let is_known = has_moved && self.is_to_end().is_none();
+        if let Some(pointer) = pointer.flatten().filter(|_| is_known) {
             self.moves(pointer);
         }
         self.front.hears(last);
@@ -1084,12 +1137,16 @@ mod tests {
     }
 
     impl Desk for Fake {
-        fn reads(&mut self, _: i64) -> Vec<(i64, RAWINPUT)> {
+        fn reads(&mut self) -> Vec<RAWINPUT> {
             let all = self.all.take();
             if let Some(what) = self.meanwhile.take() {
                 what();
             }
-            all
+            all.into_iter().map(|(_, it)| it).collect()
+        }
+
+        fn reads_with_times(&mut self, _: i64) -> Vec<(i64, RAWINPUT)> {
+            self.all.take()
         }
 
         fn pointer(&self) -> Option<(i32, i32)> {
@@ -1125,6 +1182,7 @@ mod tests {
             let (own, orders, tell) = (clock.clone(), channel().1, Box::new(|_| ()));
             let mut thread = Thread::new(own, desk.clone(), orders, shared, pass, tell);
             thread.records = true;
+            thread.read = clock.now().clocks;
             thread.looks();
             Trial {
                 thread,
@@ -1289,23 +1347,38 @@ mod tests {
         assert_eq!(trial.passed(), [(0, 1, 0)]);
     }
 
-    /// What was read already when it is asked to stop was done before, and the rest was not.
+    /// What was read already when it is asked to stop was done before. Where it took longer to read it nobody knows.
     #[test]
-    fn what_is_read_while_it_is_asked_to_stop_is_told_apart() {
-        for is_before in [true, false] {
+    fn what_is_read_while_it_is_asked_to_stop_is_not_mixed_up() {
+        for takes in [0, 5] {
             let mut trial = Trial::new();
             trial.goes(10);
             trial.presses();
             let (clock, shared) = (trial.clock.clone(), trial.thread.shared.clone());
             let what = move || {
-                clock.0.set(clock.0.get() + i64::from(is_before));
                 shared.stops().push_back(clock.now());
+                clock.0.set(clock.0.get() + takes);
             };
             *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
             trial.thread.turns(true);
             trial.stops();
-            assert_eq!(trial.passed(), [(0, 1, 10)][..usize::from(is_before)]);
+            assert_eq!(trial.passed(), [(0, 1, 10)][..usize::from(takes == 0)]);
         }
+    }
+
+    /// It was stuck from one day to the next. What was done meanwhile is of when it was, and not of when it is read.
+    #[test]
+    fn what_is_read_late_is_of_when_it_was() {
+        let mut trial = Trial::new();
+        trial.goes(50);
+        trial.presses();
+        trial.goes(100);
+        trial.presses();
+        trial.goes(2 * 60_000);
+        trial.thread.turns(true);
+        trial.goes(PASS);
+        trial.thread.turns(false);
+        assert_eq!(trial.passed(), [(0, 1, 50), (1, 1, 150)]);
     }
 
     /// AS-EDGE-203: what may be lost when it does not answer any more.

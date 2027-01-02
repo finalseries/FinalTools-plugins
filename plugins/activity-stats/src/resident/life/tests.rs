@@ -1382,6 +1382,19 @@ fn what_is_lost_when_others_end_it_is_told_later() {
     trial.life.lost(None, None);
     let run = trial.last(File::Run);
     assert_eq!(run["lost"], serde_json::json!([60_000, 300_000]));
+
+    // Nor is it known here that there was anything.
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 300_001;
+    trial.take(Event::Quit);
+    // It is said at once, for when nothing can be said later, and taken back when all is saved.
+    let all = serde_json::json!([300_000, 300_000]);
+    assert_eq!(trial.last(File::Run)["lost"], all);
+    trial.life.lost(None, None);
+    assert_eq!(trial.last(File::Run)["lost"], all);
+    trial.life.lost(Some(None), None);
+    assert_eq!(trial.last(File::Run)["lost"], serde_json::Value::Null);
+    assert_eq!(trial.last(File::Run)["ended"], "Host");
 }
 
 #[test]

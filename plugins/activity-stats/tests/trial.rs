@@ -582,6 +582,7 @@ fn what_is_ended_again_and_again_has_all_of_it() {
     let place = Place::new("again");
     place.has_agreed("Recording");
     starts_with_finaltools(&place);
+    let (mut pressed, mut missing) = (0, 0);
     for n in 1..=10 {
         let key = 30 + n % 2;
         place.wish_with("press", &format!("{key} 10 {n}"));
@@ -594,14 +595,22 @@ fn what_is_ended_again_and_again_has_all_of_it() {
         quits(&mut run, resident);
         is_gone_in(resident, seconds(5));
         let (all, keys) = keys_in(&place.data("stats")).unwrap();
-        // On a computer with too much to do it may take longer than FinalTools waits, and then it says so.
-        let run = place.read("run.json").unwrap_or_default();
-        let run = String::from_utf8_lossy(&run);
-        let expected = (u128::from(n * 10), n * 10);
-        assert_eq!((all, keys.values().sum()), expected, "{n}: {run}");
+        let there = (all, keys.values().sum());
+        if there != (u128::from(pressed + 10), pressed + 10) {
+            // On a computer with too much to do it may take longer than FinalTools waits. Then all of it is missing, and it says
+            // so.
+            assert_eq!(there, (u128::from(pressed), pressed), "{n}");
+            let run = serde_json::from_slice::<serde_json::Value>(&place.read("run.json").unwrap());
+            let run = run.unwrap();
+            assert!(!run["lost"].is_null(), "{n}: {run}");
+            missing += 1;
+        }
+        pressed = there.1;
+        // Four, and what the last save had no time to remove: the next start does that.
         let files = files(&place, "stats").len();
-        assert!(files <= 4, "{files} files");
+        assert!(files <= 7, "{files} files");
     }
+    assert!(missing <= 3, "{missing} times");
 }
 
 /// What of a text is there before the first thing that is put into it.

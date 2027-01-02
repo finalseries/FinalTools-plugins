@@ -517,12 +517,20 @@ impl<H: Hands> Life<H> {
     /// The program is about to be gone, and that was not saved: the next start says so (AS-EDGE-203). None when nobody has
     /// said what. `late` is of what was counted and did not come to where it is saved.
     pub fn lost(&mut self, lost: Option<Option<Span>>, late: Option<Span>) {
-        let lost = both(lost.unwrap_or_else(|| self.unsaved()), late);
+        let lost = lost.unwrap_or_else(|| self.maybe_lost());
+        let lost = both(lost, late);
         let all = both(self.now.lost, lost.filter(|_| !self.gave_up));
         if self.run.lost != all {
             self.run.lost = all;
             self.save(File::Run);
         }
+    }
+
+    /// What may be lost as long as nobody has said more: what came last may not have been heard of here, and while it records
+    /// there is always something.
+    fn maybe_lost(&self) -> Option<Span> {
+        let now = minute(self.hands.clock());
+        self.unsaved().or(self.records.then_some((now, now)))
     }
 
     /// What is not saved, as far as is known here.
@@ -907,6 +915,8 @@ impl<H: Hands> Life<H> {
                 if by == EndedBy::Host && self.has_recorded {
                     // While the window closes.
                     self.hands.books(Ask::Finish);
+                    // The disk may take too long for that and for saying so later. When it is saved this is taken back.
+                    self.run.lost = both(self.now.lost, self.maybe_lost());
                 }
                 self.ends(by);
                 self.hands.says(ToWindow::Quit);
