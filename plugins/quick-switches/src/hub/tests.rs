@@ -21,6 +21,8 @@ struct Fake {
     /// Windows does not say which microphones there are, or does not tell of them.
     blind: bool,
     deaf: bool,
+    /// So long it takes to say what it looks like.
+    slow: Duration,
 }
 
 impl World for Fake {
@@ -47,6 +49,7 @@ impl World for Fake {
     }
 
     fn dark(&mut self) -> bool {
+        std::thread::sleep(self.slow);
         self.dark
     }
 
@@ -71,7 +74,7 @@ impl World for Fake {
         self.listens == on
     }
 
-    fn watch(&mut self, mics: &HashSet<String>) -> bool {
+    fn watch(&mut self, mics: &HashSet<String>, _: u32) -> bool {
         self.watched = mics.clone();
         true
     }
@@ -475,6 +478,66 @@ fn one_that_is_turned_on_elsewhere_ends_it_also_with_the_panel_closed() {
 }
 
 #[test]
+fn one_that_is_turned_on_and_taken_away_at_once_ends_it_too() {
+    let folder = Folder::new("at-once");
+    let mut hub = folder.open(pc());
+    press(&mut hub, "mic");
+    let first = hub.turn;
+    hub.world.mics.remove(0);
+    hub.hear(Order::Heard("a".into(), first));
+    assert!(hub.guarded.is_none());
+    hub.world.mics.push(mic("c", false));
+    hub.hear(Order::Gone("a".into()));
+    assert_eq!(hub.world.mics[1].muted, Some(false));
+    // What is heard of an earlier time, or of another one, does not end this.
+    press(&mut hub, "mic");
+    hub.hear(Order::Heard("c".into(), first));
+    hub.hear(Order::Heard("a".into(), hub.turn));
+    assert!(hub.guarded.is_some() && on(&hub).0[2]);
+}
+
+#[test]
+fn after_a_restart_nothing_is_muted_before_it_is_known_what_the_person_did() {
+    let folder = Folder::new("restart");
+    let mut hub = folder.open(pc());
+    press(&mut hub, "mic");
+    let blind = |mics| Fake {
+        blind: true,
+        mics,
+        ..pc()
+    };
+    // The person turned one on meanwhile.
+    let mut hub = folder.hub(blind(vec![mic("a", false), mic("b", true)]));
+    assert!(hub.guarded.is_none() && hub.wait().is_some());
+    assert!(
+        Kept::read(&folder.0).on.is_some_and(|on| on.muted),
+        "not forgotten either"
+    );
+    hub.world.blind = false;
+    hub.look();
+    assert_eq!(
+        (hub.world.mics[0].muted, hub.guarded.is_none(), hub.wait()),
+        (Some(false), true, None)
+    );
+    assert!(Kept::read(&folder.0).on.is_none());
+    // And here none.
+    press(&mut folder.open(pc()), "mic");
+    let mut hub = folder.hub(blind(vec![mic("a", true)]));
+    hub.world.blind = false;
+    hub.look();
+    assert!(hub.guarded.is_some() && hub.world.listens && hub.wait().is_none());
+}
+
+#[test]
+fn what_is_told_is_heard_also_where_looking_takes_long() {
+    let folder = Folder::new("slow");
+    let mut hub = folder.open(pc());
+    hub.world.slow = LOOKS;
+    hub.look();
+    assert!(hub.due() > Some(Duration::ZERO));
+}
+
+#[test]
 fn muted_is_said_only_where_it_is_known() {
     let folder = Folder::new("known");
     let mut hub = folder.open(pc());
@@ -496,6 +559,13 @@ fn muted_is_said_only_where_it_is_known() {
     hub.world.mics[1].muted = Some(false);
     hub.look();
     assert_eq!((hub.world.mics[1].muted, hub.wait()), (Some(true), None));
+    // One that was read before and is not now.
+    hub.world.mics[0].muted = None;
+    hub.look();
+    assert_eq!(hub.wait(), Some(Duration::from_secs(WAITS)));
+    hub.world.mics[0].muted = Some(true);
+    hub.look();
+    assert_eq!(hub.wait(), None);
     // The same where there is no list.
     hub.world.blind = true;
     hub.look();

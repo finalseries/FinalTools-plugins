@@ -149,9 +149,13 @@ impl Drop for Request {
     }
 }
 
-/// Tells of microphones that come and go, and can be heard again. Windows calls it on threads of its own, where nothing may wait.
-#[implement(IMMNotificationClient, IAudioEndpointVolumeCallback)]
+/// Tells of microphones that come and go. Windows calls this, and the next, on threads of its own, where nothing may wait.
+#[implement(IMMNotificationClient)]
 struct Ear(Sender<Order>);
+
+/// Tells that this microphone can be heard again.
+#[implement(IAudioEndpointVolumeCallback)]
+struct Watch(Sender<Order>, String, u32);
 
 impl Ear_Impl {
     fn tell(&self, order: Order) -> Result<()> {
@@ -195,13 +199,16 @@ impl IMMNotificationClient_Impl for Ear_Impl {
     }
 }
 
-impl IAudioEndpointVolumeCallback_Impl for Ear_Impl {
+impl IAudioEndpointVolumeCallback_Impl for Watch_Impl {
     fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         // SAFETY: Windows gives its own, which is there until the call is over, or none.
-        match unsafe { data.as_ref() } {
-            Some(data) if data.bMuted.as_bool() => Ok(()),
-            _ => self.tell(Order::Devices),
-        }
+        let muted = unsafe { data.as_ref() }.map(|data| data.bMuted.as_bool());
+        let _ = match muted {
+            Some(true) => Ok(()),
+            Some(false) => self.0.send(Order::Heard(self.1.clone(), self.2)),
+            None => self.0.send(Order::Devices),
+        };
+        Ok(())
     }
 }
 
@@ -425,7 +432,7 @@ impl World for Windows {
         self.ear.is_some() == on
     }
 
-    fn watch(&mut self, mics: &HashSet<String>) -> bool {
+    fn watch(&mut self, mics: &HashSet<String>, turn: u32) -> bool {
         self.watched.retain(|id, (volume, ear)| {
             let stays = mics.contains(id);
             if !stays {
@@ -438,16 +445,18 @@ impl World for Windows {
             if self.watched.contains_key(id) {
                 continue;
             }
-            let ear: IAudioEndpointVolumeCallback = Ear(self.to.clone()).into();
+            let ear: IAudioEndpointVolumeCallback = Watch(self.to.clone(), id.clone(), turn).into();
             // SAFETY: a live object of this thread; `ear` is kept until it is taken back.
             let volume = volume_of(id)
                 .and_then(|v| unsafe { v.RegisterControlChangeNotify(&ear) }.map(|()| v));
             let Ok(volume) = volume else { continue };
             // It may have been turned on before it was watched.
             // SAFETY: a live object of this thread.
-            if !unsafe { volume.GetMute() }.is_ok_and(|m| m.as_bool()) {
-                let _ = self.to.send(Order::Devices);
-            }
+            let _ = match unsafe { volume.GetMute() } {
+                Ok(muted) if muted.as_bool() => Ok(()),
+                Ok(_) => self.to.send(Order::Heard(id.clone(), turn)),
+                Err(_) => self.to.send(Order::Devices),
+            };
             self.watched.insert(id.clone(), (volume, ear));
         }
         self.watched.len() == mics.len()
@@ -457,7 +466,7 @@ impl World for Windows {
 impl Drop for Windows {
     fn drop(&mut self) {
         self.listen(false);
-        self.watch(&HashSet::new());
+        self.watch(&HashSet::new(), 0);
     }
 }
 
@@ -518,8 +527,8 @@ mod tests {
         }
         assert_eq!(windows.mics().as_ref(), Some(&mics));
         let ids = mics.iter().map(|m| m.id.clone()).collect();
-        assert!(windows.watch(&ids) && windows.watched.len() == mics.len());
-        assert!(!windows.watch(&HashSet::from(["no such microphone".into()])));
+        assert!(windows.watch(&ids, 1) && windows.watched.len() == mics.len());
+        assert!(!windows.watch(&HashSet::from(["no such microphone".into()]), 1));
         assert!(windows.watched.is_empty());
         assert!(!windows.mute("no such microphone", true));
         assert!(windows.listen(false) && windows.ear.is_none());
