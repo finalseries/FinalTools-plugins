@@ -91,6 +91,7 @@ impl Render for Board {
             Page::Needs => self.needs_page(cx),
             Page::Link => self.link_page(cx),
             Page::Which => self.which_page(window, cx),
+            Page::Friends => self.friends_page(window, cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);

@@ -25,6 +25,7 @@ fn named(action: &Action) -> Option<(HWND, bool)> {
             height: 592,
             back: false,
             keys,
+            action: None,
         } => Some((HWND(window as usize as *mut _), keys)),
         _ => panic!("{tree:?}"),
     }

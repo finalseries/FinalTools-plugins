@@ -1536,7 +1536,7 @@ mod tests {
         s.open(None, None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(ask(&mut s, FromPlugin::Front), None);
-        let window = Tree { root: Node { id: "w".into(), kind: Kind::Window { window: 7, height: 0, back: false, keys: false } } };
+        let window = Tree { root: Node { id: "w".into(), kind: Kind::Window { window: 7, height: 0, back: false, keys: false, action: None } } };
         assert!(ask(&mut s, FromPlugin::Ui { tree: window }).is_some());
         assert_eq!(ask(&mut s, FromPlugin::Front), Some(Action::Front));
         assert!(ask(&mut s, FromPlugin::Ui { tree: tree() }).is_some());

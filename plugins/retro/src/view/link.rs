@@ -185,10 +185,10 @@ impl Board {
     pub(super) fn close_link(&mut self, cx: &mut Context<Self>) {
         self.linking = None;
         // Something may have been typed meanwhile.
-        self.page = match self.text.is_empty() {
+        self.page = self.home(match self.text.is_empty() {
             true => Page::Wall,
             false => Page::Results,
-        };
+        });
         self.find();
         // What was given meanwhile.
         self.ask_console(cx);
@@ -389,7 +389,7 @@ impl Board {
     pub(super) fn went_apart(&mut self, why: Text, cx: &mut Context<Self>) {
         self.say_for(WHY, move || why.s(), cx);
         // What could not be written down is said instead.
-        self.leave(cx);
+        self.let_go(cx);
     }
 
     fn copy_code(&mut self, cx: &mut Context<Self>) {
@@ -475,7 +475,10 @@ impl Board {
         };
         let says = says(linking);
         let mut row = div().mt(px(30.)).flex().gap(px(10.));
-        for (n, (id, name, words, does)) in says.keys.into_iter().enumerate() {
+        for (n, (id, name, mut words, does)) in says.keys.into_iter().enumerate() {
+            if self.friends && id == "back" {
+                words = tr!("换个游戏", "Choose Another Game");
+            }
             let key = match n {
                 0 if id != "back" => main(id, name, words, On::Library),
                 _ => other(id, name, Some(words.into()), On::Library),

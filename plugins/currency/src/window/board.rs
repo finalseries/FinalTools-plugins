@@ -201,6 +201,7 @@ impl Board {
             height: LARGE.1 as u32,
             back: self.editing.is_some(),
             keys: false,
+            action: None,
         };
         let id = "window".into();
         self.remote.ui(Tree {

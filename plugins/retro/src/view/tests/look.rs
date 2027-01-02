@@ -53,6 +53,7 @@ impl Look {
                 ))),
                 ..Setup::default()
             },
+            friends: std::env::var("FT_STORE").is_ok_and(|only| only == "friends"),
             test: true,
         };
         let window = cx.update(|cx| {
@@ -512,7 +513,9 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
     let played = look.window.update(cx, |b, _, _| {
         let begins = format!("1100 {}120", "a:6 74 ".repeat(17));
         play_to(b, sky, &begins, 1500, 9 * 3600);
-        play_to(b, tobu, "1650 s:6 200 a:6 240", 26 * 3600, 2 * 3600);
+        if !b.friends {
+            play_to(b, tobu, "1650 s:6 200 a:6 240", 26 * 3600, 2 * 3600);
+        }
         b.look_for_games();
     });
     played.unwrap();
@@ -521,13 +524,20 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
     // Those that are not for the store are only drawn alone.
     let only = std::env::var("FT_STORE").unwrap_or_default();
     let own = [
-        "wide", "stands", "bare", "grows", "photo", "photo-gb", "cases", "cases-gb",
+        "wide", "stands", "bare", "grows", "photo", "photo-gb", "cases", "cases-gb", "friends",
     ];
     let wants = |shot: &str| only == shot || only == "1" && !own.contains(&shot);
     if wants("wall") {
         look.shoot("wall", cx).await;
         look.shows("far", |b, cx| b.zoom(0.45, cx), cx).await;
         look.shows("consoles", |b, cx| b.open_consoles(cx), cx)
+            .await;
+    }
+    if wants("friends") {
+        look.shoot("friends", cx).await;
+        look.shows("friends-down", |b, cx| b.key_friends("down", cx), cx)
+            .await;
+        look.shows("friends-none", |b, cx| b.typed("tetris", cx), cx)
             .await;
     }
     for (name, shot, seconds) in [

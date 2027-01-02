@@ -226,6 +226,7 @@ impl BoardView {
                 height: LARGE.1 as u32,
                 back,
                 keys: false,
+                action: None,
             };
             let id = "window".into();
             panel.place.remote.ui(Tree {

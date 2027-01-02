@@ -62,6 +62,9 @@ pub const MAX_SMALL_DIALS: usize = 24;
 pub const MAX_DIAL_LINES: usize = 3;
 /// Buttons of one dial.
 pub const MAX_DIAL_BUTTONS: usize = 2;
+/// Switches in one component, and what one of them can be set to.
+pub const MAX_SWITCHES: usize = 8;
+pub const MAX_SWITCH_CHOICES: usize = 5;
 /// Names over the rows of a talk's list.
 pub const MAX_GROUPS: usize = 32;
 /// Slices of all [`Kind::Rings`] of a tree together, and how many rings they may make around its middle.
@@ -177,7 +180,9 @@ pub enum Kind {
     /// no use for as [`Event::Key`]. `height` is what it takes under the input row, in logical units, unless the manifest
     /// says `large`. With `back` Esc, and Backspace on the empty box, are told too instead of closing the panel: there is
     /// something in the plug-in to go back from. With `keys` every key is told, and the box takes none, for a plug-in that asks for
-    /// a shortcut: only Alt+F4 is still the host's.
+    /// a shortcut: only Alt+F4 is still the host's. `action` is one button on the host's bar under the panel, where the window cannot
+    /// reach, and is [`Event::Acted`] with this component's id. It has no `shortcut`, for the keys are the window's. A host whose `hello`
+    /// did not say `bar` shows the window without it.
     Window {
         window: u64,
         #[serde(default)]
@@ -186,6 +191,8 @@ pub enum Kind {
         back: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         keys: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<Action>,
     },
     /// Text of any number of lines the person edits, `lines` of them in sight. Its breaks are `\n` alone, both ways. Each
     /// change is [`Event::Changed`]; Enter is a new line, and Ctrl+Enter is [`Event::Submitted`] on a panel without
@@ -226,6 +233,21 @@ pub enum Kind {
         rest: Vec<Dial>,
         #[serde(default, skip_serializing_if = "is_false")]
         stays: bool,
+    },
+    /// Things that are on or off, each a card with its sign in a circle, which has a colour while it is on. A press on a card is
+    /// [`Event::RowClicked`], with this as the list. The first may have `choices`, ways to be on, and a number: it is then large, with
+    /// the next two beside it and the others two by two under them; a press on a choice is [`Event::RowButton`].
+    ///
+    /// The input box keeps the focus. Its arrows, while nothing is typed there, go from one card to the next, which is
+    /// [`Event::Chosen`]; the plug-in answers with `at`, the card that is marked, as its first action says what Enter does
+    /// with it. A plug-in that knows one by what is typed marks it too. `hint` is what the box says while it is empty: what
+    /// can be typed. Only to a host whose `Hello` said `switches`.
+    Switches {
+        switches: Vec<Switch>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        at: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        hint: String,
     },
     /// Rows like the input window's result rows. A press on a row is [`Event::RowClicked`]; a press on a row's
     /// button is [`Event::RowButton`].
@@ -390,6 +412,68 @@ pub struct Dial {
     /// the colour too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halo: Option<Level>,
+}
+
+/// One card of [`Kind::Switches`]. What is empty takes no room, and what is too long is cut off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Switch {
+    /// Unique within its component.
+    pub id: String,
+    pub title: String,
+    /// Its sign. Only the shape of the picture counts, which is what is not clear in it: the host gives it its colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Picture>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on: bool,
+    /// What it looks like while it is on.
+    #[serde(default)]
+    pub look: SwitchLook,
+    /// How it is, in a few words: until when, or what it is instead.
+    #[serde(default)]
+    pub note: String,
+    /// Of the first alone, and where it has `choices`: a number, or a word, large, with `unit` small after it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    /// How much is left of the time it is on, 0 to 100: a ring around its sign. Without it and while it is on the ring is whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<SwitchChoice>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Default for Switch {
+    fn default() -> Switch {
+        Switch { id: String::new(), title: String::new(), icon: None, on: false, look: SwitchLook::default(), note: String::new(), value: String::new(), unit: String::new(), left: None, choices: Vec::new(), enabled: true }
+    }
+}
+
+/// The colour of a switch that is on says what that means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchLook {
+    /// Something is at work: orange.
+    #[default]
+    Works,
+    /// Something is kept from working: red.
+    Stops,
+    /// It is merely the other of two ways: the text's own colour.
+    #[serde(other)]
+    Plain,
+}
+
+/// A way for a switch to be on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchChoice {
+    /// Unique on its switch.
+    pub id: String,
+    pub label: String,
+    /// The one it is on with.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on: bool,
 }
 
 /// Something and how much of it, at the two ends of a line.
@@ -703,11 +787,11 @@ pub enum Event {
     Slid { id: String, value: i32, done: bool },
     /// Files dropped on a drop zone. Each gets a [`FileId`] the plug-in reads it through; the host keeps the paths.
     Dropped { id: String, files: Vec<DroppedFile> },
-    /// A row of a list, or a small card of dials.
+    /// A row of a list, a small card of dials, or a switch.
     RowClicked { list: String, row: String },
-    /// A button of a list's row, or of a dial.
+    /// A button of a list's row, or of a dial, or a choice of a switch.
     RowButton { list: String, row: String, button: String },
-    /// Another option of choice or select `id`.
+    /// Another option of choice or select `id`, or the switch of switches `id` that an arrow key went to.
     Chosen { id: String, option: String },
     /// Toggle `id` is to be on, or off.
     Switched { id: String, on: bool },
@@ -793,6 +877,9 @@ pub enum Fault {
     /// No dials or more than [`MAX_DIALS`]; more than [`MAX_SMALL_DIALS`] small ones, or one with a button; one with more rings, lines or buttons than it may have, a ring over 100, or a
     /// button with a glow that does not fit ([`Glow::fits`]).
     Dials(String),
+    /// No switches or more than [`MAX_SWITCHES`]; one but the first with a number or a choice; more than [`MAX_SWITCH_CHOICES`]; a number without
+    /// choices; more than 100 left; or an `at` that is none of them that can be pressed.
+    Switches(String),
     /// A text area of no lines or more than [`MAX_LINES`].
     Lines(String),
     /// A second [`Kind::Chat`], one whose `who`, `model`, rows or turns name what is not there or is of another kind, one
@@ -847,9 +934,9 @@ impl Tree {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (min..=max).contains(&&value))
     }
 
-    /// Whether choice or select `id` is there, enabled, and has `option`.
+    /// Whether choice or select `id` is there, enabled, and has `option`, or `option` is a switch of switches `id` that can be pressed.
     pub fn offers(&self, id: &str, option: &str) -> bool {
-        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Choice { options, enabled: true, .. } | Kind::Select { options, enabled: true, .. }) if options.iter().any(|o| o.id == option))
+        self.switch(id, option).is_some() || matches!(self.find(id).map(|n| &n.kind), Some(Kind::Choice { options, enabled: true, .. } | Kind::Select { options, enabled: true, .. }) if options.iter().any(|o| o.id == option))
     }
 
     /// Whether `id` is there and a text is typed in it: a text field or a text area.
@@ -883,6 +970,12 @@ impl Tree {
         (!listed.is_empty()).then_some((id, listed))
     }
 
+    /// The action that Ctrl+Enter does, and Enter in the input box, enabled or not. None where the keys are the plug-in's own window's.
+    pub fn first_action(&self) -> Option<(&str, &Action)> {
+        let (id, listed) = self.listed_actions().filter(|_| !self.is_window())?;
+        Some((id, *listed.first()?))
+    }
+
     /// What Esc does in place of closing the panel, with the id of the panel's actions. None while it is not enabled.
     pub fn esc_action(&self) -> Option<(&str, &Action)> {
         let (id, all) = self.actions()?;
@@ -912,6 +1005,36 @@ impl Tree {
     /// Whether dials `id` are there with the small card `dial`.
     pub fn small_dial(&self, id: &str, dial: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { rest, .. }) if rest.iter().any(|d| d.id == dial))
+    }
+
+    /// Switch `switch` of switches `id`, if it is there and can be pressed.
+    fn switch(&self, id: &str, switch: &str) -> Option<&Switch> {
+        match self.find(id).map(|n| &n.kind) {
+            Some(Kind::Switches { switches, .. }) => switches.iter().find(|s| s.id == switch && s.enabled),
+            _ => None,
+        }
+    }
+
+    /// What the empty input box says over this tree: the hint of its first switches, or nothing.
+    pub fn box_hint(&self) -> &str {
+        fn of(node: &Node) -> Option<&str> {
+            match &node.kind {
+                Kind::Column { children } | Kind::Row { children } => children.iter().find_map(of),
+                Kind::Switches { hint, .. } => Some(hint),
+                _ => None,
+            }
+        }
+        of(&self.root).unwrap_or_default()
+    }
+
+    /// Whether `id` has a card `card` that is a button as a whole: small dials and switches are.
+    pub fn is_card(&self, id: &str, card: &str) -> bool {
+        self.small_dial(id, card) || self.switch(id, card).is_some()
+    }
+
+    /// Whether `id` has a card `card` with `button` on it, enabled: a dial's button or a switch's choice.
+    pub fn card_has(&self, id: &str, card: &str, button: &str) -> bool {
+        self.dial_has(id, card, button) || self.switch(id, card).is_some_and(|s| s.choices.iter().any(|c| c.id == button))
     }
 
     /// Whether picture `id` is there and has `spot`.
@@ -1224,6 +1347,20 @@ impl Node {
                     return Err(Fault::Dials(self.id.clone()));
                 }
             }
+            Kind::Switches { switches, at, hint } => {
+                text(hint, MAX_TEXT)?;
+                unique(switches.iter().map(|s| s.id.as_str()))?;
+                for s in switches {
+                    unique(s.choices.iter().map(|c| c.id.as_str()))?;
+                    [&s.title, &s.note, &s.value, &s.unit].into_iter().chain(s.choices.iter().map(|c| &c.label)).try_for_each(|t| text(t, MAX_TEXT))?;
+                }
+                let plain = |s: &Switch| s.choices.is_empty() && s.value.is_empty() && s.unit.is_empty();
+                let first = |s: &Switch| plain(s) || (1..=MAX_SWITCH_CHOICES).contains(&s.choices.len());
+                let many = (1..=MAX_SWITCHES).contains(&switches.len()) && switches.iter().take(1).all(first) && switches.iter().skip(1).all(plain);
+                if !many || switches.iter().any(|s| s.left.is_some_and(|l| l > 100)) || !at.is_empty() && !switches.iter().any(|s| s.id == *at && s.enabled) {
+                    return Err(Fault::Switches(self.id.clone()));
+                }
+            }
             Kind::Picture { caption, spots, .. } => {
                 text(caption, MAX_TEXT)?;
                 unique(spots.iter().map(|s| s.id.as_str()))?;
@@ -1233,9 +1370,16 @@ impl Node {
                     return Err(Fault::Spots(self.id.clone()));
                 }
             }
-            Kind::Window { window, .. } => {
+            Kind::Window { window, action, .. } => {
                 if *window == 0 || depth > 1 {
                     return Err(Fault::Window(self.id.clone()));
+                }
+                if let Some(action) = action {
+                    unique([action.id.as_str()].into_iter())?;
+                    text(&action.label, MAX_TEXT)?;
+                    if !action.shortcut.is_empty() {
+                        return Err(Fault::Actions(self.id.clone()));
+                    }
                 }
             }
             // What it names is looked at once the whole tree has passed ([`Tree::check`]).
@@ -1273,6 +1417,7 @@ impl Node {
         match &self.kind {
             Kind::Column { children } | Kind::Row { children } => children.iter().find_map(Node::actions),
             Kind::Actions { actions } => Some((&self.id, actions)),
+            Kind::Window { action: Some(action), .. } => Some((&self.id, std::slice::from_ref(action))),
             _ => None,
         }
     }
@@ -1522,6 +1667,38 @@ mod tests {
     }
 
     #[test]
+    fn switches_are_few_and_the_first_alone_has_choices() {
+        let plain = |id: &str| Switch { id: id.into(), title: "x".into(), ..Switch::default() };
+        let choice = |id: &str| SwitchChoice { id: id.into(), label: "x".into(), on: false };
+        let large = Switch { value: "42".into(), unit: "分钟".into(), left: Some(100), choices: vec![choice("a"), choice("b")], ..plain("1") };
+        let of = |switches: Vec<Switch>, at: &str| Tree { root: node("s", Kind::Switches { switches, at: at.into(), hint: String::new() }) };
+        let good = of(vec![large.clone(), plain("2"), Switch { enabled: false, ..plain("3") }], "2");
+        assert_eq!(good.check(), Ok(()));
+        let many = |n: usize| of((0..n).map(|k| plain(&k.to_string())).collect(), "");
+        assert_eq!((many(MAX_SWITCHES).check(), many(1).check()), (Ok(()), Ok(())));
+        let bad = [
+            many(0),
+            many(MAX_SWITCHES + 1),
+            of(vec![plain("2"), large.clone()], ""),
+            of(vec![Switch { choices: vec![], ..large.clone() }], ""),
+            of(vec![Switch { left: Some(101), ..large.clone() }], ""),
+            of(vec![Switch { choices: ["a", "b", "c", "d", "e", "f"].map(choice).to_vec(), ..large.clone() }], ""),
+            of(vec![plain("1")], "2"),
+            of(vec![Switch { enabled: false, ..plain("1") }], "1"),
+        ];
+        for t in bad {
+            assert_eq!(t.check(), Err(Fault::Switches("s".into())), "{t:?}");
+        }
+        assert_eq!(of(vec![plain("1"), plain("1")], "").check(), Err(Fault::Duplicate("1".into())));
+        assert!(good.is_card("s", "1") && good.card_has("s", "1", "b") && good.offers("s", "2"));
+        assert!(!good.is_card("s", "3") && !good.offers("s", "3") && !good.card_has("s", "1", "c") && !good.card_has("s", "2", "a") && !good.is_card("t", "1"));
+        let json = r#"{"id":"s","kind":"switches","switches":[{"id":"a","title":"x"},{"id":"b","title":"y","look":"later"}]}"#;
+        let Kind::Switches { switches, at, hint } = serde_json::from_str::<Node>(json).unwrap().kind else { panic!("switches") };
+        assert_eq!((switches[0].clone(), switches[1].look, at.as_str()), (Switch { id: "a".into(), title: "x".into(), ..Switch::default() }, SwitchLook::Plain, ""));
+        assert_eq!(hint, "");
+    }
+
+    #[test]
     fn dials_are_few_and_a_button_is_pressed_only_where_it_is() {
         let button = |id: &str, enabled, glow| DialButton { id: id.into(), label: "x".into(), enabled, strong: false, glow };
         let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
@@ -1682,16 +1859,33 @@ mod tests {
 
     #[test]
     fn a_window_is_the_whole_panel() {
-        let window = |window| node("w", Kind::Window { window, height: 300, back: false, keys: false });
+        let window = |window| node("w", Kind::Window { window, height: 300, back: false, keys: false, action: None });
         let alone = Tree { root: window(7) };
         assert_eq!(alone.check(), Ok(()));
         assert!(alone.is_window());
         assert_eq!(Tree { root: window(0) }.check(), Err(Fault::Window("w".into())));
         assert_eq!(Tree { root: column("c", vec![window(7)]) }.check(), Err(Fault::Window("w".into())));
         let short: Kind = serde_json::from_str(r#"{"kind":"window","window":7}"#).unwrap();
-        assert_eq!(short, Kind::Window { window: 7, height: 0, back: false, keys: false });
+        assert_eq!(short, Kind::Window { window: 7, height: 0, back: false, keys: false, action: None });
         let key = Event::Key { key: "up".into(), ctrl: false, alt: false, shift: false, win: false, held: false };
         assert_eq!(serde_json::to_string(&key).unwrap(), r#"{"kind":"key","key":"up"}"#);
+    }
+
+    #[test]
+    fn a_window_may_have_one_button_on_the_bar() {
+        let action = |id: &str, shortcut: &str, enabled| Action { id: id.into(), label: "x".into(), shortcut: shortcut.into(), enabled, danger: false };
+        let of = |action| Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: false, action: Some(action) }) };
+        let t = of(action("play", "", true));
+        assert_eq!((t.check(), t.acts("w", "play"), t.acts("w", "x")), (Ok(()), true, false));
+        assert_eq!(t.listed_actions().map(|(id, all)| (id, all.len())), Some(("w", 1)));
+        assert_eq!((t.first_action(), t.esc_action()), (None, None), "the keys are the window's");
+        assert!(!of(action("play", "", false)).acts("w", "play"));
+        for keys in ["ctrl+d", ESC, "x"] {
+            assert_eq!(of(action("play", keys, true)).check(), Err(Fault::Actions("w".into())), "{keys}");
+        }
+        assert_eq!(of(action("a b", "", true)).check(), Err(Fault::Id("a b".into())));
+        assert!(of(Action { label: "x".repeat(MAX_TEXT + 1), ..action("play", "", true) }).check().is_err());
+        assert_eq!(serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
     }
 
     #[test]

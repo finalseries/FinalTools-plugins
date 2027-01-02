@@ -1,20 +1,30 @@
 //! The process ([`run`]): the thread that reads what the host says, the loop that hands it to the
 //! [`Plugin`], and the way back that any thread may use.
 
+use std::any::Any;
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
+use std::panic::{catch_unwind, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
-use ft_plugin_core::process::{prefix_for_len, read_frame, FromProcess, ToProcess};
+use ft_plugin_core::process::{last_word, prefix_for_len, read_frame, FromProcess, ToProcess};
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
 use crate::{core, hand, Host, Plugin, Remote, Shown, Way};
+
+/// The longest error text that is written, in bytes: the host reads 16 KB, and its last line is to be among them.
+const CRASH_TEXT: usize = 12 * 1024;
+
+/// The last line of an error text the process did not end with, as far as it could say: whatever the text itself ends with, it is not taken
+/// for a [`last_word`].
+const WENT_ON: &str = "(the process went on, or did not get to say that it ended)\n";
 
 /// [`Link::stays`] where the host never said.
 const NOT_ASKED: u8 = 2;
@@ -35,6 +45,8 @@ pub(crate) struct Link {
     moving: bool,
     previews: bool,
     rings: bool,
+    switches: bool,
+    bar: bool,
     answers: bool,
     pastes: bool,
     hosted: bool,
@@ -43,6 +55,92 @@ pub(crate) struct Link {
     /// The host's process.
     host: u32,
     quitting: Arc<AtomicBool>,
+    crash: Crash,
+}
+
+/// The error text, `crash.txt` in the plug-in's folder, as standard error goes nowhere.
+#[derive(Debug)]
+struct Crash {
+    file: PathBuf,
+    /// Held while a text is written: one thread's is never mixed with another's. The number the process ends with, once what it ends with
+    /// was written: nothing takes the place of either.
+    over: Mutex<Option<i32>>,
+}
+
+/// That of a process which aborts.
+const ABORTED: i32 = 0xC000_0409_u32 as i32;
+
+impl Crash {
+    /// Where the process `ends` with this, and with that number, the text says so, and is written whole with that: what another thread
+    /// wrote meanwhile is never taken for it. The number it ends with comes back: that of the first text which said so.
+    fn write(&self, why: &str, ends: Option<i32>) -> Option<i32> {
+        let end = if ends.is_some() { last_word(std::process::id()) } else { WENT_ON.to_string() };
+        let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
+        if over.is_none() {
+            *over = ends;
+            let _ = std::fs::write(&self.file, format!("{}\n{end}", &why[..why.floor_char_boundary(CRASH_TEXT)]));
+        }
+        *over
+    }
+
+    /// The process ends with this, unless it does with another thread's already.
+    fn end(&self, why: &str, code: i32) -> ! {
+        let code = self.write(why, Some(code)).unwrap_or(code);
+        exit(code)
+    }
+}
+
+/// The panics of the process so far, on any thread: what each said, and where, if all that said it were at one place. What the process
+/// ends with comes with its words alone: where several said them nothing tells which of those it is.
+static PANICS: Mutex<Panics> = Mutex::new(Panics { known: Vec::new(), forgot: false });
+
+struct Panics {
+    known: Vec<(String, Option<String>)>,
+    /// Some are not known any more: one with new words may not be the first with them.
+    forgot: bool,
+}
+
+impl Panics {
+    /// The process may catch each and go on for long: all of them together are no longer than this, and those of long ago are forgotten.
+    const MOST: usize = 4 * CRASH_TEXT;
+    /// About what one takes besides its words.
+    const EACH: usize = 128;
+
+    fn add(&mut self, payload: &(dyn Any + Send), place: Option<&Location>) {
+        let Some(said) = said_by(payload) else { return };
+        let place = place.map(Location::to_string);
+        // More of it is not written, and is not worth the room.
+        if said.len() > CRASH_TEXT {
+            return;
+        }
+        let known = self.known.iter().position(|(words, _)| words == said).map(|i| self.known.remove(i));
+        self.known.push(match known {
+            Some((words, before)) => (words, before.filter(|before| Some(before) == place.as_ref())),
+            None => (said.to_string(), place.filter(|_| !self.forgot)),
+        });
+        // The newest stays, which the process may end with.
+        let mut room = Self::MOST;
+        let keep = self.known.iter().rev().take_while(|(words, _)| room.checked_sub(words.len() + Self::EACH).is_some_and(|left| (room = left, true).1)).count();
+        self.forgot |= keep < self.known.len();
+        self.known.drain(..self.known.len() - keep);
+    }
+
+    /// The error text of the panic with `payload`, which the process ends with. Where there is but one place at which these words were
+    /// said, that is told, as what it is: it may be of one that was caught, as one thrown on with no panic of its own has no place.
+    fn text_of(&self, payload: &(dyn Any + Send)) -> String {
+        let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
+        let place = self.known.iter().find(|(words, _)| words == said).and_then(|(_, place)| place.as_ref());
+        // More is not written.
+        let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
+        match place {
+            Some(place) => format!("panicked (the only place seen with these words, caught or not: {place}):\n{said}"),
+            None => format!("panicked:\n{said}"),
+        }
+    }
+}
+
+fn said_by(payload: &(dyn Any + Send)) -> Option<&str> {
+    payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 /// The message is encoded with an empty payload. Borrow the rest of the frame from the caller.
@@ -66,14 +164,8 @@ impl Link {
     pub(crate) fn send(&self, message: &[u8], payload: &[u8]) {
         let sent = send_frame(&self.out, message, payload);
         if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
-            self.crashed(&e);
-            exit(1);
+            self.crash.end(&e.to_string(), 1);
         }
-    }
-
-    /// Standard error goes nowhere.
-    fn crashed(&self, why: &dyn std::fmt::Display) {
-        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{why}\n"));
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -118,6 +210,14 @@ impl Link {
 
     pub(crate) fn takes_rings(&self) -> bool {
         self.rings
+    }
+
+    pub(crate) fn takes_switches(&self) -> bool {
+        self.switches
+    }
+
+    pub(crate) fn takes_bar(&self) -> bool {
+        self.bar
     }
 
     pub(crate) fn takes_answers(&self) -> bool {
@@ -190,8 +290,8 @@ fn take(which: u32) -> Option<File> {
 /// The whole of a plug-in's `main`. One `P` lives as long as the process. Ends with the host: on its `Quit`, or at once,
 /// busy or not, when the pipe from it closes without one.
 ///
-/// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process. So does, on
-/// any thread, a message longer than the host takes ([`wire::fits`]).
+/// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process, which the last line of
+/// that text then says ([`last_word`]). So does, on any thread, a message longer than the host takes ([`wire::fits`]).
 pub fn run<P: Plugin>() -> ! {
     // STD_INPUT_HANDLE and STD_OUTPUT_HANDLE.
     let (Some(mut input), Some(output)) = (take(-10i32 as u32), take(-11i32 as u32)) else {
@@ -199,11 +299,32 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, switches, bar, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
+    let data_dir = PathBuf::from(data_dir);
+    let crash = Crash { file: data_dir.join("crash.txt"), over: Mutex::default() };
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir, dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, switches, bar, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash });
     let of = link.clone();
-    std::panic::set_hook(Box::new(move |info| of.crashed(info)));
+    std::panic::set_hook(Box::new(move |info| {
+        let why = info.to_string();
+        // Nothing is left to come after it where a panic aborts.
+        let code = of.crash.write(&why, cfg!(panic = "abort").then_some(ABORTED));
+        // Another thread ends the process already, and the text is of that.
+        if let Some(code) = code.filter(|code| cfg!(panic = "abort") && *code != ABORTED) {
+            exit(code);
+        }
+        PANICS.lock().unwrap_or_else(PoisonError::into_inner).add(info.payload(), info.location());
+    }));
+    // Only a panic that nobody caught comes back from there, and the process ends with it.
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
+    let why = PANICS.lock().unwrap_or_else(PoisonError::into_inner).text_of(&*payload);
+    // As the text says: whatever is around this, or on another thread, does not go on with it. The number is that of any program that
+    // panics.
+    link.crash.end(&why, 101)
+}
+
+/// Hands the plug-in what the host says until it is over, which ends the process.
+fn works<P: Plugin>(link: &Arc<Link>, mut input: File, quitting: Arc<AtomicBool>) -> Infallible {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut input) {
@@ -324,5 +445,56 @@ mod tests {
         assert!(send_frame(&out, &wire::encode(&long, &[]), b"x").is_err());
         let written = out.into_inner().unwrap();
         assert!(written.bytes.is_empty() && written.flushed_at.is_empty());
+    }
+
+    /// What the process ends with is the last that is written, and nothing else reads like it.
+    #[test]
+    fn nothing_takes_the_place_of_what_it_ended_with() {
+        let file = std::env::temp_dir().join(format!("ft-guest-crash-{}.txt", std::process::id()));
+        let (crash, end) = (Crash { file: file.clone(), over: Mutex::default() }, last_word(std::process::id()));
+        let written = || std::fs::read_to_string(&file).unwrap();
+        assert_eq!(crash.write(&end, None), None);
+        assert!(written().starts_with(&end) && !written().ends_with(&end));
+        assert_eq!(crash.write("why", Some(101)), Some(101));
+        crash.write("another thread's", None);
+        assert_eq!([1, ABORTED].map(|code| crash.write("another end", Some(code))), [Some(101); 2], "it ends as the text says");
+        assert_eq!(written(), format!("why\n{end}"));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The place is that of this panic, or is not told: one may be caught, and thrown on after another.
+    #[test]
+    fn the_text_is_of_the_panic_the_process_ended_with() {
+        let (here, there) = (Location::caller(), Location::caller());
+        let new = || Panics { known: Vec::new(), forgot: false };
+        let mut panics = new();
+        panics.add(&"timeout", Some(here));
+        panics.add(&"another", Some(there));
+        panics.add(&"timeout", Some(here));
+        for said in [Box::new("timeout") as Box<dyn Any + Send>, Box::new(String::from("timeout"))] {
+            assert_eq!(panics.text_of(&*said), format!("panicked (the only place seen with these words, caught or not: {here}):\ntimeout"));
+        }
+        // The first is thrown on after one that said the same elsewhere.
+        panics.add(&"timeout", Some(there));
+        panics.add(&"timeout", Some(there));
+        assert_eq!(panics.text_of(&"timeout"), "panicked:\ntimeout", "it is one of two");
+        assert!(panics.text_of(&"another").contains(&format!("caught or not: {there}):")));
+        assert_eq!(panics.text_of(&"never heard of"), "panicked:\nnever heard of");
+        assert_eq!(panics.text_of(&7), "panicked with something that is no text");
+        assert!(panics.text_of(&"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);
+        // However many are caught, no more of them stays.
+        let mut panics = new();
+        for n in 0..300 {
+            panics.add(&format!("{n}"), Some(here));
+        }
+        assert!(!panics.forgot && panics.text_of(&"299").contains(&here.to_string()));
+        for n in 0..10_000 {
+            panics.add(&format!("{n}"), Some(there));
+        }
+        panics.add(&"x".repeat(CRASH_TEXT), Some(here));
+        assert!(panics.known.len() < 1_000 && panics.known.iter().map(|(words, _)| words.len()).sum::<usize>() < Panics::MOST);
+        // Whether the first with these words was there nobody knows by now.
+        panics.add(&"0", Some(there));
+        assert!(["0", "9999"].iter().all(|said| panics.text_of(said) == format!("panicked:\n{said}")));
     }
 }

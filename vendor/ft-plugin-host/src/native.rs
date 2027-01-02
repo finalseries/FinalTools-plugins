@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ft_common::health::Has;
 use ft_common::lang::Text;
 use ft_plugin_core::process::{self, AskFrom, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
@@ -31,6 +32,7 @@ use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
+use ft_win_common::usage::{self, Member};
 
 use crate::{Action, Dropped, Limits, Record};
 pub use session::{MAX_PICTURES, MAX_WRITTEN};
@@ -154,9 +156,35 @@ impl Ender {
         self.process.exit_code()
     }
 
-    /// The bytes of memory that are the process's alone, while it runs.
+    /// The number of its own process, also once that ended.
+    pub fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
+    /// The processes it runs in now, its own and those it started; none once it ended.
+    pub fn members(&self) -> Vec<Member> {
+        if self.process.exited() {
+            return Vec::new();
+        }
+        let mut all = self.job.members();
+        // Its own first.
+        all.sort_by_key(|m| m.pid() != self.process.id());
+        all
+    }
+
+    /// What all of them have for themselves, while it runs; none when one of them cannot be read.
+    pub fn has(&self) -> Option<Has> {
+        usage::total(&self.members(), Member::has)
+    }
+
+    /// What of that is in memory, as the Task Manager shows it.
     pub fn memory(&self) -> Option<u64> {
-        self.process.memory()
+        self.has().map(|has| has.used)
+    }
+
+    /// The processor time of every process it has or had.
+    pub fn cpu(&self) -> Option<Duration> {
+        self.job.cpu()
     }
 
     /// Whether the process is gone, waiting for that up to `limit`.
@@ -208,7 +236,7 @@ impl Host {
         let mut session = Session::new(limits);
         session.may_stay = launch.stays.is_some();
         let host = Host { process, job, out: started.outgoing, inbox, session, limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, language: launch.language.into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, previews: true, rings: true, answers: true, pastes: true, host: std::process::id(), stays: launch.stays }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, language: launch.language.into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, previews: true, rings: true, answers: true, pastes: true, switches: true, bar: true, host: std::process::id(), stays: launch.stays }, &[]));
         Ok(host)
     }
 

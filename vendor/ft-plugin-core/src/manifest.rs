@@ -12,6 +12,7 @@ use std::fmt;
 use crate::url::{self, Url};
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::script::{self, Scripts};
@@ -39,6 +40,9 @@ pub const MAX_DOMAIN: usize = 253;
 pub const MAX_ATTACHED: u16 = 2_000;
 /// Characters of what is typed that one with `"typed": "latin"` is asked about ([`Answers::takes_typed`]).
 pub const TYPED_LATIN: std::ops::RangeInclusive<usize> = 3..=48;
+
+/// What [`Manifest::memory`] may be.
+pub const MEMORY: std::ops::RangeInclusive<u32> = 1..=1024;
 
 /// The file as written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +122,11 @@ pub struct Manifest {
     /// Whether its program is never ended for an update: while it runs, the person is asked to close it first.
     #[serde(default, skip_serializing_if = "is_no")]
     pub close_first: bool,
+    /// The most memory it has in use while it has nothing to do, in MB ([`MEMORY`]): past it FinalTools says so, and past
+    /// twice that, that something is wrong. One that is no such number says nothing, and the rest of the manifest counts all the
+    /// same; a host from before this passes it over.
+    #[serde(default, deserialize_with = "memory", skip_serializing_if = "Option::is_none")]
+    pub memory: Option<u32>,
     /// That there is something to say or to ask before the plug-in is removed, which its own program does
     /// ([`crate::process::ToProcess::Removing`]). The text is what the person is told in its place where that program cannot be
     /// asked. Such a plug-in is not ended for its removal either.
@@ -136,6 +145,13 @@ pub fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result
         part @ Value::Object(_) => serde_json::from_value(part).map(Some).map_err(Error::custom),
         _ => Err(Error::custom("not an object")),
     }
+}
+
+/// A number of MB in [`MEMORY`]; anything else that stands there is none.
+fn memory<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u32>, D::Error> {
+    // As it is written: neither how deep it goes nor how large it is makes the manifest one that cannot be read.
+    let written = Box::<RawValue>::deserialize(from)?;
+    Ok(written.get().parse().ok().filter(|mb| MEMORY.contains(mb)))
 }
 
 /// What the person is shown of a manifest, in English: where the interface is not in Chinese ([`Plugin::name_in`]).
@@ -275,6 +291,7 @@ pub struct Plugin {
     pub app: Option<App>,
     pub account: Option<AccountUse>,
     pub close_first: bool,
+    pub memory: Option<u32>,
     pub removal: Option<String>,
     pub en: Option<English>,
 }
@@ -323,6 +340,7 @@ impl Plugin {
             app: self.app.clone(),
             account: self.account,
             close_first: self.close_first,
+            memory: self.memory,
             removal: self.removal.clone(),
             en: self.en.clone(),
         }
@@ -582,6 +600,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         app: m.app.clone(),
         account: m.account,
         close_first: m.close_first,
+        memory: m.memory.filter(|mb| MEMORY.contains(mb)),
         removal: m.removal.clone(),
         en: m.en.clone(),
     })
@@ -650,6 +669,7 @@ mod tests {
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
             account: Some(AccountUse::Send),
             close_first: true,
+            memory: Some(100),
             removal: Some("它的笔记留在「文档」里。".into()),
             en: Some(English { name: "Echo Tool".into(), description: "Shows what you drop on it.".into(), removal: Some("It keeps its notes in Documents.".into()) }),
         }
@@ -878,6 +898,19 @@ mod tests {
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
         assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip, p.settings, p.previews), (true, true, true, true, true, true, true, true, true));
         assert_eq!(p.to_manifest(), good());
+    }
+
+    #[test]
+    fn a_limit_that_is_none_leaves_the_rest_of_the_manifest_as_it_is() {
+        let of = |memory: &str| decode(&encode(&good()).replace("\"memory\": 100", &format!("\"memory\": {memory}"))).map(|p| p.memory);
+        for (written, is) in [("1", Some(1)), ("1024", Some(1024)), ("0", None), ("1025", None), ("-3", None), ("99999999999", None), ("1e400", None), ("-1e400", None), ("1e2", None), ("1.5", None), ("\"100\"", None), ("null", None), ("true", None), ("[7]", None), ("{\"a\": 7}", None)] {
+            assert_eq!(of(written), Ok(is), "{written}");
+        }
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            assert_eq!(of(&format!("{}7{}", open.repeat(1000), close.repeat(1000))), Ok(None), "however deep it goes");
+        }
+        assert_eq!(check(&Manifest { memory: Some(0), ..good() }).map(|p| p.memory), Ok(None));
+        assert!(!encode(&Manifest { memory: None, ..good() }).contains("memory"), "what is not there is not written");
     }
 
     #[test]

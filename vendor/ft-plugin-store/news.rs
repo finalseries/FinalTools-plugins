@@ -232,6 +232,15 @@ impl News {
         Some(self)
     }
 
+    /// Everything it says, in either language.
+    pub fn texts(&self) -> Vec<&str> {
+        let own = [&self.title, &self.lead, &self.before, &self.now, &self.requires].into_iter().chain(&self.points).chain(&self.steps).chain(self.sections.iter().flat_map(|s| [&s.title, &s.text]));
+        let en = self.en.iter().flat_map(|en| {
+            [&en.title, &en.lead, &en.before, &en.now, &en.requires].into_iter().chain(&en.points).chain(&en.steps).chain(en.sections.iter().flat_map(|s| [&s.title, &s.text]))
+        });
+        own.chain(en).map(String::as_str).filter(|t| !t.is_empty()).collect()
+    }
+
     /// With its English in place of the texts, where it has that; the pictures are the same.
     pub fn in_english(&self) -> Cow<'_, News> {
         let Some(en) = self.en.clone() else { return Cow::Borrowed(self) };
@@ -358,6 +367,11 @@ pub(crate) mod tests {
                 "before": "You picked the console", "now": "It finds the console", "requires": "Your own game files",
             },
         })
+    }
+
+    /// One with every text there can be.
+    pub(crate) fn told() -> News {
+        read(feature())
     }
 
     fn read(v: Value) -> News {

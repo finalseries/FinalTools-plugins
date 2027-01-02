@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::Level;
-use ft_plugin_guest::core::ui::{Kind, Node, Tree};
+use ft_plugin_guest::core::ui::{Action, Kind, Node, Tree};
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{div, px, Context, FontWeight, Task, Window};
@@ -19,6 +19,8 @@ use crate::inside::{Inside, Nest, News, Start};
 use crate::kept::{Folder, Front};
 use crate::mail::Mail;
 
+/// The button on FinalTools' bar. Here it would lie over ES-DE, which fills all of the panel.
+pub const FRIENDS: &str = "friends";
 /// How often it is looked whether the panel can be seen.
 const LOOKS: Duration = Duration::from_millis(60);
 
@@ -94,6 +96,13 @@ impl Desk {
             height: LARGE.1 as u32,
             back: false,
             keys: false,
+            action: self.remote.takes_bar().then(|| Action {
+                id: FRIENDS.into(),
+                label: tr!("和朋友联机", "Play with a Friend").into(),
+                shortcut: String::new(),
+                enabled: true,
+                danger: false,
+            }),
         };
         let id = "window".into();
         self.remote.ui(Tree {
@@ -105,6 +114,15 @@ impl Desk {
     /// Its window is out of ours after this.
     pub fn close(&mut self) {
         self.inside = None;
+    }
+
+    /// Something else is the panel next. Without a window of ES-DE in it the keyboard is FinalTools' again.
+    pub fn hand_back(&mut self) -> Remote {
+        self.close();
+        if let Some((stand, _)) = &self.stand {
+            stand.activate(false);
+        }
+        self.remote.clone()
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {

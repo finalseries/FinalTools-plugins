@@ -332,6 +332,7 @@ fn in_panel(remote: Remote, place: Rc<Cell<Option<Place>>>, window: &gpui::Windo
                         height: PANEL.1 as u32,
                         back: false,
                         keys,
+                        action: None,
                     },
                 },
             });
