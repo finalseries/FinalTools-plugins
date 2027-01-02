@@ -147,36 +147,40 @@ const MAX_LOOSE: usize = 4096;
 
 /// An archive a person made of their own files: the folder that holds `holder` itself, at the root or as the one folder
 /// that has it, with the plain files right in it, and the names of what else there is in that folder. Names count as
-/// written with `/` or with `\\`. What is taken is held to everything [`read`] asks; of the rest nothing is inflated.
-/// `None` when no folder, or more than one, has `holder`.
+/// written with `/` or with `\\`, and are compared as the bytes they are: one that is not UTF-8 is only told with what is
+/// left. What is taken is held to everything [`read`] asks; of the rest nothing is inflated. `None` when no folder has
+/// `holder`, or more than one and not the root.
 #[allow(clippy::type_complexity)]
 pub fn read_loose(bytes: &[u8], limits: &Limits, holder: &str) -> Result<Option<(Vec<Entry>, Vec<String>)>, Refusal> {
-    let mut roots: Vec<String> = Vec::new();
+    let slashed = |raw: &[u8]| -> Vec<u8> { raw.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect() };
+    let mut roots: Vec<Vec<u8>> = Vec::new();
     read_with(bytes, limits, MAX_LOOSE, &mut |raw| {
-        let path = String::from_utf8_lossy(raw).replace('\\', "/");
-        roots.extend(path.strip_suffix(holder).filter(|root| root.is_empty() || root.ends_with('/')).filter(|root| root.matches('/').count() <= 1).map(str::to_string));
+        let path = slashed(raw);
+        // At the root, or in a folder right there.
+        let root = path.strip_suffix(holder.as_bytes()).filter(|root| root.iter().position(|&b| b == b'/').map_or(0, |at| at + 1) == root.len());
+        roots.extend(root.map(<[u8]>::to_vec));
         Ok(None)
     })?;
     let root = match &roots[..] {
         [one] => one.clone(),
-        _ if roots.iter().any(String::is_empty) => String::new(),
+        _ if roots.iter().any(Vec::is_empty) => Vec::new(),
         _ => return Ok(None),
     };
-    let mut left: Vec<String> = Vec::new();
+    let mut left: Vec<Vec<u8>> = Vec::new();
     let taken = read_with(bytes, limits, MAX_LOOSE, &mut |raw| {
-        let path = String::from_utf8_lossy(raw).replace('\\', "/");
-        let Some(name) = path.strip_prefix(&root).filter(|name| !name.is_empty()) else { return Ok(None) };
-        if is_plain_name(name) {
+        let path = slashed(raw);
+        let Some(name) = path.strip_prefix(&root[..]).filter(|name| !name.is_empty()) else { return Ok(None) };
+        if let Some(name) = std::str::from_utf8(name).ok().filter(|name| is_plain_name(name)) {
             return Ok(Some(name.to_string()));
         }
         // A folder in it once, by its own name.
-        let name = name.split('/').next().unwrap_or_default();
+        let name = name.split(|&b| b == b'/').next().unwrap_or_default();
         if !left.iter().any(|l| l == name) {
-            left.push(name.to_string());
+            left.push(name.to_vec());
         }
         Ok(None)
     })?;
-    Ok(Some((taken, left)))
+    Ok(Some((taken, left.iter().map(|name| String::from_utf8_lossy(name).into_owned()).collect())))
 }
 
 /// What an entry with these bytes as its name is called in what is read; none to leave it out.
@@ -539,6 +543,28 @@ mod tests {
         for ok in ["plugin.json", "echo.wasm", "LICENSE", "README.md", "a_b-c.1.png", &"a".repeat(MAX_NAME)] {
             assert!(is_plain_name(ok), "{ok:?}");
         }
+    }
+
+    /// Names as an older program wrote them, in no encoding that is known: two that would be shown alike are two.
+    #[test]
+    fn folders_of_ones_own_are_told_apart_by_their_bytes() {
+        let odd = |entries: &[(&str, &[u8])]| {
+            let mut z = write(entries, false);
+            for at in 0..z.len() - 1 {
+                match &z[at..at + 2] {
+                    b"1_" => z[at..at + 2].copy_from_slice(b"\xFF_"),
+                    b"2_" => z[at..at + 2].copy_from_slice(b"\xFE_"),
+                    _ => {}
+                }
+            }
+            read_loose(&z, &WIDE, "holder").map(|found| found.map(|(taken, left)| (names(&taken).join(" "), left)))
+        };
+        assert_eq!(odd(&[("1_/holder", b"h"), ("1_/a.txt", b"a"), ("2_/b.txt", b"b")]), Ok(Some(("holder a.txt".into(), vec![]))));
+        assert_eq!(odd(&[("2_\\holder", b"h"), ("1_\\a.txt", b"a"), ("2_\\b.txt", b"b")]), Ok(Some(("holder b.txt".into(), vec![]))));
+        assert_eq!(odd(&[("1_/holder", b"h"), ("2_/holder", b"h")]), Ok(None), "which of them?");
+        // In the folder they are left, each told once.
+        let left = vec!["\u{fffd}_".to_string(), "\u{fffd}_".into()];
+        assert_eq!(odd(&[("holder", b"h"), ("1_", b"a"), ("2_/a", b"b"), ("2_/b", b"c")]), Ok(Some(("holder".into(), left))));
     }
 
     #[test]

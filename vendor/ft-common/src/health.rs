@@ -4,7 +4,7 @@
 //! A record holds numbers, kinds and a few names, never a text from anywhere else: there is no field for one. How it reads is
 //! made when somebody looks ([`Record::text`]), so that it says how long ago things were then.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -581,13 +581,65 @@ fn in_a_row(all: impl IntoIterator<Item = Step>) -> Vec<Step> {
 /// What is left after the same thing was done several times in a row: a memory that grows each time.
 #[derive(Clone, Debug, Default)]
 pub struct Growth {
-    /// Each thing that leaves something: what it had after the last one, how many left something in a row, and how much.
-    all: Vec<(Over, u64, u32, u64)>,
-    /// The same with what was done since this [`Moment::border`] alone.
-    new: Vec<(Over, u64, u32, u64)>,
-    border: Option<Instant>,
+    all: Vec<Each>,
     /// Nothing from before this border counts, whenever it is heard of ([`Growth::since`]).
     from: Option<Instant>,
+}
+
+/// One thing that was done over and over. What is heard of late counts where it was.
+#[derive(Clone, Debug)]
+struct Each {
+    what: Over,
+    /// Of the last one that is counted in `all`: what was before it says nothing any more.
+    until: Moment,
+    all: Left,
+    /// The same with what was done since the [`Moment::border`] of `until` alone.
+    new: Left,
+    /// Those after that, in the order they were done.
+    last: VecDeque<(Moment, Option<u64>)>,
+}
+
+/// So many of each thing are held for one that is heard of late. They are read one after another, so it is never far behind.
+const BEHIND: usize = 32;
+
+/// What it had after the last one, where that is known, how many left something in a row, and how much.
+#[derive(Clone, Copy, Debug, Default)]
+struct Left {
+    claimed: Option<u64>,
+    times: u32,
+    left: u64,
+}
+
+impl Left {
+    fn did(&mut self, claimed: Option<u64>) {
+        let more = claimed.zip(self.claimed).map_or(0, |(now, before)| now.saturating_sub(before));
+        *self = if more > LEFT { Left { claimed, times: self.times + 1, left: self.left + more } } else { Left { claimed, ..Left::default() } };
+    }
+
+    /// What it had, as if nothing was done yet.
+    fn uncounted(self) -> Left {
+        Left { claimed: self.claimed, ..Left::default() }
+    }
+}
+
+impl Each {
+    /// Counts the first of those that are held.
+    fn settle(&mut self) {
+        let Some((at, claimed)) = self.last.pop_front() else { return };
+        if self.until.1.border < at.1.border {
+            self.new = self.all.uncounted();
+        }
+        self.until = at;
+        self.all.did(claimed);
+        self.new.did(claimed);
+    }
+
+    /// With those that are held.
+    fn whole(&self) -> Left {
+        let mut all = self.all;
+        self.last.iter().for_each(|(_, claimed)| all.did(*claimed));
+        all
+    }
 }
 
 /// What was done over and over.
@@ -607,42 +659,39 @@ impl Growth {
         if at.1.border < self.from {
             return;
         }
-        if self.border < at.1.border {
-            (self.new, self.border) = (self.uncounted(), at.1.border);
+        let i = self.all.iter().position(|e| e.what == what).unwrap_or_else(|| {
+            self.all.push(Each { what, until: Moment::default(), all: Left::default(), new: Left::default(), last: VecDeque::new() });
+            self.all.len() - 1
+        });
+        let each = &mut self.all[i];
+        // What is of one moment stands on its side of the border.
+        let order = |at: Moment| (at.0, at.1.border);
+        if order(at) < order(each.until) {
+            return;
         }
-        // One of before the border may be heard of after it.
-        let new = (self.border == at.1.border).then_some(&mut self.new);
-        for all in [Some(&mut self.all), new].into_iter().flatten() {
-            let Some(claimed) = claimed else {
-                all.retain(|(of, ..)| *of != what);
-                continue;
-            };
-            let Some((_, last, times, left)) = all.iter_mut().find(|(of, ..)| *of == what) else {
-                all.push((what, claimed, 0, 0));
-                continue;
-            };
-            let more = claimed.saturating_sub(*last);
-            (*times, *left) = if more >= LEFT { (*times + 1, *left + more) } else { (0, 0) };
-            *last = claimed;
+        each.last.insert(each.last.partition_point(|(when, _)| order(*when) <= order(at)), (at, claimed));
+        if each.last.len() > BEHIND {
+            each.settle();
         }
-    }
-
-    /// What each had, as if nothing was done yet.
-    fn uncounted(&self) -> Vec<(Over, u64, u32, u64)> {
-        self.all.iter().map(|(what, last, ..)| (*what, *last, 0, 0)).collect()
     }
 
     /// With what was done after `then`, the last border, alone.
     pub fn since(&self, then: Instant) -> Growth {
-        let all = if self.border >= Some(then) { self.new.clone() } else { self.uncounted() };
-        Growth { new: all.clone(), all, border: self.border.max(Some(then)), from: Some(then) }
+        let mut all = self.all.clone();
+        for each in &mut all {
+            while each.last.front().is_some_and(|(at, _)| at.1.border < Some(then)) {
+                each.settle();
+            }
+            each.all = if each.until.1.border >= Some(then) { each.new } else { each.all.uncounted() };
+            each.new = each.all;
+        }
+        Growth { all, from: Some(then) }
     }
 
     /// The one that left most, if it did at least twice. A panel's or a window's goes before what was done in it.
     pub fn clue(&self) -> Option<Clue> {
-        let grown = || self.all.iter().filter(|(_, _, times, _)| *times >= 2);
-        let whole = grown().filter(|(what, ..)| !matches!(what, Over::Job(_))).max_by_key(|g| g.3);
-        let (what, _, times, left) = *whole.or_else(|| grown().max_by_key(|g| g.3))?;
+        let grown = self.all.iter().map(|e| (e.what, e.whole())).filter(|(_, l)| l.times >= 2);
+        let (what, Left { times, left, .. }) = grown.max_by_key(|(what, l)| (!matches!(what, Over::Job(_)), l.left))?;
         Some(Clue::Grows { what, times, each: left / u64::from(times) })
     }
 }
@@ -1114,21 +1163,18 @@ fn span(ms: u64) -> String {
 }
 
 /// What is kept: the records, the newest first, and the most each plug-in had at rest, the version before first.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Whoever writes it takes `records` and [`Kept::last_two`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Kept {
-    #[serde(default)]
     pub records: Vec<Record>,
     /// In this run of the program all there were, as one may be heard of late, and the person may go back to it: those of the file first, as
     /// they stood there. They are as many as were installed meanwhile ([`Kept::last_two`]).
-    #[serde(default)]
     pub highs: BTreeMap<String, Vec<High>>,
     /// The events that were counted, of any record: one may be told of again, after however many others. One that nobody holds any
     /// more will not be.
-    #[serde(skip)]
     pub counted: BTreeSet<Event>,
     /// Those that had to go for newer ones in this run of the program: one of them is counted on, as one may be heard of late. There
     /// is at most one of each kind, and none is shown or written.
-    #[serde(skip)]
     pub over: Vec<Record>,
 }
 
@@ -1208,9 +1254,14 @@ impl Kept {
             // The same told of again, and without what was found in its memory then.
             // One that had to go for newer ones comes back for what is newer yet, also where there is room by now.
             over = was_over && new.moment.0 <= old.moment.0;
-            let says_less = new.event == old.event && new.moment.0 == old.moment.0 && new.made.is_none() && old.made.is_some();
+            let again = new.event == old.event && new.moment.0 == old.moment.0;
+            let says_less = again && new.made.is_none() && old.made.is_some();
             if says_less || new.moment.0 < old.moment.0 {
-                new = old;
+                std::mem::swap(&mut new, &mut old);
+            }
+            // What was heard of the versions since stays too ([`Kept::rested`]).
+            if again && new.highs.is_empty() {
+                new.highs = old.highs;
             }
             (new.times, new.alike, new.ways) = (times, alike, ways);
         }
@@ -1581,7 +1632,61 @@ mod tests {
             }
             assert_eq!(g.since(then).clue(), Some(Clue::Grows { what: Over::Panel, times: 3, each: 2 * MB }), "{forgotten}");
             assert!(!forgotten || g.clue() == g.since(then).clue());
+            assert!(matches!(g.clue(), Some(Clue::Grows { times: 3, .. })), "it counts where it was: {g:?}");
         }
+    }
+
+    #[test]
+    fn half_a_megabyte_is_nothing_left() {
+        for (more, clue) in [(MB / 2, false), (MB / 2 + 1, true)] {
+            let mut g = Growth::default();
+            for n in 0..3 {
+                g.did(Over::Panel, Some(5 * MB + n * more), Moment::default());
+            }
+            assert_eq!(g.clue().is_some(), clue, "{more}");
+        }
+    }
+
+    /// Whatever is heard of first, and however many there were.
+    #[test]
+    fn what_grows_is_counted_in_the_order_it_was_done() {
+        let grows = |times, each| Some(Clue::Grows { what: Over::Panel, times, each: each * MB });
+        let start = moment(0).0.unwrap();
+        let border = |at| Moment(moment(at).0, Turn { around: 1, border: Some(start) });
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [0, 2, 1, 3], [1, 3, 0, 2]] {
+            let mut g = Growth::default();
+            for n in order {
+                g.did(Over::Panel, Some((10 + 2 * n) * MB), moment(n));
+            }
+            assert_eq!(g.clue(), grows(3, 2), "{order:?}");
+            // One that could not be read parts those before it from those after it.
+            g.did(Over::Panel, None, moment(1));
+            assert_eq!(g.clue(), None, "{order:?}");
+        }
+        // Of one moment, and heard of the other way round: each is on its side of the border.
+        let mut g = Growth::default();
+        for (mb, at) in [(10, border(5)), (11, moment(5)), (11, border(6)), (12, border(7))] {
+            g.did(Over::Panel, Some(mb * MB), at);
+        }
+        assert_eq!(g.since(start).clue(), grows(2, 1));
+        // Those that are held no more still count, and only what is far too late does not.
+        let many = 3 * BEHIND as u64;
+        let mut g = Growth::default();
+        for n in 1..=many {
+            g.did(Over::Panel, Some(n * MB), border(n + 1));
+        }
+        assert_eq!((g.clue(), g.all[0].last.len()), (grows(many as u32 - 1, 1), BEHIND));
+        g.did(Over::Panel, Some(900 * MB), moment(1));
+        assert_eq!(g.clue(), grows(many as u32 - 1, 1));
+        assert_eq!(g.since(start).clue(), g.clue(), "all of it was after that border");
+        let later = moment(many + 2);
+        assert_eq!(g.since(later.0.unwrap()).clue(), None, "and none after this one");
+        // A border among those that are counted already: what came before it is what it is counted from.
+        let mut g = Growth::default();
+        for n in 1..=many {
+            g.did(Over::Panel, Some(n * MB), if n <= 10 { moment(n) } else { border(n) });
+        }
+        assert_eq!((g.clue(), g.since(start).clue()), (grows(many as u32 - 1, 1), grows(many as u32 - 10, 1)));
     }
 
     /// Of two things in one second the one that came first stands first, whoever did them.
@@ -1848,6 +1953,17 @@ mod tests {
         assert!(!kept.rested("echo", "1.0.0", 30 * MB, moment(9)) && kept.records[0].highs.is_empty());
         assert!(kept.rested("echo", "0.9.0", 5 * MB, moment(2)));
         assert_eq!(kept.records[0].highs, [high("0.9.0", 5), high("1.0.0", 30)]);
+        // It is told of again, as it was then: what was heard since stays, whichever of the two says more otherwise.
+        for (before, again) in [(None, None), (Some(Made::default()), None), (None, Some(Made::default()))] {
+            let mut kept = Kept::default();
+            let told = record(quit(1), 4);
+            kept.take(Record { made: before.clone(), ..told.clone() }, 9);
+            kept.rested("echo", "0.9.0", 5 * MB, moment(2));
+            kept.rested("echo", "1.0.0", 30 * MB, moment(3));
+            kept.take(Record { made: again.clone(), ..told }, 9);
+            let [r] = &kept.records[..] else { panic!("{:?}", kept.records) };
+            assert_eq!((&r.highs[..], r.made.is_some(), r.times), (&[high("0.9.0", 5), high("1.0.0", 30)][..], before.is_some() || again.is_some(), 1));
+        }
         kept.rested("echo", "1.0.0", 80 * MB, moment(8));
         assert_eq!(kept.records[0].highs, [high("0.9.0", 5), high("1.0.0", 30)]);
     }
