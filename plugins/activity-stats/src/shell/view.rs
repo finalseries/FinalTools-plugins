@@ -10,7 +10,7 @@ use gpui::{
     Window, WindowControlArea,
 };
 
-use super::controls::{faced, together, Kind, Region, CANCEL, CONFIRM, NOTICES};
+use super::controls::{faced, round, together, Kind, Region, CANCEL, CONFIRM, NOTICES};
 use super::icons::{self, icon, own};
 use super::*;
 use crate::theme::{color, font};
@@ -88,7 +88,7 @@ impl Render for Shell {
             .line_height(relative(1.5))
             .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &Previous, window, cx| window.focus_prev(cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, w, cx| drop(this.settle(w, cx))))
+            .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.cancel(w, cx)))
             .on_action(cx.listener(|this, _: &Down, w, cx| this.scroll(|_| px(-48.), w, cx)))
             .on_action(cx.listener(|this, _: &Up, w, cx| this.scroll(|_| px(48.), w, cx)))
             .on_action(cx.listener(|this, _: &PageDown, w, cx| this.scroll(|h| -h * 0.8, w, cx)))
@@ -354,13 +354,18 @@ impl Shell {
                     Does::Continue => ("continue", words::CONTINUE),
                     Does::KeepPaused => ("keep-paused", words::KEEP_PAUSED),
                     Does::Allow => ("allow", words::ALLOW),
+                    Does::UseCopy => ("use-copy", words::USE_COPY),
+                    Does::StartAnew => ("start-anew", words::START_ANEW),
+                    Does::Later => ("later", words::LATER),
+                    Does::Choose => ("choose", words::CHOOSE),
+                    Does::ClockIsRight => ("clock-is-right", words::CLOCK_RIGHT),
                 };
                 self.button(
                     format!("{key}-{name}"),
                     label.text(),
                     self.beside().unwrap_or(Region::Notices),
                     cx,
-                    move |this, _, cx| this.does(does, key, cx),
+                    move |this, window, cx| this.does(does, key, window, cx),
                 )
             });
             let buttons: Vec<_> = buttons.collect();
@@ -562,27 +567,122 @@ impl Shell {
             .into_any_element()
     }
 
-    fn question_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// The copies there are, of which one is chosen.
+    fn copies_view(
+        &self,
+        copies: &[Copied],
+        chosen: u64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let colors = self.colors();
-        let asking = self.asking.as_ref()?;
-        let (title, what, confirm, kind) = match &asking.question {
+        let rows = copies.iter().enumerate().map(|(n, copy)| {
+            let number = copy.number;
+            let used = [copy.used / 3600, copy.used / 60 % 60].map(|n| n.to_string());
+            let used = words::HOURS.with(&[&used[0], &used[1]]);
+            let of = [copy.days, copy.keys, copy.clicks].map(|n| n.to_string());
+            let made = when(copy.made);
+            let label = words::COPY_IS.with(&[&made, &of[0], &of[1], &of[2], &used]);
+            let is_chosen = number == chosen;
+            self.pressable(
+                format!("copy-{number}").into(),
+                Role::RadioButton,
+                label.clone(),
+                Some(Region::Choices),
+                cx,
+                move |this, _, cx| this.choose_copy(number, cx),
+            )
+            .aria_toggled(is_chosen.into())
+            .aria_position_in_set(n)
+            .child(
+                div()
+                    .px(rems(0.3))
+                    .py(rems(0.15))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(round(is_chosen, colors))
+                    .child(div().flex_1().min_w_0().child(label)),
+            )
+        });
+        div()
+            .id("copies")
+            .role(Role::RadioGroup)
+            .aria_label(words::COPIES.text())
+            .aria_size_of_set(copies.len())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(rows.collect::<Vec<_>>())
+    }
+
+    /// What is asked, what comes of it, and the two answers, of which the first changes nothing.
+    fn asked(&self, question: &Question) -> (Word, Vec<SharedString>, Word, Word, Kind) {
+        // Where there is nothing any more, nothing stays.
+        let is_missing = self.now.problems.contains(&Problem::StatsMissing);
+        let stay = (!is_missing).then(|| words::FILES_STAY.with(&[&self.shown_as]));
+        let (title, what, cancel, confirm, kind) = match question {
             Question::ClearLog => (
                 words::LOG_ASK,
-                words::LOG_ASK_WHAT,
+                words::LOG_ASK_WHAT.text(),
+                words::CANCEL,
                 words::LOG_CONFIRM,
                 Kind::Warns,
             ),
             Question::CopyInfo(_) => (
                 words::INFO_ASK,
-                words::INFO_ASK_WHAT,
+                words::INFO_ASK_WHAT.text(),
+                words::CANCEL,
                 words::COPY,
                 Kind::Button,
             ),
+            Question::UseCopy(copies, chosen) => {
+                let chosen = copies.iter().find(|c| c.number == *chosen);
+                let made = chosen.map(|c| when(c.made)).unwrap_or_default();
+                (
+                    words::COPY_ASK,
+                    words::COPY_ASK_WHAT.with(&[&made]),
+                    words::CANCEL,
+                    words::COPY_CONFIRM,
+                    Kind::Button,
+                )
+            }
+            Question::StartAnew => (
+                words::ANEW_ASK,
+                words::ANEW_ASK_WHAT.text(),
+                words::CANCEL,
+                words::ANEW_CONFIRM,
+                Kind::Button,
+            ),
+            Question::Leave((from, to)) => (
+                words::LEAVE_ASK,
+                words::LEAVE_ASK_WHAT.with(&[&when(*from), &when(*to)]),
+                words::RETURN,
+                words::ABANDON,
+                Kind::Warns,
+            ),
         };
-        let (title, what) = (title.text(), what.text());
+        let stay = stay.filter(|_| matches!(question, Question::UseCopy(..) | Question::StartAnew));
+        let what = [Some(what), stay].into_iter().flatten().collect();
+        (title, what, cancel, confirm, kind)
+    }
+
+    fn question_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let colors = self.colors();
+        let asking = self.asking.as_ref()?;
+        let (title, what, cancel, confirm, kind) = self.asked(&asking.question);
+        let title = title.text();
+        let whole = format!("{title} {}", what.join(" "));
+        let lines = what.into_iter().enumerate();
+        let what: Vec<_> = lines
+            .map(|(n, line)| div().child(words_of(format!("question-what-{n}"), line)))
+            .collect();
+        let copies = match &asking.question {
+            Question::UseCopy(copies, chosen) => Some(self.copies_view(copies, *chosen, cx)),
+            _ => None,
+        };
         let info = match &asking.question {
             Question::CopyInfo(info) => Some(info.clone()),
-            Question::ClearLog => None,
+            _ => None,
         };
         let info = info.map(|info| {
             let lines = info.split('\n').map(|l| div().child(l.to_owned()));
@@ -601,14 +701,14 @@ impl Shell {
         });
         // The one the keyboard is at is the one that stands out.
         let region = Some(Region::Question);
-        let cancel = words::CANCEL.text();
+        let cancel = cancel.text();
         let cancel = self.control(
             CANCEL,
             cancel,
             Kind::Main,
             region,
             cx,
-            |this, window, cx| drop(this.settle(window, cx)),
+            |this, window, cx| this.cancel(window, cx),
         );
         // A key that was down before the question came up is no answer to it, not even this one.
         let cancel = cancel.capture_key_down(|event, window, _| {
@@ -642,7 +742,7 @@ impl Shell {
             .id("question")
             .role(Role::AlertDialog)
             .aria_label(title.clone())
-            .aria_description(format!("{title} {what}"))
+            .aria_description(whole)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .occlude()
             .w(rems(30.))
@@ -668,7 +768,8 @@ impl Shell {
                     .flex_col()
                     .gap_2()
                     .child(self.heading("question-title", title))
-                    .child(words_of("question-what", what))
+                    .children(what)
+                    .children(copies)
                     .children(info),
             )
             .child(

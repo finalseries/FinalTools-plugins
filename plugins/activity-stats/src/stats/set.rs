@@ -718,7 +718,13 @@ impl Set {
                     held.write_new(&name(*what, index.generation), content)?;
                 }
             }
-            held.stage(INDEX, &bytes)?.put_for_good()
+            // Windows says that nobody may put this one in its place also where another program only has that open
+            // (AS-EDGE-204).
+            let busy = |e: io::Error| match e.raw_os_error() {
+                Some(5) if held.is_busy(INDEX) => io::Error::from_raw_os_error(32),
+                _ => e,
+            };
+            held.stage(INDEX, &bytes)?.put_for_good().map_err(busy)
         };
         // An error may come after it took its place.
         self.has_rest = true;

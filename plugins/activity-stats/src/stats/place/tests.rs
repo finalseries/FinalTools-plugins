@@ -58,6 +58,31 @@ fn names(temp: &Temp) -> Vec<String> {
     names
 }
 
+/// Makes what is there one of an earlier version.
+pub fn as_earlier(place: &Place) {
+    let Found::Set(set) = place.open() else {
+        panic!()
+    };
+    let folder = set.folder().clone();
+    let mut index = set.index().0.clone();
+    let mut files = Vec::new();
+    for part in &index.parts {
+        if let What::Recent | What::Days(_) = part.what {
+            let bytes = std::fs::read(folder.path().join(part.name())).unwrap();
+            let bytes = code::days(&code::read_days(&bytes).unwrap(), 0);
+            std::fs::write(folder.path().join(part.name()), &bytes).unwrap();
+            files.push((part.name(), bytes));
+        }
+    }
+    for part in &mut index.parts {
+        if let Some((_, bytes)) = files.iter().find(|(n, _)| *n == part.name()) {
+            (part.long, part.check) = (bytes.len() as u64, code::check_of(bytes).unwrap());
+        }
+    }
+    index.version = 0;
+    std::fs::write(folder.path().join(set::INDEX), index.bytes()).unwrap();
+}
+
 /// AS-EDGE-205.
 #[test]
 fn only_one_process_may_write() {
@@ -244,30 +269,7 @@ fn wherever_a_replacement_ends_one_of_the_two_is_there() {
 /// AS-REQ-221: an earlier version is made one of this, or stays as it is.
 #[test]
 fn an_earlier_version_is_converted_whole_or_not_at_all() {
-    let old = |temp: &Temp| {
-        let place = filled(temp, 40);
-        let Found::Set(set) = place.open() else {
-            panic!()
-        };
-        let folder = set.folder().clone();
-        let mut index = set.index().0.clone();
-        let mut files = Vec::new();
-        for part in &index.parts {
-            if let What::Recent | What::Days(_) = part.what {
-                let bytes = std::fs::read(folder.path().join(part.name())).unwrap();
-                let bytes = code::days(&code::read_days(&bytes).unwrap(), 0);
-                std::fs::write(folder.path().join(part.name()), &bytes).unwrap();
-                files.push((part.name(), bytes));
-            }
-        }
-        for part in &mut index.parts {
-            if let Some((_, bytes)) = files.iter().find(|(n, _)| *n == part.name()) {
-                (part.long, part.check) = (bytes.len() as u64, code::check_of(bytes).unwrap());
-            }
-        }
-        index.version = 0;
-        std::fs::write(folder.path().join(set::INDEX), index.bytes()).unwrap();
-    };
+    let old = |temp: &Temp| as_earlier(&filled(temp, 40));
     let temp = Temp::new();
     old(&temp);
     let (was, before) = (files(&temp, STATS), sum(&temp, STATS).unwrap());

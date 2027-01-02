@@ -287,6 +287,11 @@ impl Folder {
         self.holds()?.open(&self.path.join(name), name, true)
     }
 
+    /// Whether another program has the file so that it can be neither removed nor replaced now.
+    pub fn is_busy(&self, name: &str) -> bool {
+        held::is_busy(&self.path.join(name))
+    }
+
     /// Whether nobody but this account, Windows and administrators may use it. Fails unless this is held.
     pub fn is_private(&self) -> io::Result<bool> {
         Ok(system::is_of_one(self.holds()?.handle()))

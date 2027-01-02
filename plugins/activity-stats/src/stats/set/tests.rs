@@ -300,6 +300,40 @@ fn nothing_goes_while_it_is_not_known_which_index_is_there() {
 }
 
 /// What nobody could read again is not written, and what there is stays.
+/// AS-REQ-212, AS-EDGE-204: why it was not saved is what the person can do something about.
+#[test]
+fn an_index_that_is_open_is_told_from_one_that_may_not_be_replaced() {
+    let temp = Temp::new();
+    let mut set = a_set(&temp, 2);
+    let folder = set.folder().path().to_owned();
+    let index = folder.join(INDEX);
+    let mut fails = || match set.save(&news_of(1, 1), true, |_| {}) {
+        Err(Refused::Failed(e)) => e.raw_os_error(),
+        other => panic!("{other:?}"),
+    };
+    // So nobody can remove it.
+    let other =
+        std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::File::options().read(true), 1)
+            .open(&index)
+            .unwrap();
+    assert_eq!(fails(), Some(32));
+    drop(other);
+    let rights = |of: &std::path::Path, how: &[&str]| {
+        let done = std::process::Command::new("icacls")
+            .arg(of)
+            .args(how)
+            .output();
+        assert!(done.unwrap().status.success());
+    };
+    rights(&folder, &["/deny", "*S-1-1-0:(DC)"]);
+    rights(&index, &["/deny", "*S-1-1-0:(DE)"]);
+    let denied = fails();
+    rights(&index, &["/remove:d", "*S-1-1-0"]);
+    rights(&folder, &["/remove:d", "*S-1-1-0"]);
+    assert_eq!(denied, Some(5));
+    assert!(set.save(&news_of(1, 1), true, |_| {}).is_ok());
+}
+
 #[test]
 fn what_would_not_be_taken_is_not_saved() {
     let with = |change: &dyn Fn(&mut News)| {

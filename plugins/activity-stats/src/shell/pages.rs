@@ -281,7 +281,14 @@ impl Shell {
             )
             .child(self.list(words::NEVER_RECORDS, &NEVER))
             .child(self.part(words::WHERE_DATA, place))
-            .child(self.part(words::HOW_LONG, vec![words::HOW_LONG_WHAT.text()]))
+            .child(self.part(
+                words::HOW_LONG,
+                vec![
+                    words::HOW_LONG_WHAT.text(),
+                    words::HOW_SAVED.text(),
+                    words::HOW_COPIED.text(),
+                ],
+            ))
             .child(self.part(words::WHO_CAN_READ, vec![words::WHO_CAN_READ_WHAT.text()]))
             .child(self.part(words::ONLINE, vec![words::ONLINE_WHAT.text()]))
             .child(self.part(words::LOG, vec![words::LOG_WHAT.text()]))
