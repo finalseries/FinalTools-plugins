@@ -127,7 +127,8 @@ impl Lack {
     /// What is different, for whoever `lacks` the game or for the other one. `own` is this person's game, and what it is called here.
     pub fn words(&self, lacks: bool, own: (&Make, &str)) -> String {
         // Who does not lack it plays it.
-        let name = match !lacks || own.0.is_like(&self.game) {
+        let plays = !lacks || own.0.is_like(&self.game);
+        let name = match plays {
             true => Some(own.1.to_owned()),
             false => self.says_name(),
         };
@@ -138,6 +139,9 @@ impl Lack {
         let Some(near) = &self.near else {
             return self.not_there(lacks, &name);
         };
+        if !plays {
+            return self.elsewhere(near, &name);
+        }
         let (friends, yours) = match lacks {
             true => (&self.game, near),
             false => (near, &self.game),
@@ -165,11 +169,31 @@ impl Lack {
         self.game.title().or_else(near).or_else(code)
     }
 
-    fn not_there(&self, lacks: bool, name: &str) -> String {
-        let game = match self.game.edition() {
+    fn named(&self, name: &str) -> String {
+        match self.game.edition() {
             Some(edition) => trf!("「{name}」{edition}", "“{name}”, {edition}"),
             None => trf!("「{name}」", "“{name}”"),
-        };
+        }
+    }
+
+    /// For who plays something else, and has the friend's game in the library as `near`. The check code that is on the page is
+    /// that of what is played.
+    fn elsewhere(&self, near: &Make, name: &str) -> String {
+        let game = self.named(name);
+        match near.edition() {
+            Some(yours) if self.game.edition().is_some_and(|e| e != yours) => trf!(
+                "朋友玩的是{game}，你的游戏库里只有{yours}。\n两边都要有两个人玩的游戏，而且是同一个版本。",
+                "Your friend is playing {game}. Your library only has the {yours}.\nYou both need the games you’re both playing, in the same version."
+            ),
+            _ => trf!(
+                "朋友玩的是{game}，你的游戏库里也有，但文件内容不一样。\n在游戏库里选你的那一个，再点「和朋友联机」，就看得到它的核对码，可以和朋友对一下。",
+                "Your friend is playing {game}. You have it too, but the files are different.\nTo compare check codes, choose yours in the library and click Play with a Friend."
+            ),
+        }
+    }
+
+    fn not_there(&self, lacks: bool, name: &str) -> String {
+        let game = self.named(name);
         match lacks {
             true => trf!(
                 "朋友玩的是{game}，你的游戏库里没有。\n两边都要有两个人玩的游戏。",
@@ -262,8 +286,11 @@ pub mod tests {
         let words = lack.words(false, (&us, "山丘"));
         assert!(words.contains("朋友的是欧版（AHSP），你的是美版（AHSE）"));
         // The person plays something else, so it has the name that it gives itself.
-        let words = lack.words(true, (&make("OTHER", "AXXE", 0), "别的"));
-        assert!(words.contains("「HILL」版本不一样"), "{words}");
+        // And what is in the library is not what the check code on the page is of.
+        let other = (&make("OTHER", "AXXE", 0), "别的");
+        let words = lack.words(true, other);
+        let says = "朋友玩的是「HILL」美版（AHSE），你的游戏库里只有欧版（AHSP）";
+        assert!(words.contains(says) && !words.contains("核对码"), "{words}");
 
         let changed = Lack {
             game: us,
@@ -271,6 +298,11 @@ pub mod tests {
         };
         let words = changed.words(true, (&us, "山丘"));
         assert!(words.contains("都是美版（AHSE），但文件内容不一样"));
+        let words = changed.words(true, other);
+        assert!(
+            words.contains("你的游戏库里也有，但文件内容不一样"),
+            "{words}"
+        );
         let home = make("HOME", "", 0);
         let of_home = Lack {
             game: home,
@@ -284,7 +316,6 @@ pub mod tests {
             game: us,
             near: None,
         };
-        let other = (&make("OTHER", "AXXE", 0), "别的");
         assert!(none
             .words(true, other)
             .contains("朋友玩的是「HILL」美版（AHSE）"));
@@ -304,9 +335,9 @@ pub mod tests {
         let other = (&make("OTHER", "AXXE", 0), "别的");
         let of = |game, near| Lack { game, near };
         let words = of(us, Some(japan)).words(true, other);
-        assert!(words.contains("「AHSE」版本不一样"), "{words}");
+        assert!(words.contains("朋友玩的是「AHSE」美版（AHSE）"), "{words}");
         let words = of(us, Some(make("HILL", "AHSJ", 0))).words(true, other);
-        assert!(words.contains("「HILL」版本不一样"), "{words}");
+        assert!(words.contains("朋友玩的是「HILL」美版（AHSE）"), "{words}");
         let words = of(us, None).words(true, other);
         assert!(words.contains("「AHSE」美版（AHSE）"), "{words}");
         // The person's own game is called as it is here, also when it says nothing.
