@@ -1,7 +1,7 @@
 //! A person at a window that is not on the screen, with FinalTools played here.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1399,10 +1399,23 @@ fn one_gives_up_waiting(cx: &mut TestAppContext) {
     assert_eq!(person.is(|b| b.page), Page::Wall);
 }
 
+/// The file, for nobody else to read. Its cover may still be made from it, so it is tried for a while.
+fn held(file: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARED: i32 = 32;
+    let began = Instant::now();
+    loop {
+        match fs::File::options().read(true).share_mode(0).open(file) {
+            Err(e) if e.raw_os_error() == Some(SHARED) && began.elapsed().as_secs() < 10 => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            held => return held.unwrap(),
+        }
+    }
+}
+
 #[gpui::test]
 fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
-    use std::os::windows::fs::OpenOptionsExt;
-
     use crate::link::tests::edition;
     let own = Temporary::new();
     let place = own.0.join("games");
@@ -1415,15 +1428,7 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     // when they begin.
     person.until(|b| b.done);
     let file = own.0.join("games/Hill Story (Europe).gba");
-    let mut only = fs::File::options();
-    only.read(true).share_mode(0);
-    // Its cover may still be made from it.
-    let held = loop {
-        match only.open(&file) {
-            Ok(held) => break held,
-            Err(_) => std::thread::sleep(Duration::from_millis(5)),
-        }
-    };
+    let held = held(&file);
     person.does(|b, cx| {
         b.kept.known.values_mut().for_each(|k| k.make = None);
         b.open_link(cx);
@@ -1448,13 +1453,15 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     let says = "你们的「Hill Story」版本不一样：朋友的是美版 1.1（AHSE），你的是欧版（AHSP）。";
     assert!(words.contains(says), "{words}");
 
-    // It is found too when something else is played, and it was not read before the page was opened.
+    // It is found too when something else is played, and another program had the file until they were connected.
+    person.until(|b| b.done);
     let other = own.0.join("games/Other.gba");
     fs::write(&other, tiny::gba()).unwrap();
     person.does(|b, cx| b.close_link(cx));
     person.gives(other);
     assert_eq!(person.name(), "Other");
     person.until(|b| b.done);
+    let held = self::held(&file);
     person.does(|b, cx| {
         b.kept.known.values_mut().for_each(|k| k.make = None);
         b.open_link(cx);
@@ -1463,7 +1470,8 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
     let code = waits(&room);
     person.does(|b, cx| b.join_with(&code, cx));
-    person.until(|b| b.has_failed());
+    drop(held);
+    person.until(|b| b.has_failed() && b.done);
     let words = person.is(|b| b.link_words());
     let says = "你的游戏库里没有一样的文件，找到的是欧版（AHSP）。";
     assert!(words.contains(says), "{words}");

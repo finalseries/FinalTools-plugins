@@ -16,6 +16,7 @@ use super::stage::{layer, round};
 use super::{lock, theme, Board, Page};
 use crate::edition::{check, Make};
 use crate::find;
+use crate::kept::Known;
 use crate::link::code::Code;
 use crate::link::{End, Link, Offer, Phase};
 use crate::play::{saved, words, From};
@@ -133,13 +134,34 @@ impl Board {
             still: false,
         });
         (self.page, self.menu, self.said) = (Page::Link, false, None);
-        // Another program may have had some of the files when they were to be read. They are read while the page is open, so that
-        // the friend's game is found among them too.
-        let unread = |k: &crate::kept::Known| k.gba && k.make.is_none();
-        if self.done && self.kept.known.values().any(unread) {
+        self.read_the_rest();
+        self.changed(cx);
+    }
+
+    /// Reads the games that were not looked up yet, as another program may have had them. What comes of it is heard by
+    /// [`Board::compare_editions`].
+    fn read_the_rest(&mut self) {
+        let unread = |k: &Known| k.gba && k.make.is_none();
+        if self.kept.known.values().any(unread) {
             self.look_for_games();
         }
-        self.changed(cx);
+    }
+
+    /// Looks up the person's own game, and what is nearest to the friend's, in what is known of the library by now.
+    pub(super) fn compare_editions(&mut self) {
+        let Some(linking) = &mut self.linking else {
+            return;
+        };
+        let known = self.kept.known.values();
+        let own = known
+            .clone()
+            .find(|k| k.id.as_deref() == Some(&*linking.game));
+        linking.make = own.and_then(|k| k.make).unwrap_or(linking.make);
+        if let Phase::Ends(End::Lacks(lack)) = &mut linking.phase {
+            let own = lack.game.nearest(&[linking.make]);
+            let all = || known.filter_map(|k| k.make).collect::<Vec<_>>();
+            lack.near = own.or_else(|| lack.game.nearest(&all())).or(lack.near);
+        }
     }
 
     /// What a game says of itself. It is read here when it was not looked up yet, as in a library from before that was done. None
@@ -181,7 +203,6 @@ impl Board {
         let order = self.order(game, From::Start);
         let (save, late) = saved(&order)?;
         let known = self.kept.known.iter().filter(|(_, k)| k.gba);
-        let makes = known.clone().filter_map(|(_, k)| k.make).collect();
         let files: BTreeMap<_, _> = known
             .filter_map(|(path, k)| Some((k.id.clone()?, path.clone())))
             .collect();
@@ -190,7 +211,6 @@ impl Board {
             save,
             files,
             make,
-            makes,
             // As it is now. The link adds how long the room waits until both are there.
             clock: when::on_the_wall(when::now()),
             late,
@@ -296,7 +316,14 @@ impl Board {
         }
         match linking.phase {
             Phase::Ready => {}
-            Phase::Ends(_) => return linking.link = None,
+            Phase::Ends(end) => {
+                linking.link = None;
+                if matches!(end, End::Lacks(_)) {
+                    self.compare_editions();
+                    self.read_the_rest();
+                }
+                return;
+            }
             _ => return,
         }
         let linking = self.linking.take();
@@ -646,7 +673,6 @@ mod tests {
             save: vec![0; 1 << 20],
             files: BTreeMap::new(),
             make: Make::default(),
-            makes: Vec::new(),
             clock: 0,
             late: 0,
         };
