@@ -616,6 +616,21 @@ pub mod tests {
         }
     }
 
+    /// The file, for nobody else to read. Its cover may still be made from it, so it is tried for a while.
+    pub fn held(file: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARED: i32 = 32;
+        let began = std::time::Instant::now();
+        loop {
+            match fs::File::options().read(true).share_mode(0).open(file) {
+                Err(e) if e.raw_os_error() == Some(SHARED) && began.elapsed().as_secs() < 10 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                held => return held.unwrap(),
+            }
+        }
+    }
+
     #[test]
     fn what_is_kept_is_there_again() {
         let own = Temporary::new();

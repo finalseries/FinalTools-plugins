@@ -102,8 +102,8 @@ pub enum End {
     /// Nothing came from the other one for a while.
     Gone,
     /// The other's game is not here, or this one's is not there. What is near it is only looked for in the two that are played:
-    /// what else is in a library is for its own person to see.
-    Lacks(Lack),
+    /// what else is in a library is for its own person to see. With the first is what the other's game is known by.
+    Lacks(Lack, [u8; 12]),
     Lacked(Lack),
     /// The two have another version of this plug-in.
     Version,
@@ -273,7 +273,7 @@ fn to_bytes(id: &str) -> Option<[u8; 12]> {
     Some(all)
 }
 
-fn to_id(bytes: &[u8; 12]) -> String {
+pub fn to_id(bytes: &[u8; 12]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -832,7 +832,7 @@ impl Inside {
             let Some(path) = self.offer.files.get(&to_id(&meet.game)) else {
                 let game = meet.make;
                 let near = game.nearest(std::slice::from_ref(&self.offer.make));
-                let why = End::Lacks(Lack { game, near });
+                let why = End::Lacks(Lack { game, near }, meet.game);
                 return self.end(state, why, Some(Bye::Lacks(near)));
             };
             let size = meet.size as usize;

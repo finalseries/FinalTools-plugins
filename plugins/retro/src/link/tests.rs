@@ -229,7 +229,8 @@ fn what_keeps_two_from_playing_is_said_to_both() {
         game: nothing,
         near: None,
     };
-    assert_eq!(until(|| links[0].ends()), End::Lacks(lack));
+    let end = until(|| links[0].ends());
+    assert!(matches!(end, End::Lacks(l, _) if l == lack), "{end:?}");
     assert_eq!(until(|| links[1].ends()), End::Lacked(lack));
 }
 
@@ -262,7 +263,8 @@ fn both_hear_which_edition_the_other_has() {
     };
     let both = ends(of(&us), of(&eu));
     for (end, own, far) in [(both[0], own, far), (both[1], far, own)] {
-        let fits = end == End::Lacks(same(far, own)) || end == End::Lacked(same(own, far));
+        let lacks = matches!(end, End::Lacks(lack, _) if lack == same(far, own));
+        let fits = lacks || end == End::Lacked(same(own, far));
         assert!(fits, "{end:?}");
     }
     // The guest plays something that the room has, and nothing like the room's game.
@@ -276,7 +278,10 @@ fn both_hear_which_edition_the_other_has() {
         near: None,
     };
     assert_eq!(both[0], End::Lacked(none));
-    assert_eq!(both[1], End::Lacks(none));
+    let End::Lacks(lack, id) = both[1] else {
+        panic!("{:?}", both[1])
+    };
+    assert_eq!((lack, super::to_id(&id)), (none, find::id(&us)));
 }
 
 #[test]

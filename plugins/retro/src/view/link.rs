@@ -18,7 +18,7 @@ use crate::edition::{check, Make};
 use crate::find;
 use crate::kept::Known;
 use crate::link::code::Code;
-use crate::link::{End, Link, Offer, Phase};
+use crate::link::{to_id, End, Link, Offer, Phase};
 use crate::play::{saved, words, From};
 use crate::when;
 use crate::win::Place;
@@ -54,6 +54,8 @@ pub struct Linking {
     name: String,
     /// What it says of itself.
     make: Make,
+    /// The friend's game was not in the library when they connected, and is there now.
+    came: bool,
     /// There is none until the person says which of the two they are, and none after it failed.
     link: Option<Link>,
     guest: bool,
@@ -124,6 +126,7 @@ impl Board {
             game: self.games[game].id.clone(),
             name: self.games[game].found.name.clone(),
             make: self.make(game).unwrap_or_default(),
+            came: false,
             link: None,
             guest: false,
             phase: Phase::Opens,
@@ -134,20 +137,15 @@ impl Board {
             still: false,
         });
         (self.page, self.menu, self.said) = (Page::Link, false, None);
-        self.read_the_rest();
-        self.changed(cx);
-    }
-
-    /// Reads the games that were not looked up yet, as another program may have had them. What comes of it is heard by
-    /// [`Board::compare_editions`].
-    fn read_the_rest(&mut self) {
+        // Another program may have had some of them when they were to be looked up.
         let unread = |k: &Known| k.gba && k.make.is_none();
         if self.kept.known.values().any(unread) {
             self.look_for_games();
         }
+        self.changed(cx);
     }
 
-    /// Looks up the person's own game, and what is nearest to the friend's, in what is known of the library by now.
+    /// Looks up the person's own game, and the friend's or what is nearest to it, in what is known of the library by now.
     pub(super) fn compare_editions(&mut self) {
         let Some(linking) = &mut self.linking else {
             return;
@@ -157,7 +155,9 @@ impl Board {
             .clone()
             .find(|k| k.id.as_deref() == Some(&*linking.game));
         linking.make = own.and_then(|k| k.make).unwrap_or(linking.make);
-        if let Phase::Ends(End::Lacks(lack)) = &mut linking.phase {
+        if let Phase::Ends(End::Lacks(lack, id)) = &mut linking.phase {
+            let id = to_id(id);
+            linking.came = known.clone().any(|k| k.id.as_ref() == Some(&id));
             let own = lack.game.nearest(&[linking.make]);
             let all = || known.filter_map(|k| k.make).collect::<Vec<_>>();
             lack.near = own.or_else(|| lack.game.nearest(&all())).or(lack.near);
@@ -318,9 +318,10 @@ impl Board {
             Phase::Ready => {}
             Phase::Ends(end) => {
                 linking.link = None;
-                if matches!(end, End::Lacks(_)) {
+                if matches!(end, End::Lacks(..)) {
                     self.compare_editions();
-                    self.read_the_rest();
+                    // The files may be others by now. What comes of it is compared again.
+                    self.look_for_games();
                 }
                 return;
             }
@@ -497,7 +498,12 @@ impl Board {
 fn why(end: End, linking: &Linking) -> String {
     let own = (&linking.make, linking.name.as_str());
     match end {
-        End::Lacks(lack) => lack.words(true, own),
+        End::Lacks(..) if linking.came => tr!(
+            "朋友玩的那个游戏，你的游戏库里现在有一样的文件了。\n再联机一次就行。",
+            "Your library now has a file that matches your friend’s game.\nConnect again to play."
+        )
+        .into(),
+        End::Lacks(lack, _) => lack.words(true, own),
         End::Lacked(lack) => lack.words(false, own),
         end => words(end).s().into(),
     }
@@ -689,6 +695,7 @@ mod tests {
             game: "".into(),
             name: String::new(),
             make: Make::default(),
+            came: false,
             link: None,
             guest: false,
             phase: Phase::Opens,

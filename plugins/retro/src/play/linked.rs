@@ -50,7 +50,7 @@ pub fn words(end: End) -> Text {
             "The connection to your friend was lost, so the session ended",
         ),
         // The page where the two meet says more.
-        End::Lacks(_) => Text::new(
+        End::Lacks(..) => Text::new(
             "对方玩的那个游戏，你的游戏库里没有一样的文件。两边都要有两个人玩的游戏",
             "Your library doesn’t have a file that matches your friend’s game. You both need the games you’re both playing",
         ),

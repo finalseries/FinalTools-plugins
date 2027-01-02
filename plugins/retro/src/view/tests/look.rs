@@ -436,7 +436,11 @@ async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
         ("two-near", false, waits(true)),
         ("two-answer", true, waits(false)),
         ("two-swaps", true, Phase::Swaps(40)),
-        ("two-lacks", true, Phase::Ends(End::Lacks(lack(us, None)))),
+        (
+            "two-lacks",
+            true,
+            Phase::Ends(End::Lacks(lack(us, None), [0; 12])),
+        ),
         (
             "two-lacked",
             false,
@@ -445,12 +449,12 @@ async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
         (
             "two-edition",
             true,
-            Phase::Ends(End::Lacks(lack(us, Some(eu)))),
+            Phase::Ends(End::Lacks(lack(us, Some(eu)), [0; 12])),
         ),
         (
             "two-changed",
             true,
-            Phase::Ends(End::Lacks(lack(us, Some(us)))),
+            Phase::Ends(End::Lacks(lack(us, Some(us)), [0; 12])),
         ),
     ] {
         look.shows(name, |b, cx| b.pretends_to_wait(guest, phase, cx), cx)

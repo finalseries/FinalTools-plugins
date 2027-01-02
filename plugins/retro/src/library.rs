@@ -410,8 +410,6 @@ mod tests {
 
     #[test]
     fn what_a_game_says_of_itself_is_looked_up_later_too() {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let own = Temporary::new();
         let folder = Folder::new(&own.0.join("own"));
         let places = [own.0.join("games")];
@@ -439,7 +437,7 @@ mod tests {
         assert!(!text.contains("make"));
         assert_eq!(serde_json::from_str::<Known>(&text).unwrap(), old[&gba]);
         // While another program has it, it stays in the library.
-        let held = fs::File::options().read(true).share_mode(0).open(&gba);
+        let held = crate::kept::tests::held(&gba);
         assert_eq!(look(old.clone()), old);
         drop(held);
         assert_eq!(look(old), whole);
