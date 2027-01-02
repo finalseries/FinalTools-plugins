@@ -6,9 +6,10 @@ use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::code::Secret;
+use crate::edition::Make;
 
 /// Of what is said here and of how the games are run. Two with another one cannot play together.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// How much of a save is in one packet. All of it is smaller than what every network takes.
 pub const PART: usize = 1024;
 /// How many pictures' buttons are said at once at most.
@@ -53,6 +54,8 @@ pub struct Meet {
     pub late: i64,
     /// How many pictures later buttons are felt. The room says it when all is there: then it begins.
     pub delay: u8,
+    /// What its game says of itself.
+    pub make: Make,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,8 +77,8 @@ pub struct Keys {
 pub enum Bye {
     /// The person ended it.
     Ends,
-    /// The other's game is not there.
-    Lacks,
+    /// The other's game is not there, and which edition of it is.
+    Lacks(Option<Make>),
     Version,
     /// The two went different ways.
     Apart,
@@ -109,6 +112,20 @@ impl Reader<'_> {
     fn u64(&mut self) -> Option<u64> {
         self.take().map(u64::from_le_bytes)
     }
+
+    fn make(&mut self) -> Option<Make> {
+        Some(Make {
+            title: self.take()?,
+            code: self.take()?,
+            number: self.u8()?,
+        })
+    }
+}
+
+fn write_make(to: &mut Vec<u8>, make: &Make) {
+    to.extend(make.title);
+    to.extend(make.code);
+    to.push(make.number);
 }
 
 impl Packet {
@@ -133,6 +150,7 @@ impl Packet {
                 to.extend(m.clock.to_le_bytes());
                 to.extend(m.late.to_le_bytes());
                 to.push(m.delay);
+                write_make(&mut to, &m.make);
             }
             Say::Part(at, bytes) => {
                 to.push(1);
@@ -154,7 +172,20 @@ impl Packet {
                     to.extend(down.to_le_bytes());
                 }
             }
-            Say::Bye(why) => to.extend([3, *why as u8]),
+            Say::Bye(why) => {
+                let number = match why {
+                    Bye::Ends => 0,
+                    Bye::Lacks(_) => 1,
+                    Bye::Version => 2,
+                    Bye::Apart => 3,
+                    Bye::Stuck => 4,
+                    Bye::Gone => 5,
+                };
+                to.extend([3, number]);
+                if let Bye::Lacks(Some(near)) = why {
+                    write_make(&mut to, near);
+                }
+            }
         }
         to
     }
@@ -164,16 +195,24 @@ impl Packet {
         let (from, to, number, sent) = (r.u64()?, r.u64()?, r.u32()?, r.u32()?);
         let (knows, heard, ago) = (r.u8()?, r.u32()?, r.u16()?);
         let say = match r.u8()? {
-            0 => Say::Meet(Meet {
-                version: r.u16()?,
-                game: r.take()?,
-                size: r.u32()?,
-                sum: r.take()?,
-                has: r.u16()?,
-                clock: r.u64()? as i64,
-                late: r.u64()? as i64,
-                delay: r.u8()?,
-            }),
+            0 => {
+                let version = r.u16()?;
+                Say::Meet(Meet {
+                    version,
+                    game: r.take()?,
+                    size: r.u32()?,
+                    sum: r.take()?,
+                    has: r.u16()?,
+                    clock: r.u64()? as i64,
+                    late: r.u64()? as i64,
+                    delay: r.u8()?,
+                    // An older one says less. It is still to be told that it is older.
+                    make: match version {
+                        VERSION => r.make()?,
+                        _ => Make::default(),
+                    },
+                })
+            }
             1 => {
                 let at = r.u16()?;
                 (1..=PART).contains(&r.0.len()).then_some(())?;
@@ -199,7 +238,10 @@ impl Packet {
             }
             3 => Say::Bye(match r.u8()? {
                 0 => Bye::Ends,
-                1 => Bye::Lacks,
+                1 => Bye::Lacks(match r.0.is_empty() {
+                    true => None,
+                    false => Some(r.make()?),
+                }),
                 2 => Bye::Version,
                 3 => Bye::Apart,
                 4 => Bye::Stuck,
@@ -274,6 +316,7 @@ impl Seal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edition::tests::make;
 
     fn all() -> Vec<Say> {
         vec![
@@ -286,6 +329,7 @@ mod tests {
                 clock: -5,
                 late: -7,
                 delay: 4,
+                make: make("HILL", "AHSE", 1),
             }),
             Say::Part(7, vec![9; PART]),
             Say::Keys(Keys {
@@ -301,6 +345,8 @@ mod tests {
             Say::Bye(Bye::Apart),
             Say::Bye(Bye::Stuck),
             Say::Bye(Bye::Gone),
+            Say::Bye(Bye::Lacks(None)),
+            Say::Bye(Bye::Lacks(Some(make("HILL", "AHSP", 0)))),
         ]
     }
 
@@ -346,5 +392,33 @@ mod tests {
         let mut long = packet(Say::Bye(Bye::Ends)).write();
         long.push(0);
         assert_eq!(Packet::read(&long), None);
+    }
+
+    #[test]
+    fn an_older_and_a_newer_one_are_still_heard() {
+        let Say::Meet(meet) = all().remove(0) else {
+            unreachable!()
+        };
+        let of = |version| {
+            packet(Say::Meet(Meet {
+                version,
+                ..meet.clone()
+            }))
+            .write()
+        };
+        let mut older = of(VERSION - 1);
+        older.truncate(older.len() - 17);
+        let mut newer = of(VERSION + 1);
+        newer.extend([1, 2, 3]);
+        for (bytes, version) in [(older, VERSION - 1), (newer, VERSION + 1)] {
+            let Some(Say::Meet(heard)) = Packet::read(&bytes).map(|p| p.say) else {
+                panic!("{version} is not heard")
+            };
+            assert_eq!(heard.version, version);
+        }
+        // One of this version has to say all of it.
+        let mut less = of(VERSION);
+        less.pop();
+        assert_eq!(Packet::read(&less), None);
     }
 }

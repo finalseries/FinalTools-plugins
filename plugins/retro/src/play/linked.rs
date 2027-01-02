@@ -49,11 +49,12 @@ pub fn words(end: End) -> Text {
             "和对方断开了，联机已结束",
             "The connection to your friend was lost, so the session ended",
         ),
-        End::Lacks => Text::new(
+        // The page where the two meet says more.
+        End::Lacks(_) => Text::new(
             "对方玩的那个游戏，你的游戏库里没有。两边都要有两个人玩的游戏",
             "Your friend’s game isn’t in your library. You both need the games you’re both playing",
         ),
-        End::Lacked => Text::new(
+        End::Lacked(_) => Text::new(
             "对方的游戏库里没有你的这个游戏。两边都要有两个人玩的游戏",
             "Your game isn’t in your friend’s library. You both need the games you’re both playing",
         ),

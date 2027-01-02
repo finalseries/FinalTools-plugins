@@ -8,6 +8,8 @@ pub fn offer(game: &[u8], save: Vec<u8>, files: &[(&[u8], &str)]) -> Offer {
         game: find::id(game),
         save,
         files: files.collect(),
+        make: Make::of(game),
+        makes: Vec::new(),
         clock: 1_800_000_000_000,
         late: 0,
     }
@@ -223,8 +225,58 @@ fn what_keeps_two_from_playing_is_said_to_both() {
         ],
         |place| place,
     );
-    assert_eq!(until(|| links[0].ends()), End::Lacks);
-    assert_eq!(until(|| links[1].ends()), End::Lacked);
+    let nothing = Make::default();
+    let lack = Lack {
+        game: nothing,
+        near: None,
+    };
+    assert_eq!(until(|| links[0].ends()), End::Lacks(lack));
+    assert_eq!(until(|| links[1].ends()), End::Lacked(lack));
+}
+
+/// A game in one of its editions.
+pub fn edition(code: &[u8; 4], number: u8) -> Vec<u8> {
+    let mut game = tiny::gba();
+    game[0xa0..0xa4].copy_from_slice(b"HILL");
+    game[0xac..0xb0].copy_from_slice(code);
+    game[0xbc] = number;
+    game
+}
+
+#[test]
+fn both_hear_which_edition_the_other_has() {
+    let (us, eu, other) = (
+        edition(b"AHSE", 0),
+        edition(b"AHSP", 1),
+        edition(b"AXXE", 0),
+    );
+    let of = |game: &[u8], makes: &[&[u8]]| Offer {
+        makes: makes.iter().map(|m| Make::of(m)).collect(),
+        ..offer(game, Vec::new(), &[(game, "A.gba")])
+    };
+    let ends = |room: Offer, guest: Offer| {
+        let links = two([room, guest], |place| place);
+        [0, 1].map(|n| until(|| links[n].ends()))
+    };
+    // Each lacks the other's. Whoever says it first, both are told the same.
+    let (own, far) = (Make::of(&us), Make::of(&eu));
+    let same = |game: Make, near: Make| Lack {
+        game,
+        near: Some(near),
+    };
+    let both = ends(of(&us, &[]), of(&eu, &[]));
+    for (end, own, far) in [(both[0], own, far), (both[1], far, own)] {
+        let fits = end == End::Lacks(same(far, own)) || end == End::Lacked(same(own, far));
+        assert!(fits, "{end:?}");
+    }
+    // The guest plays something that the room has, and has the room's game in another edition.
+    let room = Offer {
+        files: [&us, &other].map(|g| (find::id(g), "B.gba".into())).into(),
+        ..of(&us, &[])
+    };
+    let both = ends(room, of(&other, &[&other, &eu]));
+    assert_eq!(both[0], End::Lacked(same(own, far)));
+    assert_eq!(both[1], End::Lacks(same(own, far)));
 }
 
 #[test]

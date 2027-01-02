@@ -405,6 +405,7 @@ fn play_to(board: &mut Board, name: &str, script: &str, ago: u64, seconds: u64) 
 
 /// The pages for two, and the game while they play, which is the one in `FT_TWO`.
 async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
+    use crate::edition::{tests::make, Lack};
     use crate::link::{End, Phase};
     let kept = Temporary::new();
     let place = kept.0.join("games");
@@ -428,12 +429,29 @@ async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
         code: "gbalink-".into(),
         near,
     };
+    let (us, eu) = (make("SKYLAND", "ASKE", 0), make("SKYLAND", "ASKP", 1));
+    let lack = |game, near| Lack { game, near };
     for (name, guest, phase) in [
         ("two-room", false, waits(false)),
         ("two-near", false, waits(true)),
         ("two-answer", true, waits(false)),
         ("two-swaps", true, Phase::Swaps(40)),
-        ("two-lacks", true, Phase::Ends(End::Lacks)),
+        ("two-lacks", true, Phase::Ends(End::Lacks(lack(us, None)))),
+        (
+            "two-lacked",
+            false,
+            Phase::Ends(End::Lacked(lack(us, None))),
+        ),
+        (
+            "two-edition",
+            true,
+            Phase::Ends(End::Lacks(lack(us, Some(eu)))),
+        ),
+        (
+            "two-changed",
+            true,
+            Phase::Ends(End::Lacks(lack(us, Some(us)))),
+        ),
     ] {
         look.shows(name, |b, cx| b.pretends_to_wait(guest, phase, cx), cx)
             .await;

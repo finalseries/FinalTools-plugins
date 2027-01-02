@@ -476,6 +476,7 @@ fn fresh_games_match_whole_paths_in_large_selections(cx: &mut TestAppContext) {
             changed: 0,
             id,
             gba: false,
+            make: None,
         };
         for (path, id) in [
             (r"C:\games\a.gb", "nested"),
@@ -1399,8 +1400,40 @@ fn one_gives_up_waiting(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
+    use crate::link::tests::edition;
+    let own = Temporary::new();
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    let (mine, theirs) = (edition(b"AHSP", 0), edition(b"AHSE", 1));
+    fs::write(place.join("Hill Story (Europe).gba"), &mine).unwrap();
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.does(|b, cx| b.open_link(cx));
+    // The two can compare it before they begin.
+    let words = person.is(|b| b.link_words());
+    let check = crate::edition::check(&crate::find::id(&mine));
+    let says = format!("你的是欧版（AHSP），核对码 {check}。");
+    assert!(words.contains(&says), "{words}");
+
+    let files: [(&[u8], &str); 1] = [(&theirs, "theirs.gba")];
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    person.until(|b| b.has_failed());
+    let words = person.is(|b| b.link_words());
+    let says = "你们的「Hill Story」版本不一样：朋友的是美版 1.1（AHSE），你的是欧版（AHSP）。";
+    assert!(words.contains(says), "{words}");
+}
+
+#[gpui::test]
 fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
+    use crate::edition::{tests::make, Lack};
     use crate::link::{End, Phase};
+    let lack = Lack {
+        game: make("HILL", "AHSE", 0),
+        near: Some(make("HILL", "AHSP", 0)),
+    };
     lang::with(lang::Lang::En, || {
         let own = Temporary::new();
         let (mut person, _) = for_two(&own, cx);
@@ -1415,7 +1448,8 @@ fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
             (true, waits(false)),
             (true, Phase::Swaps(7)),
             (true, Phase::Ready),
-            (true, Phase::Ends(End::Lacks)),
+            (true, Phase::Ends(End::Lacks(lack))),
+            (false, Phase::Ends(End::Lacked(lack))),
         ];
         let words = person.is(|b| b.link_words());
         assert!(
@@ -1438,8 +1472,8 @@ fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
         End::Offline,
         End::Left,
         End::Gone,
-        End::Lacks,
-        End::Lacked,
+        End::Lacks(lack),
+        End::Lacked(lack),
         End::Version,
         End::Apart,
         End::Stuck,

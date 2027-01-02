@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
+use crate::edition::{Lack, Make};
 use crate::picture::{pack, unpack};
 use code::{Code, Secret};
 use say::{Bye, Keys, Meet, Packet, Say, Seal, MANY, PART, VERSION};
@@ -70,6 +71,9 @@ pub struct Offer {
     pub save: Vec<u8>,
     /// Every game that could be the other's.
     pub files: BTreeMap<String, PathBuf>,
+    /// What the person's own game says of itself, and what all of those do.
+    pub make: Make,
+    pub makes: Vec<Make>,
     /// What the clock on the wall says now, in milliseconds, and how many seconds that of the cartridge is behind it.
     pub clock: i64,
     pub late: i64,
@@ -99,8 +103,8 @@ pub enum End {
     /// Nothing came from the other one for a while.
     Gone,
     /// The other's game is not here, or this one's is not there.
-    Lacks,
-    Lacked,
+    Lacks(Lack),
+    Lacked(Lack),
     /// The two have another version of this plug-in.
     Version,
     /// The two did not stay the same.
@@ -677,6 +681,7 @@ impl Inside {
             clock: state.clock,
             late: self.offer.late,
             delay: state.delay,
+            make: self.offer.make,
         };
         self.say(state, Say::Meet(meet));
     }
@@ -788,7 +793,10 @@ impl Inside {
             Say::Bye(why) => {
                 let end = match why {
                     Bye::Ends => End::Left,
-                    Bye::Lacks => End::Lacked,
+                    Bye::Lacks(near) => End::Lacked(Lack {
+                        game: self.offer.make,
+                        near,
+                    }),
                     Bye::Version => End::Version,
                     Bye::Apart => End::Apart,
                     Bye::Stuck => End::Stuck,
@@ -822,7 +830,9 @@ impl Inside {
         }
         if state.met.is_none() {
             let Some(path) = self.offer.files.get(&to_id(&meet.game)) else {
-                return self.end(state, End::Lacks, Some(Bye::Lacks));
+                let (game, near) = (meet.make, self.nearest(&meet.make));
+                let why = End::Lacks(Lack { game, near });
+                return self.end(state, why, Some(Bye::Lacks(near)));
             };
             let size = meet.size as usize;
             if size > LARGEST || size == 0 && meet.sum != sum(&[]) {
@@ -838,6 +848,13 @@ impl Inside {
             self.say_meet(state);
         }
         self.look(state);
+    }
+
+    /// The edition of a game that is here instead: the person's own before all others.
+    fn nearest(&self, game: &Make) -> Option<Make> {
+        let own = std::slice::from_ref(&self.offer.make);
+        game.nearest(own)
+            .or_else(|| game.nearest(&self.offer.makes))
     }
 
     fn take_part(&self, state: &mut State, at: usize, bytes: Vec<u8>) {

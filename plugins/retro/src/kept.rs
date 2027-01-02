@@ -12,6 +12,7 @@ use lang::{tr, Text};
 use serde::{Deserialize, Serialize};
 
 use crate::carry::Pair;
+use crate::edition::Make;
 use crate::esde::Copies;
 use crate::hands::Chosen;
 use crate::picture::{pack, unpack, Picture};
@@ -102,6 +103,9 @@ pub struct Known {
     pub id: Option<String>,
     /// It is for the GBA, whose picture is wider.
     pub gba: bool,
+    /// What it says of itself, when it is for the GBA. None as well when it was read before that was looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make: Option<Make>,
 }
 
 /// One of the pictures of a game.
