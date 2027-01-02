@@ -32,7 +32,7 @@ const PROBE: Duration = Duration::from_secs(8);
 /// A search, list, or resolve request should not hang forever.
 const QUICK: Duration = Duration::from_secs(75);
 /// Fetching one track's audio can take longer.
-const SLOW: Duration = Duration::from_secs(300);
+const SLOW: Duration = Duration::from_secs(960);
 /// Default timeout for setup/maintenance actions.
 const ACTION: Duration = Duration::from_secs(600);
 
