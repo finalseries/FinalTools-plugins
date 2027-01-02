@@ -191,6 +191,8 @@ pub enum Order {
     ExtSource(String),
     /// Rescan local external music sources and refresh their runtime lookup.
     ReloadExt,
+    /// Clear the active external source's cached runtime lookup without stopping playback.
+    ClearExtCache,
     /// YouTube is played by a browser that is not seen, or not.
     Compat(bool),
     /// It is, because the other way did not do it, until the player is opened the next time. That is not remembered.

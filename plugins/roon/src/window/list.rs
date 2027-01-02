@@ -447,8 +447,7 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let on = now.radio;
-        let local = self.player().source() != Source::Roon;
-        let words = match (local, on) {
+        let words = match (self.tube().is_some(), on) {
             (false, true) => tr!(
                 "Roon Radio：开。队列播完后继续放类似的音乐",
                 "Roon Radio: On. Similar music keeps playing when the queue ends"
@@ -475,7 +474,9 @@ impl Board {
             .gap(px(4.))
             .child(self.shuffle(now, 28., live, cx))
             .child(self.again(now, 28., live, cx))
-            .child(self.radio(now, (icons::radio, 28.), live, cx))
+            .when(self.player().source() != Source::External, |d| {
+                d.child(self.radio(now, (icons::radio, 28.), live, cx))
+            })
     }
 
     /// The round button that plays a row.

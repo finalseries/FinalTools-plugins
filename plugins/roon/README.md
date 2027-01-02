@@ -197,8 +197,6 @@ yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着�
 - `search`（`--query`、`--limit`、可选 `--kind`）：返回 `{tracks, albums, artists, playlists}`
 - `resolve`（`--query`）：可选，把直接贴入的链接或 URI 解析为单首曲目或列表，无法解析时返回 `null`
 - `list`（`--kind`、`--id`）：返回 `{title, subtitle, image, tracks}`
-- `meta`（`--kind`、`--id`）：返回 `{title, subtitle, image}`
-- `track`（`--id`）：返回单曲信息 `{id, title, artist, album, length, image}`
 - `audio`（`--id`、`--root <cache目录>`）：返回可由 Windows 播放的音频文件路径 `{path}`
 
 ## 媒体键

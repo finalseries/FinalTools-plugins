@@ -16,10 +16,11 @@ use lang::tr;
 use serde_json::Value;
 
 use super::manifest::{is_python_token, ActionKind, SourceSpec, PYTHON_FILE};
-use super::{Fail, Found, Kind, List, Listed, Meta, Resolved, Why};
+use super::{Fail, Found, Kind, List, Listed, Resolved, Why};
 use crate::lock;
 use crate::net;
 use crate::tube::deck::Track;
+use crate::win::Job;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -41,15 +42,11 @@ pub trait Backend: Send + Sync {
     fn search(&self, query: &str, kind: Option<Kind>, limit: usize) -> Result<Found, Fail>;
     fn resolve(&self, query: &str) -> Result<Option<Resolved>, Fail>;
     fn list(&self, kind: Kind, id: &str) -> Result<Listed, Fail>;
-    fn meta(&self, kind: Kind, id: &str) -> Result<Meta, Fail>;
-    fn track(&self, id: &str) -> Result<Track, Fail>;
     /// The track's audio bytes, fetched first when not cached.
     fn bytes(&self, id: &str) -> Result<Vec<u8>, Fail>;
     fn picture(&self, url: &str) -> Option<Vec<u8>>;
-    /// Forget cached program lookup and search again.
-    fn refresh(&self) -> Result<(), Fail> {
-        Ok(())
-    }
+    /// Forget cached program lookup so the next call resolves it again.
+    fn clear_cache(&self) {}
     /// Run a custom action declared in the source's manifest.
     fn action(&self, _action_id: &str) -> Result<String, String> {
         Err(tr!(
@@ -331,9 +328,9 @@ impl Runner {
         }
         let all = fs::read_dir(&self.cache).ok()?;
         all.flatten().map(|entry| entry.path()).find(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let stem = path.file_stem().and_then(|s| s.to_str());
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            name.starts_with(&format!("{id}."))
+            stem == Some(id)
                 && matches!(
                     ext.to_ascii_lowercase().as_str(),
                     "m4a" | "mp3" | "ogg" | "opus" | "flac" | "wav" | "aac"
@@ -411,21 +408,6 @@ impl Backend for Runner {
         parse_listed(&data)
     }
 
-    fn meta(&self, kind: Kind, id: &str) -> Result<Meta, Fail> {
-        let data = self.call(
-            "meta",
-            &[("kind", kind.as_str()), ("id", id)],
-            &self.spec.dir,
-            QUICK,
-        )?;
-        parse_meta(&data)
-    }
-
-    fn track(&self, id: &str) -> Result<Track, Fail> {
-        let data = self.call("track", &[("id", id)], &self.spec.dir, QUICK)?;
-        parse_track(&data).ok_or_else(|| Fail::plain(Why::Gone))
-    }
-
     fn bytes(&self, id: &str) -> Result<Vec<u8>, Fail> {
         if let Some(path) = self.cached(id) {
             match fs::read(&path) {
@@ -466,14 +448,9 @@ impl Backend for Runner {
         None
     }
 
-    fn refresh(&self) -> Result<(), Fail> {
+    fn clear_cache(&self) {
         *lock(&self.python) = None;
         let _ = fs::remove_file(&self.notes);
-        if self.spec.python {
-            self.python().map(|_| ())
-        } else {
-            Ok(())
-        }
     }
 
     fn action(&self, action_id: &str) -> Result<String, String> {
@@ -554,6 +531,10 @@ fn python_candidates() -> Vec<Python> {
 
 fn bounded(mut command: Command, limit: Duration) -> Option<(bool, Vec<u8>, Vec<u8>, bool)> {
     let mut child = command.spawn().ok()?;
+    let Ok(job) = Job::around(&child) else {
+        let _ = (child.kill(), child.wait());
+        return None;
+    };
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
     let out = thread::spawn(move || {
@@ -578,6 +559,8 @@ fn bounded(mut command: Command, limit: Duration) -> Option<(bool, Vec<u8>, Vec<
             }
         }
     };
+    // Terminate any lingering grandchildren so inherited pipes close before joining.
+    drop(job);
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
     Some((success, out, err, late))
@@ -599,6 +582,10 @@ fn probe_python(python: &Python) -> bool {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
     let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let Ok(_job) = Job::around(&child) else {
+        let _ = (child.kill(), child.wait());
         return false;
     };
     let deadline = Instant::now() + PROBE;
@@ -685,14 +672,6 @@ pub(crate) fn parse_listed(data: &Value) -> Result<Listed, Fail> {
     })
 }
 
-pub(crate) fn parse_meta(data: &Value) -> Result<Meta, Fail> {
-    Ok(Meta {
-        title: data["title"].as_str().unwrap_or_default().into(),
-        subtitle: data["subtitle"].as_str().unwrap_or_default().into(),
-        image: data["image"].as_str().map(String::from),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,7 +679,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_found_listed_meta_and_resolved() {
+    fn parses_found_listed_and_resolved() {
         let data = json!({
             "tracks": [{
                 "id": "t1", "title": "晴天", "artist": "周杰伦", "album": "叶惠美",
@@ -723,14 +702,41 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((listed.title.as_str(), listed.tracks.len()), ("歌单", 1));
-        let meta = parse_meta(&json!({"title": "专辑", "subtitle": "歌手"})).unwrap();
-        assert_eq!(meta.title, "专辑");
         assert!(parse_resolved(&Value::Null).is_none());
         let resolved = parse_resolved(&json!({
             "kind": "track",
             "track": {"id": "t9", "title": "夜曲"}
         }));
         assert!(matches!(resolved, Some(Resolved::Track(t)) if t.id == "t9"));
+    }
+
+    #[test]
+    fn cached_matches_exact_file_stem_only() {
+        let root = Folder::new();
+        let dir = root.0.join("sources").join("local");
+        fs::create_dir_all(&dir).unwrap();
+        let spec = SourceSpec {
+            id: "local".into(),
+            dir,
+            data_dir: root.0.clone(),
+            name: "Local".into(),
+            en: None,
+            detail: None,
+            detail_en: None,
+            command: vec!["provider.exe".into()],
+            env: Default::default(),
+            python: false,
+            actions: vec![],
+        };
+        let runner = Runner::new(spec);
+        fs::write(runner.cache.join("song.live.mp3"), b"live").unwrap();
+        assert_eq!(runner.cached("song"), None);
+        assert_eq!(
+            runner.cached("song.live"),
+            Some(runner.cache.join("song.live.mp3"))
+        );
+        fs::write(runner.cache.join("song.mp3"), b"studio").unwrap();
+        assert_eq!(runner.cached("song"), Some(runner.cache.join("song.mp3")));
     }
 
     #[test]

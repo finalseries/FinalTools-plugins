@@ -180,13 +180,6 @@ pub struct Listed {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Meta {
-    pub title: String,
-    pub subtitle: String,
-    pub image: Option<String>,
-}
-
 /// Messages from helper threads back to [`Ext`].
 pub enum Heard {
     Sound(u64, Sound),
@@ -405,8 +398,10 @@ impl<W: Way> Ext<W> {
                 }
             }
             Order::ReloadExt => {
-                let _ = self.tools.backend.refresh();
                 return Some(End::Switch);
+            }
+            Order::ClearExtCache => {
+                self.tools.backend.clear_cache();
             }
             Order::Language => self.tell(),
             Order::Press { by, .. } if Instant::now() > by => self.desk.way.tell(News::Failed),

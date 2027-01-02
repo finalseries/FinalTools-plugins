@@ -5,9 +5,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::kit::Backend;
-use super::{
-    Ext, Fail, Found, Heard, Kind, List, Listed, Meta, Resolved, Sound, Tools, Voice, Why, OUTPUT,
-};
+use super::{Ext, Fail, Found, Heard, Kind, List, Listed, Resolved, Sound, Tools, Voice, OUTPUT};
 use crate::kept::{Kept, Source};
 use crate::keys::Keys;
 use crate::link::{Desk, Input, News, Order, Way};
@@ -110,21 +108,6 @@ impl Backend for FakeBackend {
             image: None,
             tracks: self.tracks.clone(),
         })
-    }
-
-    fn meta(&self, _kind: Kind, _id: &str) -> Result<Meta, Fail> {
-        Ok(Meta {
-            title: "First Album".into(),
-            subtitle: "Local Band".into(),
-            image: None,
-        })
-    }
-
-    fn track(&self, _id: &str) -> Result<Track, Fail> {
-        self.tracks
-            .first()
-            .cloned()
-            .ok_or_else(|| Fail::plain(Why::Gone))
     }
 
     fn bytes(&self, _id: &str) -> Result<Vec<u8>, Fail> {

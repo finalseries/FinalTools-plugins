@@ -102,7 +102,7 @@ impl Drop for ExtVoice {
     }
 }
 
-type Loaded = (String, Result<Arc<Vec<u8>>, Fail>);
+type Loaded = (String, Arc<Vec<u8>>);
 
 struct Current {
     number: u64,
@@ -170,8 +170,8 @@ impl Work {
                     self.plays = true;
                     (self.current_id, self.from) = (Some(track.id.clone()), from);
                     if let Some(at) = self.ready.iter().position(|(id, _)| *id == track.id) {
-                        let (_, result) = self.ready.remove(at);
-                        self.came(track.id, result, true);
+                        let (_, bytes) = self.ready.remove(at);
+                        self.came(track.id, Ok(bytes), true);
                     } else if !self.loading.contains(&track.id) {
                         self.fetch(&track.id);
                     }
@@ -236,9 +236,9 @@ impl Work {
         });
     }
 
-    fn remember(&mut self, id: String, result: Result<Arc<Vec<u8>>, Fail>) {
+    fn remember(&mut self, id: String, bytes: Arc<Vec<u8>>) {
         self.ready.retain(|(ready, _)| *ready != id);
-        self.ready.push((id, result));
+        self.ready.push((id, bytes));
         if self.ready.len() > READY {
             let _ = self.ready.remove(0);
         }
@@ -246,7 +246,9 @@ impl Work {
 
     fn came(&mut self, id: String, result: Result<Arc<Vec<u8>>, Fail>, current: bool) {
         if !current {
-            self.remember(id, result);
+            if let Ok(bytes) = result {
+                self.remember(id, bytes);
+            }
             return;
         }
         match result {
@@ -320,5 +322,46 @@ impl Work {
             self.last = Instant::now();
             self.tell(Sound::At { at, of, plays });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext::{Found, Kind, Listed, Resolved};
+
+    struct DummyBackend;
+
+    impl Backend for DummyBackend {
+        fn source_name(&self) -> String {
+            "Local".into()
+        }
+        fn search(&self, _: &str, _: Option<Kind>, _: usize) -> Result<Found, Fail> {
+            Ok(Found::default())
+        }
+        fn resolve(&self, _: &str) -> Result<Option<Resolved>, Fail> {
+            Ok(None)
+        }
+        fn list(&self, _: Kind, _: &str) -> Result<Listed, Fail> {
+            Ok(Listed::default())
+        }
+        fn bytes(&self, _: &str) -> Result<Vec<u8>, Fail> {
+            Ok(Vec::new())
+        }
+        fn picture(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn failed_prefetch_is_discarded_while_ok_prefetch_is_cached() {
+        let (back, _back_rx) = channel();
+        let (say, _say_rx) = channel();
+        let mut work = Work::new(Arc::new(DummyBackend), back, say, None);
+        work.came("t1".into(), Err(Fail::plain(Why::Offline)), false);
+        assert!(work.ready.is_empty());
+        work.came("t2".into(), Ok(Arc::new(vec![1, 2, 3])), false);
+        assert_eq!(work.ready.len(), 1);
+        assert_eq!(work.ready[0].0, "t2");
     }
 }

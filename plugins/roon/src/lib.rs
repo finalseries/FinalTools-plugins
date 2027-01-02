@@ -449,7 +449,7 @@ impl Engine {
                 )
                 .into());
             }
-            order(Order::ReloadExt);
+            order(Order::ClearExtCache);
             if let Some(sheet) = &mut *lock(&self.sheet) {
                 sheet.python = path;
                 sheet.tell();
@@ -524,15 +524,9 @@ impl Engine {
             let sheet = self.sheet.clone();
             let folder = self.store.folder().to_path_buf();
             let action_id = action_id.to_string();
-            let orders = running.as_ref().map(|r| r.orders.clone());
             std::thread::spawn(move || {
                 let (wrong, text) = match ext::run_action(&folder, Some(&source_id), &action_id) {
-                    Ok(msg) => {
-                        if let Some(orders) = orders {
-                            let _ = orders.send(Input::Order(Order::ReloadExt));
-                        }
-                        (false, msg)
-                    }
+                    Ok(msg) => (false, msg),
                     Err(err) => (true, err),
                 };
                 if let Some(sheet) = &mut *lock(&sheet) {

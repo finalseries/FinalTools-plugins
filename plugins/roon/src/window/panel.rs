@@ -1077,6 +1077,10 @@ impl Board {
     pub(super) fn after_all(&self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.player().shown().and_then(|z| z.settings);
         let on = settings.is_some_and(|s| s.radio);
+        let source = self.player().source();
+        if settings.is_none() || source == Source::External {
+            return div().h(px(52.));
+        }
         let tint = self.tint();
         let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
             board.player().set("auto_radio", (!on).into());
@@ -1085,8 +1089,7 @@ impl Board {
             "队列播完后，继续放类似的音乐",
             "Starts when the queue ends."
         );
-        let local = self.player().source() != Source::Roon;
-        let (title, how, words) = match (on, local) {
+        let (title, how, words) = match (on, self.tube().is_some()) {
             (true, false) => (
                 tr!("之后由 Roon Radio 继续", "Roon Radio plays next"),
                 after,
@@ -1117,9 +1120,6 @@ impl Board {
         };
         let line = div().h(px(52.)).w_full().px(px(8.)).flex().items_center();
         let line = line.gap(px(12.)).border_t_1().border_color(theme::line());
-        if settings.is_none() {
-            return div().h(px(52.));
-        }
         line.child(
             div()
                 .size(px(40.))
