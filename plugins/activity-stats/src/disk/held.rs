@@ -28,9 +28,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+use crate::system;
 
 pub struct Held {
     path: PathBuf,
@@ -69,7 +71,7 @@ impl Held {
         const TRIES: u32 = 5;
         let above = above.map(|a| Held::new(a, None)).transpose()?;
         let mut how = File::options();
-        how.access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | rights)
+        how.access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | rights)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0);
         let busy = Some(ERROR_SHARING_VIOLATION.0 as i32);
@@ -98,14 +100,15 @@ impl Held {
     }
 
     /// Makes the file `name`, which there is not yet. `path` is how it is reached. With `moves` it can be given its last name
-    /// ([`rename`]) and removed ([`delete`]) by what it is opened with, and by nothing else meanwhile. Without it what is
-    /// written comes at the end, whoever else writes to it.
+    /// ([`rename`]) and removed ([`delete`]) by what it is opened with, and by nothing else meanwhile: nor does anything else
+    /// write to it. Without it what is written comes at the end, whoever else writes to it.
     pub fn make(&self, path: &Path, name: &str, moves: bool) -> io::Result<File> {
         let mut how = File::options();
         match moves {
             true => how
                 .write(true)
-                .access_mode(GENERIC_WRITE.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0),
+                .access_mode(GENERIC_WRITE.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0)
+                .share_mode(FILE_SHARE_READ.0),
             false => how.append(true),
         };
         let file = how.create_new(true).open(path)?;
@@ -118,11 +121,12 @@ impl Held {
         }
     }
 
-    /// Opens the file `name` to write at its end. None when what is there may be a file of another place as well: one that
-    /// has several names, or leads to one.
-    pub fn append(&self, path: &Path, name: &str) -> io::Result<Option<File>> {
+    /// Opens the file `name` to read it, or to write at its end. None when it is not this account's alone: others may read
+    /// it or write to it, or it may be a file of another place as well, as one is that has several names or leads to one.
+    pub fn open(&self, path: &Path, name: &str, appends: bool) -> io::Result<Option<File>> {
         let file = File::options()
-            .append(true)
+            .read(!appends)
+            .append(appends)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)?;
         self.has(&file, name)?;
@@ -131,7 +135,8 @@ impl Held {
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }
             .map_err(|_| io::Error::last_os_error())?;
         let is_way = of.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-        Ok((!is_way && of.nNumberOfLinks == 1).then_some(file))
+        let is_own = !is_way && of.nNumberOfLinks == 1;
+        Ok((is_own && system::is_of_one(HANDLE(file.as_raw_handle()))).then_some(file))
     }
 
     /// Removes the file `name` that is in this folder and in no other. `path` is how it is reached.

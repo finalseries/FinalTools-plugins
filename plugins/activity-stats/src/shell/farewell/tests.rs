@@ -153,7 +153,10 @@ fn the_data_goes_only_when_that_was_chosen(cx: &mut TestAppContext) {
     assert_eq!((said.get(), at(&this, cx)), (None, CANCEL));
     go_to(&this, cx, SURE);
     key(cx, "enter");
-    assert!(folder.path().exists(), "it has just come up");
+    // It has just come up.
+    assert_eq!(this.update(cx, |t, _| t.step.clone()), Step::Sure);
+    assert_eq!(said.get(), None);
+    assert!(folder.path().exists());
     wait(&this, cx);
     key(cx, "enter");
     until(cx, |_| said.get().is_some());

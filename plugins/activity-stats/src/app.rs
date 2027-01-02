@@ -162,6 +162,7 @@ pub fn run() {
         Some(true) => said.recv_timeout(OPENS),
         _ => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
     };
+    let mut is_installed = false;
     let mut is_kept = match what {
         Ok(First::Removal(way)) => return say_farewell(way),
         Ok(_) => false,
@@ -183,6 +184,7 @@ pub fn run() {
         let read = place
             .as_ref()
             .and_then(|(folder, _)| kept(folder.clone(), mark.clone()));
+        is_installed = read.as_ref().is_some_and(|kept| kept.installed);
         if !read.is_some_and(|kept| kept.starts_with_host(login.as_deref())) {
             // Unless it is opened just now.
             match said.recv_timeout(OPENS) {
@@ -205,7 +207,7 @@ pub fn run() {
     system::hear_of_the_end_first();
 
     // Only now: the one that was there before this one may have written until a moment ago.
-    let kept = kept(folder.clone(), mark.clone()).unwrap_or(Kept::UNREAD);
+    let kept = kept(folder.clone(), mark.clone()).unwrap_or_else(|| Kept::unread(is_installed));
     // Nothing is written where others may read it (C11). A folder that cannot be made is told of when something is to be kept
     // in it, and is made then, as this one is here.
     if system::make_private(folder.path(), &OWN).is_err() && is_there(folder.path()) {

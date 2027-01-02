@@ -9,7 +9,7 @@
 
 mod person;
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,13 +22,14 @@ use activity_stats::words;
 use ft_plugin_run::host::Action;
 use ft_plugin_run::{build, Run};
 use person::unseen::{answers, is_gone_in, kills, quits};
-use person::{modules, new_folder, pause, until, windows, Person, LONG, NETWORK};
+use person::{modules, new_folder, pause, until, window_processes, windows, Person, LONG, NETWORK};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 /// Its folder of data, which goes with the test if that made it.
 struct Data {
     folder: PathBuf,
-    is_own: Cell<bool>,
+    /// The one this test made. As long as it is held nothing else can come to be in its place.
+    own: RefCell<Option<Folder>>,
 }
 
 impl Data {
@@ -36,7 +37,7 @@ impl Data {
         let folder = system::local_data().unwrap().join("ActivityStats");
         let data = Data {
             folder,
-            is_own: Cell::new(false),
+            own: RefCell::default(),
         };
         assert!(
             !data.is_there(),
@@ -53,15 +54,16 @@ impl Data {
     /// Makes it, which only one can. From here on it is this test's.
     fn makes(&self) {
         std::fs::create_dir(&self.folder).unwrap();
-        self.is_own.set(true);
+        let held = Folder::new(&self.folder).held().unwrap();
+        self.own.replace(Some(held.expect("it was just made")));
     }
 }
 
 impl Drop for Data {
     fn drop(&mut self) {
-        if !self.is_own.get() {
+        let Some(own) = self.own.take() else {
             return;
-        }
+        };
         // One that is there now may be the person's, started meanwhile. From here on no other starts: this process is the one
         // until it ends, and has what it was given for that as long as anything is removed.
         let claimed = (0..50).find_map(|n| {
@@ -74,8 +76,11 @@ impl Drop for Data {
             }
         });
         if claimed.is_some() {
-            let left = own_data::delete(&Folder::new(&self.folder));
-            println!("still there: {left:?}");
+            // All but the folder itself, as that is held. It goes then, if nothing is in it.
+            let _ = own_data::delete(&own);
+            drop(own);
+            let gone = Folder::new(&self.folder).remove_empty();
+            println!("the folder is gone: {gone:?}");
         } else {
             println!("{} stays: the program is there", self.folder.display());
         }
@@ -191,7 +196,8 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     let _ = other.offer(|h| h.open(None), LONG);
     is_gone_in(other.pid(), LONG);
     drop(other);
-    assert_eq!(windows(pid), [person.window]);
+    assert_eq!(windows(resident), [person.window]);
+    assert_eq!(window_processes(resident), [pid]);
 
     let mut loaded = modules(pid);
     loaded.extend(modules(resident));

@@ -735,6 +735,12 @@ impl Person {
         }
     }
 
+    /// Whether there is something of this very name to press: a text may have the word in it.
+    pub fn can_press(&self, word: Word) -> bool {
+        self.reads(|all| Self::to_press(all, &word.text()))
+            .is_some()
+    }
+
     fn presses_one(&self, name: &str) {
         // The page may have been drawn anew between the two, or the button may wait for something for a moment. Then nobody
         // was told, and it is looked for once more.

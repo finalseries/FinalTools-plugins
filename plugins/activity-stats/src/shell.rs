@@ -48,7 +48,8 @@ pub enum Letter {
     News(News),
     /// How much there is in the log.
     Log(u64, Option<Summary>),
-    LogCleared(bool),
+    /// Whether it was, and under which number that was asked for.
+    LogCleared(u64, bool),
     /// The text for [`Question::CopyInfo`]. This and the one above have the number they were asked for under.
     Info(u64, String),
 }
@@ -238,6 +239,7 @@ pub struct Shell {
     sought: u64,
     log_by: Option<u64>,
     info_by: Option<u64>,
+    clear_by: Option<u64>,
     /// None until it is known, and then whether it could be had.
     log: Option<Option<Summary>>,
     /// The word on what was just done.
@@ -362,6 +364,7 @@ impl Shell {
             sought: 0,
             log_by: None,
             info_by: None,
+            clear_by: None,
             log: None,
             done: None,
             dismissed: HashSet::new(),
@@ -430,7 +433,7 @@ impl Shell {
             self.page = page;
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
-            self.info_by = None;
+            (self.info_by, self.clear_by) = (None, None);
             self.read_out(cx);
             self.placed(window);
             if page == Page::Settings {
@@ -482,11 +485,14 @@ impl Shell {
             // How it was before it was asked for again is not how it is.
             Letter::Log(number, log) if self.log_by == Some(number) => self.log = Some(log),
             Letter::Log(..) => {}
-            Letter::LogCleared(is_done) => {
-                self.is_done(match is_done {
-                    true => words::LOG_CLEARED,
-                    false => words::LOG_NOT_CLEARED,
-                });
+            Letter::LogCleared(number, is_done) => {
+                // On another page nobody is told of what was done on this one.
+                if self.clear_by == Some(number) {
+                    self.is_done(match is_done {
+                        true => words::LOG_CLEARED,
+                        false => words::LOG_NOT_CLEARED,
+                    });
+                }
                 self.read_log();
             }
             Letter::Info(number, text) if self.info_by == Some(number) => {
@@ -713,8 +719,11 @@ impl Shell {
         }
         match self.settle(window, cx) {
             Some(Question::ClearLog) => {
-                let mail = self.mail.clone();
-                std::thread::spawn(move || mail.send(Letter::LogCleared(diagnostics::clear())));
+                let (number, mail) = (self.seeks(), self.mail.clone());
+                self.clear_by = Some(number);
+                std::thread::spawn(move || {
+                    mail.send(Letter::LogCleared(number, diagnostics::clear()));
+                });
             }
             Some(Question::CopyInfo(text)) => {
                 self.is_done(match copy(&text) {
@@ -767,8 +776,10 @@ impl Shell {
 
     /// Whether the window may close now. Where there is no icon in the taskbar it stays there itself, as long as anything is
     /// recorded: nobody would know of it otherwise (AS-EDGE-107).
-    fn may_close(&mut self, window: &mut Window) -> bool {
+    fn may_close(&mut self, #[cfg_attr(test, expect(unused))] window: &mut Window) -> bool {
         if self.now.problems.contains(&Problem::NoIcon) && self.now.outlives_window() {
+            // The windows of GPUI's tests cannot: there it is only looked at that it stays.
+            #[cfg(not(test))]
             window.minimize_window();
             return false;
         }

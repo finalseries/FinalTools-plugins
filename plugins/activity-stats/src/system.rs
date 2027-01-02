@@ -18,7 +18,7 @@ use windows::Win32::Security::Authentication::Identity::{
 };
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
-use windows::Win32::Storage::FileSystem::{CreateDirectoryW, READ_CONTROL, WRITE_DAC};
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, WRITE_DAC};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_HANDLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -198,12 +198,13 @@ impl Descriptor {
         Ok(Descriptor(descriptor))
     }
 
-    fn of(folder: &Held) -> Option<Descriptor> {
+    /// Of what is open with the right to be asked for it.
+    fn of(it: HANDLE) -> Option<Descriptor> {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: as above, and the handle is open.
         let asked = unsafe {
             GetSecurityInfo(
-                folder.handle(),
+                it,
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 None,
@@ -302,8 +303,9 @@ pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
         done => done?,
     }
     // It stays the one that is looked at until all is done.
-    let held = Held::with(folder, None, READ_CONTROL.0 | WRITE_DAC.0)?;
-    let is = |of: &dyn Fn(&Descriptor) -> bool| Descriptor::of(&held).is_some_and(|d| of(&d));
+    let held = Held::with(folder, None, WRITE_DAC.0)?;
+    let is =
+        |of: &dyn Fn(&Descriptor) -> bool| Descriptor::of(held.handle()).is_some_and(|d| of(&d));
     if !is(&|d| d.is_protected() && d.is_of_one(&account)) {
         let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
         let mut empty = true;
@@ -323,11 +325,13 @@ pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
 
 /// Whether nobody but this account, Windows and administrators has any right to the folder.
 pub fn is_private(folder: &Path) -> bool {
-    let of = Held::with(folder, None, READ_CONTROL.0)
-        .ok()
-        .and_then(|held| Descriptor::of(&held));
-    of.zip(account().ok())
-        .is_some_and(|(of, own)| of.is_of_one(&own))
+    Held::new(folder, None).is_ok_and(|held| is_of_one(held.handle()))
+}
+
+/// The same of a file or folder that is open with `READ_CONTROL`. Not where Windows does not say.
+pub fn is_of_one(it: HANDLE) -> bool {
+    let of = Descriptor::of(it).zip(account().ok());
+    of.is_some_and(|(of, own)| of.is_of_one(&own))
 }
 
 /// For what is in it as well, as far as that has its rights from there.
@@ -385,14 +389,14 @@ pub fn build() -> u32 {
     version.dwBuildNumber
 }
 
-/// Whether the computer itself is x64, and not one that only acts as if.
+/// Whether the computer itself is x64, and not one that only acts as if. Not where Windows does not say.
 pub fn is_x64() -> bool {
     let (mut of_process, mut of_computer) =
         (IMAGE_FILE_MACHINE::default(), IMAGE_FILE_MACHINE::default());
     // SAFETY: both outlive the call.
     let asked =
         unsafe { IsWow64Process2(GetCurrentProcess(), &mut of_process, Some(&mut of_computer)) };
-    asked.is_err() || of_computer == IMAGE_FILE_MACHINE_AMD64
+    asked.is_ok() && of_computer == IMAGE_FILE_MACHINE_AMD64
 }
 
 /// Says why there is no window, and waits for it to be read.
@@ -751,8 +755,8 @@ mod tests {
         let other = temp.0.join("other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("strange"), "").unwrap();
-        let held = |of: &Path| Held::with(of, None, READ_CONTROL.0 | WRITE_DAC.0).unwrap();
-        let of = |path: &Path| Descriptor::of(&held(path)).unwrap();
+        let held = |of: &Path| Held::with(of, None, WRITE_DAC.0).unwrap();
+        let of = |path: &Path| Descriptor::of(held(path).handle()).unwrap();
         let account = account().unwrap();
         let everyone = format!("D:P(A;OICI;FA;;;{account})(A;OICI;FR;;;WD)");
         restrict(&held(&other), &Descriptor::new(&everyone).unwrap()).unwrap();

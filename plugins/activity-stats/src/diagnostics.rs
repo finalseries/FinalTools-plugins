@@ -14,7 +14,8 @@ use crate::disk::{Content, Folder};
 /// The folder it is in.
 pub const FOLDER: &str = "log";
 
-/// Nine files of a mebibyte are less than the 10 MB of AS-REQ-127.
+/// Nine files of a mebibyte are less than the 10 MB of AS-REQ-127, also with the two lines that each may be longer by: each
+/// process of the program looks how long it is before every line it writes.
 const FILES: usize = 9;
 const LENGTH: u64 = 1 << 20;
 /// How much of it is in the diagnostic information.
@@ -93,7 +94,7 @@ pub struct Summary {
 
 pub struct Log {
     folder: Folder,
-    file: Option<(File, u64)>,
+    file: Option<File>,
 }
 
 fn name(number: u64) -> String {
@@ -129,13 +130,11 @@ impl Log {
     }
 
     /// The file to write to: the last one until it is full, then another, and the oldest go. It fails where the folder is a way
-    /// to another: nothing is written or removed there.
-    fn file(&mut self) -> std::io::Result<&mut (File, u64)> {
-        if self
-            .file
-            .as_ref()
-            .is_none_or(|(_, length)| *length >= LENGTH)
-        {
+    /// to another, or others may read what is in it: nothing is written or removed there.
+    fn file(&mut self) -> std::io::Result<&mut File> {
+        // The other process writes to it as well.
+        let length = self.file.as_ref().map(|f| f.metadata()).transpose()?;
+        if length.is_none_or(|of| of.len() >= LENGTH) {
             self.file = None;
             self.file = Some(match self.next() {
                 // The other process was faster.
@@ -146,16 +145,18 @@ impl Log {
         Ok(self.file.as_mut().expect("opened above"))
     }
 
-    fn next(&self) -> std::io::Result<(File, u64)> {
+    fn next(&self) -> std::io::Result<File> {
         let folder = self.folder.made()?;
+        if !folder.is_private()? {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         let mut names = Log::names_in(&folder)?;
         let last = names.last().and_then(|n| number(n)).unwrap_or(0);
-        // One that may be somewhere else as well is left as it is.
+        // One that may be somewhere else as well, or that others may read, is left as it is.
         let before = names.last().map(|n| folder.append(n)).transpose()?;
         if let Some(file) = before.flatten() {
-            let length = file.metadata()?.len();
-            if length < LENGTH {
-                return Ok((file, length));
+            if file.metadata()?.len() < LENGTH {
+                return Ok(file);
             }
         }
         let next = last.checked_add(1).ok_or(ErrorKind::InvalidData)?;
@@ -163,16 +164,13 @@ impl Log {
         for name in &names[..names.len().saturating_sub(FILES)] {
             folder.remove(name)?;
         }
-        Ok((folder.make(&name(next))?, 0))
+        folder.make(&name(next))
     }
 
     /// Nothing else depends on whether it can be written.
     pub fn write(&mut self, event: Event, time: i64) {
         let line = event.line(time);
-        let written = self.file().and_then(|(file, length)| {
-            *length += line.len() as u64;
-            file.write_all(line.as_bytes())
-        });
+        let written = self.file().and_then(|file| file.write_all(line.as_bytes()));
         if written.is_err() {
             self.file = None;
         }
@@ -190,15 +188,21 @@ impl Log {
         })
     }
 
+    /// What is shown and copied: of files that are this account's alone, and only what an [`Event`] says. Somebody else may
+    /// have put a file there, or something in one.
     pub fn last(&self) -> std::io::Result<String> {
-        let names = self.names()?;
+        let Some(folder) = self.folder.held()? else {
+            return Ok(String::new());
+        };
+        let names = Log::names_in(&folder)?;
         let mut lines: Vec<String> = Vec::new();
         for name in names.iter().rev().take(2) {
-            let Content::Bytes(bytes) = self.folder.read(name, 2 * LENGTH)? else {
+            let Some(Content::Bytes(bytes)) = folder.read_own(name, 2 * LENGTH)? else {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
-            let mut own: Vec<String> = text.lines().map(str::to_owned).collect();
+            let own = text.lines().filter(|l| is_line(l));
+            let mut own: Vec<String> = own.map(str::to_owned).collect();
             own.append(&mut lines);
             lines = own;
             if lines.len() >= LAST {
@@ -227,7 +231,6 @@ impl Log {
 }
 
 /// Whether a line is one that [`Event::line`] gives: a time, a name and numbers, and for a panic a place in the source.
-#[cfg(any(test, feature = "trial"))]
 pub fn is_line(line: &str) -> bool {
     const KINDS: [(&str, &[&str]); 14] = [
         ("started", &["version", "kept"]),
@@ -259,7 +262,8 @@ pub fn is_line(line: &str) -> bool {
         let of = words.next().and_then(|w| w.split_once('='));
         of.is_some_and(|(k, value)| {
             let is_sound = match *key {
-                "version" => value == env!("CARGO_PKG_VERSION"),
+                // It may be from before an update.
+                "version" => value.split('.').count() == 3 && value.split('.').all(is_number),
                 "at" => value.rsplit_once(':').is_some_and(|(file, at)| {
                     file.ends_with(".rs") && file.matches(['/', '\\']).count() <= 1 && is_number(at)
                 }),
@@ -464,6 +468,78 @@ mod tests {
         last.set_len(LENGTH).unwrap();
         Log::new(Folder::new(&log)).write(Event::Started(false), 0);
         assert_eq!(Folder::new(&log).names().unwrap().len(), 3);
+    }
+
+    /// Neither may what both have written be more than one may.
+    #[test]
+    fn two_that_write_at_once_do_not_make_it_longer_than_it_may_be() {
+        let temp = Temp::new();
+        let of = |n| std::fs::File::create(temp.0.join(name(n))).unwrap();
+        (1..FILES as u64).for_each(|n| of(n).set_len(LENGTH).unwrap());
+        let mut logs = [(); 2].map(|()| Log::new(Folder::new(&temp.0)));
+        let line = Event::PageFailed(1).line(0).len() as u64;
+        // Each has the file open all the while, and alone it would not be full.
+        for n in 0..2 * 900_000 / line {
+            logs[n as usize % 2].write(Event::PageFailed(1), 0);
+        }
+        let summary = logs[0].summary().unwrap();
+        assert_eq!(summary.files, FILES);
+        assert!(summary.bytes <= 10_000_000, "{summary:?}");
+        let names = logs[0].names().unwrap();
+        let (last, full) = names.split_last().unwrap();
+        for name in full {
+            let long = std::fs::metadata(temp.0.join(name)).unwrap().len();
+            assert!(
+                (LENGTH..LENGTH + 2 * line).contains(&long),
+                "{name}: {long}"
+            );
+        }
+        assert_eq!(*last, name(FILES as u64 + 1));
+    }
+
+    /// C11, AS-REQ-125, 126
+    #[test]
+    fn what_others_may_read_or_have_put_there_is_neither_gone_on_with_nor_shown() {
+        let temp = Temp::new();
+        let (other, log) = (temp.0.join("other"), temp.0.join("log"));
+        let strange = "2026-12-28 09:30:05Z ended\n";
+        std::fs::write(&other, strange).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        std::fs::hard_link(&other, log.join(name(1))).unwrap();
+        let mut of = Log::new(Folder::new(&log));
+        assert_eq!(of.last().unwrap(), "");
+        of.write(Event::WindowStarted, 0);
+        let last = of.last().unwrap();
+        assert!(last.ends_with("window-started") && last.lines().count() == 1);
+
+        // Something else has written to its own.
+        let own = log.join(name(2));
+        let before = std::fs::read_to_string(&own).unwrap();
+        let mixed = format!("somebody C:\\Users\\somebody\n{before}ended somebody\n");
+        std::fs::write(&own, mixed).unwrap();
+        assert_eq!(of.last().unwrap(), last);
+
+        // Others are let in.
+        let lets_in = |path: &std::path::Path, what: &str| {
+            let done = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", what])
+                .output();
+            assert!(done.unwrap().status.success());
+        };
+        lets_in(&own, "*S-1-1-0:R");
+        let was = std::fs::read(&own).unwrap();
+        let mut of = Log::new(Folder::new(&log));
+        of.write(Event::Ended, 0);
+        assert_eq!(std::fs::read(&own).unwrap(), was);
+        assert!(of.last().unwrap().ends_with("ended"));
+        assert_eq!(of.names().unwrap().len(), 3);
+        of.file = None;
+        lets_in(&log, "*S-1-1-0:(OI)(CI)R");
+        let was = std::fs::read(log.join(name(3))).unwrap();
+        of.write(Event::Ended, 0);
+        assert_eq!(std::fs::read(log.join(name(3))).unwrap(), was);
+        assert_eq!(of.names().unwrap().len(), 3, "nor is another made");
     }
 
     /// The two processes of the program do so.

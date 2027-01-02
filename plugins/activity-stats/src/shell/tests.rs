@@ -500,6 +500,23 @@ fn what_was_done_is_not_read_out_on_another_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.update_in(cx, |s, window, cx| s.go(Page::Privacy, window, cx));
     assert_eq!(said(cx), "");
+
+    // What is done by then is not told of either, and how much there is of the log is asked for all the same.
+    for (stays, done) in [(false, None), (true, Some(words::LOG_CLEARED.text()))] {
+        let found = shell.update_in(cx, |s, window, cx| {
+            s.go(Page::Settings, window, cx);
+            let number = s.seeks();
+            s.clear_by = Some(number);
+            if !stays {
+                s.go(Page::Privacy, window, cx);
+            }
+            let before = s.log_by;
+            s.take(Letter::LogCleared(number, true), window, cx);
+            assert_ne!(s.log_by, before);
+            s.done.as_ref().map(|d| d.text())
+        });
+        assert_eq!(found, done);
+    }
 }
 
 /// AS-REQ-103: whoever cannot read what is recorded is not asked about it.
@@ -550,7 +567,11 @@ fn the_window_stays_where_there_is_no_icon(cx: &mut TestAppContext) {
     assert!(closes(cx, no_icon(agreed(State::NotStarted))));
     assert_eq!(stage.said(), [ToResident::Closes]);
     let now = no_icon(agreed(State::Recording));
+    assert_eq!(now.stays, Some(true));
+    assert!(!closes(cx, now.clone()), "nothing else says so");
+    assert_eq!(stage.said(), []);
     assert!(closes(cx, Now { stays: None, ..now }), "it ends with it");
+    assert_eq!(stage.said(), [ToResident::Closes]);
 }
 
 /// Text of twice the size in the smallest window: everything is reached, and is in sight when it is (AS-EDGE-116).

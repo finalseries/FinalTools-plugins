@@ -135,9 +135,13 @@ pub fn watch(way: Way) {
             }
             once("flood", || {
                 (0..80_000).for_each(|n| note(Event::Trial(n)));
+                true
             });
             once("breaks", || {
-                let words = text("breaks").unwrap_or_default();
+                // Another program may have it for a moment.
+                let Some(words) = text("breaks") else {
+                    return false;
+                };
                 let _ = std::thread::spawn(move || panic!("{words}")).join();
                 for event in [
                     Event::PageFailed(0),
@@ -148,17 +152,17 @@ pub fn watch(way: Way) {
                 ] {
                     note(event);
                 }
+                true
             });
             std::thread::sleep(Duration::from_millis(50));
         }
     });
 }
 
-/// Does it when the file is there, and says so in another that is then there as well.
-fn once(name: &str, does: impl FnOnce()) {
+/// Does it when the file is there, and says so in another that is then there as well. Until it was done it is tried again.
+fn once(name: &str, does: impl FnOnce() -> bool) {
     let done = format!("{name}-done.txt");
-    if wants(name) && !wants(&done) {
-        does();
+    if wants(name) && !wants(&done) && does() {
         say(&done, "");
     }
 }

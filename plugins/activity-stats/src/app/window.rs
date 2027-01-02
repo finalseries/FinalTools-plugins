@@ -2,6 +2,7 @@
 //! when that is gone this one ends as well. It writes where the window was, and nothing else of the person's.
 
 use std::io::BufReader;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use gpui::{
 };
 use windows::Win32::System::Console::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-use super::{bind, folder, note_panics, why_not};
+use super::{bind, folder, is_there, note_panics, why_not};
 use crate::between::{read, write, ToWindow, Way};
 use crate::diagnostics::{self, note, Event};
 use crate::disk::Folder;
@@ -104,8 +105,16 @@ pub fn run() {
     let Some((folder, shown_as)) = folder() else {
         return;
     };
+    // The other process has looked at it, but nobody knows here which one that is. Where there is none yet, it is made for this
+    // account alone.
+    let is_open_to_others = |path: &Path| is_there(path) && !system::is_private(path);
+    if is_open_to_others(folder.path()) {
+        return system::explain(&words::NAME.text(), &words::NOT_OWN.with(&[&shown_as]));
+    }
     system::hear_of_the_end_first();
-    diagnostics::start(folder.inner(diagnostics::FOLDER));
+    let log = folder.inner(diagnostics::FOLDER);
+    let private = !is_open_to_others(log.path());
+    diagnostics::start(log);
     note(Event::WindowStarted);
     let leaving = Arc::new(Leaving::new(folder.clone()));
     let _ = LEAVING.set(leaving.clone());
@@ -114,7 +123,7 @@ pub fn run() {
         mail,
         look: Look::now(),
         build: system::build(),
-        private: system::is_private(folder.path()),
+        private,
         shown_as,
         frame: Frame::read(&folder),
         way,

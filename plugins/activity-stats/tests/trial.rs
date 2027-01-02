@@ -370,7 +370,11 @@ fn it_ends_in_time() {
         }
         is_gone_in(resident, seconds(5));
         is_gone_in(own, seconds(5));
-        println!("{way}: {:?}", began.elapsed());
+        let took = began.elapsed();
+        println!("{way}: {took:?}");
+        // So long each may take for all of it: FinalTools ends by force what is there after two seconds.
+        let limit = if way.starts_with("FinalTools") { 2 } else { 5 };
+        assert!(took <= seconds(limit), "{way}: {took:?}");
         let by = if way.starts_with("FinalTools") {
             "\"Host\""
         } else {
@@ -404,14 +408,7 @@ fn nothing_is_touched_where_it_may_not_be() {
     let place = Place::new("window-alone");
     place.has_agreed("Recording");
     place.wish("administrator");
-    let mut alone = place.launch_window(&exe());
-    let hello = ToWindow::Hello(Hello::default());
-    write(alone.stdin.as_mut().unwrap(), &hello).unwrap();
-    let message = until("the message", LONG, || windows(alone.id()).first().copied());
-    // SAFETY: a message without pointers.
-    unsafe { PostMessageW(Some(message), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
-    is_gone_in(alone.id(), seconds(5));
-    alone.wait().unwrap();
+    tells_and_goes(place.launch_window(&exe()));
     assert_eq!(place.names(), ["state.json"]);
 
     let place = Place::new("open-to-all");
@@ -426,6 +423,24 @@ fn nothing_is_touched_where_it_may_not_be() {
     let _ = run.offer(|h| h.open(None), Duration::from_millis(300));
     told_and_closed(run, words::NOT_OWN);
     assert_eq!(place.names(), ["notes.txt"]);
+
+    // Nor by the process of the window alone, even where it is this program's.
+    place.has_agreed("Recording");
+    tells_and_goes(place.launch_window(&exe()));
+    let mut names = place.names();
+    names.sort();
+    assert_eq!(names, ["notes.txt", "state.json"]);
+}
+
+/// The process of the window alone, which says why it does not go on.
+fn tells_and_goes(mut alone: std::process::Child) {
+    let hello = ToWindow::Hello(Hello::default());
+    write(alone.stdin.as_mut().unwrap(), &hello).unwrap();
+    let message = until("the message", LONG, || windows(alone.id()).first().copied());
+    // SAFETY: a message without pointers.
+    unsafe { PostMessageW(Some(message), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    is_gone_in(alone.id(), seconds(5));
+    alone.wait().unwrap();
 }
 
 /// C5: with other rights than the usual ones all of the data stays, which is said, and FinalTools asks about the rest.
@@ -452,11 +467,13 @@ fn without_the_first_page_nobody_can_agree() {
     let person = place.open(&exe(), Some(false));
     let failed = words::PAGE_FAILED.with(&[&words::OVERVIEW.text()]);
     person.waits_for(&failed, LONG);
-    assert!(!person.finds(&words::START.text()));
+    assert!(!person.can_press(words::START));
     place.unwish("page-fails");
     person.presses(words::RETRY);
     person.waits_for(&words::WELCOME_WHAT.text(), LONG);
-    assert!(person.finds(&words::START.text()));
+    assert!(person.can_press(words::START));
+    person.presses(words::START);
+    person.waits_for(&is(State::Recording), LONG);
 }
 
 /// AS-REQ-108, C2: FinalTools starts it with itself. It stays only where the person has said so, and has no window.
@@ -544,6 +561,48 @@ fn has_only_its_own(place: &Place, said: &str) {
             _ => {}
         }
     }
+    /// Every name a value has, with those it is in before it.
+    fn names_in(of: &serde_json::Value, before: &str, all: &mut Vec<String>) {
+        match of {
+            serde_json::Value::Array(of) => of.iter().for_each(|v| names_in(v, before, all)),
+            serde_json::Value::Object(of) => {
+                for (name, value) in of {
+                    let name = format!("{before}{name}");
+                    names_in(value, &format!("{name}."), all);
+                    all.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    let own_names = |file: &str| -> &[&str] {
+        match file {
+            "state.json" => &["state", "told_staying", "asked_to_stay", "told_not_saved"],
+            "settings.json" => &["appearance", "with_host"],
+            "run.json" => &[
+                "login",
+                "alive",
+                "ended",
+                "recorded",
+                "paused",
+                "broken",
+                "broken.from",
+                "broken.to",
+                "broken.recorded",
+                "told",
+            ],
+            "window.json" => &[
+                "area",
+                "area.x",
+                "area.y",
+                "area.width",
+                "area.height",
+                "maximized",
+                "page",
+            ],
+            _ => &[],
+        }
+    };
     let files = place.all_files();
     assert!(!files.is_empty());
     for file in files {
@@ -555,8 +614,15 @@ fn has_only_its_own(place: &Place, said: &str) {
             assert_eq!(other, None, "{name}");
             continue;
         }
+        let content = serde_json::from_str(&text).unwrap();
+        let mut names = Vec::new();
+        names_in(&content, "", &mut names);
+        for of in names {
+            let is_own = of == "version" || own_names(name).contains(&&*of);
+            assert!(is_own, "{name}: {of}");
+        }
         let mut all = Vec::new();
-        words_in(&serde_json::from_str(&text).unwrap(), &mut all);
+        words_in(&content, &mut all);
         let is_sign_in = |w: &str| w.split('-').all(|n| i64::from_str_radix(n, 16).is_ok());
         for word in all {
             let is_own = match name {

@@ -141,8 +141,9 @@ pub struct Life<H> {
     /// What the window knows of it.
     told: Now,
     consent: Consent,
-    /// What the file has of it, as far as is known.
+    /// What the file has of it, as far as is known, and what is on its way there, by the number.
     kept_consent: Option<Consent>,
+    sent_consents: Vec<(u64, Consent)>,
     run: Run,
     /// What was last written of `run.told`.
     kept_told: Vec<(Problem, i64)>,
@@ -278,6 +279,7 @@ impl<H: Hands> Life<H> {
             now,
             consent,
             kept_consent,
+            sent_consents: Vec::new(),
             run: Run {
                 login,
                 paused: was_paused,
@@ -436,7 +438,13 @@ impl<H: Hands> Life<H> {
                 self.switch_to(State::Recording);
             }
             ToResident::NotNow | ToResident::Closes => {
-                self.broke &= what != ToResident::Closes;
+                if what == ToResident::Closes {
+                    self.broke = false;
+                    // Nobody sees it any more, though its process may take long to go.
+                    if let Some(window) = &mut self.window {
+                        (window.is_seen, window.by) = (false, None);
+                    }
+                }
                 // To somebody who was asked before it is no answer.
                 if std::mem::take(&mut self.now.welcome) {
                     self.save(File::State);
@@ -544,14 +552,17 @@ impl<H: Hands> Life<H> {
                 if self.now.welcome {
                     consent.state = State::NotStarted;
                 }
+                let number = self.slots[file as usize].number + 1;
+                self.sent_consents.push((number, consent));
                 bytes(&consent)
             }
             File::Settings => bytes(&self.now.settings),
             File::Run => {
                 self.run.alive = minute(self.hands.clock());
                 self.run.recorded = self.now.state == State::Recording;
-                // As long as the state could not be read nobody has decided, and what they had said before still counts.
-                if !self.now.problems.contains(&Problem::StateUnread) {
+                // As long as the state could not be read, or the first page has no answer, nobody has decided, and what they had
+                // said before still counts.
+                if !self.now.welcome && !self.now.problems.contains(&Problem::StateUnread) {
                     self.run.paused = self.consent.state == State::Paused;
                 }
                 self.kept_told.clone_from(&self.run.told);
@@ -571,6 +582,14 @@ impl<H: Hands> Life<H> {
     }
 
     fn written(&mut self, file: File, number: u64, done: Result<(), Failure>, at: Instant) {
+        if file == File::State {
+            let sent = self.sent_consents.iter().find(|(n, _)| *n == number);
+            if let Some((_, consent)) = sent.filter(|_| done.is_ok()) {
+                self.kept_consent = Some(*consent);
+            }
+            // Those before it that nobody heard of were left out for it.
+            self.sent_consents.retain(|(n, _)| *n > number);
+        }
         let slot = &mut self.slots[file as usize];
         // Another is on its way, and says how it is.
         if slot.number != number {
@@ -579,9 +598,6 @@ impl<H: Hands> Life<H> {
         match done {
             Ok(()) => {
                 slot.sets_aside = false;
-                if file == File::State && !self.now.welcome {
-                    self.kept_consent = Some(self.consent);
-                }
                 self.over_with(file.problem());
                 // When it comes again it is a new one.
                 if file == File::Run && self.consent.told_not_saved.take().is_some() {
@@ -782,6 +798,8 @@ impl<H: Hands> Life<H> {
                 if !is_known && self.hands.tells(Notice::Problem(problem)) {
                     self.run.told.retain(|(p, _)| *p != problem);
                     self.run.told.push((problem, clock));
+                    // The file that has the others is the one that cannot be written. So this one is in that of the state at
+                    // once, where the next start finds it.
                     if problem == Problem::NotSaved {
                         self.consent.told_not_saved = Some(clock);
                         self.keeps_consent();

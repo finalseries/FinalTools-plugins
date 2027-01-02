@@ -89,15 +89,14 @@ impl Folder {
     /// The content, or that it is longer than `most`, for which no more than that is read.
     pub fn read(&self, name: &str, most: u64) -> io::Result<Content> {
         self.may(Step::Read, name)?;
-        let mut bytes = Vec::new();
-        File::open(self.path.join(name))?
-            .take(most + 1)
-            .read_to_end(&mut bytes)?;
-        Ok(if bytes.len() as u64 > most {
-            Content::TooBig
-        } else {
-            Content::Bytes(bytes)
-        })
+        content(File::open(self.path.join(name))?, most)
+    }
+
+    /// The same of a file that is this account's alone. None when it is not ([`Held::open`]).
+    pub fn read_own(&self, name: &str, most: u64) -> io::Result<Option<Content>> {
+        self.may(Step::Read, name)?;
+        let file = self.holds()?.open(&self.path.join(name), name, false)?;
+        file.map(|file| content(file, most)).transpose()
     }
 
     /// Writes `bytes` beside `name` and has them on the disk before it returns.
@@ -239,10 +238,15 @@ impl Folder {
         self.holds()?.make(&self.path.join(name), name, false)
     }
 
-    /// Opens a file to write at its end. None when what is written there may come to be in another place.
+    /// Opens a file to write at its end. None when it is not this account's alone ([`Held::open`]).
     pub fn append(&self, name: &str) -> io::Result<Option<File>> {
         self.may(Step::Write, name)?;
-        self.holds()?.append(&self.path.join(name), name)
+        self.holds()?.open(&self.path.join(name), name, true)
+    }
+
+    /// Whether nobody but this account, Windows and administrators may use it. Fails unless this is held.
+    pub fn is_private(&self) -> io::Result<bool> {
+        Ok(system::is_of_one(self.holds()?.handle()))
     }
 
     fn holds(&self) -> io::Result<&Arc<Held>> {
@@ -280,6 +284,16 @@ impl Folder {
             let _ = held.remove(&name);
         }
     }
+}
+
+fn content(file: File, most: u64) -> io::Result<Content> {
+    let mut bytes = Vec::new();
+    file.take(most + 1).read_to_end(&mut bytes)?;
+    Ok(if bytes.len() as u64 > most {
+        Content::TooBig
+    } else {
+        Content::Bytes(bytes)
+    })
 }
 
 /// The `<name>` of `<name>.<number>.tmp`, the only names [`Folder::begin`] makes.
@@ -336,17 +350,23 @@ pub(crate) mod tests {
         assert!(made.status.success());
     }
 
-    /// A folder of a test's own, removed with it.
+    /// A folder that the test made and nobody else has, removed with it.
     pub(crate) struct Temp(pub PathBuf);
 
     impl Temp {
         pub(crate) fn new() -> Temp {
             static NEXT: AtomicU32 = AtomicU32::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("as-test-{}-{n}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Temp(path)
+            loop {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("as-test-{}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    made => {
+                        made.unwrap();
+                        return Temp(path);
+                    }
+                }
+            }
         }
     }
 
@@ -377,6 +397,25 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
         folder.stage("a", b"new").unwrap().put().unwrap();
         assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"new".into()));
+    }
+
+    /// What is put is what was written and is on the disk, and nothing that came to it since.
+    #[test]
+    fn what_is_staged_is_nobody_elses_to_change() {
+        let temp = Temp::new();
+        let folder = Folder::new(&temp.0);
+        let staged = folder.stage("a", b"new").unwrap();
+        let name = folder.left_over(|n| n == "a").unwrap().remove(0);
+        let path = temp.0.join(&name);
+        assert!(File::options().write(true).open(&path).is_err());
+        assert!(fs::write(&path, "other").is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(fs::rename(&path, temp.0.join("b")).is_err());
+        // Nor is it taken for what another process has left.
+        folder.sweep(|n| n == "a");
+        staged.put().unwrap();
+        assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"new".into()));
+        folder.write("a", b"newer").unwrap();
     }
 
     /// Whoever reads it or has marked it so does not keep a new content from it.

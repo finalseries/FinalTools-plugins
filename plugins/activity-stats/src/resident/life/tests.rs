@@ -86,14 +86,20 @@ fn new_one() -> Kept {
 struct Trial {
     life: Life<Fake>,
     at: Instant,
+    /// What is kept: what was found at the start, and of each file the last content that could be written.
+    disk: Kept,
 }
 
 impl Trial {
     fn with(hands: Fake, kept: Kept, stays: Option<bool>, is_kept: bool) -> Trial {
         let at = Instant::now();
         let login = Some("now".to_owned());
-        let life = Life::new(hands, kept, stays, login, is_kept, at);
-        Trial { life, at }
+        let life = Life::new(hands, kept.clone(), stays, login, is_kept, at);
+        Trial {
+            life,
+            at,
+            disk: kept,
+        }
     }
 
     /// With its window.
@@ -137,11 +143,43 @@ impl Trial {
     /// The last of each file is kept, or not.
     fn written(&mut self, done: Result<(), Failure>) {
         for file in File::ALL {
-            let last = self.life.hands.jobs.iter().rfind(|j| j.0 == file);
-            if let Some(number) = last.map(|j| j.1) {
-                self.take(Event::Written(file, number, done));
-            }
+            self.writes(file, done);
         }
+    }
+
+    /// The same of one file.
+    fn writes(&mut self, file: File, done: Result<(), Failure>) {
+        let last = self.life.hands.jobs.iter().rfind(|j| j.0 == file);
+        if let Some(number) = last.map(|j| j.1) {
+            self.writes_one(file, number, done);
+        }
+    }
+
+    /// What is heard of a content may be late: another may have been asked for since.
+    fn writes_one(&mut self, file: File, number: u64, done: Result<(), Failure>) {
+        fn of<T: serde::de::DeserializeOwned>(text: &str) -> Read<T> {
+            Read::Value(serde_json::from_str(text).unwrap())
+        }
+        if done.is_ok() {
+            let jobs = &self.life.hands.jobs;
+            let job = jobs.iter().find(|j| (j.0, j.1) == (file, number)).unwrap();
+            match file {
+                File::State => self.disk.consent = of(&job.2),
+                File::Settings => self.disk.settings = of(&job.2),
+                File::Run => self.disk.run = of(&job.2),
+            }
+            self.disk.installed |= job.4;
+        }
+        self.take(Event::Written(file, number, done));
+    }
+
+    /// Started once more with what is kept, at the same time.
+    fn again(&self) -> Trial {
+        let hands = Fake {
+            clock: self.life.hands.clock,
+            ..Fake::default()
+        };
+        Trial::with(hands, self.disk.clone(), Some(true), true)
     }
 
     fn last(&self, file: File) -> serde_json::Value {
@@ -452,28 +490,16 @@ fn what_cannot_be_written_is_told_once_a_day_over_starts_too() {
         let all = of.life.hands.told.iter();
         all.filter(|n| **n == not_saved).count()
     };
-    let fails = |trial: &mut Trial, done| {
-        let last = trial.life.hands.jobs.iter().rfind(|j| j.0 == File::Run);
-        let number = last.unwrap().1;
-        trial.take(Event::Written(File::Run, number, done));
-    };
-    // Only what was written is found at the next start: the state.
-    let next = |of: &Trial| Kept {
-        consent: Read::Value(serde_json::from_value(of.last(File::State)).unwrap()),
-        ..kept(State::Recording)
-    };
+    let fails = |trial: &mut Trial, done| trial.writes(File::Run, done);
     let mut trial = Trial::kept(kept(State::Recording));
     fails(&mut trial, Err(Failure::Denied));
     assert_eq!(told(&trial), 1);
-    let mut again = Trial::with(
-        Fake {
-            clock: 3_600_000,
-            ..Fake::default()
-        },
-        next(&trial),
-        Some(true),
-        true,
-    );
+    trial.writes(File::State, Ok(()));
+    trial.passes(Duration::from_secs(3600));
+    fails(&mut trial, Err(Failure::Denied));
+    // Only what was written is found at the next start: the state.
+    assert_eq!(trial.disk.run, kept(State::Recording).run);
+    let mut again = trial.again();
     fails(&mut again, Err(Failure::Denied));
     assert_eq!(told(&again), 0);
     again.passes(Duration::from_secs(24 * 3600));
@@ -487,6 +513,94 @@ fn what_cannot_be_written_is_told_once_a_day_over_starts_too() {
     );
     fails(&mut again, Err(Failure::Denied));
     assert_eq!(told(&again), 2);
+}
+
+/// What is heard of one content may come when the next is on its way already: what is in the file counts then.
+#[test]
+fn what_is_kept_of_the_state_is_what_was_written_last() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.written(Ok(()));
+    trial.take(Event::Icon(Press::Switch(State::Paused)));
+    let paused = trial.life.slots[File::State as usize].number;
+    trial.take(Event::Icon(Press::Switch(State::Recording)));
+    trial.writes_one(File::State, paused, Ok(()));
+    trial.writes(File::State, Err(Failure::Full));
+    let not_saved = Problem::StateNotSaved;
+    assert!(trial.life.now().problems.contains(&not_saved));
+    assert_eq!(trial.again().state(), State::Paused);
+    // The other way round the last one is there, and the one before does not matter.
+    trial.passes(RETRY);
+    trial.written(Ok(()));
+    assert!(!trial.life.now().problems.contains(&not_saved));
+    assert_eq!(trial.again().state(), State::Recording);
+}
+
+/// AS-SAFE-08, AS-EDGE-113: the first page comes again where nobody can say whether it was answered. Until it is, what was
+/// said before still counts.
+#[test]
+fn a_pause_outlives_a_first_page_without_an_answer() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.written(Ok(()));
+    trial.take(Event::Icon(Press::Switch(State::Paused)));
+    trial.writes(File::State, Err(Failure::Denied));
+    trial.writes(File::Run, Ok(()));
+
+    let mut first = Trial::open(
+        Kept {
+            installed: false,
+            ..trial.disk.clone()
+        },
+        Some(true),
+    );
+    assert!(first.life.now().welcome);
+    first.passes(BEAT);
+    first.written(Ok(()));
+    // It is gone without an answer, and by then it can be said again.
+    assert!(!first.disk.installed);
+    let again = Trial::kept(Kept {
+        installed: true,
+        ..first.disk.clone()
+    });
+    assert_eq!(again.state(), State::Paused);
+
+    first.says(ToResident::Start { with_host: false });
+    first.written(Ok(()));
+    assert_eq!(first.again().state(), State::Recording);
+}
+
+/// AS-EDGE-113: the disk does not say in time what there is.
+#[test]
+fn where_nothing_can_be_read_the_first_page_is_left_out_only_if_it_was_answered() {
+    let trial = Trial::open(Kept::unread(false), Some(true));
+    assert!(trial.life.now().welcome);
+    assert_eq!(trial.state(), State::NotStarted);
+    let trial = Trial::open(Kept::unread(true), Some(true));
+    assert!(!trial.life.now().welcome);
+    assert_eq!(trial.state(), State::Paused);
+}
+
+/// AS-SAFE-17: the window says that it is closed, and its process does not end.
+#[test]
+fn a_window_that_was_closed_is_none_that_is_seen() {
+    let hands = Fake {
+        no_icon: true,
+        ..Fake::default()
+    };
+    let mut trial = Trial::with(hands, kept(State::Recording), Some(true), false);
+    trial.take(Event::Open);
+    trial.says(ToResident::Seen);
+    trial.says(ToResident::Closes);
+    trial.passes(REFUSED - AGAIN);
+    assert!(!trial.life.is_over());
+    trial.passes(AGAIN + SHOWS);
+    assert!(trial.life.is_over());
+    assert_eq!(trial.life.hands.killed, 1);
+    // With an icon nothing is hidden, and it has all the time it takes.
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.says(ToResident::Seen);
+    trial.says(ToResident::Closes);
+    trial.passes(REFUSED + SHOWS);
+    assert!(!trial.life.is_over());
 }
 
 /// AS-REQ-103: the icon is there before the first page is, and does not stand for it.
@@ -551,29 +665,19 @@ fn the_person_is_told_of_a_problem_once_a_day() {
     let fails = |trial: &mut Trial, n: u64| {
         for _ in 0..n {
             trial.passes(RETRY);
-            trial.written(Err(Failure::Full));
+            trial.writes(File::Run, Err(Failure::Full));
         }
     };
-    trial.written(Err(Failure::Full));
+    trial.writes(File::Run, Err(Failure::Full));
+    trial.writes(File::State, Ok(()));
     let told = Notice::Problem(Problem::NotSaved);
     assert_eq!(trial.life.hands.told, [told]);
     fails(&mut trial, 60);
     assert_eq!(trial.life.hands.told, [told]);
-    // Ended and started once more, it is the same problem.
-    let run = trial.life.run.clone();
-    let mut again = Trial::with(
-        Fake {
-            clock: trial.life.hands.clock,
-            ..Fake::default()
-        },
-        Kept {
-            run: Read::Value(run),
-            ..kept(State::Recording)
-        },
-        Some(true),
-        true,
-    );
-    again.written(Err(Failure::Full));
+    // Ended and started once more with no more than what could be written, it is the same problem.
+    assert_eq!(trial.disk.run, kept(State::Recording).run);
+    let mut again = trial.again();
+    again.writes(File::Run, Err(Failure::Full));
     assert!(again.life.hands.told.is_empty());
     // Nor is it forgotten for that it took a moment to show. Once it is known to be over, it is.
     again.passes(RETRY);

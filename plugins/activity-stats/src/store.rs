@@ -140,7 +140,8 @@ pub enum Read<T> {
     Value(T),
     /// There is no such file.
     None,
-    /// It is damaged, of a later version, or cannot be opened.
+    /// It is damaged, of a later version, or cannot be opened. Or there is only what was put aside from it: it ended before
+    /// another was in its place.
     Unread,
 }
 
@@ -162,12 +163,23 @@ fn read<T: DeserializeOwned>(folder: &Folder, file: File) -> Read<T> {
                     _ => Read::Unread,
                 };
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Read::None,
+            Err(e) if e.kind() == ErrorKind::NotFound && !is_set_aside(folder, file) => {
+                return Read::None
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Read::Unread,
             Err(_) if n < TRIES => std::thread::sleep(BETWEEN),
             _ => return Read::Unread,
         }
     }
     unreachable!("the last try returns")
+}
+
+/// Also where nobody can say.
+fn is_set_aside(folder: &Folder, file: File) -> bool {
+    let names = folder.names();
+    names.map_or(true, |all| {
+        all.iter().any(|n| of_aside(n) == Some(file.name()))
+    })
 }
 
 /// All of them, as they are at the start. Nothing is written.
@@ -181,13 +193,16 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// As if none of it could be read: the disk does not answer.
-    pub const UNREAD: Kept = Kept {
-        consent: Read::Unread,
-        settings: Read::Unread,
-        run: Read::Unread,
-        installed: true,
-    };
+    /// As if none of it could be read: the disk does not answer. `installed` is what is known of that from before. Where nothing
+    /// is, the person is told what it records before it may (AS-EDGE-113).
+    pub fn unread(installed: bool) -> Kept {
+        Kept {
+            consent: Read::Unread,
+            settings: Read::Unread,
+            run: Read::Unread,
+            installed,
+        }
+    }
 
     pub fn read(folder: &Folder, mark: &Path) -> Kept {
         Kept {
@@ -339,11 +354,14 @@ fn work(
     }
 }
 
+/// What is there goes only when all that takes its place is on the disk. What ends between the two is known at the next start
+/// ([`is_set_aside`]).
 fn write(folder: &Folder, mark: &Path, job: &Job) -> io::Result<()> {
+    let staged = folder.stage(job.file.name(), &job.bytes)?;
     if job.sets_aside {
         set_aside(folder, job.file.name())?;
     }
-    folder.write(job.file.name(), &job.bytes)?;
+    staged.put()?;
     if job.installs && !is_marked(mark) {
         if let Some(own) = mark.parent() {
             std::fs::create_dir_all(own)?;
@@ -519,6 +537,32 @@ mod tests {
         assert_eq!(std::fs::read(of(999)).unwrap(), b"{");
         assert_eq!(std::fs::read(of(1)).unwrap(), b"1");
         assert!(!of(1000).exists());
+    }
+
+    /// The pause may be in the one that could not be read, and nowhere else (AS-SAFE-08).
+    #[test]
+    fn what_is_put_aside_is_not_lost_when_nothing_takes_its_place() {
+        let temp = Temp::new();
+        let (folder, mark) = (Folder::new(&temp.0), temp.0.join("m"));
+        std::fs::write(temp.0.join(RUN), "{").unwrap();
+        let job = Job {
+            sets_aside: true,
+            ..job(File::Run, 1, &bytes(&Run::default()))
+        };
+        let full = Folder::with_fault(&temp.0, |step, _| {
+            (step == Step::Write).then(|| io::Error::from_raw_os_error(112))
+        });
+        assert!(write(&full, &mark, &job).is_err());
+        assert_eq!(folder.names().unwrap(), [RUN], "it is where it was");
+        // The program is ended just then.
+        set_aside(&folder, RUN).unwrap();
+        let kept = Kept::read(&folder, &mark);
+        assert_eq!((&kept.run, kept.broke_off()), (&Read::Unread, true));
+        assert_eq!(kept.consent, Read::None, "that is another file");
+        write(&folder, &mark, &job).unwrap();
+        let kept = Kept::read(&folder, &mark);
+        assert_eq!(kept.run, Read::Value(Run::default()));
+        assert_eq!(folder.names().unwrap(), [RUN, &aside(RUN, 1)]);
     }
 
     /// AS-EDGE-113
