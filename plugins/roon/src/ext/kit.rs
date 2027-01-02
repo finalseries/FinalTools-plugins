@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lang::tr;
+use lang::{tr, trf};
 use serde_json::Value;
 
 use super::manifest::{is_python_token, ActionKind, SourceSpec, PYTHON_FILE};
@@ -353,9 +353,9 @@ impl Runner {
         self.apply_env(&mut command);
         command.creation_flags(CREATE_NEW_CONSOLE);
         command.spawn().map_err(|error| {
-            format!(
-                "{}：{error}",
-                tr!("打不开命令行窗口", "Couldn’t open the terminal window")
+            trf!(
+                "打不开命令行窗口：{error}",
+                "Couldn’t open the terminal window: {error}"
             )
         })?;
         Ok(tr!(
