@@ -8,9 +8,13 @@
 //!   quick          it is saved a moment after it was counted, and not most of a minute
 //!   types          a key is pressed twenty times a second; `typed.txt` has when, each before it is counted
 //!   press          one key is pressed so often at once, and once for each new content: its number, how often, and any word
+//!   sample         some of everything there is was done just before the start
 //!   clock          the computer shows another time: by so many milliseconds as the file says
 //!   delete-fails   where the window was cannot be deleted
-//!   no-input       there is nothing to record from
+//!   no-keyboard, no-mouse   Windows refuses to tell what is done with it
+//!   listens        what is done with the real ones is counted. Without it nothing of the person at this computer is
+//!   level-unknown  Windows does not say what the program in front may do
+//!   no-size        the screens do not say how large they are
 //!   page-fails     the page that is shown breaks down as it is drawn
 //!   administrator  the program takes itself for an administrator's
 //!   rights-unknown what it may do cannot be read
@@ -28,7 +32,7 @@
 //!   clipboard      what is copied goes to copied.txt, and not into the clipboard of the person at this computer
 //!
 //! `ACTIVITY_STATS_DATA` is the folder of the data. What it has to say it writes to the first folder: `ready.txt` has when the
-//! window could be used, `icon.txt` each face of the icon, `told.txt` what the person was told beside it.
+//! window could be used, `pressed.txt` each `press` that was counted, `icon.txt` each face of the icon, `told.txt` what the person was told beside it.
 
 use std::io::{Error, Write as _};
 use std::path::PathBuf;
@@ -39,9 +43,7 @@ use std::time::Duration;
 use crate::diagnostics::{note, Event};
 use crate::disk::{Folder, Step};
 use crate::resident::book::{Ask, Books};
-use crate::resident::life::Event as Happens;
-use crate::resident::Way;
-use crate::stats::day::{Count, Keys, News, Totals};
+use crate::stats::day::{Count, Counts, Keys, News, Of, Totals};
 use crate::stats::when::When;
 use crate::stats::{copy, set};
 use crate::system::{Contrast, Look};
@@ -170,16 +172,36 @@ fn press(key: u16, many: u64) -> News {
     news
 }
 
+/// Some of everything.
+fn sample() -> News {
+    let mut news = press(30, 12_480);
+    for day in news.days.values_mut() {
+        day.of_mut(Of::NoKeyboard).add(0, 12);
+        day.of_mut(Of::NoMouse).add(0, 12);
+        for hour in day.hours.values_mut() {
+            hour.add(&Counts::of(&[
+                (Count::Left, 2_315),
+                (Count::Right, 204),
+                (Count::Middle, 18),
+                (Count::Back, 7),
+                (Count::ScrollUp, 340 * 120),
+                (Count::ScrollDown, 1_902 * 120 + 60),
+                (Count::ScrollRight, 1),
+                (Count::Distance, 386_400_000),
+            ]));
+        }
+    }
+    news
+}
+
 /// Looks for those that may come and go while the program runs.
-pub fn watch(way: Way, books: Books) {
+pub fn watch(books: Books) {
     std::thread::spawn(move || {
-        let mut has_input = true;
+        if wants("sample") {
+            books.ask(Ask::News(Box::new(sample())));
+        }
         let mut pressed = None;
         while !wants("quiet") {
-            let has = !wants("no-input");
-            if std::mem::replace(&mut has_input, has) != has {
-                way.send(Happens::Input(has));
-            }
             look_for_clock();
             if wants("types") {
                 say("typed.txt", &now().to_string());
@@ -191,6 +213,7 @@ pub fn watch(way: Way, books: Books) {
                 let mut numbers = words.split(' ').map_while(|n| n.parse::<u64>().ok());
                 if let (Some(key), Some(many)) = (numbers.next(), numbers.next()) {
                     books.ask(Ask::News(Box::new(press(key as u16, many))));
+                    say("pressed.txt", words);
                     pressed = asked;
                 }
             }

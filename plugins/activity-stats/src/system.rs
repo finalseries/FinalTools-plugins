@@ -58,7 +58,7 @@ fn token() -> windows::core::Result<Owned> {
 }
 
 /// Closed when it is dropped.
-struct Owned(HANDLE);
+pub struct Owned(pub HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -83,12 +83,9 @@ pub fn rights() -> Rights {
     let of = || -> windows::core::Result<Rights> {
         let token = token()?;
         let mut elevation = TOKEN_ELEVATION::default();
-        // The label, and its number behind it.
-        let mut label = [0u64; 16];
         let mut length = 0;
-        // SAFETY: each is of the length said and outlives the call; the number in the label points into the same buffer, and
-        // is read while that is there.
-        let level = unsafe {
+        // SAFETY: it is of the length said and outlives the call.
+        unsafe {
             GetTokenInformation(
                 token.0,
                 TokenElevation,
@@ -96,24 +93,36 @@ pub fn rights() -> Rights {
                 size_of::<TOKEN_ELEVATION>() as u32,
                 &mut length,
             )?;
-            GetTokenInformation(
-                token.0,
-                TokenIntegrityLevel,
-                Some(label.as_mut_ptr().cast()),
-                size_of_val(&label) as u32,
-                &mut length,
-            )?;
-            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let last = u32::from(*GetSidSubAuthorityCount(sid)).checked_sub(1);
-            last.map(|last| *GetSidSubAuthority(sid, last))
-        };
-        Ok(match (elevation.TokenIsElevated, level) {
+        }
+        Ok(match (elevation.TokenIsElevated, level(&token)) {
             (_, None) => Rights::Unknown,
             (0, Some(MEDIUM)) => Rights::Usual,
             _ => Rights::Other,
         })
     };
     of().unwrap_or(Rights::Unknown)
+}
+
+/// How much whoever has that token may do: a number that is higher for more. None where Windows does not say.
+pub fn level(token: &Owned) -> Option<u32> {
+    // The label, and its number behind it.
+    let mut label = [0u64; 16];
+    let mut length = 0;
+    // SAFETY: it is of the length said and outlives the call; the number in it points into the same buffer, and is read while
+    // that is there.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(label.as_mut_ptr().cast()),
+            size_of_val(&label) as u32,
+            &mut length,
+        )
+        .ok()?;
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let last = u32::from(*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, last))
+    }
 }
 
 /// `SECURITY_MANDATORY_MEDIUM_RID`

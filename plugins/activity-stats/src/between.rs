@@ -111,7 +111,7 @@ mod tests {
         let now = Now {
             state: State::Unable,
             welcome: true,
-            problems: vec![Problem::NoInput, Problem::NoIcon],
+            problems: vec![Problem::NoKeyboard, Problem::NoIcon],
             broken: Some(Broken {
                 from: None,
                 to: 5,

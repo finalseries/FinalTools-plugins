@@ -6,9 +6,10 @@ use gpui::{div, rems, AnyElement, Context, Role, SharedString};
 
 use super::controls::{switch, together, Kind, Region};
 use super::view::words_of;
-use super::{length, Question, Shell};
+use super::{distance, grouped, length, parts, Question, Shell};
 use crate::between::ToResident;
-use crate::status::{Appearance, State};
+use crate::stats::day::Count;
+use crate::status::{Appearance, State, Today};
 use crate::theme::color;
 use crate::words::{self, Word};
 
@@ -56,10 +57,95 @@ impl Shell {
             State::Paused => words::PAUSED_WHAT,
             State::Unable => words::UNABLE_WHAT,
         };
-        self.part(
+        let state = self.part(
             words::of_state(self.now.state),
             vec![what.text(), words::NOT_YET.text()],
-        )
+        );
+        // Who has never agreed is shown no numbers that could only be nothing.
+        let has_agreed = self.now.state != State::NotStarted;
+        let today = self.now.today.as_deref();
+        let today = today.filter(|today| has_agreed || **today != Today::default());
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(1.4))
+            .child(state)
+            .children(today.map(|today| self.today(today)))
+    }
+
+    /// What was counted today.
+    fn today(&self, today: &Today) -> AnyElement {
+        const NOTCH: u64 = 120;
+        let of = |count| today.counts.get(count);
+        let all = |counts: &[Count]| counts.iter().fold(0, |n: u64, c| n.saturating_add(of(*c)));
+        let clicks = [
+            Count::Left,
+            Count::Right,
+            Count::Middle,
+            Count::Back,
+            Count::Forward,
+        ];
+        let scrolls = [
+            Count::ScrollUp,
+            Count::ScrollDown,
+            Count::ScrollLeft,
+            Count::ScrollRight,
+        ];
+        let each = clicks.map(|c| grouped(of(c)));
+        let each: Vec<_> = each.iter().map(String::as_str).collect();
+        let ways = scrolls.map(|c| parts(of(c), NOTCH));
+        let ways: Vec<_> = ways.iter().map(String::as_str).collect();
+        let row = |name, title, is: SharedString, what| {
+            let is = div()
+                .text_size(rems(1.125))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(words_of(format!("{name}-is"), is));
+            self.row_of(name, title, what, None, Some(is.into_any_element()))
+        };
+        let mut rows = vec![
+            row(
+                "today-keys",
+                words::KEYS_TODAY,
+                grouped(of(Count::Keys)).into(),
+                words::KEYS_ARE.text(),
+            ),
+            row(
+                "today-clicks",
+                words::CLICKS_TODAY,
+                grouped(all(&clicks)).into(),
+                words::CLICKS_ARE.with(&each),
+            ),
+            row(
+                "today-scrolls",
+                words::SCROLLS_TODAY,
+                words::NOTCHES.with(&[&parts(all(&scrolls), NOTCH)]),
+                words::SCROLLS_ARE.with(&ways),
+            ),
+            row(
+                "today-distance",
+                words::DISTANCE_TODAY,
+                distance(of(Count::Distance)),
+                words::DISTANCE_IS.text(),
+            ),
+        ];
+        let unheard = [
+            (words::UNHEARD_KEYBOARD, today.no_keyboard),
+            (words::UNHEARD_MOUSE, today.no_mouse),
+        ];
+        let unheard = unheard.into_iter().filter(|(_, many)| *many > 0);
+        let unheard: Vec<_> = unheard
+            .map(|(word, many)| word.with(&[&grouped(many)]).to_string())
+            .collect();
+        if !unheard.is_empty() {
+            let is = unheard.join(" · ").into();
+            rows.push(row(
+                "today-unheard",
+                words::UNHEARD,
+                is,
+                words::UNHEARD_IS.text(),
+            ));
+        }
+        self.group_of("today", words::TODAY.text(), rows)
     }
 
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -277,7 +363,9 @@ impl Shell {
             .child(self.part(words::PRIVACY, vec![words::PRIVACY_TEST.text()]))
             .child(
                 self.list(words::WILL_RECORD, &RECORDS)
-                    .child(words_of("keys-show", words::KEYS_SHOW.text())),
+                    .child(words_of("keys-show", words::KEYS_SHOW.text()))
+                    .child(words_of("passwords-too", words::PASSWORDS_TOO.text()))
+                    .child(words_of("others-too", words::OTHERS_TOO.text())),
             )
             .child(self.list(words::NEVER_RECORDS, &NEVER))
             .child(self.part(words::WHERE_DATA, place))

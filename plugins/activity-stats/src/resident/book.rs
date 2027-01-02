@@ -13,11 +13,11 @@ use std::time::Duration;
 use crate::disk::Folder;
 use crate::stats::code::{Bad, VERSION};
 use crate::stats::copy::Why;
-use crate::stats::day::{Count, Day, Names, News, Of, Totals};
+use crate::stats::day::{Count, Day, Minutes, Names, News, Of, Totals};
 use crate::stats::place::{self, Place};
 use crate::stats::set::{Found, Meta, Refused, Set};
 use crate::stats::when::{minute, Clocks, Watch, When};
-use crate::status::{Choice, Copied, Problem, Since, Span, Stats};
+use crate::status::{Choice, Copied, Problem, Since, Span, Stats, Today};
 use crate::store::Failure;
 
 const SECOND: i64 = 1000;
@@ -74,6 +74,8 @@ pub enum Ask {
     Records(bool),
     /// What was counted, by the numbers the names have that are saved.
     News(Box<News>),
+    /// Whether anybody wants to know what was counted today.
+    Today(bool),
     /// The person has that copy, or nothing, put in the place of what cannot be used.
     Choose(Option<u64>),
     ClockIsRight,
@@ -89,6 +91,7 @@ pub enum Ask {
 #[derive(Debug, PartialEq)]
 pub enum Say {
     Stats(Box<Stats>, Since),
+    Today(Option<Box<Today>>),
     /// From when to when something is not saved.
     Finished(Option<Span>),
 }
@@ -145,6 +148,7 @@ pub struct Book<T> {
     has_saved: bool,
     choice: Option<Choice>,
     kept: Option<String>,
+    shows_today: bool,
 }
 
 impl<T: Time> Book<T> {
@@ -179,6 +183,7 @@ impl<T: Time> Book<T> {
             has_saved: false,
             choice: None,
             kept: None,
+            shows_today: false,
         };
         book.open();
         book
@@ -266,6 +271,7 @@ impl<T: Time> Book<T> {
                 }
             }
             Ask::ReadKept => self.kept = None,
+            Ask::Today(is) => self.shows_today = is,
             Ask::Finish => return Some(Say::Finished(self.finish(at))),
             Ask::GoesOn => {
                 // What failed was only what is not due yet.
@@ -326,8 +332,8 @@ impl<T: Time> Book<T> {
         loop {
             if let Some(when) = When::of(at, |at| self.time.local(at)) {
                 let day = news.days.entry(when.day).or_default();
-                let all = [Of::Recorded, Of::Doubtful];
-                for of in &all[..1 + usize::from(is_doubtful)] {
+                let all = [Of::Recorded, Of::Keys, Of::Doubtful];
+                for of in &all[..2 + usize::from(is_doubtful)] {
                     day.of_mut(*of).add(when.minute, when.minute + 1);
                 }
             }
@@ -734,6 +740,25 @@ impl<T: Time> Book<T> {
         }
     }
 
+    /// What was counted today, if anybody wants to know and it can be known.
+    pub fn of_today(&self) -> Option<Today> {
+        let day = self.today().filter(|_| self.shows_today)?;
+        let saved = match &self.is {
+            Is::Waits { .. } | Is::Bad(..) => return None,
+            Is::Nothing => None,
+            Is::Open(set) => set.recent(day),
+        };
+        let mut today = Today::default();
+        let (mut keyboard, mut mouse) = (Minutes::default(), Minutes::default());
+        for of in saved.into_iter().chain(self.news.days.get(&day)) {
+            today.counts.add(&of.whole());
+            keyboard.add_all(of.of(Of::NoKeyboard));
+            mouse.add_all(of.of(Of::NoMouse));
+        }
+        (today.no_keyboard, today.no_mouse) = (keyboard.many(), mouse.many());
+        Some(today)
+    }
+
     pub fn since(&self) -> Since {
         Since {
             totals: self.since,
@@ -809,12 +834,17 @@ impl Books {
 }
 
 fn work<T: Time>(mut book: Book<T>, letters: &Receiver<Letter>, tell: impl Fn(Say)) {
-    let mut told = None;
+    let (mut told, mut told_of_today) = (None, None);
     loop {
         let now = (book.stats(), book.since());
         if told.as_ref() != Some(&now) {
             tell(Say::Stats(Box::new(now.0.clone()), now.1));
             told = Some(now);
+        }
+        let today = book.of_today();
+        if told_of_today != today {
+            tell(Say::Today(today.map(Box::new)));
+            told_of_today = today;
         }
         let first = match book.due() {
             Some(due) => letters.recv_timeout(due),

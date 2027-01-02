@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::stats::day::Counts;
 use crate::store::Failure;
 
 /// Whether anything is recorded. There are four, and each has a mark of its own (AS-REQ-109).
@@ -42,8 +43,9 @@ pub enum Problem {
     StatsChanged,
     /// Whether the person had paused it could not be read (AS-EDGE-110).
     StateUnread,
-    /// There is nothing that what is recorded could come from.
-    NoInput,
+    /// Windows refuses to tell what is done with it (AS-REQ-321). All else is recorded on.
+    NoKeyboard,
+    NoMouse,
     /// Whether it is paused could not be kept (AS-EDGE-111).
     StateNotSaved,
     /// What was counted could not be saved, and waits here (AS-REQ-211).
@@ -61,7 +63,7 @@ pub enum Problem {
 }
 
 impl Problem {
-    pub const ALL: [Problem; 16] = [
+    pub const ALL: [Problem; 17] = [
         Problem::StatsLater,
         Problem::StatsDamaged,
         Problem::StatsMissing,
@@ -69,7 +71,8 @@ impl Problem {
         Problem::StatsBusy,
         Problem::StatsChanged,
         Problem::StateUnread,
-        Problem::NoInput,
+        Problem::NoKeyboard,
+        Problem::NoMouse,
         Problem::StateNotSaved,
         Problem::StatsNotSaved,
         Problem::ClockDoubt,
@@ -91,7 +94,7 @@ impl Problem {
 
     /// Whether it is one of what was recorded, of which [`crate::resident::book`] says whether it is there.
     pub fn is_of_stats(self) -> bool {
-        self.stops_recording() && self != Problem::NoInput
+        self.stops_recording()
             || matches!(
                 self,
                 Problem::StatsChanged
@@ -110,15 +113,13 @@ impl Problem {
                 | Problem::StatsMissing
                 | Problem::StatsNotConverted
                 | Problem::StatsBusy
-                | Problem::NoInput
         )
     }
 
-    /// For the log and the information for a report.
+    /// For the log and the information for a report. 2 was one that is no more.
     pub fn code(self) -> u32 {
         match self {
             Problem::StateUnread => 1,
-            Problem::NoInput => 2,
             Problem::StateNotSaved => 3,
             Problem::NotSaved => 4,
             Problem::SettingsUnread => 5,
@@ -133,6 +134,8 @@ impl Problem {
             Problem::StatsNotSaved => 14,
             Problem::ClockDoubt => 15,
             Problem::NoCopies => 16,
+            Problem::NoKeyboard => 17,
+            Problem::NoMouse => 18,
         }
     }
 }
@@ -197,6 +200,15 @@ pub struct Stats {
     pub kept: Option<String>,
 }
 
+/// What was counted today, with what is not saved yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Today {
+    pub counts: Counts,
+    /// In how many minutes Windows did not tell what was done with it (AS-REQ-320).
+    pub no_keyboard: u64,
+    pub no_mouse: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
     #[default]
@@ -228,6 +240,8 @@ pub struct Now {
     /// From when to when something was not saved the last time (AS-EDGE-203).
     pub lost: Option<Span>,
     pub stats: Stats,
+    /// None as long as it is not known, or cannot be.
+    pub today: Option<Box<Today>>,
     /// The person wants to end it, and that would be lost: they are asked (AS-REQ-213).
     pub leaves: Option<Span>,
     /// Whether FinalTools keeps the program running without a window. None when this FinalTools cannot.
