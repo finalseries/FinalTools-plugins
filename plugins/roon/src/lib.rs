@@ -519,11 +519,11 @@ impl Engine {
                         Ok(msg) => (false, msg),
                         Err(err) => (true, err),
                     };
-                self.busy.store(false, Ordering::Release);
                 if let Some(sheet) = &mut *lock(&self.sheet) {
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
+                self.busy.store(false, Ordering::Release);
                 return Ok(());
             }
             if let Some(sheet) = &mut *lock(&self.sheet) {
@@ -542,11 +542,13 @@ impl Engine {
                     Ok(msg) => (false, msg),
                     Err(err) => (true, err),
                 };
-                busy.store(false, Ordering::Release);
-                if let Some(sheet) = &mut *lock(&sheet) {
+                let mut guard = lock(&sheet);
+                if let Some(sheet) = guard.as_mut() {
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
+                drop(guard);
+                busy.store(false, Ordering::Release);
             });
             return Ok(());
         } else if id == page::COMPAT {
