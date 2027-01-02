@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
@@ -27,6 +29,8 @@ const WAITS: u64 = 30;
 /// What the thread is told.
 #[derive(Debug)]
 pub enum Order {
+    /// The way to the person, also with no panel open.
+    Start(Remote),
     /// Answered when the first tree is sent.
     Open(Remote, Sender<()>),
     Input(String),
@@ -40,10 +44,22 @@ pub enum Order {
     Heard(String, u32),
     /// This microphone was taken away: when it is there again it is one that comes.
     Gone(String),
+    /// The PC was asleep.
+    Woke,
     Page(Sender<Page>),
-    /// Answered with whether it is kept.
-    Set(String, Value, Sender<bool>),
+    /// Answered with whether it is kept, if it was not given up before it was begun.
+    Set(String, Value, Claim, Sender<bool>),
     End(Sender<()>),
+}
+
+/// Whoever takes it first has it: the one who begins what was ordered, or the one who waited for that too long.
+#[derive(Clone, Debug, Default)]
+pub struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    pub fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,21 +95,30 @@ pub struct Hub<W> {
     world: W,
     folder: PathBuf,
     kept: Kept,
+    /// What was kept could not be read yet, so nothing is written over it.
+    unread: bool,
+    /// The person turned something on or off before that.
+    acted: bool,
+    remote: Option<Remote>,
     awake: Option<Awake>,
     /// The microphones that are there and were muted here: one that comes later is muted too. None while they are not.
     guarded: Option<HashSet<String>>,
+    /// All that were among those this time, but for what Windows said is gone: one may be heard of after it was missed here.
+    met: HashSet<String>,
     /// Which time of being muted this is: what is heard of an earlier one does not end it.
     turn: u32,
     /// They were muted before this was started again. That goes on when it is known that none of them was turned on meanwhile.
     resumes: bool,
     /// Not all of them are muted and watched for sure, so that is tried again.
     again: bool,
+    /// One that came can be heard, as Windows did not mute it.
+    loud: bool,
     /// Windows does not tell of those that come.
     deaf: bool,
     /// What is on could not be written down yet.
     unkept: bool,
-    /// Whether the person was told of the one and the other.
-    said: [bool; 2],
+    /// Whether the person was told of the last three.
+    said: [bool; 3],
     /// When everything was looked at last.
     looked: Instant,
     open: Option<Open>,
@@ -123,40 +148,60 @@ fn together(mics: Option<&[Mic]>) -> Mics {
 impl<W: World> Hub<W> {
     /// What was on in this sign-in goes on.
     pub fn new(world: W, folder: PathBuf) -> Hub<W> {
-        let kept = Kept::read(&folder);
         let mut hub = Hub {
             world,
             folder,
-            kept,
+            kept: Kept::default(),
+            unread: true,
+            acted: false,
+            remote: None,
             awake: None,
             guarded: None,
+            met: HashSet::new(),
             turn: 0,
             resumes: false,
             again: false,
+            loud: false,
             deaf: false,
             unkept: false,
-            said: [false; 2],
+            said: [false; 3],
             looked: Instant::now(),
             open: None,
         };
-        let login = hub.world.login();
-        let on = hub
+        hub.look();
+        hub
+    }
+
+    /// Takes up what was kept as soon as it can be read. What the person did before that stands.
+    fn recall(&mut self) {
+        self.unkept = true;
+        let Ok(kept) = Kept::read(&self.folder) else {
+            return;
+        };
+        (self.kept, self.unread) = (kept, false);
+        let login = self.world.login();
+        let on = self
             .kept
             .on
             .take()
             .filter(|on| !login.is_empty() && on.login == login)
             .unwrap_or_default();
+        if self.acted {
+            if let Some(awake) = self.awake {
+                self.kept.last = awake.minutes;
+            }
+            self.screen();
+            return;
+        }
         if let Some(awake) = on
             .awake
-            .filter(|a| a.minutes == 0 || a.until > hub.world.now())
+            .filter(|a| a.minutes == 0 || a.until > self.world.now())
         {
-            if hub.world.hold(Some(hub.kept.screen)) {
-                hub.awake = Some(awake);
+            if self.world.hold(Some(self.kept.screen)) {
+                self.awake = Some(awake);
             }
         }
-        (hub.resumes, hub.unkept) = (on.muted, true);
-        hub.look();
-        hub
+        self.resumes = on.muted;
     }
 
     /// Until told to end.
@@ -191,7 +236,7 @@ impl<W: World> Hub<W> {
 
     /// How long after a look there is nothing to do.
     fn wait(&self) -> Option<Duration> {
-        if self.open.is_some() {
+        if self.open.is_some() || self.loud {
             return Some(LOOKS);
         }
         let again = self.unkept || self.resumes || self.guarded.is_some() && self.again;
@@ -205,7 +250,12 @@ impl<W: World> Hub<W> {
 
     pub fn hear(&mut self, order: Order) {
         match order {
+            Order::Start(remote) => {
+                self.remote = Some(remote);
+                self.warn();
+            }
             Order::Open(remote, done) => {
+                self.remote = Some(remote.clone());
                 let mut pictures = Pictures::default();
                 for (id, sign) in SIGNS {
                     pictures.put(&remote, id, sign);
@@ -234,7 +284,9 @@ impl<W: World> Hub<W> {
             Order::Event(event) => self.event(event),
             Order::Look => self.look(),
             Order::Devices => self.look(),
+            Order::Woke => self.wake(),
             Order::Gone(mic) => {
+                self.met.remove(&mic);
                 if let Some(guarded) = &mut self.guarded {
                     guarded.remove(&mic);
                     // When it is back it is watched anew.
@@ -243,8 +295,7 @@ impl<W: World> Hub<W> {
                 self.look();
             }
             Order::Heard(mic, turn) => {
-                let guarded = self.guarded.as_ref().filter(|_| turn == self.turn);
-                if guarded.is_some_and(|g| g.contains(&mic)) {
+                if turn == self.turn && self.met.contains(&mic) {
                     self.unguard();
                 }
                 self.look();
@@ -252,9 +303,16 @@ impl<W: World> Hub<W> {
             Order::Page(answer) => {
                 let _ = answer.send(page::of(&self.kept));
             }
-            Order::Set(id, value, answer) => {
+            Order::Set(id, value, claim, answer) => {
+                if !claim.take() {
+                    return;
+                }
+                if self.unread {
+                    self.look();
+                }
                 let before = self.kept.clone();
-                let set = page::set(&mut self.kept, &id, &value)
+                let set = !self.unread
+                    && page::set(&mut self.kept, &id, &value)
                     && self.screen()
                     && self.kept.write(&self.folder).is_ok();
                 if !set {
@@ -315,6 +373,7 @@ impl<W: World> Hub<W> {
     }
 
     fn does(&mut self, deed: Option<Deed>) {
+        self.acted |= !matches!(deed, None | Some(Deed::Dark(_)));
         let done = match deed {
             None => return,
             Some(Deed::Awake(minutes)) => {
@@ -338,14 +397,35 @@ impl<W: World> Hub<W> {
             Some(Deed::Mute(muted)) => self.mute(muted),
         };
         self.keep();
-        if let Some(open) = self.open.as_ref().filter(|_| !done) {
-            open.remote.notify(
-                tr!(
-                    "Windows 没有照做，请再试一次",
-                    "Windows didn’t make the change. Try again"
-                ),
-                Level::Warning,
-            );
+        if !done {
+            self.tell(tr!(
+                "Windows 没有照做，请再试一次",
+                "Windows didn’t make the change. Try again"
+            ));
+        }
+    }
+
+    fn tell(&self, text: &str) {
+        if let Some(remote) = &self.remote {
+            remote.notify(text, Level::Warning);
+        }
+    }
+
+    /// Goes on after the PC slept: Windows gives up what keeps it awake when the person lets it sleep.
+    fn wake(&mut self) {
+        self.look();
+        if self.awake.is_none() {
+            return;
+        }
+        self.world.hold(None);
+        if !self.world.hold(Some(self.kept.screen)) {
+            self.awake = None;
+            self.keep();
+            self.tell(tr!(
+                "电脑睡眠过，保持唤醒没能接着开，已经关闭",
+                "Your PC went to sleep, and Keep Awake couldn’t be turned on again"
+            ));
+            self.look();
         }
     }
 
@@ -375,6 +455,7 @@ impl<W: World> Hub<W> {
         self.turn = self.turn.wrapping_add(1);
         self.world.watch(&HashSet::new(), self.turn);
         self.guarded = Some(HashSet::new());
+        self.met.clear();
         self.mics();
         let mics = self.mics();
         if mics == Mics::Heard {
@@ -387,7 +468,8 @@ impl<W: World> Hub<W> {
         if self.guarded.take().is_some() {
             self.world.listen(false);
             self.world.watch(&HashSet::new(), self.turn);
-            (self.again, self.deaf) = (false, false);
+            (self.again, self.loud, self.deaf) = (false, false, false);
+            self.met.clear();
             self.keep();
         }
     }
@@ -420,6 +502,7 @@ impl<W: World> Hub<W> {
             }
             if mic.muted == Some(true) {
                 guarded.insert(mic.id.clone());
+                self.met.insert(mic.id.clone());
             }
         }
         let known = mics
@@ -427,11 +510,16 @@ impl<W: World> Hub<W> {
             .all(|m| m.muted.is_some() && guarded.contains(&m.id));
         self.again = !self.world.watch(&guarded, self.turn) || self.deaf || !known;
         self.guarded = Some(guarded);
-        together(Some(&mics))
+        let mics = together(Some(&mics));
+        self.loud = mics == Mics::Heard;
+        mics
     }
 
     /// Looks at how everything is now, ends what is over, and draws that.
     fn look(&mut self) {
+        if self.unread {
+            self.recall();
+        }
         let now = self.world.now();
         if self.awake.is_some_and(|a| a.minutes > 0 && a.until <= now) {
             self.does(Some(Deed::Sleep));
@@ -458,8 +546,8 @@ impl<W: World> Hub<W> {
                 (open.dark, open.mics) = (dark, mics);
             }
             self.draw();
-            self.warn();
         }
+        self.warn();
         // Not before, or what is told would never be heard where all of this takes longer than until the next look.
         self.looked = Instant::now();
     }
@@ -495,13 +583,21 @@ impl<W: World> Hub<W> {
 
     /// Says once what the panel does not show.
     fn warn(&mut self) {
-        let Some(open) = &self.open else { return };
+        let Some(remote) = &self.remote else { return };
         let all = [
             (
-                self.unkept,
+                // Nothing is lost by waiting for the panel with this.
+                self.unkept && (self.open.is_some() || self.said[0]),
                 tr!(
                     "这次的改动没有存下来。FinalTools 重新打开后，可能回到改动之前",
                     "This change couldn’t be saved. It may be undone when FinalTools restarts"
+                ),
+            ),
+            (
+                self.loud,
+                tr!(
+                    "有一个刚接上的麦克风还没有静音，正在重试",
+                    "A microphone you just connected isn’t muted yet. Trying again"
                 ),
             ),
             (
@@ -514,7 +610,7 @@ impl<W: World> Hub<W> {
         ];
         for ((is, text), said) in all.into_iter().zip(&mut self.said) {
             if is && !*said {
-                open.remote.notify(text, Level::Warning);
+                remote.notify(text, Level::Warning);
             }
             *said = is;
         }
@@ -527,6 +623,10 @@ impl<W: World> Hub<W> {
             awake: self.awake,
             muted: self.guarded.is_some() || self.resumes,
         };
+        if self.unread {
+            self.unkept = true;
+            return;
+        }
         self.kept.on = Some(on).filter(|on| on.awake.is_some() || on.muted);
         self.unkept = self.kept.write(&self.folder).is_err();
     }

@@ -34,7 +34,7 @@ impl World for Fake {
         Clock {
             hour: (at / 3600 % 24) as u32,
             minute: (at / 60 % 60) as u32,
-            tomorrow: false,
+            days: 0,
             twelve: false,
         }
     }
@@ -176,7 +176,12 @@ fn enter(hub: &mut Hub<Fake>) {
 
 fn set(hub: &mut Hub<Fake>, id: &str, on: bool) -> bool {
     let (answer, answered) = channel();
-    hub.hear(Order::Set(id.into(), Value::On(on), answer));
+    hub.hear(Order::Set(
+        id.into(),
+        Value::On(on),
+        Claim::default(),
+        answer,
+    ));
     answered.try_recv().unwrap()
 }
 
@@ -436,7 +441,110 @@ fn a_setting_windows_or_the_disk_refuses_is_not_kept() {
     std::fs::remove_file(&folder.0).unwrap();
     std::fs::create_dir(&folder.0).unwrap();
     hub.look();
-    assert!(!hub.unkept && Kept::read(&folder.0).on.is_some_and(|on| on.muted));
+    assert!(!hub.unkept && on_disk(&folder).is_some_and(|on| on.muted));
+}
+
+fn on_disk(folder: &Folder) -> Option<On> {
+    Kept::read(&folder.0).unwrap().on
+}
+
+#[test]
+fn what_cannot_be_read_is_not_written_over() {
+    let folder = Folder::new("unread");
+    let mut hub = folder.open(pc());
+    choose(&mut hub, 120);
+    press(&mut hub, "mic");
+    assert!(set(&mut hub, "screen", false));
+    let (file, aside) = (folder.0.join("settings.json"), folder.0.join("aside"));
+    let hide = || {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    let show = || {
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+    };
+    let muted = || Fake {
+        mics: vec![mic("a", true)],
+        ..pc()
+    };
+    hide();
+    let mut hub = folder.hub(muted());
+    assert!(hub.awake.is_none() && hub.wait() == Some(Duration::from_secs(WAITS)));
+    assert!(!set(&mut hub, "taskbar", false), "it would be lost");
+    show();
+    hub.look();
+    assert_eq!(
+        (hub.awake.map(|a| a.minutes), hub.world.holds),
+        (Some(120), Some(false))
+    );
+    assert!(hub.guarded.is_some() && !hub.kept.screen && !hub.unkept);
+    // What the person did meanwhile stands, and the rest is as it was set.
+    hide();
+    let mut hub = folder.open(muted());
+    choose(&mut hub, 30);
+    assert_eq!(hub.world.holds, Some(true));
+    show();
+    hub.look();
+    assert_eq!(
+        (hub.awake.map(|a| a.minutes), hub.world.holds),
+        (Some(30), Some(false))
+    );
+    assert!(hub.guarded.is_none() && hub.kept.last == 30);
+    assert!(on_disk(&folder).is_some_and(|on| !on.muted && on.awake == hub.awake));
+}
+
+#[test]
+fn a_setting_that_was_given_up_is_not_set_later() {
+    let folder = Folder::new("given-up");
+    let mut hub = folder.open(pc());
+    let (claim, (answer, answered)) = (Claim::default(), channel());
+    assert!(claim.take() && !claim.take());
+    hub.hear(Order::Set("screen".into(), Value::On(false), claim, answer));
+    assert!(answered.try_recv().is_err() && hub.kept.screen);
+}
+
+#[test]
+fn it_goes_on_after_the_pc_slept() {
+    let folder = Folder::new("slept");
+    let mut hub = folder.open(pc());
+    choose(&mut hub, 30);
+    hub.hear(Order::Close);
+    // Windows gave it up.
+    hub.world.holds = None;
+    hub.hear(Order::Woke);
+    assert_eq!(hub.world.holds, Some(true));
+    warnings();
+    hub.world.broken = true;
+    hub.hear(Order::Woke);
+    assert_eq!((hub.awake, warnings()), (None, 1));
+    assert!(on_disk(&folder).is_none());
+    // And not where it is over by then, or was never on.
+    hub.world.broken = false;
+    hub.hear(Order::Woke);
+    assert_eq!(hub.world.holds, None);
+    hub.hear(Order::Open(Remote::default(), channel().0));
+    choose(&mut hub, 30);
+    hub.world.now += 30 * 60;
+    hub.hear(Order::Woke);
+    assert_eq!((hub.awake, hub.world.holds), (None, None));
+}
+
+#[test]
+fn one_that_comes_and_is_not_muted_is_said_and_tried_again_soon() {
+    let folder = Folder::new("loud");
+    let mut hub = folder.open(pc());
+    press(&mut hub, "mic");
+    hub.hear(Order::Close);
+    warnings();
+    hub.world.broken = true;
+    hub.world.mics.push(mic("c", false));
+    hub.hear(Order::Devices);
+    hub.look();
+    assert_eq!((warnings(), hub.wait()), (1, Some(LOOKS)));
+    hub.world.broken = false;
+    hub.look();
+    assert_eq!((hub.world.mics[2].muted, hub.wait()), (Some(true), None));
 }
 
 #[test]
@@ -472,7 +580,7 @@ fn one_that_is_turned_on_elsewhere_ends_it_also_with_the_panel_closed() {
     assert!(hub.guarded.is_none() && !hub.world.listens && hub.world.watched.is_empty());
     assert_eq!(hub.world.mics[1].muted, Some(false));
     assert!(
-        Kept::read(&folder.0).on.is_none(),
+        on_disk(&folder).is_none(),
         "nor is it on again after a restart"
     );
 }
@@ -494,6 +602,11 @@ fn one_that_is_turned_on_and_taken_away_at_once_ends_it_too() {
     hub.hear(Order::Heard("c".into(), first));
     hub.hear(Order::Heard("a".into(), hub.turn));
     assert!(hub.guarded.is_some() && on(&hub).0[2]);
+    // Also where it was missed before that is heard.
+    hub.world.mics.remove(0);
+    hub.hear(Order::Look);
+    hub.hear(Order::Heard("b".into(), hub.turn));
+    assert!(hub.guarded.is_none());
 }
 
 #[test]
@@ -510,7 +623,7 @@ fn after_a_restart_nothing_is_muted_before_it_is_known_what_the_person_did() {
     let mut hub = folder.hub(blind(vec![mic("a", false), mic("b", true)]));
     assert!(hub.guarded.is_none() && hub.wait().is_some());
     assert!(
-        Kept::read(&folder.0).on.is_some_and(|on| on.muted),
+        on_disk(&folder).is_some_and(|on| on.muted),
         "not forgotten either"
     );
     hub.world.blind = false;
@@ -519,7 +632,7 @@ fn after_a_restart_nothing_is_muted_before_it_is_known_what_the_person_did() {
         (hub.world.mics[0].muted, hub.guarded.is_none(), hub.wait()),
         (Some(false), true, None)
     );
-    assert!(Kept::read(&folder.0).on.is_none());
+    assert!(on_disk(&folder).is_none());
     // And here none.
     press(&mut folder.open(pc()), "mic");
     let mut hub = folder.hub(blind(vec![mic("a", true)]));

@@ -307,7 +307,7 @@ mod tests {
         Clock {
             hour: (minutes / 60 % 24) as u32,
             minute: (minutes % 60) as u32,
-            tomorrow: minutes >= 24 * 60,
+            days: (minutes / (24 * 60)) as u32,
             twelve: false,
         }
     }

@@ -53,12 +53,16 @@ impl Default for Kept {
 }
 
 impl Kept {
-    /// What cannot be read is as if it was never set.
-    pub fn read(folder: &Path) -> Kept {
-        let bytes = std::fs::read(folder.join(NAME)).unwrap_or_default();
+    /// Where there is no file, or nothing in it that makes sense, it is as if nothing was ever set. An error is one of the disk: what
+    /// the file has is not known then, and it is not to be written over.
+    pub fn read(folder: &Path) -> io::Result<Kept> {
+        let bytes = match std::fs::read(folder.join(NAME)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            read => read?,
+        };
         let mut kept: Kept = serde_json::from_slice(&bytes).unwrap_or_default();
         kept.last = kept.last.min(LONGEST);
-        kept
+        Ok(kept)
     }
 
     pub fn write(&self, folder: &Path) -> io::Result<()> {
@@ -77,7 +81,8 @@ mod tests {
         let folder =
             std::env::temp_dir().join(format!("quick-switches-kept-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
-        assert_eq!(Kept::read(&folder), Kept::default(), "there is none");
+        let read = || Kept::read(&folder).unwrap();
+        assert_eq!(read(), Kept::default(), "there is none");
         let on = On {
             login: "1".into(),
             awake: Some(Awake {
@@ -93,17 +98,20 @@ mod tests {
             on: Some(on),
         };
         kept.write(&folder).unwrap();
-        assert_eq!(Kept::read(&folder), kept);
+        assert_eq!(read(), kept);
         std::fs::write(folder.join(NAME), "{\"last\": 99999, \"new\": 1}").unwrap();
         assert_eq!(
-            Kept::read(&folder),
+            read(),
             Kept {
                 last: LONGEST,
                 ..Kept::default()
             }
         );
         std::fs::write(folder.join(NAME), "{").unwrap();
-        assert_eq!(Kept::read(&folder), Kept::default());
+        assert_eq!(read(), Kept::default());
+        std::fs::remove_file(folder.join(NAME)).unwrap();
+        std::fs::create_dir(folder.join(NAME)).unwrap();
+        assert!(Kept::read(&folder).is_err(), "there is something");
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

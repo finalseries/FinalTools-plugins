@@ -13,7 +13,7 @@
 - **只点卡片**：用上次用过的时间。
 - 重启或注销以后自动关闭。FinalTools 更新或重新打开，会接着原来的时间；退出 FinalTools 期间，电脑照常睡眠。
 
-合上笔记本的盖子、自己选「睡眠」，或电量耗尽，电脑照常睡眠，这由 Windows 决定。想知道是谁让电脑不睡，可以在管理员终端里运行 `powercfg /requests`，这里开着时写的是 `FinalTools Quick Switches: Keep Awake`。
+合上笔记本的盖子、自己选「睡眠」，或电量耗尽，电脑照常睡眠，这由 Windows 决定。醒来后如果时间还没到，会接着保持唤醒。想知道是谁让电脑不睡，可以在管理员终端里运行 `powercfg /requests`，这里开着时写的是 `FinalTools Quick Switches: Keep Awake`。
 
 ## 深色外观
 

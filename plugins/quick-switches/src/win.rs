@@ -1,6 +1,7 @@
 //! What Windows does for [`crate::hub`], on its one thread.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::mpsc::Sender;
@@ -28,8 +29,9 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Power::{
-    PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
-    PowerSetRequest,
+    PowerClearRequest, PowerCreateRequest, PowerRegisterSuspendResumeNotification,
+    PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
+    PowerUnregisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD,
@@ -39,9 +41,12 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcessToken, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
     REASON_CONTEXT_0,
 };
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    SendMessageTimeoutW, DEVICE_NOTIFY_CALLBACK, HWND_BROADCAST, PBT_APMRESUMEAUTOMATIC,
+    SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 use windows_core::{implement, w, Result, PCWSTR, PWSTR};
 
@@ -58,6 +63,7 @@ const A_SECOND: u64 = 10_000_000;
 pub struct Windows {
     to: Sender<Order>,
     awake: Option<Request>,
+    _sleep: Option<Sleep>,
     ear: Option<(IMMDeviceEnumerator, IMMNotificationClient)>,
     watched: HashMap<String, (IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
     // After everything of COM above.
@@ -85,6 +91,7 @@ impl Windows {
             PhantomData,
         );
         Windows {
+            _sleep: Sleep::new(to.clone()),
             to,
             awake: None,
             ear: None,
@@ -92,6 +99,46 @@ impl Windows {
             _com: com,
         }
     }
+}
+
+/// Tells when the PC was asleep, for as long as it is there.
+struct Sleep(HPOWERNOTIFY);
+
+impl Sleep {
+    fn new(to: Sender<Order>) -> Option<Sleep> {
+        // Never freed, as Windows does not say that no call is under way once it is told to stop. There is one for the process.
+        let to: *const Sender<Order> = Box::leak(Box::new(to));
+        let how = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(slept),
+            Context: to.cast_mut().cast(),
+        };
+        let mut sleep = std::ptr::null_mut();
+        // SAFETY: Windows copies `how`, and what it points to stays. The drop takes it back.
+        let told = unsafe {
+            PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE((&raw const how).cast_mut().cast()),
+                &mut sleep,
+            )
+        };
+        told.is_ok().then_some(Sleep(HPOWERNOTIFY(sleep as _)))
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        // SAFETY: registered in `new`.
+        let _ = unsafe { PowerUnregisterSuspendResumeNotification(self.0) };
+    }
+}
+
+/// Windows calls this on a thread of its own, where nothing may wait.
+unsafe extern "system" fn slept(to: *const c_void, what: u32, _: *const c_void) -> u32 {
+    if what == PBT_APMRESUMEAUTOMATIC {
+        // SAFETY: the sender of `Sleep::new`, which is never freed and may be used from every thread.
+        let _ = unsafe { &*to.cast::<Sender<Order>>() }.send(Order::Woke);
+    }
+    0
 }
 
 /// What keeps the PC awake for as long as it is there.
@@ -315,6 +362,24 @@ fn local(at: u64) -> Option<SYSTEMTIME> {
     Some(here)
 }
 
+/// How many days of the calendar lie between two times here; none where `to` is not later.
+fn days(from: &SYSTEMTIME, to: &SYSTEMTIME) -> Option<u32> {
+    let day = |time: &SYSTEMTIME| {
+        let midnight = SYSTEMTIME {
+            wYear: time.wYear,
+            wMonth: time.wMonth,
+            wDay: time.wDay,
+            ..SYSTEMTIME::default()
+        };
+        let mut units = FILETIME::default();
+        // SAFETY: both are this function's own.
+        unsafe { SystemTimeToFileTime(&midnight, &mut units) }.ok()?;
+        let units = u64::from(units.dwHighDateTime) << 32 | u64::from(units.dwLowDateTime);
+        Some(units / A_SECOND / (24 * 60 * 60))
+    };
+    u32::try_from(day(to)?.saturating_sub(day(from)?)).ok()
+}
+
 /// Whether the person has Windows write times with AM and PM: `h` in the pattern for them, not `H`.
 fn is_twelve() -> bool {
     let mut pattern = [0u16; 80];
@@ -336,11 +401,10 @@ impl World for Windows {
             local(at).unwrap_or_default(),
             local(self.now()).unwrap_or_default(),
         );
-        let day = |t: &SYSTEMTIME| (t.wYear, t.wMonth, t.wDay);
         Clock {
             hour: at.wHour.into(),
             minute: at.wMinute.into(),
-            tomorrow: day(&at) != day(&now),
+            days: days(&now, &at).unwrap_or(0),
             twelve: is_twelve(),
         }
     }
@@ -511,9 +575,9 @@ mod tests {
         println!("before {before}, after {}", kept_from());
     }
 
-    /// Everything is set to what it is already: this may be a computer in use.
+    /// Nothing is set: this may be a computer in use.
     #[test]
-    fn what_is_there_is_found_and_can_be_set() {
+    fn what_is_there_is_found() {
         let mut windows = Windows::new(channel().0);
         assert!(windows.listen(true));
         let mics = windows.mics().expect("a list");
@@ -522,21 +586,63 @@ mod tests {
             mics.len(),
             mics.iter().filter(|m| m.muted == Some(true)).count()
         );
-        for mic in &mics {
-            assert!(windows.mute(&mic.id, mic.muted.expect("read")));
-        }
-        assert_eq!(windows.mics().as_ref(), Some(&mics));
         let ids = mics.iter().map(|m| m.id.clone()).collect();
         assert!(windows.watch(&ids, 1) && windows.watched.len() == mics.len());
         assert!(!windows.watch(&HashSet::from(["no such microphone".into()]), 1));
         assert!(windows.watched.is_empty());
         assert!(!windows.mute("no such microphone", true));
         assert!(windows.listen(false) && windows.ear.is_none());
+        assert_eq!(windows.dark(), is_light(APPS) == Some(false));
+        assert_eq!(is_light(w!("NoSuchValue")), None);
+    }
+
+    /// Each is set to what it was a moment ago.
+    #[test]
+    #[ignore = "a microphone the person mutes in that moment would be turned on again"]
+    fn what_is_there_can_be_set() {
+        let mut windows = Windows::new(channel().0);
+        let mics = windows.mics().expect("a list");
+        for mic in &mics {
+            assert!(windows.mute(&mic.id, mic.muted.expect("read")));
+        }
+        assert_eq!(windows.mics().as_ref(), Some(&mics));
         if let Some(light) = is_light(APPS) {
             assert!(set_light(APPS, light));
-            assert_eq!((is_light(APPS), windows.dark()), (Some(light), !light));
+            assert_eq!(is_light(APPS), Some(light));
         }
-        assert_eq!(is_light(w!("NoSuchValue")), None);
+    }
+
+    #[test]
+    fn it_is_told_that_the_pc_was_asleep() {
+        let (to, told) = channel();
+        let windows = Windows::new(to.clone());
+        assert!(windows._sleep.is_some());
+        // As Windows calls it, going to sleep (`PBT_APMSUSPEND`) and after that.
+        for what in [4, PBT_APMRESUMEAUTOMATIC] {
+            // SAFETY: a sender that is there until the call is over.
+            unsafe { slept((&raw const to).cast(), what, std::ptr::null()) };
+        }
+        assert!(matches!(told.try_recv(), Ok(Order::Woke)) && told.try_recv().is_err());
+    }
+
+    #[test]
+    fn days_are_those_of_the_calendar() {
+        let at = |year, month, day, hour| SYSTEMTIME {
+            wYear: year,
+            wMonth: month,
+            wDay: day,
+            wHour: hour,
+            ..SYSTEMTIME::default()
+        };
+        // The clocks went forward on the 14th: 24 hours from 23:30 are 0:30 of the day after tomorrow.
+        for (from, to, days_between) in [
+            (at(2027, 3, 13, 23), at(2027, 3, 15, 0), 2),
+            (at(2027, 12, 31, 23), at(2028, 1, 1, 0), 1),
+            (at(2028, 2, 28, 1), at(2028, 2, 28, 23), 0),
+            (at(2028, 2, 28, 1), at(2028, 2, 27, 23), 0),
+        ] {
+            assert_eq!(days(&from, &to), Some(days_between));
+        }
     }
 
     #[test]
@@ -547,7 +653,7 @@ mod tests {
         let since = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
         assert!(now.abs_diff(since) < 5);
         let (today, next) = (windows.clock(now), windows.clock(now + day));
-        assert!(today.hour < 24 && today.minute < 60 && next.tomorrow);
+        assert!(today.hour < 24 && today.minute < 60 && (1..=2).contains(&next.days));
         println!("{today:?}");
     }
 }

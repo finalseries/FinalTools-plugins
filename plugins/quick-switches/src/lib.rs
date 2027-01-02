@@ -54,7 +54,7 @@ mod plugin {
     use ft_plugin_guest::{Host, Plugin};
     use lang::tr;
 
-    use crate::hub::{Hub, Order};
+    use crate::hub::{Claim, Hub, Order};
     use crate::win::Windows;
 
     /// Nothing the thread does takes as long.
@@ -106,6 +106,7 @@ mod plugin {
 
         fn started(&mut self, host: &mut Host) {
             lang::told(&host.language());
+            self.say(Order::Start(host.remote()));
         }
 
         fn language(&mut self, language: &str, host: &mut Host) {
@@ -124,7 +125,14 @@ mod plugin {
         }
 
         fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
-            let done = self.hear(|answer| Order::Set(id.into(), value, answer));
+            let (answer, answered) = channel();
+            let claim = Claim::default();
+            self.say(Order::Set(id.into(), value, claim.clone(), answer));
+            let mut done = answered.recv_timeout(LAST).ok();
+            // What is begun by now is waited for, and the rest is never begun: what is said here is what is so.
+            if done.is_none() && !claim.take() {
+                done = answered.recv().ok();
+            }
             if done == Some(true) {
                 return Ok(());
             }

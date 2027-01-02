@@ -7,8 +7,8 @@ use lang::{tr, trf, Lang, Text};
 pub struct Clock {
     pub hour: u32,
     pub minute: u32,
-    /// It is not today any more.
-    pub tomorrow: bool,
+    /// How many days after today that is. A day of 23 hours may lie between, so a day from now is not always tomorrow.
+    pub days: u32,
     pub twelve: bool,
 }
 
@@ -35,7 +35,7 @@ pub fn time(at: Clock) -> String {
     let Clock {
         hour,
         minute,
-        tomorrow,
+        days,
         twelve,
     } = at;
     let of = match hour % 12 {
@@ -54,9 +54,10 @@ pub fn time(at: Clock) -> String {
             }
         ),
     };
-    match tomorrow {
-        false => time,
-        true => trf!(zh: ("明天{}", apart(&time)), en: ("{time} tomorrow")),
+    match days {
+        0 => time,
+        1 => trf!(zh: ("明天{}", apart(&time)), en: ("{time} tomorrow")),
+        _ => trf!(zh: ("后天{}", apart(&time)), en: ("{time} the day after tomorrow")),
     }
 }
 
@@ -82,11 +83,11 @@ mod tests {
 
     #[test]
     fn lengths_and_times_are_written_as_people_do() {
-        let at = |hour, minute, tomorrow, twelve| {
+        let at = |hour, minute, days, twelve| {
             time(Clock {
                 hour,
                 minute,
-                tomorrow,
+                days,
                 twelve,
             })
         };
@@ -103,42 +104,51 @@ mod tests {
         );
         assert_eq!(
             [
-                at(21, 5, false, false),
-                at(0, 5, true, false),
-                at(0, 5, false, true),
-                at(21, 28, true, true)
+                at(21, 5, 0, false),
+                at(0, 5, 1, false),
+                at(0, 30, 2, false),
+                at(0, 5, 0, true),
+                at(21, 28, 1, true)
             ],
-            ["21:05", "明天 0:05", "上午 12:05", "明天下午 9:28"]
+            [
+                "21:05",
+                "明天 0:05",
+                "后天 0:30",
+                "上午 12:05",
+                "明天下午 9:28"
+            ]
         );
-        let to = |hour, tomorrow, twelve| {
+        let to = |hour, days, twelve| {
             until(Clock {
                 hour,
                 minute: 5,
-                tomorrow,
+                days,
                 twelve,
             })
         };
         assert_eq!(
-            [
-                to(21, false, false),
-                to(0, true, false),
-                to(21, false, true)
-            ],
+            [to(21, 0, false), to(0, 1, false), to(21, 0, true)],
             ["到 21:05 为止", "到明天 0:05 为止", "到下午 9:05 为止"]
         );
         lang::with(Lang::En, || {
-            assert_eq!(to(9, false, true), "Until 9:05 AM");
+            assert_eq!(to(9, 0, true), "Until 9:05 AM");
             assert_eq!(
                 [1, 42, 60, 72].map(long),
                 ["1 minute", "42 minutes", "1 hour", "1:12 hours"]
             );
             assert_eq!(
                 [
-                    at(12, 0, false, true),
-                    at(9, 5, true, true),
-                    at(21, 5, false, false)
+                    at(12, 0, 0, true),
+                    at(9, 5, 1, true),
+                    at(0, 30, 2, true),
+                    at(21, 5, 0, false)
                 ],
-                ["12:00 PM", "9:05 AM tomorrow", "21:05"]
+                [
+                    "12:00 PM",
+                    "9:05 AM tomorrow",
+                    "12:30 AM the day after tomorrow",
+                    "21:05"
+                ]
             );
         });
     }
