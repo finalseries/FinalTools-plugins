@@ -718,10 +718,10 @@ impl Set {
                     held.write_new(&name(*what, index.generation), content)?;
                 }
             }
-            // The folder took a new file just now. So when Windows does not let this one take its place, as it says where
-            // another program has that open, that is the reason (AS-EDGE-204).
+            // Windows says that nobody may put this one in its place also where another program only has that open
+            // (AS-EDGE-204).
             let busy = |e: io::Error| match e.raw_os_error() {
-                Some(5) => io::Error::from_raw_os_error(32),
+                Some(5) if held.is_busy(INDEX) => io::Error::from_raw_os_error(32),
                 _ => e,
             };
             held.stage(INDEX, &bytes)?.put_for_good().map_err(busy)

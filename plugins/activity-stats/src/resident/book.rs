@@ -5,18 +5,19 @@
 //! What is counted here is in [`News`] until it is saved, and goes from there only then (AS-REQ-211). All times by which
 //! something is due are those of the clock that nobody can set.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::disk::Folder;
 use crate::stats::code::{Bad, VERSION};
 use crate::stats::copy::Why;
-use crate::stats::day::{Count, Day, News, Of};
+use crate::stats::day::{Count, Day, Names, News, Of, Totals};
 use crate::stats::place::{self, Place};
 use crate::stats::set::{Found, Meta, Refused, Set};
 use crate::stats::when::{minute, Clocks, Watch, When};
-use crate::status::{Choice, Copied, Problem, Span, Stats};
+use crate::status::{Choice, Copied, Problem, Since, Span, Stats};
 use crate::store::Failure;
 
 const SECOND: i64 = 1000;
@@ -39,6 +40,8 @@ const REOPEN: i64 = MINUTE;
 const COPY: i64 = 10 * MINUTE;
 /// On so many days there may be no copy before the person is told (AS-REQ-223).
 const WITHOUT: usize = 3;
+/// Of so many days it is known here in which minutes it recorded.
+const DAYS_KNOWN: usize = 3;
 /// On so many days something has to be recorded before the copy of an earlier version goes (AS-REQ-221).
 const CONVERTED: usize = 30;
 
@@ -78,13 +81,14 @@ pub enum Ask {
     ReadKept,
     /// The program is about to end: all of it is to be saved, and it is to be said what was not.
     Finish,
+    /// It does not end after all: the single keys wait for their time again.
+    GoesOn,
 }
 
 /// What is said by it.
 #[derive(Debug, PartialEq)]
 pub enum Say {
-    /// How it is, and since when something is not saved but the single keys.
-    Stats(Box<Stats>, Option<i64>),
+    Stats(Box<Stats>, Since),
     /// From when to when something is not saved.
     Finished(Option<Span>),
 }
@@ -121,6 +125,8 @@ pub struct Book<T> {
     /// When it was last looked what time it is, while it recorded.
     last: Option<Times>,
     watch: Option<Watch>,
+    /// In which minutes it recorded of the last days, and what was in doubt: of those that are saved as well.
+    known: BTreeMap<Day, Totals>,
     news: News,
     /// When the first was counted that is not saved, by what the computer shows: of all but the keys, and of those.
     since: Option<i64>,
@@ -158,6 +164,7 @@ impl<T: Time> Book<T> {
             records: false,
             last: None,
             watch: None,
+            known: BTreeMap::new(),
             news: News::default(),
             since: None,
             since_keys: None,
@@ -220,11 +227,12 @@ impl<T: Time> Book<T> {
 
     /// Does all that is due.
     pub fn goes_on(&mut self) {
-        let on = self.on();
+        let now = self.time.now();
+        let on = now.clocks.on;
         if matches!(self.is, Is::Waits { next, .. } | Is::Bad(_, next) if next <= on) {
             self.open();
         }
-        self.looks_at_the_clock(false);
+        self.looks_at_the_clock(now, false);
         if matches!(self.is, Is::Open(_)) && self.looked + LOOK <= on {
             self.looks_after_it();
         }
@@ -234,31 +242,37 @@ impl<T: Time> Book<T> {
         self.makes_a_copy();
     }
 
-    pub fn hear(&mut self, ask: Ask) -> Option<Say> {
+    /// What was asked `at` that moment: it may be heard only later, as the disk takes its time.
+    pub fn hear(&mut self, ask: Ask, at: Times) -> Option<Say> {
         match ask {
             Ask::Records(is) => {
-                // Until now it was as before.
-                self.looks_at_the_clock(true);
+                // Until then it was as before.
+                self.looks_at_the_clock(at, true);
                 self.records = is;
                 self.last = None;
-                self.looks_at_the_clock(true);
+                self.looks_at_the_clock(at, true);
             }
             Ask::News(news) => {
                 if self.records && !self.is_bad() {
-                    self.adds(&news);
+                    self.adds(&news, at.clocks);
                 }
             }
-            Ask::Choose(copy) => self.chooses(copy),
+            Ask::Choose(copy) => self.chooses(copy, at),
             Ask::ClockIsRight => {
                 let now = self.time.now().clocks;
                 if let Some(watch) = &mut self.watch {
                     watch.is_right(now);
-                    // So that the next start knows of it.
-                    self.dirty.get_or_insert(now.on - TOTALS);
+                    self.is_to_be_noted();
                 }
             }
             Ask::ReadKept => self.kept = None,
-            Ask::Finish => return Some(Say::Finished(self.finish())),
+            Ask::Finish => return Some(Say::Finished(self.finish(at))),
+            Ask::GoesOn => {
+                // What failed was only what is not due yet.
+                if self.dirty.is_none() && !self.keys_are_due() {
+                    self.fails = None;
+                }
+            }
         }
         None
     }
@@ -267,8 +281,16 @@ impl<T: Time> Book<T> {
         matches!(self.is, Is::Bad(..))
     }
 
-    fn adds(&mut self, news: &News) {
-        let now = self.time.now().clocks;
+    fn keys_are_due(&self) -> bool {
+        !self.news.keys.is_empty() && self.on() >= self.keys_at + KEYS
+    }
+
+    /// What is written beside what was counted has changed, and the next start is to know of it.
+    fn is_to_be_noted(&mut self) {
+        self.dirty.get_or_insert(self.time.now().clocks.on - TOTALS);
+    }
+
+    fn adds(&mut self, news: &News, now: Clocks) {
         if !news.days.is_empty() || !news.names.is_empty() {
             self.since.get_or_insert(now.shown);
             self.dirty.get_or_insert(now.on);
@@ -281,8 +303,7 @@ impl<T: Time> Book<T> {
 
     /// Notes the minutes in which it recorded, and whether the clock can be believed. Only now and then, if it is not to be
     /// known `at_once`.
-    fn looks_at_the_clock(&mut self, at_once: bool) {
-        let now = self.time.now();
+    fn looks_at_the_clock(&mut self, now: Times, at_once: bool) {
         let is_doubtful = self.watch.as_mut().is_some_and(|w| w.look(now.clocks));
         if !self.records || self.is_bad() {
             self.last = None;
@@ -290,6 +311,9 @@ impl<T: Time> Book<T> {
         }
         let is_early = |l: Times| now.clocks.on < l.clocks.on + TICK;
         if !at_once && self.last.is_some_and(is_early) {
+            return;
+        }
+        if self.last.is_some_and(|l| now.clocks.on < l.clocks.on) {
             return;
         }
         let from = match self.last {
@@ -313,18 +337,23 @@ impl<T: Time> Book<T> {
             at = (at + MINUTE).min(now.clocks.shown);
         }
         // What is known already is nothing new.
-        for (day, of) in &mut self.news.days {
-            let is_known = news.days.get(day).is_some_and(|more| {
-                let mut with = of.clone();
-                with.add(more);
-                with == *of
-            });
-            if is_known {
-                news.days.remove(day);
-            }
+        news.days.retain(|day, more| {
+            let known = self.known.entry(*day).or_default();
+            let before = known.clone();
+            known.add(more);
+            *known != before
+        });
+        while self.known.len() > DAYS_KNOWN {
+            // The one furthest from now, which is not always the first: the clock may have been set back.
+            let Some(today) = self.today() else { break };
+            let days = self.known.keys().copied();
+            let Some(far) = days.max_by_key(|d| d.0.abs_diff(today.0)) else {
+                break;
+            };
+            self.known.remove(&far);
         }
         if !news.days.is_empty() {
-            self.adds(&news);
+            self.adds(&news, now.clocks);
         }
     }
 
@@ -341,7 +370,8 @@ impl<T: Time> Book<T> {
     fn bad(&mut self, problem: Problem) {
         // Nothing is recorded before the person has said what is to become of it (AS-REQ-218).
         self.drops();
-        if problem != Problem::StatsLater && problem != Problem::StatsNotConverted {
+        self.choice = None;
+        if matches!(problem, Problem::StatsDamaged | Problem::StatsMissing) {
             self.offers();
         }
         self.is = Is::Bad(problem, self.on() + REOPEN);
@@ -350,6 +380,7 @@ impl<T: Time> Book<T> {
     /// Nothing waits to be saved any more.
     fn drops(&mut self) {
         self.news = News::default();
+        self.known.clear();
         (self.since, self.since_keys, self.dirty) = (None, None, None);
         self.fails = None;
     }
@@ -370,6 +401,9 @@ impl<T: Time> Book<T> {
             }
             Found::Nothing => {
                 self.choice = None;
+                let now = self.time.now().clocks;
+                self.watch
+                    .get_or_insert_with(|| Watch::new(now, None, None));
                 self.is = Is::Nothing;
             }
             Found::Bad(Bad::Later) => self.bad(Problem::StatsLater),
@@ -443,11 +477,16 @@ impl<T: Time> Book<T> {
         });
     }
 
-    fn chooses(&mut self, copy: Option<u64>) {
+    fn chooses(&mut self, copy: Option<u64>, at: Times) {
         let offered = self.choice.as_ref().is_some_and(|c| {
             copy.is_none_or(|number| c.copies.iter().any(|of| of.number == number))
         });
-        let (true, Some(place)) = (offered, &self.place) else {
+        let can_be = self.changed
+            || matches!(
+                self.is,
+                Is::Bad(Problem::StatsDamaged | Problem::StatsMissing, _)
+            );
+        let (true, Some(place)) = (offered && can_be, &self.place) else {
             return;
         };
         let now = self.time.now().clocks;
@@ -461,9 +500,10 @@ impl<T: Time> Book<T> {
                 self.kept = kept;
                 (self.fails, self.looked) = (None, now.on);
                 self.takes(set);
-                // It records from now on, as the person has wanted all the time.
+                // It records from then on, as the person has wanted all the time.
                 self.last = None;
-                self.looks_at_the_clock(true);
+                self.known.clear();
+                self.looks_at_the_clock(at, true);
             }
             Err(_) => {
                 // All is as it was, and the person can choose once more.
@@ -501,6 +541,10 @@ impl<T: Time> Book<T> {
         let now = self.time.now().clocks;
         let with_keys = !self.news.keys.is_empty() && (all || now.on >= self.keys_at + KEYS);
         if self.dirty.is_none() && !with_keys {
+            // What failed were the single keys, before it was time for them: somebody wanted to end it and may still want that.
+            if let Some(fails) = &mut self.fails {
+                fails.next = now.on + RETRY;
+            }
             return true;
         }
         if matches!(self.is, Is::Nothing) {
@@ -554,13 +598,35 @@ impl<T: Time> Book<T> {
         false
     }
 
-    /// Makes the first content there ever was.
+    /// Makes the first content there ever was, if there is still none: somebody may have put back what was there once.
     fn begins(&mut self) -> Result<(), Failure> {
         let place = self.place.as_ref().ok_or(Failure::Busy)?;
-        let (set, _) = place.replace(None, |_| {}).map_err(|e| match e {
+        match place.open() {
+            Found::Nothing => {}
+            Found::Set(set) => {
+                self.news.rebase(&Names::default(), set.names());
+                self.known.clear();
+                // What was saved then says more of what time it can be, if nothing is known to be wrong.
+                self.watch = self.watch.take().filter(Watch::is_doubtful);
+                self.takes(set);
+                return Ok(());
+            }
+            Found::Bad(Bad::Later) => {
+                self.bad(Problem::StatsLater);
+                return Ok(());
+            }
+            Found::Bad(Bad::Damaged) => {
+                self.bad(Problem::StatsDamaged);
+                return Ok(());
+            }
+            Found::Failed(e) => return Err(e.into()),
+        }
+        let (set, kept) = place.replace(None, |_| {}).map_err(|e| match e {
             crate::stats::copy::Failed::Io(e) => Failure::from(e),
             crate::stats::copy::Failed::Bad(_) => Failure::Other(-1),
         })?;
+        // Something may have come there in the last moment.
+        self.kept = kept;
         self.takes(set);
         Ok(())
     }
@@ -606,24 +672,28 @@ impl<T: Time> Book<T> {
         });
         if is_there || copies.make(set.folder(), Why::Daily, made, today).is_ok() {
             self.copied_on = Some(today);
-            self.without.clear();
+            if !std::mem::take(&mut self.without).is_empty() {
+                self.is_to_be_noted();
+            }
             // What does not go now goes tomorrow.
             let _ = copies.thin_out();
         } else {
-            self.without.insert(today);
             self.copy_at = on + COPY;
+            if self.without.insert(today) {
+                self.is_to_be_noted();
+            }
         }
     }
 
     /// Saves all of it. From when to when something is not saved, if that is so.
-    pub fn finish(&mut self) -> Option<Span> {
-        self.looks_at_the_clock(true);
+    pub fn finish(&mut self, at: Times) -> Option<Span> {
+        self.looks_at_the_clock(at, true);
         if self.save(true) || self.is_bad() {
             return None;
         }
-        let now = self.time.now().clocks.shown;
-        let since = [self.since, self.since_keys].into_iter().flatten().min()?;
-        Some((floor(since), floor(now)))
+        // The clock may have been set back since.
+        let (since, now) = (self.since().any?, self.time.now().clocks.shown);
+        Some((floor(since.min(now)), floor(since.max(now))))
     }
 
     /// How it is, for the person.
@@ -642,7 +712,9 @@ impl<T: Time> Book<T> {
         let fails = self.fails.as_ref();
         // Another program may have had it only for a moment.
         let is_told = |f: &&Fails| f.why != Failure::Busy || self.on() >= f.since + PATIENCE;
-        if fails.filter(is_told).is_some() {
+        let waits = self.fails.is_some() || self.changed || matches!(self.is, Is::Waits { .. });
+        let unsaved = self.since().any.filter(|_| waits).map(floor);
+        if unsaved.is_some() && fails.filter(is_told).is_some() {
             problems.push(Problem::StatsNotSaved);
         }
         if self.watch.as_ref().is_some_and(|w| w.is_doubtful()) {
@@ -651,21 +723,22 @@ impl<T: Time> Book<T> {
         if self.without.len() >= WITHOUT {
             problems.push(Problem::NoCopies);
         }
-        let waits = self.fails.is_some() || self.changed || matches!(self.is, Is::Waits { .. });
         Stats {
             problems,
             had: self.had,
             saved: self.has_saved,
-            unsaved: self.since.or(self.since_keys).filter(|_| waits).map(floor),
+            unsaved,
             why: fails.map(|f| f.why),
             choice: self.choice.clone(),
             kept: self.kept.clone(),
         }
     }
 
-    /// Since when something is not saved but the single keys.
-    pub fn since(&self) -> Option<i64> {
-        self.since
+    pub fn since(&self) -> Since {
+        Since {
+            totals: self.since,
+            any: [self.since, self.since_keys].into_iter().flatten().min(),
+        }
     }
 }
 
@@ -700,36 +773,37 @@ fn change(meta: &mut Meta, news: &News, shown: i64, with_keys: bool, without: &B
 }
 
 enum Letter {
-    Ask(Ask),
+    Ask(Ask, Times),
     /// The same as [`Ask::Finish`], for somebody who waits for it.
-    Last(Sender<Option<Span>>),
+    Last(Sender<Option<Span>>, Times),
 }
 
-/// The way to the thread.
+/// The way to the thread. What is sent has the time with it.
 #[derive(Clone)]
-pub struct Books(Sender<Letter>);
+pub struct Books(Sender<Letter>, Arc<dyn Fn() -> Times + Send + Sync>);
 
 impl Books {
-    pub fn start<T: Time + Send + 'static>(
+    pub fn start<T: Time + Clone + Send + Sync + 'static>(
         folder: Folder,
         time: T,
         had: bool,
         tell: impl Fn(Say) + Send + 'static,
     ) -> Books {
         let (to, letters) = channel();
+        let clock = time.clone();
         std::thread::spawn(move || work(Book::new(folder, time, had), &letters, tell));
-        Books(to)
+        Books(to, Arc::new(move || clock.now()))
     }
 
     pub fn ask(&self, ask: Ask) {
-        let _ = self.0.send(Letter::Ask(ask));
+        let _ = self.0.send(Letter::Ask(ask, (self.1)()));
     }
 
     /// Saves all, and waits for that no longer than `limit`. What was not saved by then, as far as is known: None when nobody
     /// has said.
     pub fn finish(&self, limit: Duration) -> Option<Option<Span>> {
         let (to, done) = channel();
-        self.0.send(Letter::Last(to)).ok()?;
+        self.0.send(Letter::Last(to, (self.1)())).ok()?;
         done.recv_timeout(limit).ok()
     }
 }
@@ -753,12 +827,12 @@ fn work<T: Time>(mut book: Book<T>, letters: &Receiver<Letter>, tell: impl Fn(Sa
         };
         for letter in first.into_iter().chain(letters.try_iter()) {
             match letter {
-                Letter::Ask(ask) => {
-                    if let Some(say) = book.hear(ask) {
+                Letter::Ask(ask, at) => {
+                    if let Some(say) = book.hear(ask, at) {
                         tell(say);
                     }
                 }
-                Letter::Last(to) => drop(to.send(book.finish())),
+                Letter::Last(to, at) => drop(to.send(book.finish(at))),
             }
         }
         book.goes_on();

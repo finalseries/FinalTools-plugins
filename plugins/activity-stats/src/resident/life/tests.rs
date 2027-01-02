@@ -1028,6 +1028,10 @@ fn of_stats(problems: &[Problem]) -> Stats {
 }
 
 fn says_stats(trial: &mut Trial, stats: Stats, since: Option<i64>) {
+    let since = Since {
+        totals: since,
+        any: since,
+    };
     trial.take(Event::Stats(Box::new(stats), since));
 }
 
@@ -1040,8 +1044,8 @@ fn nothing_is_recorded_while_what_there_is_cannot_be_used() {
         let (on, off) = match problem {
             Problem::NoInput => (Event::Input(false), Event::Input(true)),
             _ => (
-                Event::Stats(Box::new(of_stats(&[problem])), None),
-                Event::Stats(Box::new(of_stats(&[])), None),
+                Event::Stats(Box::new(of_stats(&[problem])), Since::default()),
+                Event::Stats(Box::new(of_stats(&[])), Since::default()),
             ),
         };
         trial.take(on);
@@ -1169,6 +1173,62 @@ fn who_ends_it_is_asked_when_something_would_be_lost() {
         says_stats(&mut trial, of_stats(&[]), None);
         assert_eq!(trial.last(File::Run)["ended"], "Person");
     }
+}
+
+/// As long as the question is there it is tried again, and no longer: the single keys have their time.
+#[test]
+fn it_is_tried_again_while_the_person_is_asked() {
+    let asks = |trial: &Trial, what: Ask| {
+        let books = trial.life.hands.books.iter();
+        books.filter(|a| **a == what).count()
+    };
+    let begin = || {
+        let mut trial = Trial::open(kept(State::Recording), Some(true));
+        trial.lost = Some((60_000, 120_000));
+        trial.take(Event::Icon(Press::End));
+        trial.passes(SAVES_AGAIN * 2);
+        assert_eq!(asks(&trial, Ask::Finish), 3);
+        trial
+    };
+    let mut trial = begin();
+    trial.says(ToResident::Return);
+    assert_eq!(trial.life.hands.books.last(), Some(&Ask::GoesOn));
+    trial.passes(SAVES_AGAIN * 4);
+    assert_eq!(asks(&trial, Ask::Finish), 3);
+    assert_eq!(asks(&trial, Ask::GoesOn), 1);
+
+    let mut trial = begin();
+    trial.lost = None;
+    trial.passes(SAVES_AGAIN);
+    assert_eq!(trial.last(File::Run)["ended"], "Person");
+}
+
+/// AS-REQ-213: the single keys wait for up to an hour, and are lost as well when nobody can save them in time.
+#[test]
+fn single_keys_that_are_not_saved_are_asked_about() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 50 * 60_000;
+    let since = Since {
+        totals: None,
+        any: Some(60_000),
+    };
+    trial.take(Event::Stats(Box::new(of_stats(&[])), since));
+    trial.passes(BEAT);
+    let alive = trial.last(File::Run)["alive"].as_i64().unwrap();
+    assert!(alive >= 50 * 60_000, "{alive}: all else is there");
+    trial.answered = None;
+    trial.take(Event::Icon(Press::End));
+    trial.passes(SAVES);
+    let (from, to) = trial.life.now().leaves.expect("it is asked");
+    assert!(from == 60_000 && to >= 50 * 60_000);
+    assert!(!trial.life.is_over());
+
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.hands.clock = 50 * 60_000;
+    trial.take(Event::Stats(Box::new(of_stats(&[])), since));
+    trial.life.lost(None);
+    let run = trial.last(File::Run);
+    assert_eq!(run["lost"], serde_json::json!([60_000, 50 * 60_000]));
 }
 
 #[test]

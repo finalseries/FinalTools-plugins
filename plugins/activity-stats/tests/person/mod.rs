@@ -343,6 +343,15 @@ impl Place {
         let path = new_folder(name);
         std::fs::create_dir(path.join("wishes")).unwrap();
         let place = Place(path);
+        if place.beside_data() != place.0 {
+            // Not one that somebody else has there: all that is in it goes with this.
+            if let Err(e) = std::fs::create_dir(place.beside_data()) {
+                let beside = place.beside_data();
+                let _ = std::fs::remove_dir_all(&place.0);
+                std::mem::forget(place);
+                panic!("{}: {e}", beside.display());
+            }
+        }
         place.wish("behind");
         // SAFETY: the text is written here.
         if unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_err() {

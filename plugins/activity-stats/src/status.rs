@@ -150,6 +150,15 @@ pub struct Broken {
 /// From when to when, in milliseconds since 1970, and without the seconds.
 pub type Span = (i64, i64);
 
+/// Since when something is not saved, in milliseconds since 1970.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Since {
+    /// Of all but the single keys, which are saved within a minute where that is possible.
+    pub totals: Option<i64>,
+    /// Of anything.
+    pub any: Option<i64>,
+}
+
 /// A copy that can take the place of what cannot be used, and what there is in it (AS-REQ-219).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Copied {

@@ -86,7 +86,8 @@ impl Trial {
     }
 
     fn hear(&mut self, ask: Ask) -> Option<Say> {
-        let said = self.book().hear(ask);
+        let now = self.time.now();
+        let said = self.book().hear(ask, now);
         self.book().goes_on();
         said
     }
@@ -291,7 +292,8 @@ fn what_is_not_saved_is_known_all_the_time() {
     let mut trial = Trial::recording();
     for n in 0..300 {
         trial.presses();
-        let since = trial.book().since().expect("it was just counted");
+        let since = trial.book().since().totals;
+        let since = since.expect("it was just counted");
         let now = trial.time.now().clocks.shown;
         assert!(now - since <= 60 * SECOND);
         let missing = n + 1 - trial.there_of(Count::Keys);
@@ -299,6 +301,36 @@ fn what_is_not_saved_is_known_all_the_time() {
         assert!(missing as i64 <= seconds / 7 + 1, "{missing} in {seconds}");
         trial.passes(7 * SECOND);
     }
+    // All that is missing then are single keys, and that is known as well.
+    trial.hear(Ask::Records(false));
+    trial.passes(MINUTE);
+    let since = trial.book().since();
+    assert_eq!((since.totals, since.any), (None, Some(START)));
+}
+
+/// A disk that is slow holds it up, and what was asked meanwhile is heard only after that.
+#[test]
+fn what_is_heard_late_was_then() {
+    let mut trial = Trial::filled();
+    // Nothing waits.
+    trial.hear(Ask::Finish);
+    let passes = |trial: &Trial, time| trial.moves(time, time, time);
+    let pauses = trial.time.now();
+    passes(&trial, 20 * MINUTE);
+    let goes_on = trial.time.now();
+    passes(&trial, 3 * MINUTE);
+    let counted = trial.time.now();
+    passes(&trial, 7 * MINUTE);
+    trial.book().hear(Ask::Records(false), pauses);
+    trial.book().hear(Ask::Records(true), goes_on);
+    let news = press(counted.clocks.shown);
+    trial.book().hear(Ask::News(Box::new(news)), counted);
+    let since = trial.book().since();
+    assert_eq!(since.totals, Some(goes_on.clocks.shown));
+    trial.hear(Ask::Finish);
+    let recorded = trial.there().unwrap().recent[&TODAY].clone();
+    let recorded = recorded.of(Of::Recorded).ranges();
+    assert_eq!(recorded, [(480, 482), (501, 512)], "{recorded:?}");
 }
 
 /// AS-REQ-211, 212, AS-EDGE-201, 202: nothing is lost as long as it runs, and it is tried again.
@@ -527,6 +559,142 @@ fn what_is_taken_away_while_it_runs_is_told() {
     }
 }
 
+/// One that cannot be used may become one that only a later version can, and nothing of that is moved away.
+#[test]
+fn what_was_offered_is_not_for_what_is_there_now() {
+    let mut trial = Trial::filled();
+    trial.hear(Ask::Finish);
+    trial.book = None;
+    let index = trial.path(STATS).join(set::INDEX);
+    let mut later = set::Index::read(&std::fs::read(&index).unwrap()).unwrap();
+    later.version = VERSION + 1;
+    trial.damages();
+    trial.starts(true);
+    trial.hear(Ask::Records(true));
+    let copy = trial.stats().choice.unwrap().copies[0].number;
+    std::fs::write(&index, later.bytes()).unwrap();
+    trial.passes(2 * REOPEN);
+    let before = trial.files(STATS);
+    let stats = trial.stats();
+    assert_eq!(stats.problems, [Problem::StatsLater]);
+    assert_eq!(stats.choice, None);
+    for choice in [Some(copy), None] {
+        // Not even where the window still had the question.
+        trial.hear(Ask::Choose(choice));
+        assert_eq!(trial.files(STATS), before);
+    }
+    assert!(!trial.path("kept-1").exists());
+}
+
+/// Before the first save somebody may put back what was there once.
+#[test]
+fn what_is_put_back_before_the_first_save_is_gone_on_with() {
+    for damaged in [false, true] {
+        let mut old = Trial::filled();
+        old.hear(Ask::Finish);
+        if damaged {
+            old.damages();
+        }
+        old.book = None;
+        let mut trial = Trial::recording();
+        trial.presses();
+        trial.passes(20 * SECOND);
+        std::fs::rename(old.path(STATS), trial.path(STATS)).unwrap();
+        let before = trial.files(STATS);
+        trial.passes(MINUTE);
+        if damaged {
+            assert_eq!(trial.problems(), [Problem::StatsDamaged]);
+            assert_eq!(trial.files(STATS), before);
+        } else {
+            assert_eq!(trial.problems(), []);
+            assert_eq!(trial.there_of(Count::Keys), 4);
+        }
+        assert!(!trial.path("kept-1").exists());
+    }
+}
+
+/// What the person wanted to end and then did not leaves nothing that is done again and again.
+#[test]
+fn single_keys_that_failed_wait_for_their_time_again() {
+    let mut trial = Trial::filled();
+    trial.hear(Ask::Records(false));
+    trial.passes(MINUTE);
+    trial.fails(Some((Step::Write, STATS, 112)));
+    let Some(Say::Finished(Some(_))) = trial.hear(Ask::Finish) else {
+        panic!("the single keys are not saved");
+    };
+    assert_eq!(trial.problems(), [Problem::StatsNotSaved]);
+    for _ in 0..8 {
+        let due = trial.book().due().unwrap();
+        assert!(due > Duration::ZERO, "the thread has no rest");
+        trial.passes(RETRY);
+    }
+    trial.fails(None);
+    trial.hear(Ask::GoesOn);
+    assert_eq!(trial.problems(), []);
+    trial.passes(50 * MINUTE);
+    assert_eq!(trial.keys_there(), 0, "it is not time for them");
+    trial.passes(10 * MINUTE);
+    assert_eq!(trial.keys_there(), 3);
+
+    // What is due is still tried again.
+    trial.hear(Ask::Records(true));
+    trial.presses();
+    trial.fails(Some((Step::Write, STATS, 112)));
+    trial.hear(Ask::Finish);
+    trial.hear(Ask::GoesOn);
+    assert_eq!(trial.problems(), [Problem::StatsNotSaved]);
+    trial.fails(None);
+    trial.passes(MINUTE);
+    assert_eq!((trial.problems(), trial.keys_there()), (vec![], 3));
+}
+
+/// The minute that was saved already is nothing new, whatever day the computer shows.
+#[test]
+fn a_minute_is_saved_once() {
+    let mut trial = Trial::filled();
+    for to in [0, -10 * DAY, 20 * DAY] {
+        trial.moves(to, 0, 0);
+        trial.passes(6 * SECOND);
+        let mut times = BTreeSet::new();
+        for _ in 0..10 * 60 {
+            trial.passes(SECOND);
+            times.insert(trial.there().unwrap().index.generation);
+        }
+        assert!((8..=12).contains(&times.len()), "{} times", times.len());
+    }
+}
+
+/// AS-REQ-216, before anything was ever saved.
+#[test]
+fn a_clock_that_is_set_before_the_first_save_is_known() {
+    for records in [true, false] {
+        let mut trial = Trial::new();
+        trial.hear(Ask::Records(records));
+        trial.passes(10 * SECOND);
+        trial.moves(365 * DAY, 0, 0);
+        trial.hear(Ask::Records(true));
+        trial.presses();
+        trial.passes(MINUTE);
+        assert_eq!(trial.problems(), [Problem::ClockDoubt], "{records}");
+        let of = trial.there().unwrap().recent[&Day(TODAY.0 + 365)].clone();
+        assert_eq!(of.of(Of::Doubtful), of.of(Of::Recorded));
+    }
+}
+
+/// What is told of lost time has its beginning first.
+#[test]
+fn what_is_lost_is_from_then_to_then_when_the_clock_is_set_back() {
+    let mut trial = Trial::filled();
+    trial.fails(Some((Step::Write, STATS, 112)));
+    trial.presses();
+    trial.moves(-2 * DAY, 0, 0);
+    let Some(Say::Finished(Some((from, to)))) = trial.hear(Ask::Finish) else {
+        panic!("it is not saved");
+    };
+    assert!(from < to && to - from <= 2 * DAY, "{from} {to}");
+}
+
 /// AS-REQ-216: it is recorded on, and said of each minute that nobody knows when it was.
 #[test]
 fn a_clock_that_is_wrong_is_known_and_told() {
@@ -589,10 +757,17 @@ fn there_is_a_copy_of_each_day_and_it_is_told_when_there_is_none() {
     trial.passes(MINUTE);
     assert_eq!(trial.problems(), [Problem::NoCopies]);
     assert_eq!(trial.files(COPIES), before, "none goes");
+    // It is known without anything more that is counted, and by one that is only broken off.
+    trial.hear(Ask::Records(false));
+    trial.passes(MINUTE);
+    trial.starts(true);
+    assert_eq!(trial.problems(), [Problem::NoCopies]);
+    trial.hear(Ask::Records(true));
     trial.fails(None);
     trial.passes(COPY + MINUTE);
     assert_eq!(trial.problems(), []);
-    trial.hear(Ask::Finish);
+    trial.hear(Ask::Records(false));
+    trial.passes(MINUTE);
     trial.starts(true);
     assert_eq!(trial.problems(), []);
 }
@@ -654,7 +829,9 @@ fn the_thread_says_how_it_is_and_ends_in_time() {
     let books = Books::start(folder, time, false, move |say| {
         let _ = to.send(say);
     });
-    assert!(matches!(said.recv().unwrap(), Say::Stats(stats, None) if *stats == Stats::default()));
+    assert!(
+        matches!(said.recv().unwrap(), Say::Stats(stats, since) if (&*stats, since) == (&Stats::default(), Since::default()))
+    );
     books.ask(Ask::Records(true));
     books.ask(Ask::News(Box::new(press(START))));
     assert_eq!(books.finish(Duration::from_secs(30)), Some(None));

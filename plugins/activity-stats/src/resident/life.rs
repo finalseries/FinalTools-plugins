@@ -9,13 +9,15 @@ use std::time::{Duration, Instant};
 
 use crate::between::{Hello, ToResident, ToWindow};
 use crate::resident::book::Ask;
-use crate::status::{Broken, Now, Problem, Settings, Span, State, Stats};
+use crate::status::{Broken, Now, Problem, Settings, Since, Span, State, Stats};
 use crate::store::{bytes, Consent, EndedBy, Failure, File, Job, Kept, Read, Run};
 
 /// How long FinalTools may take to say whether the program stays, when its window is gone already.
 const ANSWER: Duration = Duration::from_secs(2);
 /// How long it may take to save what there is when the person wants to end it, before they are asked (AS-REQ-213).
 const SAVES: Duration = Duration::from_secs(1);
+/// Between two more tries while they are.
+const SAVES_AGAIN: Duration = Duration::from_secs(15);
 /// How long the window may take to close after that, of the five seconds there are, and of the two that FinalTools gives.
 const CLOSES: Duration = Duration::from_millis(2500);
 const QUITS: Duration = Duration::from_millis(900);
@@ -49,8 +51,8 @@ pub enum Event {
     Written(File, u64, Result<(), Failure>),
     /// Whether there is anything that what is recorded could come from.
     Input(bool),
-    /// How it is with what was recorded, and since when something of it is not saved but the single keys.
-    Stats(Box<Stats>, Option<i64>),
+    /// How it is with what was recorded, and since when something of it is not saved.
+    Stats(Box<Stats>, Since),
     /// All was to be saved, and that was not.
     Finished(Option<Span>),
     /// Another language was chosen in FinalTools.
@@ -185,9 +187,10 @@ pub struct Life<H> {
     /// Whether the one who saves knows that it records, and ever did.
     records: bool,
     has_recorded: bool,
-    /// Since when something is not saved.
-    since: Option<i64>,
+    since: Since,
     leaves: Option<Leaves>,
+    /// As long as the person is asked it is tried again then.
+    saves_again: Option<Instant>,
     /// The person ended it though something was lost: the next start says nothing of that.
     gave_up: bool,
     end: End,
@@ -352,8 +355,9 @@ impl<H: Hands> Life<H> {
             refused: None,
             records: false,
             has_recorded: false,
-            since: None,
+            since: Since::default(),
             leaves: None,
+            saves_again: None,
             gave_up: false,
             end: End::No,
             over: false,
@@ -384,6 +388,7 @@ impl<H: Hands> Life<H> {
         let all = [
             self.answer,
             self.leaves.as_ref().map(|l| l.by),
+            self.saves_again,
             self.next,
             end,
             self.unseen(),
@@ -407,6 +412,10 @@ impl<H: Hands> Life<H> {
         if self.leaves.as_ref().is_some_and(|l| l.by <= at) {
             // It takes too long. What is known not to be saved by now may be lost.
             self.finished(self.unsaved(), at);
+        }
+        if self.saves_again.is_some_and(|a| a <= at) {
+            self.saves_again = Some(at + SAVES_AGAIN);
+            self.hands.books(Ask::Finish);
         }
         if at >= self.beat + BEAT {
             self.beat = at;
@@ -497,7 +506,7 @@ impl<H: Hands> Life<H> {
 
     /// What is not saved, as far as is known here.
     fn unsaved(&self) -> Option<Span> {
-        let (since, now) = (minute(self.since?), minute(self.hands.clock()));
+        let (since, now) = (minute(self.since.any?), minute(self.hands.clock()));
         Some((since.min(now), since.max(now)))
     }
 
@@ -524,7 +533,7 @@ impl<H: Hands> Life<H> {
                 if what == ToResident::Closes {
                     self.broke = false;
                     // Who goes without an answer does not want to lose anything.
-                    self.now.leaves = None;
+                    self.returns();
                     // Nobody sees it any more, though its process may take long to go.
                     if let Some(window) = &mut self.window {
                         (window.is_seen, window.by) = (false, None);
@@ -561,7 +570,7 @@ impl<H: Hands> Life<H> {
             ToResident::Choose(copy) => self.hands.books(Ask::Choose(copy)),
             ToResident::ReadKept => self.hands.books(Ask::ReadKept),
             ToResident::ClockIsRight => self.hands.books(Ask::ClockIsRight),
-            ToResident::Return => self.now.leaves = None,
+            ToResident::Return => self.returns(),
             ToResident::Abandon if self.now.leaves.is_some() => {
                 self.gave_up = true;
                 self.quit(EndedBy::Person, CLOSES, at);
@@ -614,7 +623,7 @@ impl<H: Hands> Life<H> {
         }
     }
 
-    fn stats(&mut self, mut stats: Stats, since: Option<i64>) {
+    fn stats(&mut self, mut stats: Stats, since: Since) {
         self.since = since;
         let problems = std::mem::take(&mut stats.problems);
         for problem in Problem::ALL.into_iter().filter(|p| p.is_of_stats()) {
@@ -689,8 +698,12 @@ impl<H: Hands> Life<H> {
             File::Run => {
                 // What came after that is gone when it is broken off.
                 let now = minute(self.hands.clock());
-                self.run.alive = self.since.map_or(now, |since| minute(since).min(now));
-                self.run.recorded = self.now.state == State::Recording || self.since.is_some();
+                self.run.alive = self
+                    .since
+                    .totals
+                    .map_or(now, |since| minute(since).min(now));
+                self.run.recorded =
+                    self.now.state == State::Recording || self.since.totals.is_some();
                 // As long as the state could not be read, or the person has not started it since the first page came, nobody
                 // has decided, and what they had said before still counts.
                 if !self.now.problems.contains(&Problem::StateUnread) {
@@ -795,6 +808,7 @@ impl<H: Hands> Life<H> {
             // Neither the one nor the other: nothing would say that it records.
             self.over = true;
         } else if self.now.leaves.take().is_some() {
+            self.saves_again = None;
             // Nobody can be asked. The next start says what was lost.
             self.ends(EndedBy::Person);
             self.over = true;
@@ -803,7 +817,7 @@ impl<H: Hands> Life<H> {
 
     fn gone(&mut self) {
         let shows = self.window.take().and_then(|w| w.shows);
-        self.now.leaves = None;
+        self.returns();
         // It was asked for as the window was closing already.
         if shows.is_some() && self.end == End::No {
             self.start(false);
@@ -834,6 +848,14 @@ impl<H: Hands> Life<H> {
         }
     }
 
+    /// The person goes on.
+    fn returns(&mut self) {
+        self.saves_again = None;
+        if self.now.leaves.take().is_some() {
+            self.hands.books(Ask::GoesOn);
+        }
+    }
+
     fn finished(&mut self, lost: Option<Span>, at: Instant) {
         let waited = self.leaves.take().is_some();
         if self.end != End::No || !waited && self.now.leaves.is_none() {
@@ -842,7 +864,10 @@ impl<H: Hands> Life<H> {
         self.now.leaves = lost;
         match lost {
             None => self.quit(EndedBy::Person, CLOSES, at),
-            Some(_) if waited => self.show(),
+            Some(_) if waited => {
+                self.saves_again = Some(at + SAVES_AGAIN);
+                self.show();
+            }
             Some(_) => {}
         }
     }
@@ -852,7 +877,7 @@ impl<H: Hands> Life<H> {
         let by_then = at + limit;
         self.end = match self.end {
             End::No => {
-                (self.leaves, self.now.leaves) = (None, None);
+                (self.leaves, self.now.leaves, self.saves_again) = (None, None, None);
                 if by == EndedBy::Host && self.has_recorded {
                     // While the window closes.
                     self.hands.books(Ask::Finish);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use activity_stats::between::{write, Hello, ToWindow};
 use activity_stats::diagnostics::is_line;
 use activity_stats::disk::Folder;
-use activity_stats::stats::{day::Count, set};
+use activity_stats::stats::{copy::Copies, day::Count, set};
 use activity_stats::status::State;
 use activity_stats::words::{self, Word};
 use ft_plugin_run::host::Action;
@@ -357,13 +357,15 @@ fn waits_until_saved(place: &Place) {
     });
 }
 
+type Keys = std::collections::BTreeMap<u16, u64>;
+
 /// How often each key was pressed by what there is in a folder. None where it cannot be read, as it is saved just now.
-fn keys_in(folder: &std::path::Path) -> Option<(u128, std::collections::BTreeMap<u16, u64>)> {
+fn keys_in(folder: &std::path::Path) -> Option<(u128, Keys)> {
     let found = set::look_in(&Folder::new(folder)).ok()?;
     let Some((of, _)) = found else {
         return Some(Default::default());
     };
-    let mut keys = std::collections::BTreeMap::new();
+    let mut keys = Keys::new();
     for (key, many) in of.recent_keys.values().flatten() {
         *keys.entry(*key).or_default() += *many;
     }
@@ -371,19 +373,22 @@ fn keys_in(folder: &std::path::Path) -> Option<(u128, std::collections::BTreeMap
 }
 
 /// AS-REQ-205 to 208 by the clock on the wall: three keys at three times, and a look at all there is every few seconds.
-/// `AS_MINUTES` has it shorter to try this itself.
+/// `AS_MINUTES` has it shorter to try this itself: then only the hours that went by in it are looked at.
 #[test]
 #[ignore = "takes more than two hours"]
 fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
     let minutes = std::env::var("AS_MINUTES").ok();
     let minutes: u64 = minutes.and_then(|m| m.parse().ok()).unwrap_or(130);
+    // The hour begins with the program, and so no sooner than now.
+    let started = Instant::now();
     let (place, mut person) = recording("hours");
     let resident = person.resident;
     let began = Instant::now();
     let mut presses = vec![(90, 46), (30, 48), (5, 30)];
     let mut does = vec![(70, "pause"), (20, "pages"), (10, "pause")];
     let (mut pressed, mut at) = (0, Instant::now());
-    let (mut before, mut times) = (None, Vec::new());
+    let (mut before, mut times) = (Default::default(), Vec::new());
+    let mut copies = std::collections::BTreeMap::new();
     while began.elapsed() < seconds(minutes * 60) {
         pause(5000);
         let now = began.elapsed().as_secs() / 60;
@@ -412,18 +417,46 @@ fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
             all == pressed || at.elapsed() <= seconds(60),
             "{all} of {pressed}"
         );
-        if before.as_ref() != Some(&keys) {
-            times.push((began.elapsed().as_secs(), keys.clone()));
-            before = Some(keys);
+        // Nor is more of it in a copy than there was when that was made.
+        let all_copies = Copies(Folder::new(place.data("copies")));
+        for (number, _) in all_copies.all().unwrap() {
+            if copies.contains_key(&number) {
+                continue;
+            }
+            // It may be written just now.
+            let Ok((_, _, sum)) = all_copies.look(number) else {
+                continue;
+            };
+            let is_one = |of: &Keys| sum.keys == u128::from(of.values().sum::<u64>());
+            assert!(is_one(&before) || is_one(&keys), "{} in a copy", sum.keys);
+            assert!(!times.is_empty() || sum.keys == 0);
+            copies.insert(number, (started.elapsed().as_secs(), sum.keys));
         }
-        // Nor is any of it in the copy.
-        let copies = std::fs::read_dir(place.data("copies")).ok();
-        assert!(copies.is_none_or(|all| all.count() <= 2));
+        if before != keys {
+            times.push((started.elapsed().as_secs(), keys.clone()));
+            before = keys;
+        }
     }
     println!("after so many seconds the single keys were {times:?}");
     println!("{:.1} MB", private_working_set(resident));
-    let apart = times.windows(2).map(|t| t[1].0 - t[0].0);
-    assert!(apart.skip(1).all(|s| s >= 3590) && times.get(1).is_none_or(|t| t.0 >= 3590));
+    println!("the copies were made after so many seconds, with so many of them: {copies:?}");
+    assert!(minutes < 10 || !copies.is_empty());
+    let expected = [
+        Keys::from([(30, 50), (48, 50)]),
+        Keys::from([(30, 50), (46, 50), (48, 50)]),
+    ];
+    let hours = (minutes as usize / 60).min(2);
+    let saved: Vec<_> = times.iter().map(|(_, keys)| keys.clone()).collect();
+    assert_eq!(saved, expected[..hours]);
+    // Each an hour after the one before and no later than five minutes after that. It is seen a few seconds after it was done.
+    let mut last = 0;
+    for (at, _) in times {
+        assert!(
+            (last + 3590..=last + 3900).contains(&at),
+            "{at} after {last}"
+        );
+        last = at;
+    }
     quits(person.run(), resident);
     let (all, keys) = keys_in(&place.data("stats")).unwrap();
     println!("at the end {keys:?}");
@@ -550,9 +583,10 @@ fn ends_by_force(times: u32) {
     let mut before = 0;
     let mut most = 0;
     for n in 0..times {
-        let run = place.launch(&exe(), Some(true));
         let typed = || place.said("typed.txt").len();
+        // Nothing runs that could add to it.
         let first = typed();
+        let run = place.launch(&exe(), Some(true));
         until("a key", LONG, || (typed() > first).then_some(()));
         pause(250 + u64::from(n * 37 % 400));
         let resident = run.pid();
@@ -562,13 +596,13 @@ fn ends_by_force(times: u32) {
         let ended = activity_stats::trial::now();
         let typed = place.said("typed.txt");
         let keys = saved_keys(&place).unwrap_or(0) as usize;
-        // Each start may have lost the end of what was typed, and none of what was there before.
-        assert!(
-            keys >= before && keys <= typed.len(),
-            "{keys} of {}",
-            typed.len()
-        );
+        // Each start may have lost the end of what was typed in it, and none of what was there before. Nor is any there twice.
         let here = &typed[first..];
+        assert!(
+            (before..=before + here.len()).contains(&keys),
+            "{keys} after {before} and {}",
+            here.len()
+        );
         let lost = here.len().saturating_sub(keys - before);
         let of_lost = here[here.len() - lost..].first();
         let long = of_lost.map_or(0, |t| ended - t.parse::<u128>().unwrap()) / 1000;

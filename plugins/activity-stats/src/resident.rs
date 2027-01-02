@@ -38,6 +38,7 @@ pub use tray::{CLASS, ICON};
 const LAST: Duration = Duration::from_millis(400);
 
 /// As Windows has it.
+#[derive(Clone, Copy)]
 struct Windows;
 
 impl Time for Windows {
