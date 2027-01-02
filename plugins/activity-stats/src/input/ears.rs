@@ -44,8 +44,10 @@ const PASS: i64 = 250;
 const AGAIN: i64 = 30_000;
 /// After something was done it rests so long, as some mice say a thousand times a second and more that they moved.
 const REST_MS: i64 = 4;
-/// So long before a minute is over it is looked when each was done.
+/// So long before a minute is over it is looked when each was done, and before a quarter of an hour. An hour or a day may be over
+/// then, wherever the person is, and nothing is to be counted in the wrong one even when the computer hardly gets on.
 const NEAR: i64 = 50;
+const NEAR_HOUR: i64 = 2_000;
 /// When more than that went by since the last look the computer slept.
 const ASLEEP: i64 = 5_000;
 
@@ -282,6 +284,8 @@ trait Desk {
     fn reads(&mut self) -> Vec<RAWINPUT>;
     /// The same of what was done until `now`, with when that was, in milliseconds since the computer is on.
     fn reads_with_times(&mut self, now: i64) -> Vec<(i64, RAWINPUT)>;
+    /// When something was last done, whether it was read or not.
+    fn last_done(&self, now: i64) -> i64;
     /// Where the pointer is.
     fn pointer(&self) -> Option<(i32, i32)>;
     /// See [`is_own_desktop`].
@@ -347,6 +351,10 @@ impl Desk for Windows {
             }
         }
         all
+    }
+
+    fn last_done(&self, now: i64) -> i64 {
+        last_done(now)
     }
 
     fn pointer(&self) -> Option<(i32, i32)> {
@@ -713,7 +721,8 @@ impl<T: Time, D: Desk> Thread<T, D> {
     fn reads(&mut self) {
         let now = self.time.now();
         let minute = |of: Clocks| of.shown.div_euclid(60_000);
-        let is_soon_over = now.clocks.shown.rem_euclid(60_000) >= 60_000 - NEAR;
+        let is_near = |end: i64, near: i64| now.clocks.shown.rem_euclid(end) >= end - near;
+        let is_soon_over = is_near(60_000, NEAR) || is_near(15 * 60_000, NEAR_HOUR);
         // Only then it matters when each was done.
         let (all, end) = if self.is_to_end().is_some()
             || is_soon_over
@@ -730,9 +739,12 @@ impl<T: Time, D: Desk> Thread<T, D> {
                 // Some of it may be from after that, and nobody can tell which.
                 return;
             }
-            // It took long when another minute has begun, and then most of it is from that time.
-            let is_same = minute(read) == minute(now.clocks);
-            let on = if is_same { now.clocks.on } else { read.on };
+            // When another minute has begun it was stuck in the middle of that. All of it is from before if the last that was
+            // done is. Otherwise nobody can tell what is, and it is of the time when it was read.
+            let last = self.desk.last_done(read.on);
+            let shown = read.shown - (read.on - last);
+            let is_before = shown.div_euclid(60_000) <= minute(now.clocks);
+            let on = if is_before { now.clocks.on } else { read.on };
             (all.into_iter().map(|it| (on, it)).collect(), None)
         };
         self.read = now.clocks;
@@ -1142,6 +1154,8 @@ mod tests {
         clock: Clock,
         all: Rc<RefCell<Vec<(i64, RAWINPUT)>>>,
         is_own: Rc<Cell<bool>>,
+        /// When something was last done.
+        last: Rc<Cell<Option<i64>>>,
         /// Done once, while it reads.
         meanwhile: Rc<RefCell<Option<Once>>>,
     }
@@ -1160,6 +1174,10 @@ mod tests {
                 what();
             }
             self.all.take()
+        }
+
+        fn last_done(&self, now: i64) -> i64 {
+            self.last.get().unwrap_or(now)
         }
 
         fn pointer(&self) -> Option<(i32, i32)> {
@@ -1203,6 +1221,14 @@ mod tests {
                 desk,
                 passed,
             }
+        }
+
+        /// Five seconds before that, when it reads many at a time.
+        fn long_before() -> Trial {
+            let mut trial = Trial::new();
+            trial.clock.1.set(-5_000);
+            trial.thread.read = trial.clock.now().clocks;
+            trial
         }
 
         fn goes(&self, by: i64) {
@@ -1365,7 +1391,7 @@ mod tests {
     #[test]
     fn what_is_read_while_it_is_asked_to_stop_is_not_mixed_up() {
         for (takes, many) in [(0, 0), (5, 0), (-1, 1)] {
-            let mut trial = Trial::new();
+            let mut trial = Trial::long_before();
             trial.goes(10);
             trial.presses();
             let (clock, shared) = (trial.clock.clone(), trial.thread.shared.clone());
@@ -1378,7 +1404,7 @@ mod tests {
             *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
             trial.thread.turns(true);
             trial.stops();
-            assert_eq!(trial.passed(), [(0, 1, 10)][..many], "{takes}");
+            assert_eq!(trial.passed(), [(0, 1, 10 - 5_000)][..many], "{takes}");
         }
     }
 
@@ -1407,17 +1433,22 @@ mod tests {
 
     /// It began to read on one day, and was stuck in the middle of that until the next.
     #[test]
-    fn what_takes_until_the_next_day_is_of_that() {
-        let mut trial = Trial::new();
-        trial.goes(10);
-        trial.presses();
-        let clock = trial.clock.clone();
-        let what = move || clock.0.set(clock.0.get() + 1_000);
-        *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
-        trial.thread.turns(true);
-        trial.goes(PASS);
-        trial.thread.turns(false);
-        assert_eq!(trial.passed(), [(1, 1, 1_010)]);
+    fn what_takes_until_the_next_day_is_of_when_it_was() {
+        for (later, day) in [(0, 0), (1_000, 1)] {
+            let mut trial = Trial::long_before();
+            trial.goes(10);
+            trial.presses();
+            let last = trial.clock.now().clocks.on + later * 6;
+            trial.desk.last.set(Some(last));
+            let clock = trial.clock.clone();
+            let what = move || clock.0.set(clock.0.get() + 6_000);
+            *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
+            trial.thread.turns(true);
+            trial.goes(PASS);
+            trial.thread.turns(false);
+            let passed = trial.passed();
+            assert_eq!((passed.len(), passed[0].0, passed[0].1), (1, day, 1));
+        }
     }
 
     /// It was stuck from one day to the next. What was done meanwhile is of when it was, and not of when it is read.
