@@ -55,17 +55,17 @@ const WAKE: u32 = WM_APP + 1;
 
 enum Order {
     Starts,
-    /// At that moment, in milliseconds since the computer is on.
-    Stops(i64),
+    /// At that moment.
+    Stops(Times),
     /// What is to be done when all that was counted has been passed on.
     Then(Box<dyn FnOnce() + Send>),
 }
 
 /// What both sides know, also while the thread does not answer.
 struct Shared {
-    /// When it was asked to stop and has not done so yet. Nothing is counted while this is held by somebody else: what is
-    /// counted was done before whatever moment comes into it next.
-    stops: Mutex<VecDeque<i64>>,
+    /// When it was asked to stop and has not done so yet. Each moment is taken while this is held, so what was read before
+    /// somebody looked here was done before whatever comes into it next.
+    stops: Mutex<VecDeque<Times>>,
     /// What was done since then, by what the computer shows, may not have been passed on. [`NEVER`] when it does not record.
     since: AtomicI64,
 }
@@ -80,7 +80,7 @@ impl Shared {
         })
     }
 
-    fn stops(&self) -> MutexGuard<'_, VecDeque<i64>> {
+    fn stops(&self) -> MutexGuard<'_, VecDeque<Times>> {
         // The numbers are as they should be, whatever went wrong while somebody had them.
         self.stops.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -141,8 +141,8 @@ impl Ears {
     pub fn stops(&self) -> Times {
         let mut stops = self.shared.stops();
         let at = (self.now)();
-        stops.push_back(at.clocks.on);
-        self.orders(Order::Stops(at.clocks.on));
+        stops.push_back(at);
+        self.orders(Order::Stops(at));
         at
     }
 
@@ -342,7 +342,7 @@ struct Thread<T, D> {
     orders: Receiver<Order>,
     shared: Arc<Shared>,
     /// While it stops, when it was to.
-    end: Option<i64>,
+    end: Option<Times>,
     /// What was done before is in the batch, or passed on.
     read: Clocks,
     counter: Counter,
@@ -676,18 +676,19 @@ impl<T: Time, D: Desk> Thread<T, D> {
         };
         let is_mouse = |(_, it): &(i64, RAWINPUT)| it.header.dwType == RIM_TYPEMOUSE.0;
         let pointer = all.iter().any(is_mouse).then(|| self.desk.pointer());
-        let shared = self.shared.clone();
-        // As long as it is held nobody asks to stop.
-        let stops = shared.stops();
-        let end = self.end.or(stops.front().copied());
+        // Who asks it to stop from now on does so after all that was read, and waits for nothing of what follows.
+        let asked = self.shared.stops().front().copied();
+        let end = self.end.or(asked);
+        // The clock may have been set since it was asked to.
+        let by = end.unwrap_or(now);
         let mut has_moved = false;
         for (on, it) in all {
             // Of what was done in the same moment nobody knows whether it was before.
-            if end.is_some_and(|end| on >= end) {
+            if end.is_some_and(|end| on >= end.clocks.on) {
                 continue;
             }
-            let ago = now.clocks.on - on;
-            let (shown, awake) = (now.clocks.shown - ago, now.awake - ago);
+            let ago = by.clocks.on - on;
+            let (shown, awake) = (by.clocks.shown - ago, by.awake - ago);
             self.belongs(Times {
                 clocks: Clocks { shown, on },
                 awake,
@@ -1050,14 +1051,15 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Clock(Rc<Cell<i64>>);
+    struct Clock(Rc<Cell<i64>>, Rc<Cell<i64>>);
 
     /// A tenth of a second before midnight, where the person is.
     const START: i64 = 20_001 * 24 * 60 * 60_000 - 100;
 
     impl Time for Clock {
         fn now(&self) -> Times {
-            let (shown, on) = (START + self.0.get(), 1_000_000 + self.0.get());
+            let on = self.0.get();
+            let (shown, on) = (START + on + self.1.get(), 1_000_000 + on);
             Times {
                 clocks: Clocks { shown, on },
                 awake: on,
@@ -1154,8 +1156,7 @@ mod tests {
         }
 
         fn is_asked_to_stop(&self) {
-            let at = self.clock.now().clocks.on;
-            self.thread.shared.stops().push_back(at);
+            self.thread.shared.stops().push_back(self.clock.now());
         }
 
         fn stops(&mut self) {
@@ -1238,6 +1239,8 @@ mod tests {
             trial.presses();
             trial.goes(later);
             trial.presses();
+            // And somebody sets the clock.
+            trial.clock.1.set(60 * 60_000);
             (0..turns).for_each(|_| trial.thread.turns(true));
             trial.stops();
             assert_eq!(trial.passed(), [(0, 2, 50), (1, 1, 150)]);
@@ -1245,6 +1248,45 @@ mod tests {
             assert!(trial.desk.all.borrow().is_empty());
             assert_eq!(trial.since(), None);
         }
+    }
+
+    /// The thread is stuck for a second. Whoever asks it to stop, and to have all saved, does not wait for it. When it goes on
+    /// what was counted is passed on first, with a time before the end, and only then it is asked to save that.
+    #[test]
+    fn what_is_asked_while_it_is_stuck_is_done_in_its_order() {
+        let mut trial = Trial::new();
+        let (to, orders) = channel();
+        trial.thread.orders = orders;
+        trial.presses();
+        trial.thread.turns(true);
+        trial.goes(20);
+        let now = trial.clock.now();
+        let ears = Ears {
+            orders: to,
+            shared: trial.thread.shared.clone(),
+            now: Arc::new(move || now),
+            thread: 0,
+        };
+        let end = ears.stops();
+        assert_eq!(end, now);
+        let (saves, is_saved) = channel();
+        assert!(ears.then(move || saves.send(()).unwrap()));
+        // Who cannot wait for it knows what may be missing.
+        assert_eq!(ears.finish(), Some(START));
+        assert!(is_saved.try_recv().is_err() && trial.passed.borrow().is_empty());
+        trial.goes(1_000);
+        trial.presses();
+        while let Ok(order) = trial.thread.orders.try_recv() {
+            let is_last = matches!(order, Order::Then(_));
+            trial.thread.does(order);
+            let passed = trial.passed.borrow();
+            assert!(passed.len() == 1 && passed[0].1.clocks.on < end.clocks.on);
+            assert_eq!(is_saved.try_recv().is_ok(), is_last);
+            if is_last {
+                break;
+            }
+        }
+        assert_eq!(trial.passed(), [(0, 1, 0)]);
     }
 
     /// What was read already when it is asked to stop was done before, and the rest was not.
@@ -1257,7 +1299,7 @@ mod tests {
             let (clock, shared) = (trial.clock.clone(), trial.thread.shared.clone());
             let what = move || {
                 clock.0.set(clock.0.get() + i64::from(is_before));
-                shared.stops().push_back(clock.now().clocks.on);
+                shared.stops().push_back(clock.now());
             };
             *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
             trial.thread.turns(true);

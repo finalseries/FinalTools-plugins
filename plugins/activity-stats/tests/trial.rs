@@ -594,7 +594,11 @@ fn what_is_ended_again_and_again_has_all_of_it() {
         quits(&mut run, resident);
         is_gone_in(resident, seconds(5));
         let (all, keys) = keys_in(&place.data("stats")).unwrap();
-        assert_eq!((all, keys.values().sum()), (u128::from(n * 10), n * 10));
+        // On a computer with too much to do it may take longer than FinalTools waits, and then it says so.
+        let run = place.read("run.json").unwrap_or_default();
+        let run = String::from_utf8_lossy(&run);
+        let expected = (u128::from(n * 10), n * 10);
+        assert_eq!((all, keys.values().sum()), expected, "{n}: {run}");
         let files = files(&place, "stats").len();
         assert!(files <= 4, "{files} files");
     }
