@@ -563,3 +563,20 @@ fn a_program_that_waits_has_no_say_in_what_an_api_was_asked() {
     desk.enter();
     assert_eq!(desk.questions().len(), 1);
 }
+
+#[test]
+fn a_program_made_ready_while_an_api_is_at_it_does_not_answer_for_it() {
+    let mut desk = claude();
+    desk.settings();
+    desk.set("key.gemini", Value::Text("AIzaSy0123456789".into()));
+    desk.set("by", Value::Chosen("key.gemini".into()));
+    desk.text(SENTENCE);
+    desk.enter();
+    assert!(!desk.actions()[0].enabled);
+    // The program is started for the next time, and has nothing to say of this one.
+    desk.set("by", Value::Chosen("program.claude".into()));
+    assert!(desk.told(Told::Done));
+    assert!(!desk.told(Told::Lost(Lost::Ended)));
+    desk.set("by", Value::Chosen("key.gemini".into()));
+    assert!(!desk.actions()[0].enabled, "the API is still at it");
+}

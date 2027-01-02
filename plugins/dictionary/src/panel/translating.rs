@@ -424,8 +424,12 @@ impl Panel {
         let Some(who) = line.filter(|l| l.number == number).map(|l| l.who) else {
             return false;
         };
+        // What an API was asked meanwhile is none of its business.
+        let own = |r: &Running| r.by == By::Program(who);
+        let asked = self.talk.running.as_ref().is_some_and(own);
         match told {
             Told::Ready(_) | Told::Looking => return true,
+            Told::Words(_) | Told::Done | Told::Cut if !asked => return true,
             Told::Words(words) => {
                 if let Some(running) = &mut self.talk.running {
                     running.said.push_str(&words);
@@ -441,7 +445,7 @@ impl Panel {
                     self.save();
                 }
                 // Nobody has waited for it yet: another is ready in its place, or Enter says what is wrong.
-                match self.talk.running.take() {
+                match self.talk.running.take_if(|r| own(r)) {
                     Some(Running { ask, by, .. }) => {
                         // It is the one that was asked that failed, whoever would be the next.
                         self.talk.instead = Some(by);
