@@ -30,6 +30,36 @@ pub fn has_drive(letter: char) -> bool {
     number < 26 && all & 1 << number != 0
 }
 
+/// What runs now: what its program is called, in small letters, and the number of what started it.
+pub fn processes() -> Vec<(String, u32)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut found = Vec::new();
+    // SAFETY: what is made is closed, and the entry is as large as it says.
+    unsafe {
+        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return found;
+        };
+        let mut one = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut there = Process32FirstW(all, &mut one).is_ok();
+        while there {
+            let name = one.szExeFile.split(|c| *c == 0).next().unwrap_or_default();
+            let name = String::from_utf16_lossy(name).to_lowercase();
+            found.push((name, one.th32ParentProcessID));
+            there = Process32NextW(all, &mut one).is_ok();
+        }
+        let _ = CloseHandle(all);
+    }
+    found
+}
+
+/// Whether a program of this name runs, which is in small letters.
+pub fn runs(program: &str) -> bool {
+    processes().iter().any(|(name, _)| name == program)
+}
+
 fn prefix(place: &Path) -> Option<std::path::Prefix<'_>> {
     match place.components().next() {
         Some(std::path::Component::Prefix(on)) => Some(on.kind()),

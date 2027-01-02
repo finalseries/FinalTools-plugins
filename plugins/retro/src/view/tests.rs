@@ -22,6 +22,7 @@ use crate::link::{Link, Offer};
 use crate::picture::dusk;
 use crate::play::{From, Order, Play};
 use crate::setup::Setup;
+use crate::share::Who;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
 
@@ -1260,6 +1261,7 @@ fn friend(own: &Temporary, link: Link) -> Play {
         path,
         from: From::Start,
         folder: Folder::new(&own.0.join("friend")),
+        others: Default::default(),
         link: Some(link),
     };
     Play::new(order, 0, || Some(Held::default()))
@@ -1571,4 +1573,142 @@ fn what_was_not_written_is_said_before_why_it_ended(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(500));
     person.until(|b| b.page == Page::Wall);
     assert!(person.is(|b| reads(b, "没能写下进度")));
+}
+
+/// An EmuDeck whose RetroArch may have saves, and where it has that of this game.
+fn deck_with_saves(own: &Temporary, name: &str) -> (EmuDeck, PathBuf) {
+    let saves = own.0.join("saves/retroarch/saves");
+    fs::create_dir_all(&saves).unwrap();
+    let deck = EmuDeck {
+        saves: Some(own.0.join("saves")),
+        ..crate::esde::tests::bare_deck(own)
+    };
+    (deck, saves.join(format!("{name}.srm")))
+}
+
+fn a_save(byte: u8) -> Vec<u8> {
+    let mut save = vec![0xff; 0x8000];
+    save[0] = byte;
+    save
+}
+
+#[gpui::test]
+fn a_game_goes_on_from_what_another_emulator_saved(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (deck, theirs) = deck_with_saves(&own, "Two");
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    fs::write(place.join("Two.gba"), tiny::gba()).unwrap();
+    fs::write(&theirs, a_save(40)).unwrap();
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.gives(place);
+    let id = person.is(|b| b.games[0].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+
+    // It was never played here, and begins with theirs. The game counts how often it was switched on.
+    person.press("enter");
+    person.plays();
+    assert!(person.reads("RetroArch 里的进度"));
+    person.press("escape");
+    assert_eq!(fs::read(&theirs).unwrap()[0], 41);
+
+    // It was left here, and they went on since: what was left becomes a spot.
+    fs::write(&theirs, a_save(70)).unwrap();
+    person.press("enter");
+    person.until(|b| b.page == Page::Play);
+    person.plays();
+    assert!(person.reads("原来停下的地方在「存档」里"));
+    person.press("escape");
+    assert_eq!(folder.save(&id).unwrap()[0], 71);
+    assert_eq!(fs::read(&theirs).unwrap()[0], 71);
+    assert_eq!(folder.read().games[&id].spots.len(), 1);
+    // And from now on it goes on from where it was left here.
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    assert_eq!(folder.save(&id).unwrap()[0], 71);
+}
+
+#[gpui::test]
+fn the_person_says_which_save_it_is(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (deck, theirs) = deck_with_saves(&own, "Two");
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    fs::write(place.join("Two.gba"), tiny::gba()).unwrap();
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.gives(place);
+    let id = person.is(|b| b.games[0].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    // Both went on.
+    folder.put_save(&id, &a_save(9)).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(&theirs, a_save(50)).unwrap();
+    let asks = |person: &mut Person| {
+        person.press("enter");
+        person.until(|b| b.page == Page::Which);
+        assert!(person.is(|b| b.session.is_none()));
+    };
+    asks(&mut person);
+    // Nothing happens to either until it is said.
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    assert_eq!(folder.save(&id).unwrap()[0], 9);
+    asks(&mut person);
+    // Theirs is the newer one and comes first. The one from here:
+    person.press("right");
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    assert_eq!(folder.save(&id).unwrap()[0], 9);
+    assert_eq!(fs::read(&theirs).unwrap()[0], 9);
+    let lost = || {
+        let all = fs::read_dir(folder.backups().join("Two")).unwrap();
+        let names = all.map(|f| f.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.contains("没选的")).count()
+    };
+    assert_eq!(lost(), 1);
+
+    folder.put_save(&id, &a_save(10)).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(&theirs, a_save(60)).unwrap();
+    asks(&mut person);
+    for (side, whose) in [(1., None), (-1., Some(Who::RetroArch))] {
+        person.click(LARGE.0 / 2. + side * 124., LARGE.1 / 2. + 50.);
+        assert_eq!(person.is(|b| b.which_is_picked()), whose);
+    }
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    assert_eq!(folder.save(&id).unwrap()[0], 61);
+    assert_eq!(lost(), 2);
+}
+
+#[gpui::test]
+fn a_room_is_opened_with_the_save_that_is_wanted(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let (mut person, id) = for_two(&own, cx);
+    let folder = Folder::new(&own.0.join("own"));
+    // What the person put into the folder that they can open.
+    let open = folder.saves().join("Two.sav");
+    assert!(open.is_file());
+    folder.put_save(&id, &a_save(9)).unwrap();
+    fs::write(&open, a_save(50)).unwrap();
+    person.press("enter");
+    assert_eq!(person.is(|b| b.page), Page::Which);
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Link);
+    person.press("enter");
+    let first = person.is(|b| b.which_is_picked());
+    if first.is_none() {
+        person.press("right");
+    }
+    person.press("enter");
+    person.until(|b| b.code().is_some());
+    assert_eq!(folder.save(&id).unwrap()[0], 50);
+    assert_eq!(folder.read().games[&id].spots.len(), 1);
+    assert_eq!(folder.left(&id).unwrap(), None);
 }

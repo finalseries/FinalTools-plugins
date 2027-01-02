@@ -26,6 +26,7 @@ mod picture;
 mod play;
 mod settings;
 mod setup;
+mod share;
 mod sort;
 #[allow(unsafe_code)]
 mod sound;
@@ -57,6 +58,7 @@ mod plugin {
     use crate::looks::Looks;
     use crate::settings::{self, Now, Wish};
     use crate::setup::Setup;
+    use crate::share::{Found, Others};
     use crate::{esde, library, win};
 
     /// Whether a window to choose a folder in is open. One is enough.
@@ -94,10 +96,21 @@ mod plugin {
             Looks::of(folder, games, own.or_else(|| esde::theme(&program)))
         });
         *LOOKS.lock().unwrap_or_else(PoisonError::into_inner) = looks;
+        let found = Others::of(setup).found().clone();
+        *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+    }
+
+    /// The emulators of this computer, as they were when the settings were opened.
+    static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+
+    fn found() -> Found {
+        let found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+        found.clone().unwrap_or_default()
     }
 
     fn page(folder: &Folder) -> Page {
         let now = Now {
+            found: found(),
             looks: LOOKS.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             asks: ASKS.load(Ordering::Acquire),
             turned: TURNED.load(Ordering::Relaxed),
@@ -181,7 +194,7 @@ mod plugin {
             if let Some(front) = settings::front(id, &value) {
                 return Ok(folder.set_front(front).map_err(|_| CANNOT)?);
             }
-            let wish = settings::wish(id, &folder, &Setup::here(&folder));
+            let wish = settings::wish(id, &folder, &Setup::here(&folder), &found());
             match wish.ok_or(tr!(
                 "这个文件夹已经不在列表里了",
                 "This folder is no longer in the list"
@@ -198,6 +211,10 @@ mod plugin {
                     open(&made)?;
                 }
                 Wish::Open(place) => open(&place)?,
+                Wish::Saves(place) => {
+                    std::fs::create_dir_all(&place).map_err(|_| CANNOT)?;
+                    open(&place)?;
+                }
                 Wish::Forget(place) => {
                     let done = folder.forget_place(&place);
                     done.map_err(|_| CANNOT)?;

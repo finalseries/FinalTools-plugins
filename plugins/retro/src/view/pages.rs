@@ -90,6 +90,7 @@ impl Render for Board {
             Page::Sort => self.sort_page(cx),
             Page::Needs => self.needs_page(cx),
             Page::Link => self.link_page(cx),
+            Page::Which => self.which_page(window, cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -1064,21 +1065,24 @@ impl Board {
                     .gap(px(22.))
                     .children(all),
             )
-            .child(
-                div()
-                    .absolute()
-                    .w_full()
-                    .bottom(px(111.))
-                    .text_center()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(gpui::white().opacity(0.45))
-                    .child(tr!(
-                        "「真机样子」的图由 mezzb 绘制，来自 libretro，CC BY 4.0",
-                        "“Photo” artwork by mezzb, from libretro, CC BY 4.0"
-                    )),
-            )
+            .child(Self::small_print(tr!(
+                "「真机样子」的图由 mezzb 绘制，来自 libretro，CC BY 4.0",
+                "“Photo” artwork by mezzb, from libretro, CC BY 4.0"
+            )))
             .into_any_element()
+    }
+
+    /// Under what is chosen from while the game stands.
+    fn small_print(words: &'static str) -> Div {
+        div()
+            .absolute()
+            .w_full()
+            .bottom(px(111.))
+            .text_center()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(gpui::white().opacity(0.45))
+            .child(words)
     }
 
     /// The moments that were kept, the newest first.
@@ -1088,7 +1092,11 @@ impl Board {
             .items_end()
             .justify_center()
             .gap(px(16.))
-            .pb(px(118.));
+            .pb(px(140.));
+        let about = Self::small_print(tr!(
+            "这里的存档只能在这里用。想换 RetroArch 等模拟器接着玩，先在游戏里存一次",
+            "These saves only work here. To continue in RetroArch or another emulator, save in the game first"
+        ));
         let Some(game) = self.game() else {
             return row.into_any_element();
         };
@@ -1104,6 +1112,7 @@ impl Board {
                 .pb(px(150.))
                 .text_size(px(16.))
                 .child(words)
+                .child(about)
                 .into_any_element();
         }
         let scale = window.scale_factor();
@@ -1192,7 +1201,8 @@ impl Board {
                     ),
             );
         }
-        row.gap(px(gap)).children(tiles).into_any_element()
+        let row = row.gap(px(gap)).children(tiles);
+        row.child(about).into_any_element()
     }
 
     fn keys_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
