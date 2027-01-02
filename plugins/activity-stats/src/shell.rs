@@ -302,7 +302,6 @@ impl Shell {
                 // Now: the process may be ended as soon as this returns.
                 News::SessionEnds => leaving.finish(),
                 News::Look => to.send(Letter::News(news)),
-                News::SessionStays | News::Minimized(_) => {}
             });
         }
         let this = cx.weak_entity();

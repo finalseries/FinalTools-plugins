@@ -544,10 +544,6 @@ pub struct Contrast {
     pub text: u32,
     pub highlight: u32,
     pub on_highlight: u32,
-    pub link: u32,
-    pub gray: u32,
-    pub button: u32,
-    pub on_button: u32,
 }
 
 /// How the person has set Windows to look.
@@ -640,10 +636,6 @@ fn contrast() -> Option<Contrast> {
         text: color(COLOR_WINDOWTEXT),
         highlight: color(COLOR_HIGHLIGHT),
         on_highlight: color(COLOR_HIGHLIGHTTEXT),
-        link: color(COLOR_HOTLIGHT),
-        gray: color(COLOR_GRAYTEXT),
-        button: color(COLOR_BTNFACE),
-        on_button: color(COLOR_BTNTEXT),
     })
 }
 
@@ -654,10 +646,6 @@ pub enum News {
     Look,
     /// The person signs out or turns the computer off. The program may be ended when this returns.
     SessionEnds,
-    /// Another program had that called off.
-    SessionStays,
-    /// Whether the window is only in the task bar. Said again whenever its size changes.
-    Minimized(bool),
 }
 
 type Listener = Box<dyn Fn(News)>;
@@ -680,8 +668,6 @@ pub fn listen(window: HWND, listener: impl Fn(News) + 'static) {
                 listener(News::SessionEnds);
                 return LRESULT(1);
             }
-            WM_ENDSESSION if w.0 == 0 => listener(News::SessionStays),
-            WM_SIZE => listener(News::Minimized(w.0 == SIZE_MINIMIZED as usize)),
             WM_PAINT => rest_if_minimized(window),
             _ => {}
         }

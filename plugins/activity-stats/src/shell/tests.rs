@@ -181,6 +181,26 @@ fn the_first_page_asks_and_takes_either_answer(cx: &mut TestAppContext) {
     press(&shell, cx, "page-privacy");
     press(&shell, cx, "page-overview");
     tab_to(&shell, cx, "start");
+    // What was last chosen counts, wherever that was.
+    press(&shell, cx, "page-settings");
+    press(&shell, cx, "with-host");
+    let on = stage.said();
+    press(&shell, cx, "page-overview");
+    press(&shell, cx, "start");
+    let ToResident::WithHost(with_host) = on[0] else {
+        panic!("{on:?}");
+    };
+    assert_eq!(stage.said(), [ToResident::Start { with_host }]);
+    let mut now = first;
+    now.settings.with_host = with_host;
+    tell(&shell, cx, now);
+    press(&shell, cx, "page-settings");
+    press(&shell, cx, "with-host");
+    press(&shell, cx, "page-overview");
+    stage.said();
+    press(&shell, cx, "start");
+    let with_host = !with_host;
+    assert_eq!(stage.said(), [ToResident::Start { with_host }]);
 }
 
 #[gpui::test]

@@ -210,10 +210,6 @@ mod tests {
             text: 0xffffff,
             highlight: 0x1aebff,
             on_highlight: 0,
-            link: 0xffff00,
-            gray: 0x3ff23f,
-            button: 0,
-            on_button: 0xffffff,
         };
         look.contrast = Some(contrast);
         for choice in 0..3 {

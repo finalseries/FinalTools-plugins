@@ -494,12 +494,12 @@ impl Render for Farewell {
         self.follow(window);
         let (inside, buttons) = match self.step.clone() {
             Step::Asking => {
-                // It is what the person came for: only what cannot be taken back stands out as such.
-                let (label, kind) = match self.deletes {
-                    true => (words::REMOVE_GOES_ON, Kind::Main),
-                    false => (words::REMOVE, Kind::Main),
+                // Nothing is deleted by it yet: where that was chosen it is asked once more.
+                let label = match self.deletes {
+                    true => words::REMOVE_GOES_ON,
+                    false => words::REMOVE,
                 };
-                let remove = self.control(REMOVE, label, kind, cx, Farewell::remove);
+                let remove = self.control(REMOVE, label, Kind::Main, cx, Farewell::remove);
                 (self.asking(cx), vec![self.cancel(cx), remove])
             }
             Step::Sure => {

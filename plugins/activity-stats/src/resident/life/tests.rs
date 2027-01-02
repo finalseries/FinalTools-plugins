@@ -6,6 +6,8 @@ struct Fake {
     clock: i64,
     no_icon: bool,
     no_window: bool,
+    /// Windows does not take what the person is to be told.
+    tells_nothing: bool,
     face: Option<Face>,
     started: Vec<Hello>,
     said: Vec<ToWindow>,
@@ -34,7 +36,7 @@ impl Hands for Fake {
     }
     fn tells(&mut self, notice: Notice) -> bool {
         self.told.push(notice);
-        true
+        !self.tells_nothing
     }
     fn writes(&mut self, job: Job) {
         let text = String::from_utf8(job.bytes).unwrap();
@@ -285,6 +287,46 @@ fn a_state_that_cannot_be_read_is_paused_until_the_person_decides() {
     }
 }
 
+/// AS-EDGE-110: a window that is opened and closed again is no decision, and the next start asks as this one did.
+#[test]
+fn to_look_at_a_state_that_cannot_be_read_decides_nothing() {
+    let mut trial = Trial::open(
+        Kept {
+            consent: Read::Unread,
+            ..kept(State::Recording)
+        },
+        Some(true),
+    );
+    trial.closes();
+    trial.written(Ok(()));
+    assert!(trial.life.hands.told.contains(&Notice::GoesOn));
+    assert!(!trial.life.hands.jobs.iter().any(|j| j.0 == File::State));
+    assert_eq!(trial.life.now().problems, [Problem::StateUnread]);
+    trial.take(Event::Icon(Press::Switch(State::Paused)));
+    assert_eq!(trial.last(File::State)["told_staying"], true);
+}
+
+/// What the person cannot be told is not written down as told, and not written again and again either.
+#[test]
+fn a_notice_that_windows_does_not_take_is_no_reason_to_write() {
+    let mut consent = kept(State::Recording);
+    consent.consent = Read::Value(Consent {
+        state: State::Recording,
+        told_staying: false,
+        asked_to_stay: true,
+    });
+    let mut trial = Trial::open(consent, Some(true));
+    trial.life.hands.tells_nothing = true;
+    trial.closes();
+    for _ in 0..5 {
+        trial.written(Ok(()));
+    }
+    assert!(!trial.life.hands.jobs.iter().any(|j| j.0 == File::State));
+    trial.life.hands.tells_nothing = false;
+    trial.passes(BEAT);
+    assert_eq!(trial.last(File::State)["told_staying"], true);
+}
+
 /// AS-EDGE-111
 #[test]
 fn a_pause_that_cannot_be_kept_counts_at_once_and_is_tried_again() {
@@ -337,9 +379,16 @@ fn the_person_is_told_of_a_problem_once_a_day() {
         Some(true),
         true,
     );
-    again.life.run.told = vec![(Problem::NotSaved, again.life.hands.clock)];
     again.written(Err(Failure::Full));
     assert!(again.life.hands.told.is_empty());
+    // Nor is it forgotten for that it took a moment to show. Once it is known to be over, it is.
+    again.passes(RETRY);
+    again.written(Ok(()));
+    assert!(again.life.run.told.is_empty());
+    assert!(again.last(File::Run)["told"].as_array().unwrap().is_empty());
+    again.passes(BEAT);
+    again.written(Err(Failure::Full));
+    assert_eq!(again.life.hands.told, [told]);
     fails(&mut trial, 24 * 360);
     assert_eq!(trial.life.hands.told, [told, told]);
     // Once it is over and comes again it is a new one.

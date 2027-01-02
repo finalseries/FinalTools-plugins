@@ -287,6 +287,7 @@ fn work(
     tell: impl Fn(File, u64, Result<(), Failure>),
 ) {
     let mut waiting: Vec<Ask> = Vec::new();
+    let mut written: Vec<File> = Vec::new();
     loop {
         if waiting.is_empty() {
             match asks.recv() {
@@ -302,8 +303,13 @@ fn work(
                 if waiting
                     .iter()
                     .any(|a| matches!(a, Ask::Write(later) if later.file == job.file)) => {}
-            Ask::Write(job) => {
+            Ask::Write(mut job) => {
+                // What is there by now is this program's own, though who asked may not have heard of it yet.
+                job.sets_aside &= !written.contains(&job.file);
                 let done = write(folder, mark, &job);
+                if done.is_ok() && !written.contains(&job.file) {
+                    written.push(job.file);
+                }
                 tell(job.file, job.number, done.map_err(Failure::from));
             }
         }
@@ -446,6 +452,27 @@ mod tests {
             assert_eq!(read, Read::Value(agreed(State::Recording)));
         }
         assert!(!is_own("unread-01-state.json") && !is_own("unread-1-other.json"));
+    }
+
+    #[test]
+    fn what_was_written_meanwhile_is_not_put_aside() {
+        let temp = Temp::new();
+        std::fs::write(temp.0.join(STATE), "{").unwrap();
+        let (to, done) = channel();
+        let keeper = Keeper::start(Folder::new(&temp.0), temp.0.join("m"), move |_, n, d| {
+            to.send((n, d)).unwrap();
+        });
+        for n in [1, 2] {
+            keeper.write(Job {
+                sets_aside: true,
+                ..job(File::State, n, format!("{n}").as_bytes())
+            });
+            let long = Duration::from_secs(10);
+            assert_eq!(done.recv_timeout(long).unwrap(), (n, Ok(())));
+        }
+        assert_eq!(std::fs::read(temp.0.join(STATE)).unwrap(), b"2");
+        assert_eq!(std::fs::read(temp.0.join(aside(STATE, 1))).unwrap(), b"{");
+        assert!(!temp.0.join(aside(STATE, 2)).exists());
     }
 
     #[test]

@@ -136,6 +136,8 @@ pub struct Life<H> {
     told: Now,
     consent: Consent,
     run: Run,
+    /// What was last written of `run.told`.
+    kept_told: Vec<(Problem, i64)>,
     slots: [Slot; 3],
     beat: Instant,
     /// Until when FinalTools is waited for.
@@ -214,7 +216,11 @@ impl<H: Hands> Life<H> {
                 recorded: consent.state == State::Recording,
             }),
         };
-        let told = kept.run.value().map(|r| r.told).unwrap_or_default();
+        let mut told = kept.run.value().map(|r| r.told).unwrap_or_default();
+        // Whether there are these is known by now. Of the others it shows later.
+        told.retain(|(p, _)| {
+            problems.contains(p) || !matches!(p, Problem::StateUnread | Problem::SettingsUnread)
+        });
         let now = Now {
             state: consent.state,
             welcome: !kept.installed,
@@ -234,6 +240,7 @@ impl<H: Hands> Life<H> {
                 told,
                 ..Run::default()
             },
+            kept_told: Vec::new(),
             slots,
             beat: at,
             answer: None,
@@ -453,8 +460,10 @@ impl<H: Hands> Life<H> {
         }
     }
 
+    /// It is known not to be there: when it comes again it is a new one, and told of.
     fn over_with(&mut self, problem: Problem) {
         self.now.problems.retain(|p| *p != problem);
+        self.run.told.retain(|(p, _)| *p != problem);
     }
 
     /// Has the file written with how things are now.
@@ -471,6 +480,7 @@ impl<H: Hands> Life<H> {
             File::Run => {
                 self.run.alive = minute(self.hands.clock());
                 self.run.recorded = self.now.state == State::Recording;
+                self.kept_told.clone_from(&self.run.told);
                 bytes(&self.run)
             }
         };
@@ -613,8 +623,14 @@ impl<H: Hands> Life<H> {
         }
         // With no icon yet there is no place to say it at.
         if !self.consent.told_staying && self.says.is_some() && self.windows > 0 {
-            self.consent.told_staying = self.hands.tells(Notice::GoesOn);
-            self.save(File::State);
+            // Kept only once it is so: what became of the file brings this here again.
+            if self.hands.tells(Notice::GoesOn) {
+                self.consent.told_staying = true;
+                // What could not be read stays as it is until the person has decided, and then this is kept with that.
+                if !self.now.problems.contains(&Problem::StateUnread) {
+                    self.save(File::State);
+                }
+            }
         }
     }
 
@@ -648,9 +664,7 @@ impl<H: Hands> Life<H> {
     /// Has the person told of each problem once, as long as it goes on (AS-REQ-114).
     fn tell(&mut self) {
         let clock = self.hands.clock();
-        let before = self.run.told.clone();
         let problems = &self.now.problems;
-        self.run.told.retain(|(p, _)| problems.contains(p));
         if self.says.is_some() {
             let needs = problems.iter().copied().filter(|p| p.needs_attention());
             for problem in needs.collect::<Vec<_>>() {
@@ -664,7 +678,7 @@ impl<H: Hands> Life<H> {
                 }
             }
         }
-        if self.run.told != before {
+        if self.run.told != self.kept_told {
             // One that could not be written is tried again in a moment anyway.
             if self.slots[File::Run as usize].again.is_none() {
                 self.save(File::Run);

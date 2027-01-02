@@ -112,10 +112,6 @@ pub fn look() -> Option<Look> {
         text: 0xffffff,
         highlight: 0x8ee3f0,
         on_highlight: 0x263b50,
-        link: 0x75e9fc,
-        gray: 0xa6a6a6,
-        button: 0x202020,
-        on_button: 0xffffff,
     };
     let look = Look {
         dark: wants("dark"),

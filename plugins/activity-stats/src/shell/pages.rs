@@ -65,6 +65,8 @@ impl Shell {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_on = self.now.settings.with_host;
         let with_host = self.with_host_row(is_on, cx, move |this| {
+            // The first page may still be there, and its answer is to go with what was chosen last.
+            this.with_host = !is_on;
             this.say(ToResident::WithHost(!is_on));
         });
         let running = vec![with_host, self.background_row(cx)];

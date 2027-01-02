@@ -7,7 +7,6 @@
 mod person;
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use activity_stats::status::State;
@@ -33,12 +32,6 @@ fn exe() -> PathBuf {
 
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
-}
-
-/// Those that say how long something takes are not beside each other.
-fn alone() -> MutexGuard<'static, ()> {
-    static ALONE: Mutex<()> = Mutex::new(());
-    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn is(state: State) -> String {
@@ -290,13 +283,19 @@ fn an_end_by_force_is_told_the_next_time() {
     presses_icon(resident);
     let run = person.takes_run();
     let person = Person::at(run);
-    assert!(!person.finds("2027"), "nothing is told of the window alone");
+    let first = |of: Word| of.with(&["|", "|"]).split('|').next().unwrap().to_owned();
+    for of in [
+        words::ENDED_BADLY,
+        words::ENDED_BADLY_UNKNOWN,
+        words::ENDED_BADLY_IDLE,
+    ] {
+        assert!(!person.finds(&first(of)), "nothing is told of the window");
+    }
     kills(resident);
     is_gone_in(person.pid, seconds(5));
     drop(person);
     let mut person = place.open(&exe(), Some(true));
-    let told = words::ENDED_BADLY.with(&["|", "|"]);
-    let first = told.split('|').next().unwrap().to_owned();
+    let first = first(words::ENDED_BADLY);
     person.waits_for(&first, LONG);
     person.presses(words::DISMISS);
     person.waits_without(&first, LONG);
@@ -334,7 +333,6 @@ fn it_does_not_run_where_it_must_not() {
 /// AS-REQ-107, C3: all of it is gone in time, from wherever that is asked for.
 #[test]
 fn it_ends_in_time() {
-    let _alone = alone();
     for way in [
         "menu",
         "window",
