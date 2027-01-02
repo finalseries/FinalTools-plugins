@@ -97,7 +97,8 @@ struct RetroArch {
 }
 
 impl RetroArch {
-    /// `data`: where Windows has programs keep their things. A RetroArch that never ran has no file there, and does as it is made.
+    /// `data`: where Windows has programs keep their things. RetroArch looks for its file beside itself and then right there, in no
+    /// folder of its own (`open_default_config_file` in its `configuration.c`). One that never ran has none, and does as it is made.
     fn of(program: &Path, data: Option<&Path>) -> RetroArch {
         let own = program.parent().unwrap_or(Path::new(""));
         let files = [Some(own), data].into_iter().flatten();
@@ -205,10 +206,10 @@ impl Found {
         }
     }
 
-    /// The folder with RetroArch's saves, when there is one for all of them.
+    /// The folder with RetroArch's saves, when there is one for all of them. One that never saved anything has none yet.
     pub fn retroarch(&self) -> Option<&Path> {
-        let retroarch = self.retroarch.as_ref().filter(|r| !r.beside)?;
-        Some(&retroarch.saves)
+        let retroarch = self.retroarch.as_ref()?;
+        (!retroarch.beside && retroarch.saves.is_dir()).then_some(&retroarch.saves)
     }
 
     pub fn mgba(&self) -> Option<&Path> {
@@ -435,7 +436,11 @@ impl One {
         let others = newer.theirs.iter().filter(|t| *t != theirs);
         self.put_aside_all(others, &known)?;
         self.folder.put_save_at(&self.id, &all, new.changed)?;
-        self.agree(&known, |_| true)
+        // Not what came while the person was asked: nobody saw that, and it is not put aside.
+        let seen = newer.theirs.iter().map(|t| &t.mark);
+        let seen = seen.chain(ours.as_ref().map(|o| &o.mark));
+        let seen: BTreeSet<_> = seen.chain([&new.mark]).collect();
+        self.agree(&known, |mark| seen.iter().any(|s| *s == mark))
     }
 
     /// The game goes on with the one that is here. The others' are put aside, and are not newer any more.
@@ -915,6 +920,23 @@ pub mod tests {
     }
 
     #[test]
+    fn what_came_while_the_person_was_asked_is_asked_about_next() {
+        let test = Test::new();
+        test.ours(&save(1), 9);
+        test.one.give().unwrap();
+        test.put(&test.theirs(), &save(2), 3);
+        test.put(&test.open(), &save(3), 2);
+        let newer = test.one.newer().unwrap().unwrap();
+        test.put(&test.theirs(), &save(4), 1);
+        test.one.take(&newer, &newer.theirs[1]).unwrap();
+        assert_eq!(test.own(), save(3));
+        test.one.give().unwrap();
+        assert_eq!(fs::read(test.theirs()).unwrap(), save(4));
+        let newer = test.one.newer().unwrap().unwrap();
+        assert!(!newer.sure && newer.theirs[0].who == Who::RetroArch);
+    }
+
+    #[test]
     fn what_is_no_save_is_left_alone() {
         let test = Test::new();
         test.ours(&save(1), 9);
@@ -1015,7 +1037,16 @@ pub mod tests {
             let path = path.strip_prefix(&own.0).unwrap().to_string_lossy();
             path.replace('\\', "/")
         };
+        let open = || {
+            let retroarch = Some(RetroArch::of(&program, None));
+            let found = Found {
+                retroarch,
+                mgba: None,
+            };
+            found.retroarch().is_some()
+        };
         put("RetroArch/cores/sameboy_libretro.dll", "");
+        assert!(!open());
         // As it is made.
         assert_eq!(
             save("roms/gba/A.b.gba", true),
@@ -1026,6 +1057,7 @@ pub mod tests {
             "RetroArch/saves/SameBoy/A.srm"
         );
         put("RetroArch/saves/Gambatte/A.srm", "");
+        assert!(open());
         assert_eq!(
             save("roms/gb/A.gb", false),
             "RetroArch/saves/Gambatte/A.srm"
