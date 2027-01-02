@@ -1411,15 +1411,24 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     fs::write(place.join("Hill Story (Europe).gba"), &mine).unwrap();
     let mut person = Person::new(&own, cx);
     person.gives(place);
-    // Also when the library is from before that was looked up, and is being read once more just now.
+    // The library is from before that was looked up, and another program has the file while the page is opened, and not any more
+    // when they begin.
+    person.until(|b| b.done);
+    let file = own.0.join("games/Hill Story (Europe).gba");
+    let mut only = fs::File::options();
+    only.read(true).share_mode(0);
+    // Its cover may still be made from it.
+    let held = loop {
+        match only.open(&file) {
+            Ok(held) => break held,
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
     person.does(|b, cx| {
         b.kept.known.values_mut().for_each(|k| k.make = None);
         b.open_link(cx);
     });
-    // Another program has the file while the page is opened, and not any more when they begin.
-    let file = own.0.join("games/Hill Story (Europe).gba");
-    let held = fs::File::options().read(true).share_mode(0).open(&file);
-    person.does(|b, cx| b.open_link(cx));
+    person.until(|b| b.done);
     assert!(!person.is(|b| b.link_words()).contains("AHSP"));
     drop(held);
     person.press("enter");
@@ -1437,6 +1446,26 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     person.until(|b| b.has_failed());
     let words = person.is(|b| b.link_words());
     let says = "你们的「Hill Story」版本不一样：朋友的是美版 1.1（AHSE），你的是欧版（AHSP）。";
+    assert!(words.contains(says), "{words}");
+
+    // It is found too when something else is played, and it was not read before the page was opened.
+    let other = own.0.join("games/Other.gba");
+    fs::write(&other, tiny::gba()).unwrap();
+    person.does(|b, cx| b.close_link(cx));
+    person.gives(other);
+    assert_eq!(person.name(), "Other");
+    person.until(|b| b.done);
+    person.does(|b, cx| {
+        b.kept.known.values_mut().for_each(|k| k.make = None);
+        b.open_link(cx);
+    });
+    person.until(|b| b.done);
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    person.until(|b| b.has_failed());
+    let words = person.is(|b| b.link_words());
+    let says = "你的游戏库里没有一样的文件，找到的是欧版（AHSP）。";
     assert!(words.contains(says), "{words}");
 }
 

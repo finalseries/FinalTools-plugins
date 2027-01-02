@@ -133,6 +133,12 @@ impl Board {
             still: false,
         });
         (self.page, self.menu, self.said) = (Page::Link, false, None);
+        // Another program may have had some of the files when they were to be read. They are read while the page is open, so that
+        // the friend's game is found among them too.
+        let unread = |k: &crate::kept::Known| k.gba && k.make.is_none();
+        if self.done && self.kept.known.values().any(unread) {
+            self.look_for_games();
+        }
         self.changed(cx);
     }
 
