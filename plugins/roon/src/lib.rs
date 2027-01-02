@@ -150,6 +150,8 @@ struct Sheet {
     python: String,
     /// Last action status message shown on the settings page.
     status: Option<(bool, String)>,
+    /// An external source action is running; ignore further clicks until it ends.
+    busy: bool,
     /// The hotkeys that another program has.
     taken: Vec<Press>,
     /// Whether the host keeps records.
@@ -386,6 +388,7 @@ impl Engine {
             externals,
             python,
             status: None,
+            busy: false,
             taken,
             keeps,
             remote,
@@ -490,18 +493,29 @@ impl Engine {
             }
             return Ok(());
         } else if let Some(action_id) = id.strip_prefix(page::EXT_ACTION_PREFIX) {
-            let target = lock(&self.sheet).as_ref().and_then(|s| {
-                let active = s.active_ext()?;
-                let action = active.actions.iter().find(|a| a.id == action_id)?;
-                Some((
+            let target = {
+                let mut guard = lock(&self.sheet);
+                let Some(sheet) = guard.as_mut() else {
+                    return Ok(());
+                };
+                if sheet.busy {
+                    return Ok(());
+                }
+                let Some(active) = sheet.active_ext() else {
+                    return Ok(());
+                };
+                let Some(action) = active.actions.iter().find(|a| a.id == action_id) else {
+                    return Ok(());
+                };
+                let target = (
                     active.id.clone(),
                     action.display_label().to_string(),
                     action.terminal,
-                ))
-            });
-            let Some((source_id, label, terminal)) = target else {
-                return Ok(());
+                );
+                sheet.busy = true;
+                target
             };
+            let (source_id, label, terminal) = target;
             if terminal {
                 let (wrong, text) =
                     match ext::run_action(self.store.folder(), Some(&source_id), action_id) {
@@ -509,6 +523,7 @@ impl Engine {
                         Err(err) => (true, err),
                     };
                 if let Some(sheet) = &mut *lock(&self.sheet) {
+                    sheet.busy = false;
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
@@ -530,6 +545,7 @@ impl Engine {
                     Err(err) => (true, err),
                 };
                 if let Some(sheet) = &mut *lock(&sheet) {
+                    sheet.busy = false;
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
