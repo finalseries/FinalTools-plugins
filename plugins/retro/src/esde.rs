@@ -778,6 +778,12 @@ pub fn all_homes(setup: &Setup) -> Vec<Home> {
     desk.systems().into_iter().flat_map(homes).collect()
 }
 
+/// Where these emulators are on this computer, by what ES-DE's lists call them.
+pub fn emulators<const N: usize>(setup: &Setup, names: [&str; N]) -> [Option<PathBuf>; N] {
+    let desk = Desk::of(setup);
+    names.map(|name| desk.emulator(name))
+}
+
 /// Whether there is an emulator for a game, which may not be in its place yet.
 pub fn can_play(setup: &Setup, system: &str, rom: &Path) -> bool {
     let desk = Desk::of(setup);
@@ -1488,6 +1494,7 @@ pub mod tests {
             own: own.0.join("bare/EmuDeck"),
             games: own.0.join("roms"),
             tools: None,
+            saves: None,
         }
     }
 
@@ -1557,6 +1564,7 @@ pub mod tests {
             own: own.0.join("deck/EmuDeck"),
             games,
             tools: Some(own.0.join("tools")),
+            saves: Some(own.0.join("saves")),
         }
     }
 

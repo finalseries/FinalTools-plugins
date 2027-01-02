@@ -12,6 +12,7 @@ use crate::esde;
 use crate::kept::{Folder, Front, CANNOT};
 use crate::looks::Looks;
 use crate::setup::{self, Setup};
+use crate::share::Found;
 use crate::win;
 
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
@@ -31,6 +32,8 @@ const FORGETS: Text =
         "Your files, saves, and progress aren’t deleted. To bring the games back, add the folder again. Games that are also in another folder stay in the library."
     );
 
+const OPEN: Text = Text::new("打开", "Open");
+
 /// What a row asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wish {
@@ -40,6 +43,8 @@ pub enum Wish {
     /// Another folder in place of this one.
     Change(PathBuf),
     Forget(PathBuf),
+    /// The folder with what is saved here, and the one with what was written over. Each may not be there yet.
+    Saves(PathBuf),
     /// The next of the folders, where there are more than are shown at a time.
     Next,
 }
@@ -125,6 +130,8 @@ const ES_DE: &str = "es-de";
 pub struct Now {
     /// What the panel can show, for whoever has ES-DE.
     pub looks: Option<Looks>,
+    /// The emulators that saves are shared with, once they were looked for.
+    pub found: Found,
     /// A window to choose a folder in is open.
     pub asks: bool,
     /// How often the person asked for the next folders.
@@ -174,7 +181,7 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
             Some(_) => tr!("EmuDeck（自动找到）", "EmuDeck (found automatically)"),
             None => tr!("ES-DE（自动找到）", "ES-DE (found automatically)"),
         };
-        let open = button(tr!("打开文件夹", "Open Folder"));
+        let open = button(OPEN.s());
         rows.push(row("emudeck".into(), words, &roms.to_string_lossy(), open));
     }
     let (files, folders): (Vec<_>, Vec<_>) = folder
@@ -183,6 +190,7 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
         .partition(|p| crate::find::is_game(p));
     let parts = folders.len().div_ceil(SHOWN).max(1);
     let first = now.turned % parts * SHOWN;
+    let mut each = Vec::new();
     for place in folders.iter().skip(first).take(SHOWN) {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
@@ -197,14 +205,16 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
             value: value.into(),
             level,
         };
-        rows.push(row(format!("place-{mark}"), &name, &path, link));
-        let mut open = row(
-            format!("open-{mark}"),
-            tr!("打开文件夹", "Open folder"),
-            &path,
-            button(tr!("打开", "Open")),
-        );
-        open.off = gone;
+        let link = row(format!("place-{mark}"), &name, &path, link);
+        // One that is not there has to be looked after.
+        rows.push(match gone {
+            true => link.clone(),
+            false => row(format!("open-{mark}"), &name, &path, button(OPEN.s())),
+        });
+        each.push(Row {
+            id: format!("of-{mark}"),
+            ..link
+        });
         let change = Kind::Button {
             label: tr!("选择…", "Choose…").into(),
             danger: false,
@@ -225,15 +235,12 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
             "If you moved your games, or want to use a different folder"
         );
         let groups = [
-            vec![
-                open,
-                row(
-                    format!("change-{mark}"),
-                    tr!("更换文件夹", "Change folder"),
-                    words,
-                    change,
-                ),
-            ],
+            vec![row(
+                format!("change-{mark}"),
+                tr!("更换文件夹", "Change folder"),
+                words,
+                change,
+            )],
             vec![row(format!("forget-{mark}"), FORGET.s(), "", forget)],
         ];
         let groups = groups.map(|rows| Group {
@@ -273,6 +280,20 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
         words,
         add,
     ));
+    if !each.is_empty() {
+        let title = tr!("更换或不再读取文件夹", "Change or stop reading folders");
+        let link = Kind::Link {
+            page: "folders".into(),
+            value: String::new(),
+            level: Level::Info,
+        };
+        rows.push(row("folders".into(), title, "", link));
+        let all = Group {
+            rows: each,
+            ..Group::default()
+        };
+        page = page.page("folders", title, vec![all]);
+    }
     if roms.is_none() && folders.is_empty() {
         // One that is there already may be called as in the other language.
         let name = setup.made.as_ref().and_then(|m| m.file_name());
@@ -320,7 +341,50 @@ pub fn page(folder: &Folder, setup: &Setup, now: &Now) -> Page {
         note,
         ..Group::default()
     });
+    page.groups.push(saves(folder, &now.found));
     page
+}
+
+/// Where the saves are, and which of them go along to another emulator.
+fn saves(folder: &Folder, found: &Found) -> Group {
+    let opens = |id: &str, title: &str, place: &Path| {
+        let path = place.to_string_lossy();
+        row(id.into(), title, &path, button(OPEN.s()))
+    };
+    let mut rows = vec![opens(
+        "saves",
+        tr!("这里的存档", "Saves from here"),
+        &folder.saves(),
+    )];
+    let others = [
+        ("retroarch", "RetroArch", found.retroarch()),
+        ("mgba", "mGBA", found.mgba()),
+    ];
+    for (id, name, place) in others {
+        let title = trf!("{name} 的存档", "{name} saves");
+        rows.extend(place.map(|place| opens(id, &title, place)));
+    }
+    let backups = folder.backups();
+    if backups.is_dir() {
+        let title = tr!("被换下来的存档", "Replaced saves");
+        rows.push(opens("backups", title, &backups));
+    }
+    let note = [
+        tr!(
+            "在游戏里存的进度，和 RetroArch（包括 EmuDeck 里的）、mGBA 互相接着用，以后才装的也一样。两边都往下玩过时会问你用哪份，换下来的都会留着。",
+            "Progress you save in a game carries over to and from RetroArch (including EmuDeck’s) and mGBA, even if you install them later. If you played in both places, you’re asked which save to use, and the replaced one is kept."
+        ),
+        tr!(
+            "「存下这里」记的是模拟器自己那一刻的状态，别的模拟器读不了。想换过去接着玩，先在游戏里存一次。",
+            "Moments you keep with the Save button while paused are the emulator’s own state, which others can’t read. To continue elsewhere, save in the game first."
+        ),
+    ];
+    Group {
+        title: tr!("存档", "Saves").into(),
+        rows,
+        note: note.join(lang::gap()),
+        ..Group::default()
+    }
 }
 
 /// What was chosen for the panel to show.
@@ -336,7 +400,7 @@ pub fn front(id: &str, value: &Value) -> Option<Front> {
 }
 
 /// What the button `id` is for. None when its folder is not there any more.
-pub fn wish(id: &str, folder: &Folder, setup: &Setup) -> Option<Wish> {
+pub fn wish(id: &str, folder: &Folder, setup: &Setup, found: &Found) -> Option<Wish> {
     let place = |of: &str| folder.places().into_iter().find(|p| mark(p) == of);
     match id.split_once('-') {
         Some(("open", of)) => place(of).map(Wish::Open),
@@ -347,6 +411,10 @@ pub fn wish(id: &str, folder: &Folder, setup: &Setup) -> Option<Wish> {
             "add" => Some(Wish::Add),
             "make" => Some(Wish::Make),
             "next" => Some(Wish::Next),
+            "saves" => Some(Wish::Saves(folder.saves())),
+            "backups" => Some(Wish::Saves(folder.backups())),
+            "retroarch" => found.retroarch().map(|p| Wish::Open(p.into())),
+            "mgba" => found.mgba().map(|p| Wish::Open(p.into())),
             _ => None,
         },
     }
@@ -359,6 +427,11 @@ mod tests {
     use super::*;
     use crate::kept::tests::Temporary;
 
+    /// Where no other emulator is known of.
+    fn wish(id: &str, folder: &Folder, setup: &Setup) -> Option<Wish> {
+        super::wish(id, folder, setup, &Found::default())
+    }
+
     fn titles(page: &Page) -> Vec<&str> {
         let rows = page.groups.iter().flat_map(|g| &g.rows);
         rows.map(|r| r.title.as_str()).collect()
@@ -370,7 +443,10 @@ mod tests {
         let folder = Folder::new(&own.0.join("own"));
         let shown = page(&folder, &Setup::default(), &Now::default());
         assert_eq!(shown.check(0), Ok(()));
-        assert_eq!(titles(&shown), ["添加文件夹", "还没有游戏文件夹？"]);
+        assert_eq!(
+            titles(&shown),
+            ["添加文件夹", "还没有游戏文件夹？", "这里的存档"]
+        );
         assert_eq!(wish("make", &folder, &Setup::default()), Some(Wish::Make));
         assert!(make(&folder, None).is_err() && folder.places().is_empty());
 
@@ -386,7 +462,12 @@ mod tests {
         assert_eq!(folder.places(), [place]);
         assert_eq!(
             titles(&page(&folder, &Setup::default(), &Now::default())),
-            ["复古游戏", "添加文件夹"]
+            [
+                "复古游戏",
+                "添加文件夹",
+                "更换或不再读取文件夹",
+                "这里的存档"
+            ]
         );
     }
 
@@ -441,11 +522,20 @@ mod tests {
         assert_eq!(shown.check(0), Ok(()));
         assert_eq!(
             titles(&shown),
-            ["EmuDeck（自动找到）", "one", "gone", "添加文件夹"]
+            [
+                "EmuDeck（自动找到）",
+                "one",
+                "gone",
+                "添加文件夹",
+                "更换或不再读取文件夹",
+                "这里的存档"
+            ]
         );
         // Each has a page of its own.
         let all: Vec<_> = shown.pages.iter().map(|p| p.title.as_str()).collect();
-        assert_eq!(all, ["one", "gone"]);
+        assert_eq!(all, ["one", "gone", "更换或不再读取文件夹"]);
+        let each = &shown.pages[2].groups[0].rows;
+        assert_eq!(each.len(), 2);
         assert!(shown.groups[0].note.contains("1 个游戏文件"));
         assert!(!shown.takes("add", &ft_plugin_guest::core::settings::Value::Pressed));
         let pressed = Value::Pressed;
@@ -536,7 +626,7 @@ mod tests {
         let folder = Folder::new(&own.0);
         assert_eq!(
             titles(&page(&folder, &Setup::default(), &Now::default())).len(),
-            2
+            3
         );
         let has = Now {
             looks: Some(Looks {
@@ -569,6 +659,36 @@ mod tests {
         // What cannot be read is the wall.
         std::fs::write(own.0.join("front.json"), "x").unwrap();
         assert_eq!(folder.front(), Front::Wall);
+    }
+
+    #[test]
+    fn the_saves_are_opened_where_they_are() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        let setup = Setup::default();
+        let found = crate::share::tests::found(&own.0);
+        let now = Now {
+            found: found.clone(),
+            ..Now::default()
+        };
+        let saves = |now: &Now| {
+            let page = page(&folder, &setup, now);
+            assert_eq!(page.check(0), Ok(()));
+            let group = page.groups.last().unwrap();
+            assert!(group.note.contains("存下这里"));
+            let ids = group.rows.iter().map(|r| r.id.clone());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(saves(&Now::default()), ["saves"]);
+        assert_eq!(saves(&now), ["saves", "retroarch"]);
+        std::fs::create_dir_all(folder.backups()).unwrap();
+        assert_eq!(saves(&now), ["saves", "retroarch", "backups"]);
+        let wish = |id: &str| super::wish(id, &folder, &setup, &found);
+        assert_eq!(wish("saves"), Some(Wish::Saves(own.0.join("saves"))));
+        assert_eq!(wish("backups"), Some(Wish::Saves(own.0.join("backups"))));
+        let theirs = found.retroarch().unwrap().to_path_buf();
+        assert_eq!(wish("retroarch"), Some(Wish::Open(theirs)));
+        assert_eq!(wish("mgba"), None);
     }
 
     #[test]
@@ -613,8 +733,10 @@ mod tests {
                     wall: [vec![1], vec![2; 2]].map(Arc::new),
                     es_de: Arc::new(vec![3; 3]),
                 }),
+                found: crate::share::tests::found(&own.0),
                 ..Now::default()
             };
+            std::fs::create_dir_all(folder.backups()).unwrap();
             let words = said(&folder, &(&deck).into(), &has);
             assert!(words.contains("Folders 1–30 of 41"), "{words}");
             assert!(words.contains("1 game file you added one by one is read, too. When"));

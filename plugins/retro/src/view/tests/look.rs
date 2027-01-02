@@ -425,6 +425,11 @@ async fn two(folder: PathBuf, game: PathBuf, cx: &mut AsyncApp) {
     )
     .await;
     look.shows("two-first", |b, cx| b.open_link(cx), cx).await;
+    look.shows("two-which", |b, cx| b.pretends_to_differ(cx), cx)
+        .await;
+    look.window
+        .update(cx, |b, _, cx| b.event(&key("escape"), cx))
+        .unwrap();
     let waits = |near| Phase::Waits {
         code: "gbalink-".into(),
         near,

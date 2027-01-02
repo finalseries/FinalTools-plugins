@@ -21,7 +21,6 @@ use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_F13};
@@ -29,6 +28,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::esde::{written, Lean, Shelves};
+use crate::win;
 
 /// How long its window may take to come. It is there at once, unless the computer has much else to do.
 const COMES: Duration = Duration::from_secs(20);
@@ -630,25 +630,9 @@ impl Guest {
 
     /// Whether it started something that still runs: a game.
     fn plays(&self) -> bool {
-        // SAFETY: what is made is closed, and the entry is as large as it says.
-        unsafe {
-            let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                return false;
-            };
-            let all = Handle(all);
-            let mut one = PROCESSENTRY32W {
-                dwSize: size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            let mut there = Process32FirstW(all.0, &mut one).is_ok();
-            while there {
-                if one.th32ParentProcessID == self.number {
-                    return true;
-                }
-                there = Process32NextW(all.0, &mut one).is_ok();
-            }
-            false
-        }
+        win::processes()
+            .iter()
+            .any(|(_, parent)| *parent == self.number)
     }
 
     /// Out of our window, and to its end; but with a game it stays, in a window as it has by itself.

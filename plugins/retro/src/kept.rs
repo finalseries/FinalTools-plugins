@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use lang::{tr, Text};
 use serde::{Deserialize, Serialize};
@@ -145,6 +146,8 @@ const FRONT: &str = "front.json";
 const EMULATORS: &str = "shown.json";
 const MOVES: &str = "moves.json";
 const COPIES: &str = "copies.json";
+/// Of one game.
+const AGREED: &str = "agreed.json";
 
 /// What the panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,14 +444,45 @@ impl Folder {
 
     /// What the game saved by itself. An error is a save that is there and cannot be read: to go on without it would lose it.
     pub fn save(&self, id: &str) -> io::Result<Vec<u8>> {
-        match fs::read(self.game(id).join("game.sav")) {
+        match fs::read(self.save_file(id)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             read => read,
         }
     }
 
     pub fn put_save(&self, id: &str, save: &[u8]) -> io::Result<()> {
-        put(&self.game(id).join("game.sav"), save)
+        put(&self.save_file(id), save)
+    }
+
+    /// One of another emulator, which is as old as it was there.
+    pub fn put_save_at(&self, id: &str, save: &[u8], changed: SystemTime) -> io::Result<()> {
+        put_at(&self.save_file(id), save, changed)
+    }
+
+    pub fn save_file(&self, id: &str) -> PathBuf {
+        self.game(id).join("game.sav")
+    }
+
+    /// The saves once more, called as the games are, for the person to look at, copy and replace.
+    pub fn saves(&self) -> PathBuf {
+        self.0.join("saves")
+    }
+
+    /// Saves that others were written over.
+    pub fn backups(&self) -> PathBuf {
+        self.0.join("backups")
+    }
+
+    /// What was in the files of other emulators when both had the same, by [`crate::share`]. Without it the person is asked.
+    pub fn agreed(&self, id: &str) -> BTreeMap<PathBuf, String> {
+        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
+        let kept = fs::read(self.game(id).join(AGREED)).ok().and_then(read);
+        kept.unwrap_or_default()
+    }
+
+    pub fn put_agreed(&self, id: &str, agreed: &BTreeMap<PathBuf, String>) -> io::Result<()> {
+        let all = serde_json::to_vec(agreed).map_err(io::Error::other)?;
+        put(&self.game(id).join(AGREED), &all)
     }
 
     /// Keeps the save as it is now beside it, for whoever has to help when a game broke its own.
@@ -479,6 +513,11 @@ impl Folder {
         let mut free = names.filter(|p| !p.exists());
         let aside = free.next().ok_or(io::ErrorKind::AlreadyExists)?;
         fs::rename(game.join("left.moment"), aside)
+    }
+
+    /// The game goes on from a newer save. To go back to that moment by mistake would lose it again.
+    pub fn forget_left(&self, id: &str) -> io::Result<()> {
+        gone(&self.game(id).join("left.moment"))
     }
 
     pub fn put_left(&self, id: &str, moment: &[u8], picture: &Picture) -> io::Result<()> {
@@ -548,12 +587,31 @@ fn gone(path: &Path) -> io::Result<()> {
 
 /// Writes a file whole or not at all: what was there stays until the new one is on the disk.
 fn put(path: &Path, all: &[u8]) -> io::Result<()> {
+    write_whole(path, all, None)
+}
+
+/// The same for one that was last changed at another time.
+pub fn put_at(path: &Path, all: &[u8], changed: SystemTime) -> io::Result<()> {
+    write_whole(path, all, Some(changed))
+}
+
+fn write_whole(path: &Path, all: &[u8], changed: Option<SystemTime>) -> io::Result<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(folder)?;
-    let beside = path.with_extension("new");
+    // In the folder of another program it has a name that nobody else gives.
+    let beside = match changed {
+        None => path.with_extension("new"),
+        Some(_) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            path.with_file_name(format!("{name}.ft-new"))
+        }
+    };
     let write = || {
         let mut file = fs::File::create(&beside)?;
         file.write_all(all)?;
+        if let Some(changed) = changed {
+            file.set_modified(changed)?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&beside, path)
