@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::settings::{Page, Value};
@@ -34,8 +34,10 @@ pub enum Order {
     Close,
     /// Something may be another way now: the theme, the language.
     Look,
-    /// A microphone was connected, or taken away.
+    /// A microphone was connected, or one that is watched can be heard again.
     Devices,
+    /// This microphone was taken away: when it is there again it is one that comes.
+    Gone(String),
     Page(Sender<Page>),
     /// Answered with whether it is kept.
     Set(String, Value, Sender<bool>),
@@ -45,7 +47,8 @@ pub enum Order {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mic {
     pub id: String,
-    pub muted: bool,
+    /// None where Windows does not say.
+    pub muted: Option<bool>,
 }
 
 /// What Windows does for this.
@@ -60,11 +63,13 @@ pub trait World {
     /// What apps are told to look like.
     fn dark(&mut self) -> bool;
     fn set_dark(&mut self, dark: bool, taskbar: bool) -> bool;
-    /// The microphones that can be used now.
-    fn mics(&mut self) -> Vec<Mic>;
+    /// The microphones that can be used now. None where Windows does not say which there are.
+    fn mics(&mut self) -> Option<Vec<Mic>>;
     fn mute(&mut self, mic: &str, muted: bool) -> bool;
-    /// Whether [`Order::Devices`] is to be told.
-    fn listen(&mut self, on: bool);
+    /// Whether [`Order::Devices`] and [`Order::Gone`] are to be told. False where Windows does not.
+    fn listen(&mut self, on: bool) -> bool;
+    /// Tells [`Order::Devices`] when one of these can be heard again, and of no others. False where one of them cannot be watched.
+    fn watch(&mut self, mics: &HashSet<String>) -> bool;
 }
 
 pub struct Hub<W> {
@@ -72,8 +77,18 @@ pub struct Hub<W> {
     folder: PathBuf,
     kept: Kept,
     awake: Option<Awake>,
-    /// The microphones that were there since they were muted here: one that comes later is muted too. None while they are not.
+    /// The microphones that are there and were muted here: one that comes later is muted too. None while they are not.
     guarded: Option<HashSet<String>>,
+    /// Not all of them are muted and watched for sure, so that is tried again.
+    again: bool,
+    /// Windows does not tell of those that come.
+    deaf: bool,
+    /// What is on could not be written down yet.
+    unkept: bool,
+    /// Whether the person was told of the one and the other.
+    said: [bool; 2],
+    /// When everything was looked at last.
+    looked: Instant,
     open: Option<Open>,
 }
 
@@ -88,11 +103,13 @@ struct Open {
     marked: bool,
 }
 
-fn together(mics: &[Mic]) -> Mics {
+/// Muted is said only where every one of them is known to be.
+fn together(mics: Option<&[Mic]>) -> Mics {
     match mics {
-        [] => Mics::None,
-        all if all.iter().all(|m| m.muted) => Mics::Muted,
-        _ => Mics::Heard,
+        Some([]) => Mics::None,
+        Some(all) if all.iter().any(|m| m.muted == Some(false)) => Mics::Heard,
+        Some(all) if all.iter().all(|m| m.muted == Some(true)) => Mics::Muted,
+        _ => Mics::Unknown,
     }
 }
 
@@ -106,6 +123,11 @@ impl<W: World> Hub<W> {
             kept,
             awake: None,
             guarded: None,
+            again: false,
+            deaf: false,
+            unkept: false,
+            said: [false; 2],
+            looked: Instant::now(),
             open: None,
         };
         let login = hub.world.login();
@@ -123,9 +145,9 @@ impl<W: World> Hub<W> {
                 hub.awake = Some(awake);
             }
         }
-        let mics = hub.world.mics();
-        if on.muted && mics.iter().all(|m| m.muted) {
-            hub.guard(mics);
+        // Where one of them was turned on meanwhile the person decides anew.
+        if on.muted && together(hub.world.mics().as_deref()) != Mics::Heard {
+            hub.guard();
         }
         hub.keep();
         hub
@@ -134,12 +156,17 @@ impl<W: World> Hub<W> {
     /// Until told to end.
     pub fn work(mut self, orders: &Receiver<Order>) {
         loop {
-            let order = match self.wait() {
+            let time = self.due();
+            let order = match time {
+                Some(Duration::ZERO) => Err(RecvTimeoutError::Timeout),
                 Some(time) => orders.recv_timeout(time),
                 None => orders.recv().map_err(RecvTimeoutError::from),
             };
             match order {
                 Ok(Order::End(done)) => {
+                    if self.unkept {
+                        self.keep();
+                    }
                     // What is on is kept for the next start; Windows lets the PC sleep again when the process ends.
                     let _ = done.send(());
                     return;
@@ -151,14 +178,23 @@ impl<W: World> Hub<W> {
         }
     }
 
-    /// How long there is nothing to do.
+    /// How long until the next look. It counts from the last one, however much is told meanwhile: typing does not keep the PC awake.
+    fn due(&self) -> Option<Duration> {
+        Some(self.wait()?.saturating_sub(self.looked.elapsed()))
+    }
+
+    /// How long after a look there is nothing to do.
     fn wait(&self) -> Option<Duration> {
         if self.open.is_some() {
             return Some(LOOKS);
         }
-        let awake = self.awake.filter(|a| a.minutes > 0)?;
-        let left = awake.until.saturating_sub(self.world.now());
-        Some(Duration::from_secs(left.clamp(1, WAITS)))
+        let again = self.unkept || self.guarded.is_some() && self.again;
+        let left = self
+            .awake
+            .filter(|a| a.minutes > 0)
+            .map(|a| a.until.saturating_sub(self.world.now()));
+        let wait = left.or(again.then_some(WAITS))?;
+        Some(Duration::from_secs(wait.clamp(1, WAITS)))
     }
 
     pub fn hear(&mut self, order: Order) {
@@ -191,8 +227,13 @@ impl<W: World> Hub<W> {
             }
             Order::Event(event) => self.event(event),
             Order::Look => self.look(),
-            Order::Devices => {
-                self.newcomers();
+            Order::Devices => self.look(),
+            Order::Gone(mic) => {
+                if let Some(guarded) = &mut self.guarded {
+                    guarded.remove(&mic);
+                    // When it is back it is watched anew.
+                    self.world.watch(guarded);
+                }
                 self.look();
             }
             Order::Page(answer) => {
@@ -200,13 +241,12 @@ impl<W: World> Hub<W> {
             }
             Order::Set(id, value, answer) => {
                 let before = self.kept.clone();
-                let set =
-                    page::set(&mut self.kept, &id, &value) && self.kept.write(&self.folder).is_ok();
+                let set = page::set(&mut self.kept, &id, &value)
+                    && self.screen()
+                    && self.kept.write(&self.folder).is_ok();
                 if !set {
                     self.kept = before;
-                } else if self.awake.is_some() {
-                    // In use at once.
-                    self.world.hold(Some(self.kept.screen));
+                    self.screen();
                 }
                 let _ = answer.send(set);
             }
@@ -296,62 +336,102 @@ impl<W: World> Hub<W> {
         }
     }
 
+    /// Whether the display stays on is what is set, if the PC is kept awake now.
+    fn screen(&mut self) -> bool {
+        self.awake.is_none() || self.world.hold(Some(self.kept.screen))
+    }
+
     fn mute(&mut self, muted: bool) -> bool {
-        let mut mics = self.world.mics();
-        for mic in mics.iter_mut().filter(|m| m.muted != muted) {
-            if self.world.mute(&mic.id, muted) {
-                mic.muted = muted;
-            }
-        }
-        let done = mics.iter().all(|m| m.muted == muted);
         if muted {
-            self.guard(mics);
-        } else {
-            self.unguard();
+            return self.guard();
+        }
+        self.unguard();
+        let Some(mics) = self.world.mics() else {
+            return false;
+        };
+        let mut done = true;
+        for mic in mics.iter().filter(|m| m.muted != Some(false)) {
+            done &= self.world.mute(&mic.id, false);
         }
         done
     }
 
-    fn guard(&mut self, mics: Vec<Mic>) {
-        self.guarded = Some(mics.into_iter().map(|m| m.id).collect());
-        self.world.listen(true);
+    /// Mutes them all, and those that come. False where not all are known to be muted then. Where one can be heard nothing goes on.
+    fn guard(&mut self) -> bool {
+        self.guarded = Some(HashSet::new());
+        self.mics();
+        let mics = self.mics();
+        if mics == Mics::Heard {
+            self.unguard();
+        }
+        matches!(mics, Mics::Muted | Mics::None)
     }
 
     fn unguard(&mut self) {
         if self.guarded.take().is_some() {
             self.world.listen(false);
+            self.world.watch(&HashSet::new());
+            (self.again, self.deaf) = (false, false);
+            self.keep();
         }
     }
 
-    /// Mutes the microphones that came since the others were muted, unless the person turned one of those on elsewhere.
-    fn newcomers(&mut self) {
-        let mics = self.world.mics();
-        let Some(guarded) = &mut self.guarded else {
-            return;
+    /// Looks at the microphones. While they are muted from here, those that are not known yet are muted as well, until the person turns on
+    /// one that was.
+    fn mics(&mut self) -> Mics {
+        // Before they are read, or one that comes in between is missed.
+        self.deaf = self.guarded.is_some() && !self.world.listen(true);
+        let Some(mut mics) = self.world.mics() else {
+            self.again = true;
+            return Mics::Unknown;
         };
-        if mics.iter().any(|m| guarded.contains(&m.id) && !m.muted) {
+        let Some(mut guarded) = self.guarded.take() else {
+            return together(Some(&mics));
+        };
+        if mics
+            .iter()
+            .any(|m| guarded.contains(&m.id) && m.muted == Some(false))
+        {
+            self.guarded = Some(guarded);
             self.unguard();
-            return self.keep();
+            return together(Some(&mics));
         }
-        for mic in mics {
-            if mic.muted || self.world.mute(&mic.id, true) {
-                guarded.insert(mic.id);
+        guarded.retain(|id| mics.iter().any(|m| m.id == *id));
+        for mic in &mut mics {
+            let new = mic.muted != Some(true) && !guarded.contains(&mic.id);
+            if new && self.world.mute(&mic.id, true) && mic.muted.is_some() {
+                mic.muted = Some(true);
+            }
+            if mic.muted == Some(true) {
+                guarded.insert(mic.id.clone());
             }
         }
+        self.again = !self.world.watch(&guarded) || self.deaf || guarded.len() < mics.len();
+        self.guarded = Some(guarded);
+        together(Some(&mics))
     }
 
     /// Looks at how everything is now, ends what is over, and draws that.
     fn look(&mut self) {
+        self.looked = Instant::now();
         let now = self.world.now();
         if self.awake.is_some_and(|a| a.minutes > 0 && a.until <= now) {
             self.does(Some(Deed::Sleep));
+        } else if self.unkept {
+            self.keep();
         }
+        let mics = if self.open.is_some() || self.guarded.is_some() {
+            self.mics()
+        } else {
+            Mics::None
+        };
         if self.open.is_some() {
-            let (dark, mics) = (self.world.dark(), together(&self.world.mics()));
+            let dark = self.world.dark();
             if let Some(open) = &mut self.open {
                 (open.dark, open.mics) = (dark, mics);
             }
             self.draw();
+            self.warn();
         }
     }
 
@@ -384,7 +464,34 @@ impl<W: World> Hub<W> {
         open.sent = Some(tree);
     }
 
-    /// Writes down what is on. Where that is not possible it is off after FinalTools starts the next time, and no more.
+    /// Says once what the panel does not show.
+    fn warn(&mut self) {
+        let Some(open) = &self.open else { return };
+        let all = [
+            (
+                self.unkept,
+                tr!(
+                    "这次的改动没有存下来。FinalTools 重新打开后，可能回到改动之前",
+                    "This change couldn’t be saved. It may be undone when FinalTools restarts"
+                ),
+            ),
+            (
+                self.deaf,
+                tr!(
+                    "之后接上的麦克风可能不会马上静音",
+                    "A microphone you connect later may not be muted right away"
+                ),
+            ),
+        ];
+        for ((is, text), said) in all.into_iter().zip(&mut self.said) {
+            if is && !*said {
+                open.remote.notify(text, Level::Warning);
+            }
+            *said = is;
+        }
+    }
+
+    /// Writes down what is on, for when FinalTools starts this again. Where that does not work it is tried again with every look.
     fn keep(&mut self) {
         let on = On {
             login: self.world.login(),
@@ -392,7 +499,7 @@ impl<W: World> Hub<W> {
             muted: self.guarded.is_some(),
         };
         self.kept.on = Some(on).filter(|on| on.awake.is_some() || on.muted);
-        let _ = self.kept.write(&self.folder);
+        self.unkept = self.kept.write(&self.folder).is_err();
     }
 }
 

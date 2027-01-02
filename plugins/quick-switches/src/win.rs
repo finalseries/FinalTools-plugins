@@ -1,5 +1,6 @@
 //! What Windows does for [`crate::hub`], on its one thread.
 
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::mpsc::Sender;
@@ -8,10 +9,13 @@ use windows::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, LPARAM, PROPERTYKEY, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SSHORTTIME};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
 use windows::Win32::Media::Audio::{
     eCapture, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Security::Authentication::Identity::{
     LsaFreeReturnBuffer, LsaGetLogonSessionData,
@@ -55,6 +59,7 @@ pub struct Windows {
     to: Sender<Order>,
     awake: Option<Request>,
     ear: Option<(IMMDeviceEnumerator, IMMNotificationClient)>,
+    watched: HashMap<String, (IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
     // After everything of COM above.
     _com: Com,
 }
@@ -83,6 +88,7 @@ impl Windows {
             to,
             awake: None,
             ear: None,
+            watched: HashMap::new(),
             _com: com,
         }
     }
@@ -143,28 +149,41 @@ impl Drop for Request {
     }
 }
 
-/// Tells of microphones that come and go. Windows calls it on threads of its own, where nothing may wait.
-#[implement(IMMNotificationClient)]
+/// Tells of microphones that come and go, and can be heard again. Windows calls it on threads of its own, where nothing may wait.
+#[implement(IMMNotificationClient, IAudioEndpointVolumeCallback)]
 struct Ear(Sender<Order>);
 
 impl Ear_Impl {
-    fn tell(&self) -> Result<()> {
-        let _ = self.0.send(Order::Devices);
+    fn tell(&self, order: Order) -> Result<()> {
+        let _ = self.0.send(order);
         Ok(())
+    }
+
+    fn gone(&self, id: &PCWSTR) -> Result<()> {
+        // SAFETY: Windows gives a text that is there until the call is over.
+        let id = (!id.is_null()).then(|| unsafe { id.to_string() });
+        self.tell(
+            id.and_then(|id| id.ok())
+                .map_or(Order::Devices, Order::Gone),
+        )
     }
 }
 
 impl IMMNotificationClient_Impl for Ear_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        self.tell()
+    fn OnDeviceStateChanged(&self, id: &PCWSTR, state: DEVICE_STATE) -> Result<()> {
+        if state == DEVICE_STATE_ACTIVE {
+            self.tell(Order::Devices)
+        } else {
+            self.gone(id)
+        }
     }
 
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
-        self.tell()
+        self.tell(Order::Devices)
     }
 
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
-        Ok(())
+    fn OnDeviceRemoved(&self, id: &PCWSTR) -> Result<()> {
+        self.gone(id)
     }
 
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
@@ -173,6 +192,16 @@ impl IMMNotificationClient_Impl for Ear_Impl {
 
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
         Ok(())
+    }
+}
+
+impl IAudioEndpointVolumeCallback_Impl for Ear_Impl {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        // SAFETY: Windows gives its own, which is there until the call is over, or none.
+        match unsafe { data.as_ref() } {
+            Some(data) if data.bMuted.as_bool() => Ok(()),
+            _ => self.tell(Order::Devices),
+        }
     }
 }
 
@@ -186,21 +215,28 @@ fn volume(device: &IMMDevice) -> Result<IAudioEndpointVolume> {
     unsafe { device.Activate(CLSCTX_ALL, None) }
 }
 
+fn volume_of(mic: &str) -> Result<IAudioEndpointVolume> {
+    let id: Vec<u16> = mic.encode_utf16().chain([0]).collect();
+    // SAFETY: the text ends with a zero and is there until the call is over.
+    volume(&unsafe { devices()?.GetDevice(PCWSTR(id.as_ptr())) }?)
+}
+
 fn all_mics() -> Result<Vec<Mic>> {
     // SAFETY: calls on live objects of this thread; the text Windows gives is copied and then given back, once.
     unsafe {
         let all = devices()?.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
         let one = |i| -> Result<Mic> {
             let device = all.Item(i)?;
-            let id = device.GetId()?;
-            let text = id.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id.0.cast()));
+            let given = device.GetId()?;
+            let id = given.to_string();
+            CoTaskMemFree(Some(given.0.cast()));
+            let muted = volume(&device).and_then(|v| v.GetMute());
             Ok(Mic {
-                id: text,
-                muted: volume(&device)?.GetMute()?.as_bool(),
+                id: id?,
+                muted: muted.ok().map(|m| m.as_bool()),
             })
         };
-        Ok((0..all.GetCount()?).filter_map(|i| one(i).ok()).collect())
+        (0..all.GetCount()?).map(one).collect()
     }
 }
 
@@ -342,12 +378,14 @@ impl World for Windows {
             self.awake = None;
             return true;
         };
-        if self.awake.is_none() {
-            self.awake = Request::new().ok();
+        if let Some(request) = &mut self.awake {
+            return request.screen(screen).is_ok();
         }
-        self.awake
-            .as_mut()
-            .is_some_and(|r| r.screen(screen).is_ok())
+        // Kept only where it does all of it.
+        self.awake = Request::new()
+            .and_then(|mut request| request.screen(screen).map(|()| request))
+            .ok();
+        self.awake.is_some()
     }
 
     fn dark(&mut self) -> bool {
@@ -360,20 +398,18 @@ impl World for Windows {
         set
     }
 
-    fn mics(&mut self) -> Vec<Mic> {
-        all_mics().unwrap_or_default()
+    fn mics(&mut self) -> Option<Vec<Mic>> {
+        all_mics().ok()
     }
 
     fn mute(&mut self, mic: &str, muted: bool) -> bool {
-        let id: Vec<u16> = mic.encode_utf16().chain([0]).collect();
-        // SAFETY: calls on live objects of this thread; the text ends with a zero and is there until they are over.
-        let set = || unsafe {
-            volume(&devices()?.GetDevice(PCWSTR(id.as_ptr()))?)?.SetMute(muted, std::ptr::null())
-        };
-        set().is_ok()
+        // SAFETY: a live object of this thread.
+        volume_of(mic)
+            .and_then(|v| unsafe { v.SetMute(muted, std::ptr::null()) })
+            .is_ok()
     }
 
-    fn listen(&mut self, on: bool) {
+    fn listen(&mut self, on: bool) -> bool {
         if let Some((all, ear)) = self.ear.take_if(|_| !on) {
             // SAFETY: registered below.
             let _ = unsafe { all.UnregisterEndpointNotificationCallback(&ear) };
@@ -386,12 +422,42 @@ impl World for Windows {
                 .filter(|all| unsafe { all.RegisterEndpointNotificationCallback(&ear) }.is_ok())
                 .map(|all| (all, ear));
         }
+        self.ear.is_some() == on
+    }
+
+    fn watch(&mut self, mics: &HashSet<String>) -> bool {
+        self.watched.retain(|id, (volume, ear)| {
+            let stays = mics.contains(id);
+            if !stays {
+                // SAFETY: registered below.
+                let _ = unsafe { volume.UnregisterControlChangeNotify(&*ear) };
+            }
+            stays
+        });
+        for id in mics {
+            if self.watched.contains_key(id) {
+                continue;
+            }
+            let ear: IAudioEndpointVolumeCallback = Ear(self.to.clone()).into();
+            // SAFETY: a live object of this thread; `ear` is kept until it is taken back.
+            let volume = volume_of(id)
+                .and_then(|v| unsafe { v.RegisterControlChangeNotify(&ear) }.map(|()| v));
+            let Ok(volume) = volume else { continue };
+            // It may have been turned on before it was watched.
+            // SAFETY: a live object of this thread.
+            if !unsafe { volume.GetMute() }.is_ok_and(|m| m.as_bool()) {
+                let _ = self.to.send(Order::Devices);
+            }
+            self.watched.insert(id.clone(), (volume, ear));
+        }
+        self.watched.len() == mics.len()
     }
 }
 
 impl Drop for Windows {
     fn drop(&mut self) {
         self.listen(false);
+        self.watch(&HashSet::new());
     }
 }
 
@@ -440,20 +506,23 @@ mod tests {
     #[test]
     fn what_is_there_is_found_and_can_be_set() {
         let mut windows = Windows::new(channel().0);
-        windows.listen(true);
-        let mics = windows.mics();
+        assert!(windows.listen(true));
+        let mics = windows.mics().expect("a list");
         println!(
             "{} microphones, {} muted",
             mics.len(),
-            mics.iter().filter(|m| m.muted).count()
+            mics.iter().filter(|m| m.muted == Some(true)).count()
         );
         for mic in &mics {
-            assert!(windows.mute(&mic.id, mic.muted));
+            assert!(windows.mute(&mic.id, mic.muted.expect("read")));
         }
-        assert_eq!(windows.mics(), mics);
+        assert_eq!(windows.mics().as_ref(), Some(&mics));
+        let ids = mics.iter().map(|m| m.id.clone()).collect();
+        assert!(windows.watch(&ids) && windows.watched.len() == mics.len());
+        assert!(!windows.watch(&HashSet::from(["no such microphone".into()])));
+        assert!(windows.watched.is_empty());
         assert!(!windows.mute("no such microphone", true));
-        windows.listen(false);
-        assert!(windows.ear.is_none());
+        assert!(windows.listen(false) && windows.ear.is_none());
         if let Some(light) = is_light(APPS) {
             assert!(set_light(APPS, light));
             assert_eq!((is_light(APPS), windows.dark()), (Some(light), !light));

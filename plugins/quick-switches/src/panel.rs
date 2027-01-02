@@ -37,7 +37,10 @@ pub enum Mics {
     None,
     /// One at least can be heard.
     Heard,
+    /// Every one of them.
     Muted,
+    /// None is known to be heard, and not all are known to be muted.
+    Unknown,
 }
 
 /// Everything the panel shows.
@@ -85,7 +88,7 @@ impl Look {
             Switch::Dark => Deed::Dark(!self.dark),
             Switch::Mic => Deed::Mute(match self.mics {
                 Mics::None => return None,
-                Mics::Heard => true,
+                Mics::Heard | Mics::Unknown => true,
                 Mics::Muted => false,
             }),
         })
@@ -239,6 +242,7 @@ impl Look {
             Mics::None => tr!("没有找到麦克风", "No microphone found"),
             Mics::Heard => tr!("可以收音", "Apps can hear you"),
             Mics::Muted => tr!("已静音", "Muted"),
+            Mics::Unknown => tr!("无法确认是否静音", "Can’t tell if it’s muted"),
         };
         Card {
             title: tr!("麦克风", "Microphone").into(),
@@ -485,6 +489,7 @@ mod tests {
                     (true, Mics::Muted, Typed::Nothing),
                     (false, Mics::Heard, Typed::Awake(300)),
                     (false, Mics::None, Typed::Name(Switch::Dark)),
+                    (false, Mics::Unknown, Typed::Nothing),
                 ] {
                     let tree = Look {
                         awake,

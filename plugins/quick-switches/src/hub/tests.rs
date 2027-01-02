@@ -16,7 +16,11 @@ struct Fake {
     taskbar: bool,
     mics: Vec<Mic>,
     listens: bool,
+    watched: HashSet<String>,
     broken: bool,
+    /// Windows does not say which microphones there are, or does not tell of them.
+    blind: bool,
+    deaf: bool,
 }
 
 impl World for Fake {
@@ -52,24 +56,31 @@ impl World for Fake {
         true
     }
 
-    fn mics(&mut self) -> Vec<Mic> {
-        self.mics.clone()
+    fn mics(&mut self) -> Option<Vec<Mic>> {
+        (!self.blind).then(|| self.mics.clone())
     }
 
     fn mute(&mut self, mic: &str, muted: bool) -> bool {
         let found = self.mics.iter_mut().find(|m| m.id == mic && !self.broken);
-        found.map(|m| m.muted = muted).is_some()
+        // One that cannot be read stays so.
+        found.map(|m| m.muted = m.muted.map(|_| muted)).is_some()
     }
 
-    fn listen(&mut self, on: bool) {
-        self.listens = on;
+    fn listen(&mut self, on: bool) -> bool {
+        self.listens = on && !self.deaf;
+        self.listens == on
+    }
+
+    fn watch(&mut self, mics: &HashSet<String>) -> bool {
+        self.watched = mics.clone();
+        true
     }
 }
 
 fn mic(id: &str, muted: bool) -> Mic {
     Mic {
         id: id.into(),
-        muted,
+        muted: Some(muted),
     }
 }
 
@@ -166,6 +177,23 @@ fn set(hub: &mut Hub<Fake>, id: &str, on: bool) -> bool {
     answered.try_recv().unwrap()
 }
 
+/// How many warnings were said since it was asked last.
+fn warnings() -> usize {
+    let warning = |m: &FromPlugin| {
+        matches!(
+            m,
+            FromPlugin::Notify {
+                level: Level::Warning,
+                ..
+            }
+        )
+    };
+    ft_plugin_guest::sent()
+        .iter()
+        .filter(|(m, _)| warning(m))
+        .count()
+}
+
 #[test]
 fn a_press_turns_it_on_and_another_off() {
     let folder = Folder::new("press");
@@ -183,7 +211,7 @@ fn a_press_turns_it_on_and_another_off() {
         (hub.world.holds, hub.world.dark, hub.world.taskbar),
         (Some(true), true, true)
     );
-    assert!(hub.world.mics.iter().all(|m| m.muted) && hub.world.listens);
+    assert!(hub.world.mics.iter().all(|m| m.muted == Some(true)) && hub.world.listens);
     for card in ["awake", "dark", "mic"] {
         press(&mut hub, card);
     }
@@ -192,7 +220,7 @@ fn a_press_turns_it_on_and_another_off() {
         (hub.world.holds, hub.world.dark, hub.world.taskbar),
         (None, false, false)
     );
-    assert!(hub.world.mics.iter().all(|m| !m.muted) && !hub.world.listens);
+    assert!(hub.world.mics.iter().all(|m| m.muted == Some(false)) && !hub.world.listens);
 }
 
 #[test]
@@ -279,15 +307,15 @@ fn a_microphone_that_comes_later_is_muted_too() {
     press(&mut hub, "mic");
     hub.world.mics.push(mic("c", false));
     hub.hear(Order::Devices);
-    assert!(hub.world.mics.iter().all(|m| m.muted));
+    assert!(hub.world.mics.iter().all(|m| m.muted == Some(true)));
     assert!(on(&hub).0[2]);
     // One of them was turned on in Windows: the person wants to be heard.
-    hub.world.mics[0].muted = false;
+    hub.world.mics[0].muted = Some(false);
     hub.world.mics.push(mic("d", false));
     hub.hear(Order::Devices);
     assert_eq!(
         (hub.world.mics[3].muted, hub.world.listens, on(&hub).0[2]),
-        (false, false, false)
+        (Some(false), false, false)
     );
     hub.world.mics.clear();
     hub.hear(Order::Look);
@@ -350,18 +378,7 @@ fn what_windows_does_not_do_is_said() {
     ft_plugin_guest::sent();
     press(&mut hub, "awake");
     press(&mut hub, "mic");
-    let said = ft_plugin_guest::sent()
-        .into_iter()
-        .filter(|(m, _)| {
-            matches!(
-                m,
-                FromPlugin::Notify {
-                    level: Level::Warning,
-                    ..
-                }
-            )
-        })
-        .count();
+    let said = warnings();
     assert_eq!((said, on(&hub).0), (2, [false; 3]));
 }
 
@@ -380,6 +397,132 @@ fn the_settings_are_in_use_at_once_and_kept() {
     assert_eq!((hub.world.dark, hub.world.taskbar), (true, false));
     let hub = folder.hub(pc());
     assert_eq!((hub.kept.screen, hub.kept.taskbar), (false, false));
+}
+
+#[test]
+fn typing_does_not_put_off_the_end() {
+    let folder = Folder::new("typing");
+    let mut hub = folder.open(pc());
+    choose(&mut hub, 30);
+    hub.world.now += 30 * 60;
+    hub.looked = Instant::now().checked_sub(LOOKS).unwrap();
+    hub.hear(Order::Input("4".into()));
+    assert_eq!(hub.due(), Some(Duration::ZERO));
+    hub.look();
+    assert_eq!((hub.awake, hub.world.holds), (None, None));
+    assert!(hub.due() > Some(Duration::ZERO));
+}
+
+#[test]
+fn a_setting_windows_or_the_disk_refuses_is_not_kept() {
+    let folder = Folder::new("refused");
+    let mut hub = folder.open(pc());
+    press(&mut hub, "awake");
+    hub.world.broken = true;
+    assert!(!set(&mut hub, "screen", false) && hub.kept.screen);
+    hub.world.broken = false;
+    std::fs::remove_dir_all(&folder.0).unwrap();
+    std::fs::write(&folder.0, "in the way").unwrap();
+    assert!(!set(&mut hub, "screen", false) && hub.kept.screen);
+    assert_eq!(hub.world.holds, Some(true), "the display stays on again");
+    // What is on is written down later, and that it is not is said once.
+    warnings();
+    press(&mut hub, "mic");
+    hub.look();
+    assert_eq!((warnings(), hub.unkept), (1, true));
+    std::fs::remove_file(&folder.0).unwrap();
+    std::fs::create_dir(&folder.0).unwrap();
+    hub.look();
+    assert!(!hub.unkept && Kept::read(&folder.0).on.is_some_and(|on| on.muted));
+}
+
+#[test]
+fn one_that_was_away_is_muted_when_it_is_back() {
+    let folder = Folder::new("back");
+    let mut hub = folder.open(pc());
+    press(&mut hub, "mic");
+    hub.hear(Order::Close);
+    assert_eq!(hub.world.watched.len(), 2);
+    // Gone and back before anyone looked.
+    hub.world.mics[0].muted = Some(false);
+    hub.hear(Order::Gone("a".into()));
+    assert_eq!(hub.world.mics[0].muted, Some(true));
+    let away = hub.world.mics.remove(0);
+    hub.hear(Order::Gone("a".into()));
+    assert_eq!(hub.world.watched, HashSet::from(["b".to_string()]));
+    hub.world.mics.push(Mic {
+        muted: Some(false),
+        ..away
+    });
+    hub.hear(Order::Devices);
+    assert!(hub.world.mics.iter().all(|m| m.muted == Some(true)) && hub.world.watched.len() == 2);
+}
+
+#[test]
+fn one_that_is_turned_on_elsewhere_ends_it_also_with_the_panel_closed() {
+    let folder = Folder::new("elsewhere");
+    let mut hub = folder.open(pc());
+    press(&mut hub, "mic");
+    hub.hear(Order::Close);
+    hub.world.mics[1].muted = Some(false);
+    hub.hear(Order::Devices);
+    assert!(hub.guarded.is_none() && !hub.world.listens && hub.world.watched.is_empty());
+    assert_eq!(hub.world.mics[1].muted, Some(false));
+    assert!(
+        Kept::read(&folder.0).on.is_none(),
+        "nor is it on again after a restart"
+    );
+}
+
+#[test]
+fn muted_is_said_only_where_it_is_known() {
+    let folder = Folder::new("known");
+    let mut hub = folder.open(pc());
+    hub.world.mics[1].muted = None;
+    warnings();
+    press(&mut hub, "mic");
+    let card = &cards(&hub).0[2];
+    assert_eq!(
+        (card.on, card.enabled, card.note.as_str()),
+        (false, true, "无法确认是否静音")
+    );
+    assert_eq!((warnings(), hub.world.mics[0].muted), (1, Some(true)));
+    hub.hear(Order::Close);
+    assert_eq!(
+        hub.wait(),
+        Some(Duration::from_secs(WAITS)),
+        "it is tried again"
+    );
+    hub.world.mics[1].muted = Some(false);
+    hub.look();
+    assert_eq!((hub.world.mics[1].muted, hub.wait()), (Some(true), None));
+    // The same where there is no list.
+    hub.world.blind = true;
+    hub.look();
+    assert!(hub.wait().is_some() && hub.guarded.is_some());
+    let (done, _opened) = channel();
+    hub.hear(Order::Open(Remote::default(), done));
+    assert!(!on(&hub).0[2]);
+}
+
+#[test]
+fn it_is_said_once_that_windows_does_not_tell_of_new_ones() {
+    let folder = Folder::new("deaf");
+    let mut hub = folder.open(Fake { deaf: true, ..pc() });
+    warnings();
+    press(&mut hub, "mic");
+    hub.look();
+    assert_eq!((on(&hub).0[2], warnings()), (true, 1));
+    hub.hear(Order::Close);
+    assert!(hub.wait().is_some());
+    // One that came is found with the next look, and then Windows tells again.
+    hub.world.mics.push(mic("c", false));
+    hub.world.deaf = false;
+    hub.look();
+    assert_eq!(
+        (hub.world.mics[2].muted, hub.world.listens, hub.wait()),
+        (Some(true), true, None)
+    );
 }
 
 /// Every sign is there when a tree shows it, also the one of a muted microphone.
