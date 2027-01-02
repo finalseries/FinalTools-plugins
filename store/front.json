@@ -2,6 +2,82 @@
   "news": [
     {
       "kind": "feature",
+      "since": "0.22.0",
+      "date": "2027-01-02",
+      "title": "录完屏幕，存成 GIF",
+      "lead": "录之前选 GIF，或录完再做，大小和帧数都可以选。",
+      "cover": {
+        "file": "news-gif.png",
+        "background": "#7A2E2A",
+        "ink": "light"
+      },
+      "points": [
+        "录错了，可以重新录制",
+        "录完按一下，就能复制",
+        "设置里看得到谁占内存"
+      ],
+      "before": "录屏只能存成视频，要 GIF 得用别的程序转。",
+      "now": "录完按「制作 GIF」，就做好放在视频旁边。",
+      "sections": [
+        {
+          "title": "两种做法",
+          "text": "录之前选「GIF」，做好后只留下 GIF。或者照常录成视频，录完按「制作 GIF」，视频还在。GIF 没有声音。"
+        },
+        {
+          "title": "重新录制",
+          "text": "录到一半或录完都可以重新录制，范围和标注都留着。录到一半时会先问一次；已经存好的视频不会删掉。"
+        },
+        {
+          "title": "复制后直接粘贴",
+          "text": "录完按复制图标，再粘贴到文件夹或聊天窗口。以前的录屏，在输入窗打「录屏」找到，右键选「复制文件」。"
+        },
+        {
+          "title": "看谁占内存",
+          "text": "在「设置 › 维护 › 运行状态」看 FinalTools 和每个扩展用了多少内存和处理器，也可以重新启动或结束扩展。"
+        }
+      ],
+      "steps": [
+        "打开输入窗，打「录屏」",
+        "选好范围，按「开始」，录完按「完成」",
+        "按「制作 GIF」，再按「开始制作」"
+      ],
+      "en": {
+        "title": "Turn a screen recording into a GIF",
+        "lead": "Choose GIF before you record, or make one after. You pick the size and frame rate.",
+        "points": [
+          "Start over if it went wrong",
+          "Copy the file with one click",
+          "See what’s using your memory"
+        ],
+        "before": "Recordings were saved as videos only. For a GIF, you needed another app.",
+        "now": "Choose Make GIF when you’re done. It’s saved next to the video.",
+        "sections": [
+          {
+            "title": "Two ways to make one",
+            "text": "Choose GIF before you record, and only the GIF is kept. Or record a video, then choose Make GIF, and keep both. GIFs have no sound."
+          },
+          {
+            "title": "Record again",
+            "text": "Start over while you record or after you finish. Your area and annotations stay. You’re asked first if you’re still recording. A video that’s already saved stays."
+          },
+          {
+            "title": "Copy, then paste",
+            "text": "Click the copy icon when you’re done, then paste into a folder or a chat. For past recordings, type “recording,” right-click one, and choose Copy File."
+          },
+          {
+            "title": "See what’s using memory",
+            "text": "In Settings, under Maintenance, open Running Status to see how much memory and processor each extension uses. You can restart or quit an extension there, too."
+          }
+        ],
+        "steps": [
+          "Open the launcher and type “record screen”",
+          "Select an area, choose Start, then Done",
+          "Choose Make GIF, then Make GIF again"
+        ]
+      }
+    },
+    {
+      "kind": "feature",
       "since": "0.20.0",
       "date": "2026-12-31",
       "title": "选中文件，右边就看到内容",
