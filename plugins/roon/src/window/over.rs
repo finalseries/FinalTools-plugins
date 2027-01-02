@@ -452,7 +452,8 @@ impl Board {
                 }
             }
         }
-        if live && self.player().source() == Source::Roon {
+        let is_roon = self.player().source() == Source::Roon;
+        if live && is_roon {
             if !lines.is_empty() {
                 lines.push(rule().into_any_element());
             }

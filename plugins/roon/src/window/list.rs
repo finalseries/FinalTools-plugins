@@ -469,12 +469,13 @@ impl Board {
     }
 
     fn toggles(&self, now: Settings, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let external = self.player().source() == Source::External;
         div()
             .flex()
             .gap(px(4.))
             .child(self.shuffle(now, 28., live, cx))
             .child(self.again(now, 28., live, cx))
-            .when(self.player().source() != Source::External, |d| {
+            .when(!external, |d| {
                 d.child(self.radio(now, (icons::radio, 28.), live, cx))
             })
     }
@@ -783,7 +784,8 @@ impl Board {
             return match (found.busy, found.failed) {
                 (true, _) => waiting().into_any_element(),
                 (_, true) => {
-                    let who = self.called(self.player().source());
+                    let source = self.player().source();
+                    let who = self.called(source);
                     let how = trf!(
                         "{who} 没有回答，按 Enter 再试一次",
                         "{who} didn’t respond. Press Enter to try again."
@@ -951,7 +953,8 @@ impl Board {
         let body = match (entries.is_empty(), opened.busy, opened.failed) {
             (true, true, _) => waiting().into_any_element(),
             (true, _, true) => {
-                let who = self.called(self.player().source());
+                let source = self.player().source();
+                let who = self.called(source);
                 let how = trf!(
                     "{who} 没有回答，返回后再试一次",
                     "{who} didn’t respond. Go back and try again."

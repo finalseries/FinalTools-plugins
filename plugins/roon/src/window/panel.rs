@@ -1389,8 +1389,8 @@ impl Board {
                 .into_any_element(),
             );
         }
-        let here = (live && self.player().source() == Source::Roon)
-            .then(|| div().child(rule()).child(self.here_line(cx)));
+        let is_roon = self.player().source() == Source::Roon;
+        let here = (live && is_roon).then(|| div().child(rule()).child(self.here_line(cx)));
         // Under the list, which is as high as it may be.
         let under = if here.is_some() { 64. } else { 0. };
         let high = window.viewport_size().height - px(96. + under);
