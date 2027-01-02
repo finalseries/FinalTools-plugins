@@ -251,6 +251,7 @@ words! {
     TOO_OLD = "活动统计需要 Windows 11 24H2（组建 26100）或更新的版本。这台电脑是组建 {}。", "Activity Stats requires Windows 11 version 24H2 (build 26100) or later. This PC has build {}.";
     NOT_X64 = "活动统计只能在 x64 的电脑上运行。", "Activity Stats runs only on x64 PCs.";
     NO_PLACE = "找不到存放数据的位置，活动统计没有启动。", "Couldn’t find the place for its data, so Activity Stats didn’t start.";
+    NOT_OWN = "活动统计没有启动：{} 的权限没有设好，这台电脑上的其他账号可能读得到里面的数据，或者它只是通往别处的链接。\n\n请把这个文件夹移到别的地方，再打开活动统计，它会另外建一个。", "Activity Stats didn’t start: the permissions of {} couldn’t be set, so other accounts on this PC may be able to read your data, or it’s only a link to another folder.\n\nMove that folder somewhere else, then open Activity Stats again. It makes a new one.";
     NO_WINDOW = "窗口打不开。请再试一次；如果还是不行，重新启动 FinalTools。", "Couldn’t open the window. Try again, and if it still doesn’t work, restart FinalTools.";
     OPEN_ALREADY = "活动统计可能已经在运行，但叫不到它的窗口。请重新启动 FinalTools 再试。", "Activity Stats might already be running, but its window couldn’t be reached. Restart FinalTools and try again.";
 

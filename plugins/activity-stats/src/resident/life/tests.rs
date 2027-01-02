@@ -63,6 +63,7 @@ fn kept(state: State) -> Kept {
             state,
             told_staying: true,
             asked_to_stay: true,
+            told_not_saved: None,
         }),
         settings: Read::None,
         run: Read::Value(Run {
@@ -322,6 +323,7 @@ fn a_notice_that_windows_does_not_take_is_no_reason_to_write() {
         state: State::Recording,
         told_staying: false,
         asked_to_stay: true,
+        told_not_saved: None,
     });
     let mut trial = Trial::open(consent, Some(true));
     trial.life.hands.tells_nothing = true;
@@ -364,8 +366,9 @@ fn a_pause_that_could_not_be_kept_counts_at_the_next_start_too() {
     let mut trial = Trial::open(kept(State::Recording), Some(true));
     trial.says(ToResident::Pause);
     let mut next = Trial::kept(trial.next(State::Recording));
-    assert_eq!(next.face(), (State::Paused, false));
-    assert_eq!(next.last(File::State)["state"], "Paused");
+    assert_eq!(next.face(), (State::Paused, true));
+    assert_eq!(next.life.now().problems, [Problem::StateUnread]);
+    assert!(!next.life.hands.jobs.iter().any(|j| j.0 == File::State));
     // It is still so when the state can not be read either, and nobody has decided.
     let unread = Kept {
         consent: Read::Unread,
@@ -386,6 +389,104 @@ fn a_pause_that_could_not_be_kept_counts_at_the_next_start_too() {
     let unread = Trial::kept(unread);
     let after = Trial::kept(unread.next(State::Recording));
     assert_eq!(after.state(), State::Recording);
+}
+
+/// AS-SAFE-08: there may have been a pause in what cannot be read.
+#[test]
+fn where_a_pause_may_be_lost_it_is_paused_until_the_person_decides() {
+    let unread = Kept {
+        run: Read::Unread,
+        ..kept(State::Recording)
+    };
+    let first = Trial::kept(unread);
+    assert_eq!(first.face(), (State::Paused, true));
+    assert_eq!(first.last(File::Run)["paused"], true);
+    assert!(first.life.now().broken.unwrap().recorded);
+    let mut next = Trial::kept(first.next(State::Recording));
+    assert_eq!(next.face(), (State::Paused, true));
+    next.take(Event::Icon(Press::Switch(State::Recording)));
+    assert_eq!(next.face(), (State::Recording, false));
+    let after = Trial::kept(next.next(State::Recording));
+    assert_eq!(after.face(), (State::Recording, false));
+    // The first time there is none.
+    let none = Kept {
+        run: Read::None,
+        ..kept(State::Recording)
+    };
+    assert_eq!(Trial::kept(none).face(), (State::Recording, false));
+}
+
+/// AS-SAFE-17: a window that never comes does not stand for the icon.
+#[test]
+fn with_neither_an_icon_nor_a_window_it_does_not_go_on() {
+    let hands = || Fake {
+        no_icon: true,
+        ..Fake::default()
+    };
+    let mut trial = Trial::with(hands(), kept(State::Recording), Some(true), true);
+    trial.passes(REFUSED + Duration::from_secs(1));
+    assert_eq!(trial.life.hands.started.len(), 1);
+    trial.passes(SHOWS - Duration::from_secs(3));
+    assert!(!trial.life.is_over());
+    trial.passes(Duration::from_secs(3));
+    assert!(trial.life.is_over());
+    assert_eq!(trial.life.hands.killed, 1);
+    assert_eq!(trial.last(File::Run)["ended"], serde_json::Value::Null);
+
+    let mut trial = Trial::with(hands(), kept(State::Recording), Some(true), true);
+    trial.passes(REFUSED + Duration::from_secs(1));
+    trial.says(ToResident::Seen);
+    trial.passes(SHOWS * 10);
+    assert!(!trial.life.is_over());
+    // With an icon a window may take as long as it does.
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.passes(SHOWS * 10);
+    assert!(!trial.life.is_over());
+}
+
+/// AS-REQ-114: that this file cannot be written is not in it, and the person was told all the same.
+#[test]
+fn what_cannot_be_written_is_told_once_a_day_over_starts_too() {
+    let not_saved = Notice::Problem(Problem::NotSaved);
+    let told = |of: &Trial| {
+        let all = of.life.hands.told.iter();
+        all.filter(|n| **n == not_saved).count()
+    };
+    let fails = |trial: &mut Trial, done| {
+        let last = trial.life.hands.jobs.iter().rfind(|j| j.0 == File::Run);
+        let number = last.unwrap().1;
+        trial.take(Event::Written(File::Run, number, done));
+    };
+    // Only what was written is found at the next start: the state.
+    let next = |of: &Trial| Kept {
+        consent: Read::Value(serde_json::from_value(of.last(File::State)).unwrap()),
+        ..kept(State::Recording)
+    };
+    let mut trial = Trial::kept(kept(State::Recording));
+    fails(&mut trial, Err(Failure::Denied));
+    assert_eq!(told(&trial), 1);
+    let mut again = Trial::with(
+        Fake {
+            clock: 3_600_000,
+            ..Fake::default()
+        },
+        next(&trial),
+        Some(true),
+        true,
+    );
+    fails(&mut again, Err(Failure::Denied));
+    assert_eq!(told(&again), 0);
+    again.passes(Duration::from_secs(24 * 3600));
+    fails(&mut again, Err(Failure::Denied));
+    assert_eq!(told(&again), 1);
+    // It was over, so it is a new one.
+    fails(&mut again, Ok(()));
+    assert_eq!(
+        again.last(File::State)["told_not_saved"],
+        serde_json::Value::Null
+    );
+    fails(&mut again, Err(Failure::Denied));
+    assert_eq!(told(&again), 2);
 }
 
 /// AS-REQ-103: the icon is there before the first page is, and does not stand for it.

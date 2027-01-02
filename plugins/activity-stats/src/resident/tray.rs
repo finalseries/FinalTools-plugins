@@ -169,6 +169,9 @@ impl Tray {
         STATE.set(face.state);
         let before = self.icon.take().filter(|i| i.is_as_now(face));
         let Some(icon) = before.or_else(|| Icon::now(face)) else {
+            // The one that is there says what is not so any more.
+            let _ = deletes(&data);
+            self.face = None;
             return false;
         };
         let says = match face.attention {

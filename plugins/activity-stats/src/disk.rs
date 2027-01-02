@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use held::Held;
 
-mod held;
+use crate::system;
+
+pub(crate) mod held;
 
 /// What is about to be done to a file, for tests to stand in its way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,9 +43,11 @@ pub enum Content {
 /// A whole new content beside the file it is for. Removed when it is not put in its place.
 #[must_use]
 pub struct Staged {
-    from: PathBuf,
-    to: PathBuf,
+    file: File,
+    to: String,
     put: bool,
+    /// So that it is put where it was made.
+    _in: Arc<Held>,
 }
 
 const STAGED: &str = "tmp";
@@ -98,36 +102,36 @@ impl Folder {
 
     /// Writes `bytes` beside `name` and has them on the disk before it returns.
     pub fn stage(&self, name: &str, bytes: &[u8]) -> io::Result<Staged> {
-        let (staged, file) = self.begin(name, &mut &*bytes)?;
-        file.sync_all()?;
+        let staged = self.begin(name, &mut &*bytes)?;
+        staged.file.sync_all()?;
         Ok(staged)
     }
 
-    fn begin(&self, name: &str, from: &mut dyn Read) -> io::Result<(Staged, File)> {
+    fn begin(&self, name: &str, from: &mut dyn Read) -> io::Result<Staged> {
         self.may(Step::Write, name)?;
-        fs::create_dir_all(&self.path)?;
-        let (path, mut file) = self.beside(name)?;
-        // Only now: what this one did not make is not its to remove.
-        let staged = Staged {
-            from: path,
-            to: self.path.join(name),
+        let made = self.made()?;
+        let held = made.holds()?;
+        let mut staged = Staged {
+            file: made.beside(name)?,
+            to: name.to_owned(),
             put: false,
+            _in: held.clone(),
         };
-        io::copy(from, &mut file)?;
-        file.flush()?;
-        Ok((staged, file))
+        io::copy(from, &mut staged.file)?;
+        staged.file.flush()?;
+        Ok(staged)
     }
 
     /// A new file to stage a content for `name` in. Nothing that has such a name already is written to: it may be another
     /// name of a file that is somewhere else.
-    fn beside(&self, name: &str) -> io::Result<(PathBuf, File)> {
+    fn beside(&self, name: &str) -> io::Result<File> {
         const TRIES: u32 = 100;
         for n in 0..TRIES {
             let number = std::process::id().wrapping_add(n);
-            let path = self.path.join(format!("{name}.{number}.{STAGED}"));
-            match File::create_new(&path) {
+            let name = format!("{name}.{number}.{STAGED}");
+            match self.holds()?.make(&self.path.join(&name), &name, true) {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                file => return Ok((path, file?)),
+                file => return file,
             }
         }
         Err(ErrorKind::AlreadyExists.into())
@@ -135,7 +139,7 @@ impl Folder {
 
     /// For what may be lost when the computer loses its power: a busy disk can take longer than there is at the end.
     pub fn write_lightly(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.begin(name, &mut &*bytes)?.0.put()
+        self.begin(name, &mut &*bytes)?.put()
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -159,8 +163,7 @@ impl Folder {
     /// Gives a file another name in the same folder. Fails where that name is taken, and unless this is held.
     pub fn rename(&self, name: &str, to: &str) -> io::Result<()> {
         self.may(Step::Write, name)?;
-        let held = self.held.as_ref().ok_or(ErrorKind::InvalidInput)?;
-        held.rename(&self.path.join(name), name, to)
+        self.holds()?.rename(&self.path.join(name), name, to)
     }
 
     /// The names of the files in it, without what was staged. None when there is no such folder.
@@ -211,6 +214,43 @@ impl Folder {
         }
     }
 
+    /// The same, and made before if it is not there: for this account alone, or in a folder that is.
+    pub fn made(&self) -> io::Result<Folder> {
+        if self.held.is_some() {
+            return Ok(self.clone());
+        }
+        if let Some(held) = self.held()? {
+            return Ok(held);
+        }
+        let made = match self.above {
+            Some(_) => fs::create_dir(&self.path),
+            None => system::make_private(&self.path, &[]),
+        };
+        match made {
+            // The other process was faster.
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+            _ => self.held()?.ok_or_else(|| ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// Makes the file `name`, which there is not yet.
+    pub fn make(&self, name: &str) -> io::Result<File> {
+        self.may(Step::Write, name)?;
+        self.holds()?.make(&self.path.join(name), name, false)
+    }
+
+    /// Opens a file to write at its end. None when what is written there may come to be in another place.
+    pub fn append(&self, name: &str) -> io::Result<Option<File>> {
+        self.may(Step::Write, name)?;
+        self.holds()?.append(&self.path.join(name), name)
+    }
+
+    fn holds(&self) -> io::Result<&Arc<Held>> {
+        self.held
+            .as_ref()
+            .ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+
     /// Removes the folder itself, if nothing is in it and it is no way to another.
     pub fn remove_empty(&self) -> io::Result<()> {
         held::remove_empty(&self.path)
@@ -242,7 +282,7 @@ impl Folder {
     }
 }
 
-/// The `<name>` of `<name>.<number>.tmp`, the only names [`Folder::beside`] makes.
+/// The `<name>` of `<name>.<number>.tmp`, the only names [`Folder::begin`] makes.
 fn staged_for(name: &str) -> Option<&str> {
     let (name, pid) = name
         .strip_suffix(STAGED)?
@@ -259,7 +299,7 @@ impl Staged {
         // A virus scanner has a file for a moment after it was written.
         const TRIES: u32 = 8;
         for n in 1.. {
-            match fs::rename(&self.from, &self.to) {
+            match held::rename(&self.file, &self.to, true) {
                 Err(e) if n < TRIES && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -276,7 +316,7 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.put {
-            let _ = fs::remove_file(&self.from);
+            let _ = held::delete(&self.file);
         }
     }
 }
@@ -337,6 +377,38 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
         folder.stage("a", b"new").unwrap().put().unwrap();
         assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"new".into()));
+    }
+
+    /// Whoever reads it or has marked it so does not keep a new content from it.
+    #[test]
+    fn what_is_read_or_marked_is_replaced_all_the_same() {
+        let temp = Temp::new();
+        let folder = Folder::new(&temp.0);
+        folder.write("a", b"old").unwrap();
+        let mut reader = File::open(temp.0.join("a")).unwrap();
+        let mut rights = reader.metadata().unwrap().permissions();
+        rights.set_readonly(true);
+        fs::set_permissions(temp.0.join("a"), rights).unwrap();
+        folder.write("a", b"new").unwrap();
+        assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"new".into()));
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old");
+    }
+
+    #[test]
+    fn nothing_is_written_in_another_folder() {
+        let temp = Temp::new();
+        let (way, other) = (temp.0.join("way"), temp.0.join("other"));
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("a"), "somebody else's").unwrap();
+        leads(&way, &other);
+        let folder = Folder::new(&way);
+        assert!(folder.write("a", b"new").is_err());
+        assert!(folder.write_lightly("b", b"new").is_err());
+        assert_eq!(Folder::new(&other).everything().unwrap().unwrap(), ["a"]);
+        assert_eq!(fs::read(other.join("a")).unwrap(), b"somebody else's");
+        fs::remove_dir(&way).unwrap();
     }
 
     /// A file may have several names: what is written to one of them is in all.

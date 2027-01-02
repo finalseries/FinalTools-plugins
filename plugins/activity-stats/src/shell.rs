@@ -47,9 +47,9 @@ pub enum Letter {
     Resident(ToWindow),
     News(News),
     /// How much there is in the log.
-    Log(Option<Summary>),
+    Log(u64, Option<Summary>),
     LogCleared(bool),
-    /// The text for [`Question::CopyInfo`], and the number of the language it was asked for in.
+    /// The text for [`Question::CopyInfo`]. This and the one above have the number they were asked for under.
     Info(u64, String),
 }
 
@@ -234,8 +234,10 @@ pub struct Shell {
     asking: Option<Asking>,
     /// How many questions there have been.
     asked: u64,
-    /// How often the language was another one.
-    languages: u64,
+    /// How often something was asked of the other threads, and under which number it is still waited for.
+    sought: u64,
+    log_by: Option<u64>,
+    info_by: Option<u64>,
     /// None until it is known, and then whether it could be had.
     log: Option<Option<Summary>>,
     /// The word on what was just done.
@@ -357,7 +359,9 @@ impl Shell {
             broken: HashSet::new(),
             asking: None,
             asked: 0,
-            languages: 0,
+            sought: 0,
+            log_by: None,
+            info_by: None,
             log: None,
             done: None,
             dismissed: HashSet::new(),
@@ -378,9 +382,10 @@ impl Shell {
         shell.placed(window);
         let first = shell.controls.get_mut().handle(shell.page.key(), cx);
         window.focus(&first, cx);
-        #[cfg(feature = "trial")]
         cx.on_next_frame(window, |_, window, cx| {
-            cx.on_next_frame(window, |_, _, _| {
+            cx.on_next_frame(window, |this, _, _| {
+                this.say(ToResident::Seen);
+                #[cfg(feature = "trial")]
                 crate::trial::say("ready.txt", &crate::trial::now().to_string());
             });
             cx.notify();
@@ -425,6 +430,8 @@ impl Shell {
             self.page = page;
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
+            self.info_by = None;
+            self.read_out(cx);
             self.placed(window);
             if page == Page::Settings {
                 self.read_log();
@@ -437,9 +444,15 @@ impl Shell {
         self.way.say(what);
     }
 
-    fn read_log(&self) {
-        let mail = self.mail.clone();
-        std::thread::spawn(move || mail.send(Letter::Log(diagnostics::summary())));
+    fn seeks(&mut self) -> u64 {
+        self.sought += 1;
+        self.sought
+    }
+
+    fn read_log(&mut self) {
+        let (number, mail) = (self.seeks(), self.mail.clone());
+        self.log_by = Some(number);
+        std::thread::spawn(move || mail.send(Letter::Log(number, diagnostics::summary())));
     }
 
     pub(crate) fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,7 +479,9 @@ impl Shell {
                 self.look = Look::now();
                 self.dress(window);
             }
-            Letter::Log(log) => self.log = Some(log),
+            // How it was before it was asked for again is not how it is.
+            Letter::Log(number, log) if self.log_by == Some(number) => self.log = Some(log),
+            Letter::Log(..) => {}
             Letter::LogCleared(is_done) => {
                 self.is_done(match is_done {
                     true => words::LOG_CLEARED,
@@ -474,11 +489,11 @@ impl Shell {
                 });
                 self.read_log();
             }
-            Letter::Info(of, text) if of == self.languages => {
+            Letter::Info(number, text) if self.info_by == Some(number) => {
                 self.ask(Question::CopyInfo(text.into()), window, cx);
             }
-            // Some of it may be in the language that was there before.
-            Letter::Info(..) => self.collect_info(),
+            // The person has gone on to something else since.
+            Letter::Info(..) => {}
         }
         self.read_out(cx);
         cx.notify();
@@ -486,7 +501,10 @@ impl Shell {
 
     /// The process is in another language by now.
     fn in_another_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.languages += 1;
+        // Some of it may be in the one that was there before.
+        if self.info_by.is_some() {
+            self.collect_info();
+        }
         // What it has to copy is in the other one.
         self.settle(window, cx);
         if let Some(done) = &mut self.done {
@@ -636,6 +654,7 @@ impl Shell {
         let back = controls.focused(window);
         let first = controls.handle(controls::CANCEL, cx);
         self.asked += 1;
+        self.info_by = None;
         let number = self.asked;
         self.asking = Some(Asking {
             question,
@@ -710,9 +729,10 @@ impl Shell {
 
     /// Puts together what a report needs. It comes back with the question that shows it. No name of the computer, of the
     /// account or of a file is in it (AS-REQ-125, 126).
-    fn collect_info(&self) {
+    fn collect_info(&mut self) {
         let (now, build, mail) = (self.now.clone(), self.build.to_string(), self.mail.clone());
-        let language = self.languages;
+        let number = self.seeks();
+        self.info_by = Some(number);
         std::thread::spawn(move || {
             let on = |is| if is { words::ON } else { words::OFF };
             let line = |what: Word, is: SharedString| {
@@ -741,7 +761,7 @@ impl Shell {
                 }
                 None => lines.push(words::INFO_NO_LOG.text().to_string()),
             }
-            mail.send(Letter::Info(language, lines.join("\n")));
+            mail.send(Letter::Info(number, lines.join("\n")));
         });
     }
 

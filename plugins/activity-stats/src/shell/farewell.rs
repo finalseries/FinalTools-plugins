@@ -13,8 +13,8 @@ use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
     div, px, relative, rems, AnyElement, App, Bounds, Context, FocusHandle, KeyDownEvent, Pixels,
-    Role, ScrollHandle, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    Role, ScrollHandle, SharedString, Stateful, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 
 use super::controls::{as_chosen, faced, round, Kind};
@@ -83,6 +83,7 @@ pub struct Farewell {
     at: Option<&'static str>,
     scroll: ScrollHandle,
     dressed: Cell<Option<bool>>,
+    _active: Subscription,
 }
 
 /// Opens it.
@@ -147,6 +148,12 @@ impl Farewell {
             at: None,
             scroll: ScrollHandle::new(),
             dressed: Cell::new(None),
+            // What was pressed before it came back is no answer to it.
+            _active: cx.observe_window_activation(window, |this, window, _| {
+                if window.is_window_active() {
+                    this.wait_again();
+                }
+            }),
         };
         this.dress(window);
         this.shows_something_new(CANCEL, window, cx);
@@ -203,11 +210,16 @@ impl Farewell {
                 if let Some(own) = system::handle(window) {
                     system::bring_forward(own);
                 }
-                self.ready = self.ready.map(|_| Instant::now() + READY);
-                self.armed = Armed::default();
+                self.wait_again();
             }
         }
         cx.notify();
+    }
+
+    /// As if it had just come up. What has not been drawn waits for that all the same.
+    fn wait_again(&mut self) {
+        self.ready = self.ready.map(|_| Instant::now() + READY);
+        self.armed = Armed::default();
     }
 
     /// It counts from when it can be seen: the second frame begins when the first is there.
@@ -492,7 +504,7 @@ impl Render for Farewell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         self.follow(window);
-        let (inside, buttons) = match self.step.clone() {
+        let (inside, buttons) = match &self.step {
             Step::Asking => {
                 // Nothing is deleted by it yet: where that was chosen it is asked once more.
                 let label = match self.deletes {
@@ -520,7 +532,7 @@ impl Render for Farewell {
                 let done = self.control(DONE, words::DONE, Kind::Main, cx, |this, window, _| {
                     this.say(true, window)
                 });
-                (self.told_what_is_left(&left), vec![done])
+                (self.told_what_is_left(left), vec![done])
             }
         };
         let line = window.rem_size() * 3.;

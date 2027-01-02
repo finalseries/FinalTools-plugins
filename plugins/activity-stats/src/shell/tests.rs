@@ -34,7 +34,10 @@ impl Stage {
 
     /// What it said since this was last asked.
     pub fn said(&self) -> Vec<ToResident> {
-        std::mem::take(&mut *self.said.lock().unwrap())
+        let mut all = std::mem::take(&mut *self.said.lock().unwrap());
+        // That comes with the second frame, whatever the person does.
+        all.retain(|s| *s != ToResident::Seen);
+        all
     }
 
     pub fn start<'a>(
@@ -408,7 +411,18 @@ fn the_information_for_a_report_is_shown_first(cx: &mut TestAppContext) {
     let (own, log) = lines.split_at(known.len());
     assert_eq!(own, known);
     // Other tests of this process may have begun a log.
-    assert!(words::INFO_NO_LOG.text() == log[0] || log.len() > 1);
+    let numbers: Vec<_> = log[0]
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .filter(|n| !n.is_empty())
+        .collect();
+    let is_known = match numbers[..] {
+        [files, size] => ["B", "KB", "MB"].iter().any(|unit| {
+            let size = format!("{size} {unit}");
+            words::INFO_LOG.with(&[files, &size]) == log[0]
+        }),
+        _ => words::INFO_NO_LOG.text() == log[0],
+    };
+    assert!(is_known, "{text}");
     assert!(
         log[1..].iter().all(|l| crate::diagnostics::is_line(l)),
         "{text}"
@@ -421,8 +435,10 @@ fn the_information_is_in_the_language_there_is(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start(agreed(State::Recording), cx);
     shell.update_in(cx, |s, window, cx| {
+        s.collect_info();
+        let old = s.info_by.unwrap();
         s.in_another_language(window, cx);
-        s.take(Letter::Info(0, "old".into()), window, cx);
+        s.take(Letter::Info(old, "old".into()), window, cx);
         assert!(s.asking.is_none());
     });
     until(&shell, cx, |s| s.asking.is_some());
@@ -430,6 +446,60 @@ fn the_information_is_in_the_language_there_is(cx: &mut TestAppContext) {
         panic!("another question");
     };
     assert!(text.contains("26100"), "{text}");
+}
+
+/// What comes late neither takes the place of what the person is at, nor says how things were before.
+#[gpui::test]
+fn an_answer_that_comes_late_changes_nothing(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(agreed(State::Recording), cx);
+    until(&shell, cx, |s| s.log.is_some());
+    shell.update_in(cx, |s, window, cx| {
+        for goes_on in [
+            (|s, window, cx| s.ask(Question::ClearLog, window, cx))
+                as fn(&mut Shell, &mut Window, &mut Context<Shell>),
+            |s, window, cx| s.go(Page::Privacy, window, cx),
+        ] {
+            s.settle(window, cx);
+            s.collect_info();
+            let late = s.info_by.unwrap();
+            goes_on(s, window, cx);
+            let before = s.asking.as_ref().map(|a| a.question.clone());
+            s.take(Letter::Info(late, "late".into()), window, cx);
+            assert_eq!(s.asking.as_ref().map(|a| a.question.clone()), before);
+        }
+        s.read_log();
+        let late = s.log_by.unwrap();
+        s.read_log();
+        let now = Summary { files: 1, bytes: 2 };
+        s.take(
+            Letter::Log(s.log_by.unwrap(), Some(now.clone())),
+            window,
+            cx,
+        );
+        let old = Summary { files: 9, bytes: 9 };
+        s.take(Letter::Log(late, Some(old)), window, cx);
+        assert_eq!(s.log, Some(Some(now)));
+    });
+}
+
+/// What was done on one page is not there any more on another, for nobody.
+#[gpui::test]
+fn what_was_done_is_not_read_out_on_another_page(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(agreed(State::Recording), cx);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.is_done(words::INFO_COPIED);
+        s.read_out(cx);
+    });
+    let said = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.aloud.said().to_string());
+    assert!(said(cx).contains(&*words::INFO_COPIED.text()));
+    cx.executor().advance_clock(NEWS_STAY * 2);
+    cx.run_until_parked();
+    shell.update_in(cx, |s, window, cx| s.go(Page::Privacy, window, cx));
+    assert_eq!(said(cx), "");
 }
 
 /// AS-REQ-103: whoever cannot read what is recorded is not asked about it.

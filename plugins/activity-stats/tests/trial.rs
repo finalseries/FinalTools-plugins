@@ -9,6 +9,7 @@ mod person;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use activity_stats::between::{write, Hello, ToWindow};
 use activity_stats::diagnostics::is_line;
 use activity_stats::status::State;
 use activity_stats::words::{self, Word};
@@ -16,7 +17,7 @@ use ft_plugin_run::host::Action;
 use ft_plugin_run::Run;
 use person::unseen::*;
 use person::{
-    pause, picture, private_working_set, processor_time, unseen_window, until, window_process,
+    pause, picture, private_working_set, processor_time, unseen_window, until, window_processes,
     windows, Person, Place, LONG,
 };
 use windows::core::w;
@@ -48,6 +49,14 @@ fn kept(place: &Place, name: &str) -> String {
 fn waits_for_kept(place: &Place, name: &str, words: &str) {
     until(words, seconds(5), || {
         kept(place, name).contains(words).then_some(())
+    });
+}
+
+/// Until the program has written that it runs, and has not ended.
+fn waits_until_it_goes_on(place: &Place) {
+    until("that it goes on", seconds(5), || {
+        let run = serde_json::from_slice::<serde_json::Value>(&place.read("run.json")?);
+        run.ok()?.get("ended")?.is_null().then_some(())
     });
 }
 
@@ -146,7 +155,9 @@ fn what_is_paused_stays_paused() {
     let began = Instant::now();
     person.presses(words::PAUSE);
     person.waits_for(&is(State::Paused), seconds(1));
-    println!("paused after {:?}", began.elapsed());
+    let took = began.elapsed();
+    println!("paused after {took:?}");
+    assert!(took <= seconds(1), "{took:?}");
     waits_for_kept(&place, "state.json", "\"Paused\"");
     // Ended in each way there is, and started again.
     kills(resident);
@@ -188,7 +199,7 @@ fn twenty_starts_are_one_window() {
         is_gone_in(run.pid(), seconds(10));
     }
     assert_eq!(windows(resident), [person.window]);
-    assert_eq!(window_process(resident), Some(own));
+    assert_eq!(window_processes(resident), [own]);
     assert!(person.finds(&is(State::Recording)));
     quits(person.run(), resident);
 }
@@ -210,7 +221,7 @@ fn what_cannot_be_read_is_taken_for_paused() {
         let person = place.open(&exe(), Some(true));
         person.waits_for(&words::STATE_UNREAD.text(), LONG);
         person.waits_for(&is(State::Paused), LONG);
-        assert_eq!(kept(&place, "state.json").as_bytes(), *bad);
+        assert_eq!(place.read("state.json").unwrap(), *bad);
         person.presses(words::KEEP_PAUSED);
         person.waits_without(&words::STATE_UNREAD.text(), LONG);
         waits_for_kept(&place, "state.json", "\"Paused\"");
@@ -383,8 +394,38 @@ fn the_end_of_the_session_is_kept() {
     assert!(kept(&place, "run.json").contains("\"Session\""));
     // It was called off: it goes on, and what is broken off now is told.
     asks(WM_ENDSESSION);
-    waits_for_kept(&place, "run.json", "null");
+    waits_until_it_goes_on(&place);
     assert!(person.finds(&is(State::Recording)));
+}
+
+/// C5, C11: the process of the window asks for itself, and where others may read what is kept nothing is.
+#[test]
+fn nothing_is_touched_where_it_may_not_be() {
+    let place = Place::new("window-alone");
+    place.has_agreed("Recording");
+    place.wish("administrator");
+    let mut alone = place.launch_window(&exe());
+    let hello = ToWindow::Hello(Hello::default());
+    write(alone.stdin.as_mut().unwrap(), &hello).unwrap();
+    let message = until("the message", LONG, || windows(alone.id()).first().copied());
+    // SAFETY: a message without pointers.
+    unsafe { PostMessageW(Some(message), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    is_gone_in(alone.id(), seconds(5));
+    alone.wait().unwrap();
+    assert_eq!(place.names(), ["state.json"]);
+
+    let place = Place::new("open-to-all");
+    place.put("notes.txt", b"somebody else's");
+    let opened = std::process::Command::new("icacls")
+        .arg(place.data(""))
+        .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+        .output()
+        .unwrap();
+    assert!(opened.status.success());
+    let mut run = place.launch(&exe(), Some(true));
+    let _ = run.offer(|h| h.open(None), Duration::from_millis(300));
+    told_and_closed(run, words::NOT_OWN);
+    assert_eq!(place.names(), ["notes.txt"]);
 }
 
 /// C5: with other rights than the usual ones all of the data stays, which is said, and FinalTools asks about the rest.
@@ -447,7 +488,7 @@ fn it_starts_with_finaltools_only_where_that_was_chosen() {
         let process = run.pid();
         pause(2500);
         is_in_the_background(process);
-        waits_for_kept(&place, "run.json", "null");
+        waits_until_it_goes_on(&place);
         quits(&mut run, process);
     }
     // FinalTools was started once more in the same sign-in, as by its update: what was running goes on.

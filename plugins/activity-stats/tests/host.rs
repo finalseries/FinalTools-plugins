@@ -22,7 +22,7 @@ use activity_stats::words;
 use ft_plugin_run::host::Action;
 use ft_plugin_run::{build, Run};
 use person::unseen::{answers, is_gone_in, kills, quits};
-use person::{modules, pause, until, windows, Person, LONG, NETWORK};
+use person::{modules, new_folder, pause, until, windows, Person, LONG, NETWORK};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 /// Its folder of data, which goes with the test if that made it.
@@ -62,19 +62,24 @@ impl Drop for Data {
         if !self.is_own.get() {
             return;
         }
-        // One that is there now may be the person's, started meanwhile. This keeps any other from starting.
-        let is_alone = (0..50).any(|n| {
+        // One that is there now may be the person's, started meanwhile. From here on no other starts: this process is the one
+        // until it ends, and has what it was given for that as long as anything is removed.
+        let claimed = (0..50).find_map(|n| {
             if n > 0 {
                 pause(100);
             }
-            matches!(system::claim(INSTANCE, false), Instance::First(_))
+            match system::claim(INSTANCE, false) {
+                Instance::First(shown) => Some(shown),
+                _ => None,
+            }
         });
-        if is_alone {
+        if claimed.is_some() {
             let left = own_data::delete(&Folder::new(&self.folder));
             println!("still there: {left:?}");
         } else {
             println!("{} stays: the program is there", self.folder.display());
         }
+        drop(claimed);
     }
 }
 
@@ -234,7 +239,7 @@ fn loads_nothing_from_beside_it(exe: &Path, names: &[String]) {
         library.exists(),
         "cargo build -p activity-stats --example planted"
     );
-    let place = std::env::temp_dir().join(format!("activity-stats-planted-{}", std::process::id()));
+    let place = new_folder("planted");
     let app = place.join("app");
     let folders = [
         app.clone(),

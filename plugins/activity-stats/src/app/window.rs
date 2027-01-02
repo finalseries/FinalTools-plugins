@@ -12,7 +12,7 @@ use gpui::{
 };
 use windows::Win32::System::Console::{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 
-use super::{bind, folder, note_panics};
+use super::{bind, folder, note_panics, why_not};
 use crate::between::{read, write, ToWindow, Way};
 use crate::diagnostics::{self, note, Event};
 use crate::disk::Folder;
@@ -97,6 +97,10 @@ pub fn run() {
         let _ = write(&mut *to, &what);
     });
 
+    // Whoever starts it: before anything of the person's is so much as read (AS-EDGE-104).
+    if let Some(why) = why_not() {
+        return system::explain(&words::NAME.text(), &why);
+    }
     let Some((folder, shown_as)) = folder() else {
         return;
     };

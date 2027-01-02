@@ -2,8 +2,8 @@
 //! of a process, an account or this computer can get into it.
 
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::fs::File;
+use std::io::{ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
@@ -128,17 +128,8 @@ impl Log {
         self.folder.path().join(name)
     }
 
-    /// The folder, made if there is none. It fails where that is a way to another: nothing is written or removed there.
-    fn held(&self) -> std::io::Result<Folder> {
-        if let Some(held) = self.folder.held()? {
-            return Ok(held);
-        }
-        std::fs::create_dir_all(self.folder.path())?;
-        let held = self.folder.held()?;
-        held.ok_or_else(|| std::io::ErrorKind::NotFound.into())
-    }
-
-    /// The file to write to: the last one until it is full, then another, and the oldest go.
+    /// The file to write to: the last one until it is full, then another, and the oldest go. It fails where the folder is a way
+    /// to another: nothing is written or removed there.
     fn file(&mut self) -> std::io::Result<&mut (File, u64)> {
         if self
             .file
@@ -146,22 +137,33 @@ impl Log {
             .is_none_or(|(_, length)| *length >= LENGTH)
         {
             self.file = None;
-            let held = self.held()?;
-            let mut names = Log::names_in(&held)?;
-            let length = |n: &String| std::fs::metadata(self.path(n)).map_or(LENGTH, |m| m.len());
-            if names.last().is_none_or(|n| length(n) >= LENGTH) {
-                let last = names.last().and_then(|n| number(n)).unwrap_or(0);
-                names.push(name(last + 1));
-                for name in &names[..names.len().saturating_sub(FILES)] {
-                    held.remove(name)?;
-                }
-            }
-            let path = self.path(names.last().expect("one was put in"));
-            let file = OpenOptions::new().append(true).create(true).open(path)?;
-            let length = file.metadata()?.len();
-            self.file = Some((file, length));
+            self.file = Some(match self.next() {
+                // The other process was faster.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => self.next(),
+                next => next,
+            }?);
         }
         Ok(self.file.as_mut().expect("opened above"))
+    }
+
+    fn next(&self) -> std::io::Result<(File, u64)> {
+        let folder = self.folder.made()?;
+        let mut names = Log::names_in(&folder)?;
+        let last = names.last().and_then(|n| number(n)).unwrap_or(0);
+        // One that may be somewhere else as well is left as it is.
+        let before = names.last().map(|n| folder.append(n)).transpose()?;
+        if let Some(file) = before.flatten() {
+            let length = file.metadata()?.len();
+            if length < LENGTH {
+                return Ok((file, length));
+            }
+        }
+        let next = last.checked_add(1).ok_or(ErrorKind::InvalidData)?;
+        names.push(name(next));
+        for name in &names[..names.len().saturating_sub(FILES)] {
+            folder.remove(name)?;
+        }
+        Ok((folder.make(&name(next))?, 0))
     }
 
     /// Nothing else depends on whether it can be written.
@@ -442,6 +444,42 @@ mod tests {
         }
         Log::new(Folder::new(&other).inner(FOLDER)).write(Event::Started(false), 0);
         assert!(!log.join(name(1)).exists() && log.join(name(FILES as u64 + 1)).exists());
+    }
+
+    /// A file may have several names, and the last number there is may be somebody else's doing.
+    #[test]
+    fn it_goes_on_only_in_a_file_of_its_own() {
+        let temp = Temp::new();
+        let (other, log) = (temp.0.join("other"), temp.0.join("log"));
+        std::fs::write(&other, "somebody else's").unwrap();
+        std::fs::create_dir(&log).unwrap();
+        std::fs::hard_link(&other, log.join(name(1))).unwrap();
+        for _ in 0..2 {
+            Log::new(Folder::new(&log)).write(Event::Started(false), 0);
+        }
+        assert_eq!(std::fs::read(&other).unwrap(), b"somebody else's");
+        let own = std::fs::read_to_string(log.join(name(2))).unwrap();
+        assert_eq!(own.lines().count(), 2);
+        let last = std::fs::File::create(log.join(name(u64::MAX))).unwrap();
+        last.set_len(LENGTH).unwrap();
+        Log::new(Folder::new(&log)).write(Event::Started(false), 0);
+        assert_eq!(Folder::new(&log).names().unwrap().len(), 3);
+    }
+
+    /// The two processes of the program do so.
+    #[test]
+    fn two_that_write_at_once_do_not_write_over_each_other() {
+        let temp = Temp::new();
+        let mut logs = [(); 2].map(|()| Log::new(Folder::new(&temp.0)));
+        for n in 0..10 {
+            logs[n % 2].write(Event::PageFailed(n as u32), 0);
+        }
+        let last = logs[0].last().unwrap();
+        let pages: Vec<_> = last
+            .lines()
+            .filter_map(|l| l.split("page=").nth(1))
+            .collect();
+        assert_eq!(pages, ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
     }
 
     #[test]

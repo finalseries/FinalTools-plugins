@@ -192,7 +192,7 @@ pub fn run() {
             }
         }
     }
-    let Some((folder, _)) = place else {
+    let Some((folder, shown_as)) = place else {
         return explain(&words::NO_PLACE.text());
     };
     let shown = match system::claim(&instance(), !is_kept) {
@@ -206,8 +206,11 @@ pub fn run() {
 
     // Only now: the one that was there before this one may have written until a moment ago.
     let kept = kept(folder.clone(), mark.clone()).unwrap_or(Kept::UNREAD);
-    // A folder that cannot be made is told of when something is to be kept in it.
-    let _ = system::make_private(folder.path(), &OWN);
+    // Nothing is written where others may read it (C11). A folder that cannot be made is told of when something is to be kept
+    // in it, and is made then, as this one is here.
+    if system::make_private(folder.path(), &OWN).is_err() && is_there(folder.path()) {
+        return explain(&words::NOT_OWN.with(&[&shown_as]));
+    }
     folder.sweep(|name| store::is_own(name) || name == frame::FILE);
     diagnostics::start(folder.inner(diagnostics::FOLDER));
     resident::run(resident::Start {
@@ -220,6 +223,11 @@ pub fn run() {
         events,
         is_kept,
     });
+}
+
+/// Also where nobody can say.
+fn is_there(path: &std::path::Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Why this is no place for it.

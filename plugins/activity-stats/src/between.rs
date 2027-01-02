@@ -30,6 +30,8 @@ pub enum ToWindow {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToResident {
+    /// The window can be seen from now on.
+    Seen,
     Shown(u64),
     /// The answers to the first page (AS-REQ-103): to record, and whether the program is to start with FinalTools, or not to.
     Start {

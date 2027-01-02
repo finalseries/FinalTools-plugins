@@ -108,12 +108,30 @@ pub fn load(library: &Path) {
     }
 }
 
+/// A folder that nobody else has, to be removed with all that is in it.
+pub fn new_folder(name: &str) -> PathBuf {
+    let of = |n: u32| format!("activity-stats-{}-{name}-{n}", std::process::id());
+    (0..100)
+        .map(|n| std::env::temp_dir().join(of(n)))
+        .find(|path| match std::fs::create_dir(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            made => made.is_ok() || panic!("{made:?}"),
+        })
+        .expect("a name that is free")
+}
+
 pub fn pause(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
 }
 
-/// The process of the window, if that one runs which FinalTools started: the same program once more.
+/// The process of the window, if that one runs which FinalTools started: the same program once more. There is never another.
 pub fn window_process(resident: u32) -> Option<u32> {
+    let all = window_processes(resident);
+    assert!(all.len() <= 1, "{all:?}");
+    all.first().copied()
+}
+
+pub fn window_processes(resident: u32) -> Vec<u32> {
     // SAFETY: a structure of the length said that outlives the calls; the handle is closed once.
     unsafe {
         let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
@@ -133,16 +151,18 @@ pub fn window_process(resident: u32) -> Option<u32> {
         }
         let _ = CloseHandle(all);
         let name = |of: [u16; 260]| of.into_iter().take_while(|c| *c != 0).collect::<Vec<_>>();
-        let own = name(own?);
-        let found = below.into_iter().find(|(_, of)| name(*of) == own);
-        found.map(|(pid, _)| pid)
+        let Some(own) = own.map(name) else {
+            return Vec::new();
+        };
+        let found = below.into_iter().filter(|(_, of)| name(*of) == own);
+        found.map(|(pid, _)| pid).collect()
     }
 }
 
 /// The windows of a process, and of the one it has for them, that can be seen: a minimized one too.
 pub fn windows(pid: u32) -> Vec<HWND> {
     let mut all = windows_of(pid);
-    all.extend(window_process(pid).map(windows_of).unwrap_or_default());
+    all.extend(window_processes(pid).into_iter().flat_map(windows_of));
     all
 }
 
@@ -290,10 +310,8 @@ pub struct Place(PathBuf);
 
 impl Place {
     pub fn new(name: &str) -> Place {
-        let name = format!("activity-stats-{}-{name}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(path.join("wishes")).unwrap();
+        let path = new_folder(name);
+        std::fs::create_dir(path.join("wishes")).unwrap();
         let place = Place(path);
         place.wish("behind");
         // SAFETY: the text is written here.
@@ -360,7 +378,10 @@ impl Place {
     }
 
     pub fn wish_with(&self, name: &str, words: &str) {
-        std::fs::write(self.0.join("wishes").join(name), words).unwrap();
+        // All of it at once: it is looked for all the while.
+        let new = self.0.join(format!("{name}.new"));
+        std::fs::write(&new, words).unwrap();
+        std::fs::rename(new, self.0.join("wishes").join(name)).unwrap();
     }
 
     pub fn unwish(&self, name: &str) {
@@ -384,6 +405,18 @@ impl Place {
             Some(stays) => Run::start_with_stays(exe, stays, |_| ()),
             None => Run::start(exe, |_| ()),
         }
+    }
+
+    /// The process of the window without the other one.
+    pub fn launch_window(&self, exe: &Path) -> std::process::Child {
+        std::process::Command::new(exe)
+            .arg(activity_stats::between::WINDOW)
+            .env("ACTIVITY_STATS_DATA", self.folder())
+            .env("ACTIVITY_STATS_TRIAL", self.0.join("wishes"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
     }
 
     pub fn open(&self, exe: &Path, stays: Option<bool>) -> Person {

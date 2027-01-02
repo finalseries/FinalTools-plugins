@@ -3,7 +3,7 @@
 
 use std::io::{self, ErrorKind};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,9 @@ pub struct Consent {
     pub told_staying: bool,
     /// FinalTools was asked to keep it running. When the person turns that off there, it is not asked again by itself.
     pub asked_to_stay: bool,
+    /// When they were told that how far the program got cannot be written, as that cannot be in the file it is of.
+    #[serde(default)]
+    pub told_not_saved: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,12 +189,12 @@ impl Kept {
         installed: true,
     };
 
-    pub fn read(folder: &Folder, mark: &std::path::Path) -> Kept {
+    pub fn read(folder: &Folder, mark: &Path) -> Kept {
         Kept {
             consent: read(folder, File::State),
             settings: read(folder, File::Settings),
             run: read(folder, File::Run),
-            installed: mark.exists(),
+            installed: is_marked(mark),
         }
     }
 
@@ -301,7 +304,7 @@ impl Keeper {
 
 fn work(
     folder: &Folder,
-    mark: &std::path::Path,
+    mark: &Path,
     asks: &Receiver<Ask>,
     tell: impl Fn(File, u64, Result<(), Failure>),
 ) {
@@ -336,18 +339,23 @@ fn work(
     }
 }
 
-fn write(folder: &Folder, mark: &std::path::Path, job: &Job) -> io::Result<()> {
+fn write(folder: &Folder, mark: &Path, job: &Job) -> io::Result<()> {
     if job.sets_aside {
         set_aside(folder, job.file.name())?;
     }
     folder.write(job.file.name(), &job.bytes)?;
-    if job.installs && !mark.exists() {
+    if job.installs && !is_marked(mark) {
         if let Some(own) = mark.parent() {
             std::fs::create_dir_all(own)?;
         }
-        std::fs::write(mark, "")?;
+        std::fs::File::create_new(mark)?;
     }
     Ok(())
+}
+
+/// Only a file says so, and nothing else that may have the name.
+fn is_marked(mark: &Path) -> bool {
+    std::fs::symlink_metadata(mark).is_ok_and(|of| of.is_file())
 }
 
 /// Nothing that is there is written over, and nothing gets another name in a folder that this one only leads to.
@@ -428,6 +436,7 @@ mod tests {
             state: State::Paused,
             told_staying: true,
             asked_to_stay: false,
+            told_not_saved: Some(60_000),
         };
         let run = Run {
             login: Some("1-2".into()),
@@ -510,6 +519,26 @@ mod tests {
         assert_eq!(std::fs::read(of(999)).unwrap(), b"{");
         assert_eq!(std::fs::read(of(1)).unwrap(), b"1");
         assert!(!of(1000).exists());
+    }
+
+    /// AS-EDGE-113
+    #[test]
+    fn only_a_file_says_that_the_person_has_answered() {
+        let temp = Temp::new();
+        let (folder, mark) = (Folder::new(temp.0.join("data")), temp.0.join(INSTALLED));
+        let job = || Job {
+            installs: true,
+            ..job(File::State, 1, b"{}")
+        };
+        std::fs::create_dir(&mark).unwrap();
+        assert!(!Kept::read(&folder, &mark).installed);
+        assert!(write(&folder, &mark, &job()).is_err());
+        std::fs::remove_dir(&mark).unwrap();
+        write(&folder, &mark, &job()).unwrap();
+        assert!(Kept::read(&folder, &mark).installed);
+        std::fs::write(&mark, "somebody else's").unwrap();
+        write(&folder, &mark, &job()).unwrap();
+        assert_eq!(std::fs::read(&mark).unwrap(), b"somebody else's");
     }
 
     #[test]

@@ -21,6 +21,8 @@ const QUITS: Duration = Duration::from_millis(1100);
 const AGAIN: Duration = Duration::from_secs(2);
 /// So long there may be none (AS-EDGE-107).
 const REFUSED: Duration = Duration::from_secs(30);
+/// So long the window may take to be seen, where it is there in the place of the icon.
+const SHOWS: Duration = Duration::from_secs(30);
 /// How often it is written down how far the program got. So much may be missing at most when it is broken off.
 pub const BEAT: Duration = Duration::from_secs(60);
 /// Between two tries to keep what could not be kept.
@@ -109,6 +111,10 @@ struct Open {
     number: u64,
     /// It was asked to come forward and has not said that it did.
     shows: Option<u64>,
+    /// It was seen.
+    is_seen: bool,
+    /// Until when it is waited for that.
+    by: Option<Instant>,
 }
 
 /// What of a file is kept.
@@ -135,6 +141,8 @@ pub struct Life<H> {
     /// What the window knows of it.
     told: Now,
     consent: Consent,
+    /// What the file has of it, as far as is known.
+    kept_consent: Option<Consent>,
     run: Run,
     /// What was last written of `run.told`.
     kept_told: Vec<(Problem, i64)>,
@@ -197,23 +205,24 @@ impl<H: Hands> Life<H> {
         slots[File::Run as usize].sets_aside = kept.run == Read::Unread;
         let mut problems = Vec::new();
         let broke_off = kept.broke_off();
+        let run_is_unread = kept.run == Read::Unread;
         let run = kept.run.value();
-        let was_paused = run.as_ref().is_some_and(|r| r.paused);
-        // The pause could not be kept where it belongs (AS-SAFE-08).
-        let mut is_old = false;
+        // A pause that could not be kept where it belongs is there (AS-SAFE-08). Where that cannot be read there may be one.
+        let was_paused = run.as_ref().map_or(run_is_unread, |r| r.paused);
+        let was_recording =
+            matches!(&kept.consent, Read::Value(of) if of.state == State::Recording);
         let consent = match (kept.installed, kept.consent) {
             // Whatever was agreed to before it was removed is asked again (AS-EDGE-113).
             (false, _) => Consent::default(),
-            (true, Read::Value(of)) => {
-                is_old = was_paused && of.state == State::Recording;
-                match is_old {
-                    true => Consent {
-                        state: State::Paused,
-                        ..of
-                    },
-                    false => of,
+            // The two do not say the same: the person is asked, as where nothing can be read.
+            (true, Read::Value(of)) if was_paused && was_recording => {
+                problems.push(Problem::StateUnread);
+                Consent {
+                    state: State::Paused,
+                    ..of
                 }
             }
+            (true, Read::Value(of)) => of,
             (true, Read::None | Read::Unread) => {
                 problems.push(Problem::StateUnread);
                 Consent {
@@ -222,6 +231,10 @@ impl<H: Hands> Life<H> {
                 }
             }
         };
+        let kept_consent = problems
+            .is_empty()
+            .then_some(consent)
+            .filter(|_| kept.installed);
         let settings = match kept.settings {
             Read::Value(of) => of,
             Read::None => Settings::default(),
@@ -235,13 +248,17 @@ impl<H: Hands> Life<H> {
             let last = Broken {
                 from: run.as_ref().map(|r| r.alive),
                 to: minute(clock),
-                recorded: run
-                    .as_ref()
-                    .map_or(consent.state == State::Recording, |r| r.recorded),
+                recorded: run.as_ref().map_or(was_recording, |r| r.recorded),
             };
             broken = Some(with_before(broken, last));
         }
         let mut told = run.map(|r| r.told).unwrap_or_default();
+        let not_saved = Problem::NotSaved;
+        if let Some(at) = consent.told_not_saved {
+            if !told.iter().any(|(p, _)| *p == not_saved) {
+                told.push((not_saved, at));
+            }
+        }
         // Whether there are these is known by now. Of the others it shows later.
         told.retain(|(p, _)| {
             problems.contains(p) || !matches!(p, Problem::StateUnread | Problem::SettingsUnread)
@@ -260,6 +277,7 @@ impl<H: Hands> Life<H> {
             told: now.clone(),
             now,
             consent,
+            kept_consent,
             run: Run {
                 login,
                 paused: was_paused,
@@ -283,9 +301,6 @@ impl<H: Hands> Life<H> {
             end: End::No,
             over: false,
         };
-        if is_old {
-            life.save(File::State);
-        }
         life.save(File::Run);
         life.settle(at);
         life
@@ -309,8 +324,22 @@ impl<H: Hands> Life<H> {
             End::No => None,
         };
         let again = self.slots.iter().map(|s| s.again);
-        let all = [self.answer, self.next, end, Some(self.beat + BEAT)];
+        let all = [
+            self.answer,
+            self.next,
+            end,
+            self.unseen(),
+            Some(self.beat + BEAT),
+        ];
         all.into_iter().chain(again).flatten().min()
+    }
+
+    /// Until when the window has to be seen, as there is no icon.
+    fn unseen(&self) -> Option<Instant> {
+        let window = self.window.as_ref().filter(|w| !w.is_seen)?;
+        window
+            .by
+            .filter(|_| self.now.problems.contains(&Problem::NoIcon))
     }
 
     pub fn wait(&mut self, at: Instant) {
@@ -389,6 +418,11 @@ impl<H: Hands> Life<H> {
 
     fn hear(&mut self, what: ToResident, at: Instant) {
         match what {
+            ToResident::Seen => {
+                if let Some(window) = &mut self.window {
+                    window.is_seen = true;
+                }
+            }
             ToResident::Shown(number) => {
                 if let Some(window) = &mut self.window {
                     window.shows = window.shows.filter(|n| *n != number);
@@ -545,14 +579,31 @@ impl<H: Hands> Life<H> {
         match done {
             Ok(()) => {
                 slot.sets_aside = false;
+                if file == File::State && !self.now.welcome {
+                    self.kept_consent = Some(self.consent);
+                }
                 self.over_with(file.problem());
+                // When it comes again it is a new one.
+                if file == File::Run && self.consent.told_not_saved.take().is_some() {
+                    self.keeps_consent();
+                }
                 if file == File::Settings {
                     self.over_with(Problem::SettingsUnread);
                 }
             }
             Err(_) => {
                 slot.again = Some(at + RETRY);
-                self.has(file.problem());
+                // Of the person's own nothing is missing when it is only that they were told.
+                let is_kept = self.kept_consent.is_some_and(|k| {
+                    let told_not_saved = k.told_not_saved;
+                    Consent {
+                        told_not_saved,
+                        ..self.consent
+                    } == k
+                });
+                if file != File::State || !is_kept {
+                    self.has(file.problem());
+                }
             }
         }
     }
@@ -581,6 +632,8 @@ impl<H: Hands> Life<H> {
             self.window = Some(Open {
                 number,
                 shows: None,
+                is_seen: false,
+                by: None,
             });
             if !std::mem::replace(&mut self.is_open, true) {
                 self.hands.opened();
@@ -627,6 +680,11 @@ impl<H: Hands> Life<H> {
     fn settle(&mut self, at: Instant) {
         self.sends_ask(at);
         self.over |= self.end != End::No && self.window.is_none();
+        if !self.over && self.unseen().is_some_and(|by| by <= at) {
+            // Nothing says that it records, and nobody knows whether anything will (AS-SAFE-17). The next start tells of it.
+            self.hands.kills();
+            self.over = true;
+        }
         if !self.over {
             self.try_icon(at);
             self.tell();
@@ -637,6 +695,9 @@ impl<H: Hands> Life<H> {
         if self.over {
             self.hands.icon(None);
             return;
+        }
+        if let Some(window) = &mut self.window {
+            window.by.get_or_insert(at + SHOWS);
         }
         if self.window.is_some() && self.told != self.now {
             self.told = self.now.clone();
@@ -666,11 +727,17 @@ impl<H: Hands> Life<H> {
             // Kept only once it is so: what became of the file brings this here again.
             if self.hands.tells(Notice::GoesOn) {
                 self.consent.told_staying = true;
-                // What could not be read stays as it is until the person has decided, and then this is kept with that.
-                if !self.now.problems.contains(&Problem::StateUnread) {
-                    self.save(File::State);
-                }
+                self.keeps_consent();
             }
+        }
+    }
+
+    /// What could not be read stays as it is until the person has decided, and then this is kept with that.
+    fn keeps_consent(&mut self) {
+        // One that could not be written is tried again in a moment anyway.
+        let waits = self.slots[File::State as usize].again.is_some();
+        if !waits && !self.now.problems.contains(&Problem::StateUnread) {
+            self.save(File::State);
         }
     }
 
@@ -715,6 +782,10 @@ impl<H: Hands> Life<H> {
                 if !is_known && self.hands.tells(Notice::Problem(problem)) {
                     self.run.told.retain(|(p, _)| *p != problem);
                     self.run.told.push((problem, clock));
+                    if problem == Problem::NotSaved {
+                        self.consent.told_not_saved = Some(clock);
+                        self.keeps_consent();
+                    }
                 }
             }
         }

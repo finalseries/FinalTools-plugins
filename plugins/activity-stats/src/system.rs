@@ -3,7 +3,6 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::size_of;
-use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -19,7 +18,7 @@ use windows::Win32::Security::Authentication::Identity::{
 };
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
-use windows::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, READ_CONTROL, WRITE_DAC};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_HANDLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -35,6 +34,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EF
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::disk::held::Held;
 use crate::frame::{Area, Screen};
 
 /// `%LOCALAPPDATA%` of the account the program runs as.
@@ -135,7 +135,8 @@ pub fn login() -> Option<String> {
         .ok()?;
         let id = of.AuthenticationId;
         LsaGetLogonSessionData(&id, &mut data).ok().ok()?;
-        let since = (*data).LogonTime;
+        // To the minute, as every time that is kept (AS-REQ-201).
+        let since = (*data).LogonTime / 600_000_000;
         let _ = LsaFreeReturnBuffer(data.cast());
         Some(format!("{:x}-{:x}-{since:x}", id.HighPart, id.LowPart))
     }
@@ -197,19 +198,19 @@ impl Descriptor {
         Ok(Descriptor(descriptor))
     }
 
-    fn of_folder(path: &HSTRING) -> Option<Descriptor> {
+    fn of(folder: &Held) -> Option<Descriptor> {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: as above.
+        // SAFETY: as above, and the handle is open.
         let asked = unsafe {
-            GetNamedSecurityInfoW(
-                path,
+            GetSecurityInfo(
+                folder.handle(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 None,
                 None,
                 None,
                 None,
-                &mut descriptor,
+                Some(&mut descriptor),
             )
         };
         (asked == ERROR_SUCCESS).then(|| Descriptor(descriptor))
@@ -289,49 +290,53 @@ const ALLOWED: u8 = 0;
 const DENIED: u8 = 1;
 
 /// Makes the folder, which this account alone may use, whatever the folder it is in allows. One that is there gets
-/// the same, unless it has nothing of this program in it and is another's, or is only a way to one.
+/// the same, unless it has nothing of this program in it and is another's. It fails when somebody else may still read what
+/// will be in it, or it is only a way to another folder.
 pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
     let account = account()?;
     // Nothing from above; all for the account, for what is in it too.
     let wanted = Descriptor::new(&format!("D:P(A;OICI;FA;;;{account})"))?;
-    let path = HSTRING::from(folder);
     // SAFETY: all lives through the call.
-    match unsafe { CreateDirectoryW(&path, Some(&wanted.attributes())) } {
+    match unsafe { CreateDirectoryW(&HSTRING::from(folder), Some(&wanted.attributes())) } {
         Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
-        done => return Ok(done?),
+        done => done?,
     }
-    let of = std::fs::symlink_metadata(folder)?;
-    if of.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Ok(());
+    // It stays the one that is looked at until all is done.
+    let held = Held::with(folder, None, READ_CONTROL.0 | WRITE_DAC.0)?;
+    let is = |of: &dyn Fn(&Descriptor) -> bool| Descriptor::of(&held).is_some_and(|d| of(&d));
+    if !is(&|d| d.is_protected() && d.is_of_one(&account)) {
+        let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
+        let mut empty = true;
+        let is_ours = names.any(|n| {
+            empty = false;
+            own.iter().any(|o| n == *o)
+        });
+        if is_ours || empty {
+            restrict(&held, &wanted)?;
+        }
     }
-    let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
-    let mut empty = true;
-    let is_ours = names.any(|n| {
-        empty = false;
-        own.iter().any(|o| n == *o)
-    });
-    let is_private =
-        Descriptor::of_folder(&path).is_some_and(|d| d.is_protected() && d.is_of_one(&account));
-    if (is_ours || empty) && !is_private {
-        restrict(&path, &wanted)?;
+    match is(&|d| d.is_of_one(&account)) {
+        true => Ok(()),
+        false => Err(std::io::ErrorKind::PermissionDenied.into()),
     }
-    Ok(())
 }
 
 /// Whether nobody but this account, Windows and administrators has any right to the folder.
 pub fn is_private(folder: &Path) -> bool {
-    let is = |own: String| {
-        Descriptor::of_folder(&HSTRING::from(folder)).is_some_and(|d| d.is_of_one(&own))
-    };
-    account().is_ok_and(is)
+    let of = Held::with(folder, None, READ_CONTROL.0)
+        .ok()
+        .and_then(|held| Descriptor::of(&held));
+    of.zip(account().ok())
+        .is_some_and(|(of, own)| of.is_of_one(&own))
 }
 
-fn restrict(path: &HSTRING, to: &Descriptor) -> windows::core::Result<()> {
+/// For what is in it as well, as far as that has its rights from there.
+fn restrict(folder: &Held, to: &Descriptor) -> windows::core::Result<()> {
     let list = to.list()?;
-    // SAFETY: the list lives as the descriptor does.
+    // SAFETY: the list lives as the descriptor does, and the handle is open with the right for it.
     unsafe {
-        SetNamedSecurityInfoW(
-            path,
+        SetSecurityInfo(
+            folder.handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
@@ -420,7 +425,8 @@ pub enum Instance {
     NotTold,
 }
 
-/// `name` tells the ones for tests apart. `tells` is whether the one that is there comes forward because of this one.
+/// The one that is there stays it until its process ends, whatever becomes of what it is given here. `name` tells the ones for
+/// tests apart. `tells` is whether the one that is there comes forward because of this one.
 pub fn claim(name: &str, tells: bool) -> Instance {
     let Ok(sid) = account() else {
         return Instance::NotTold;
@@ -741,33 +747,33 @@ mod tests {
         assert_eq!(std::fs::read(private.join("settings.json")).unwrap(), b"x");
         make_private(&private, &["settings.json"]).unwrap();
 
-        // Made by something else, with the rights of the folder it is in.
+        // Made by something else, and somebody else was let in. Nothing of it comes from above.
         let other = temp.0.join("other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("strange"), "").unwrap();
-        make_private(&other, &["settings.json"]).unwrap();
-        let of = |folder: &Path| Descriptor::of_folder(&HSTRING::from(folder)).unwrap();
-        assert!(!of(&other).is_protected());
+        let held = |of: &Path| Held::with(of, None, READ_CONTROL.0 | WRITE_DAC.0).unwrap();
+        let of = |path: &Path| Descriptor::of(&held(path)).unwrap();
+        let account = account().unwrap();
+        let everyone = format!("D:P(A;OICI;FA;;;{account})(A;OICI;FR;;;WD)");
+        restrict(&held(&other), &Descriptor::new(&everyone).unwrap()).unwrap();
+        assert!(!is_private(&other) && !of(&other.join("strange")).is_of_one(&account));
+        // It may be a folder of theirs, which is not touched, and then not used either.
+        let why = make_private(&other, &["settings.json"]).unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!is_private(&other));
         std::fs::write(other.join("settings.json"), "").unwrap();
         make_private(&other, &["settings.json"]).unwrap();
         assert!(is_private(&other));
-        std::fs::read(other.join("strange")).unwrap();
-
-        // Somebody else was let in, and nothing of it comes from above.
-        let everyone = Descriptor::new(&format!(
-            "D:P(A;OICI;FA;;;{})(A;OICI;FR;;;WD)",
-            account().unwrap()
-        ));
-        restrict(&HSTRING::from(other.as_path()), &everyone.unwrap()).unwrap();
-        assert!(of(&other).is_protected() && !is_private(&other));
-        make_private(&other, &["settings.json"]).unwrap();
-        assert!(is_private(&other));
+        for name in ["strange", "settings.json"] {
+            assert!(of(&other.join(name)).is_of_one(&account), "{name}");
+            std::fs::read(other.join(name)).unwrap();
+        }
 
         // Of a folder that is somewhere else nothing is changed.
         let (elsewhere, way) = (temp.0.join("elsewhere"), temp.0.join("way"));
         std::fs::create_dir(&elsewhere).unwrap();
         leads(&way, &elsewhere);
-        make_private(&way, &[]).unwrap();
+        assert!(make_private(&way, &[]).is_err());
         assert!(!of(&elsewhere).is_protected());
         std::fs::remove_dir(&way).unwrap();
     }
