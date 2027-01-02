@@ -59,6 +59,8 @@ pub struct Player {
     sets: usize,
     look: Look,
     source: Source,
+    externals: Vec<crate::ext::SourceSummary>,
+    ext_active: Option<String>,
     tube: Standing,
     /// The page to sign in with that was asked for, until it is heard of.
     page: Option<u64>,
@@ -239,6 +241,8 @@ impl Player {
             sets: 0,
             look: Look::default(),
             source: Source::default(),
+            externals: Vec::new(),
+            ext_active: None,
             tube: Standing::default(),
             page: None,
             here: None,
@@ -277,6 +281,31 @@ impl Player {
         self.source
     }
 
+    /// Discovered local external music sources.
+    pub fn externals(&self) -> &[crate::ext::SourceSummary] {
+        &self.externals
+    }
+
+    /// The currently selected external source ID, if any.
+    pub fn ext_active(&self) -> Option<&str> {
+        self.ext_active.as_deref()
+    }
+
+    /// Summary of the currently selected external source, if any.
+    pub fn current_ext(&self) -> Option<&crate::ext::SourceSummary> {
+        let active = self.ext_active.as_deref();
+        active
+            .and_then(|id| self.externals.iter().find(|s| s.id == id))
+            .or_else(|| self.externals.first())
+    }
+
+    /// Switch to the external source with this folder ID.
+    pub fn switch_ext(&mut self, id: String) {
+        if self.source != Source::External || self.ext_active.as_deref() != Some(id.as_str()) {
+            self.order(Order::ExtSource(id));
+        }
+    }
+
     /// How things are with YouTube, while that is the source.
     pub fn tube(&self) -> Option<Standing> {
         (self.source == Source::YouTube).then(|| self.tube.clone())
@@ -295,7 +324,8 @@ impl Player {
 
     /// It is this computer that has something to play, which is not to end with the window.
     pub fn plays_here(&self) -> bool {
-        self.source == Source::YouTube && self.live().is_some_and(|z| z.playing.is_some())
+        matches!(self.source, Source::YouTube | Source::External)
+            && self.live().is_some_and(|z| z.playing.is_some())
     }
 
     /// The music is to come from there.
@@ -488,6 +518,10 @@ impl Player {
                 (self.words, self.here) = (None, None);
                 self.air = air::Air::default();
             }
+            News::External { all, active } => {
+                self.externals = all;
+                self.ext_active = active;
+            }
             News::Here(standing) => self.here = standing,
             News::Tube(standing) => self.stands(standing),
             News::Said { text, wrong } => self.told.push(Told { text, wrong }),
@@ -580,7 +614,9 @@ impl Player {
             }
             News::Failed => self.say(match self.source {
                 Source::Roon => Text::new("Roon 没有执行这个操作", "Roon didn’t do that"),
-                Source::YouTube => Text::new("没有执行这个操作", "That didn’t work"),
+                Source::YouTube | Source::External => {
+                    Text::new("没有执行这个操作", "That didn’t work")
+                }
             }),
         }
         self.settle();

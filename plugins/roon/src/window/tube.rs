@@ -42,11 +42,23 @@ impl Board {
         cx.notify();
     }
 
+    /// Switch to the external source with this folder ID.
+    pub(super) fn turn_to_ext(&mut self, id: String, cx: &mut Context<Self>) {
+        self.over = None;
+        self.player().switch_ext(id);
+        cx.notify();
+    }
+
     /// Another source answers from here on, and nothing of the one before is kept. Another language is less than that: what is
     /// open stays open and is read once more ([`Board::relabel`]).
     pub(super) fn follow_source(&mut self, cx: &gpui::App) {
-        let source = self.player().source();
-        if std::mem::replace(&mut self.source, source) == source {
+        let (source, ext_active) = {
+            let player = self.player();
+            (player.source(), player.ext_active().map(String::from))
+        };
+        let same_source = std::mem::replace(&mut self.source, source) == source;
+        let same_ext = std::mem::replace(&mut self.ext_active, ext_active) == self.ext_active;
+        if same_source && (source != Source::External || same_ext) {
             return;
         }
         self.clear_search();

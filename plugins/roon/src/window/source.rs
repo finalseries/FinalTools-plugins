@@ -34,6 +34,7 @@ pub(super) fn name(source: Source) -> &'static str {
     match source {
         Source::Roon => "Roon",
         Source::YouTube => "YouTube",
+        Source::External => tr!("外部音源", "External"),
     }
 }
 
@@ -41,6 +42,7 @@ fn glyph(source: Source) -> &'static str {
     match source {
         Source::Roon => icons::radio,
         Source::YouTube => icons::film,
+        Source::External => icons::note,
     }
 }
 
@@ -49,6 +51,7 @@ pub(super) fn hue(source: Source) -> (f32, f32) {
     match source {
         Source::Roon => (0.66, 0.5),
         Source::YouTube => (0.978, 0.62),
+        Source::External => (0.42, 0.56),
     }
 }
 
@@ -161,14 +164,69 @@ impl Board {
 
     /// Its name and what the person pays for there, in one line.
     pub(super) fn called(&self, source: Source) -> gpui::SharedString {
+        if source == Source::External {
+            if let Some(ext) = self.player().current_ext() {
+                return ext.display_name().to_string().into();
+            }
+        }
         match self.paid(source) {
             Some(plan) => format!("{} {}", name(source), plan.name()).into(),
             None => name(source).into(),
         }
     }
 
+    /// Moves one step left or right across the available sources without wrapping.
+    pub(super) fn step_source(&mut self, right: bool, cx: &mut Context<Self>) {
+        enum Choice {
+            BuiltIn(Source),
+            External(String),
+        }
+        let (current, active_ext, externals) = {
+            let player = self.player();
+            let ids: Vec<String> = player.externals().iter().map(|s| s.id.clone()).collect();
+            (player.source(), player.ext_active().map(String::from), ids)
+        };
+        let mut all = vec![
+            Choice::BuiltIn(Source::Roon),
+            Choice::BuiltIn(Source::YouTube),
+        ];
+        for id in externals {
+            all.push(Choice::External(id));
+        }
+        let at = match current {
+            Source::Roon => 0,
+            Source::YouTube => 1,
+            Source::External => active_ext
+                .as_deref()
+                .and_then(|id| {
+                    all.iter()
+                        .position(|c| matches!(c, Choice::External(cid) if cid == id))
+                })
+                .unwrap_or(2.min(all.len() - 1)),
+        };
+        let next = if right {
+            (at + 1).min(all.len() - 1)
+        } else {
+            at.saturating_sub(1)
+        };
+        if next == at {
+            return;
+        }
+        match &all[next] {
+            Choice::BuiltIn(source) => self.turn_to_source(*source, cx),
+            Choice::External(id) => self.turn_to_ext(id.clone(), cx),
+        }
+    }
+
     /// The names. The one that it is has its colour and is larger, and the others are pressed.
     pub(super) fn source_names(&self, broad: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let (externals, active_ext) = {
+            let player = self.player();
+            (
+                player.externals().to_vec(),
+                player.ext_active().map(String::from),
+            )
+        };
         let one = |id: &'static str, of: Source, cx: &mut Context<Self>| {
             let on = self.source == of;
             let part = 1. - (goal(of) - broad).abs();
@@ -208,15 +266,57 @@ impl Board {
                         .child(name(of)),
                 })
         };
-        div()
+        let mut row = div()
             .h(px(24.))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(16.))
             .child(one("source-roon", Source::Roon, cx))
-            .child(one("source-youtube", Source::YouTube, cx))
-            .child(div().flex_1())
+            .child(one("source-youtube", Source::YouTube, cx));
+        for (idx, ext) in externals.into_iter().enumerate() {
+            let ext_id = ext.id.clone();
+            let label = ext.display_name().to_string();
+            let on = self.source == Source::External
+                && (active_ext.as_deref() == Some(ext_id.as_str())
+                    || (active_ext.is_none() && idx == 0));
+            let part = 1. - (goal(Source::External) - broad).abs();
+            let color = theme::tint(Some(hue(Source::External))).color;
+            let click_id = ext_id.clone();
+            let turn = cx.listener(move |board, _: &ClickEvent, _, cx| {
+                board.turn_to_ext(click_id.clone(), cx);
+            });
+            let sel = format!("source-ext-{ext_id}");
+            row = row.child(
+                div()
+                    .id(("source-ext", idx))
+                    .debug_selector(move || sel.clone())
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(between(14., 17., part)))
+                    .map(|d| match on {
+                        true => d
+                            .text_color(color)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(icon(
+                                glyph(Source::External),
+                                between(14., 18., part),
+                                color,
+                            ))
+                            .child(label),
+                        false => d
+                            .text_color(theme::soft())
+                            .hover(|s| s.text_color(theme::text()))
+                            .tooltip(tip(trf!("换成 {}", "Switch to {}", label)))
+                            .on_click(turn)
+                            .child(label),
+                    }),
+            );
+        }
+        row.child(div().flex_1())
             // Where there is the room for one.
             .children(match broad >= 1. {
                 true => self.films_pill(cx),
@@ -294,7 +394,7 @@ impl Board {
         // As far as from one edge to the other, and half of it is before the brightest line.
         let half = all * 0.45;
         let (from, to) = match turn.to {
-            Source::YouTube => (all, -2. * half),
+            Source::YouTube | Source::External => (all, -2. * half),
             Source::Roon => (-2. * half, all),
         };
         let much = if theme::dark() { 0.42 } else { 0.32 };

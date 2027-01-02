@@ -452,7 +452,8 @@ impl Board {
                 }
             }
         }
-        if live {
+        let is_roon = self.player().source() == Source::Roon;
+        if live && is_roon {
             if !lines.is_empty() {
                 lines.push(rule().into_any_element());
             }
@@ -475,8 +476,15 @@ impl Board {
     }
 
     /// Where the music can come from, and where it does.
-    fn source_lines(&self, cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 3] {
-        let source = self.player().source();
+    fn source_lines(&self, cx: &mut Context<Self>) -> Vec<gpui::Stateful<gpui::Div>> {
+        let (source, externals, active_ext) = {
+            let player = self.player();
+            (
+                player.source(),
+                player.externals().to_vec(),
+                player.ext_active().map(String::from),
+            )
+        };
         let to = |id, of: Source, cx: &mut Context<Self>| {
             let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                 board.turn_to_source(of, cx);
@@ -487,11 +495,39 @@ impl Board {
         let head = head
             .text_color(theme::soft())
             .child(tr!("音乐来源", "Music source"));
-        [
+        let mut lines = vec![
             head.id("told-source"),
             to("source-roon", Source::Roon, cx),
             to("source-youtube", Source::YouTube, cx),
-        ]
+        ];
+        for (idx, ext) in externals.into_iter().enumerate() {
+            let ext_id = ext.id.clone();
+            let label = ext.display_name().to_string();
+            let on = source == Source::External
+                && (active_ext.as_deref() == Some(ext_id.as_str())
+                    || (active_ext.is_none() && idx == 0));
+            let click_id = ext_id.clone();
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.turn_to_ext(click_id.clone(), cx);
+            });
+            let sel = format!("source-ext-{ext_id}");
+            lines.push(
+                div()
+                    .id(("source-ext-menu", idx))
+                    .debug_selector(move || sel.clone())
+                    .h(px(LINE))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(7.))
+                    .hover(|s| s.bg(theme::fill()))
+                    .child(label)
+                    .when(on, |d| d.child(icon(icons::tick, 15., theme::text())))
+                    .on_click(turn),
+            );
+        }
+        lines
     }
 
     /// The strips there are to choose from, and the one that is shown.
@@ -584,8 +620,24 @@ impl Board {
         let on = self.has_screen();
         lines.push(item("screens", tr!("在电视上播放…", "Play on TV…"), on).on_click(screens));
         lines.extend(keys);
-        match self.tube() {
-            None => {
+        let source = self.player().source();
+        match source {
+            Source::External => {
+                let reload = cx.listener(|board, _: &ClickEvent, _, cx| {
+                    board.over = None;
+                    board.player().order(Order::ReloadExt);
+                    cx.notify();
+                });
+                lines.push(
+                    item(
+                        "reload-ext",
+                        tr!("重新加载外部音源", "Reload External Sources"),
+                        false,
+                    )
+                    .on_click(reload),
+                );
+            }
+            Source::Roon => {
                 let afar = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                     board.chose(|look| look.afar = !look.afar, cx);
                 });
@@ -608,57 +660,59 @@ impl Board {
                     .on_click(leave),
                 );
             }
-            Some(now) => {
-                let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
-                    board.over = None;
-                    board.player().order(Order::Compat(!now.compat));
-                    cx.notify();
-                });
-                let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
-                let told = told.text_color(theme::soft());
-                let told = told.child(tr!("用看不见的网页播放，可能有广告。默认方式放不了时再打开", "Plays through a hidden webpage and may have ads. Turn it on only if songs won’t play the usual way."));
-                let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, window, cx| {
-                    if !now.signed {
-                        return board.sign_in(window, cx);
-                    }
-                    board.over = None;
-                    board.finder.clear();
-                    board.player().order(Order::SignOut);
-                    cx.notify();
-                });
-                let words = if now.signed {
-                    tr!("退出 Google 登录", "Sign Out of Google")
-                } else {
-                    tr!("登录 Google", "Sign In to Google")
-                };
-                let taste =
-                    cx.listener(|board, _: &ClickEvent, _, cx| board.turn_to_taste(true, cx));
-                let forget = cx.listener(|board, _: &ClickEvent, _, cx| {
-                    board.over = None;
-                    board.player().order(Order::Forget);
-                    cx.notify();
-                });
-                lines.extend([
-                    item("sign", words, false).on_click(sign),
-                    item("taste", tr!("我的口味", "My Taste"), false).on_click(taste),
-                ]);
-                if !apart {
+            Source::YouTube => {
+                if let Some(now) = self.tube() {
+                    let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                        board.over = None;
+                        board.player().order(Order::Compat(!now.compat));
+                        cx.notify();
+                    });
+                    let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
+                    let told = told.text_color(theme::soft());
+                    let told = told.child(tr!("用看不见的网页播放，可能有广告。默认方式放不了时再打开", "Plays through a hidden webpage and may have ads. Turn it on only if songs won’t play the usual way."));
+                    let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, window, cx| {
+                        if !now.signed {
+                            return board.sign_in(window, cx);
+                        }
+                        board.over = None;
+                        board.finder.clear();
+                        board.player().order(Order::SignOut);
+                        cx.notify();
+                    });
+                    let words = if now.signed {
+                        tr!("退出 Google 登录", "Sign Out of Google")
+                    } else {
+                        tr!("登录 Google", "Sign In to Google")
+                    };
+                    let taste =
+                        cx.listener(|board, _: &ClickEvent, _, cx| board.turn_to_taste(true, cx));
+                    let forget = cx.listener(|board, _: &ClickEvent, _, cx| {
+                        board.over = None;
+                        board.player().order(Order::Forget);
+                        cx.notify();
+                    });
                     lines.extend([
-                        item(
-                            "forget",
-                            tr!("清空听歌记录", "Clear Listening History"),
-                            false,
-                        )
-                        .on_click(forget),
-                        rule().id("rule-compat"),
-                        item(
-                            "compat",
-                            tr!("兼容播放模式", "Compatibility Mode"),
-                            now.compat,
-                        )
-                        .on_click(compat),
-                        told.id("told-compat"),
+                        item("sign", words, false).on_click(sign),
+                        item("taste", tr!("我的口味", "My Taste"), false).on_click(taste),
                     ]);
+                    if !apart {
+                        lines.extend([
+                            item(
+                                "forget",
+                                tr!("清空听歌记录", "Clear Listening History"),
+                                false,
+                            )
+                            .on_click(forget),
+                            rule().id("rule-compat"),
+                            item(
+                                "compat",
+                                tr!("兼容播放模式", "Compatibility Mode"),
+                                now.compat,
+                            )
+                            .on_click(compat),
+                            told.id("told-compat"),
+                        ]);
+                    }
                 }
             }
         }
@@ -752,11 +806,13 @@ impl Board {
         if entry.opens {
             acts.insert(1, ("mixed", tr!("随机播放", "Shuffle"), Act::Shuffle));
         }
-        acts.push((
-            "similar",
-            tr!("播放类似的音乐", "Play Similar Music"),
-            Act::Radio,
-        ));
+        if self.source != Source::External {
+            acts.push((
+                "similar",
+                tr!("播放类似的音乐", "Play Similar Music"),
+                Act::Radio,
+            ));
+        }
         if self.is_guessing() && self.is_idle() {
             // Nothing plays that it could come after.
             acts.retain(|a| a.2 != Act::Next && a.2 != Act::Queue);

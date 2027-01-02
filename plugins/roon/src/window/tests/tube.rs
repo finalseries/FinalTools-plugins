@@ -1459,3 +1459,47 @@ fn what_comes_after_the_song_leaves_the_list_there(cx: &mut TestAppContext) {
     click_twice("row-0", cx);
     assert_eq!(tab(&board, cx), Tab::Words);
 }
+
+#[gpui::test]
+fn external_sources_appear_only_when_installed_and_can_be_switched_to(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    assert!(!there("source-ext-local", cx));
+
+    t.news(
+        News::External {
+            all: vec![crate::ext::SourceSummary {
+                id: "local".into(),
+                name: "本地曲库".into(),
+                en: Some("Local Library".into()),
+                detail: None,
+                detail_en: None,
+                python: false,
+                actions: vec![],
+            }],
+            active: Some("local".into()),
+        },
+        &board,
+        cx,
+    );
+    assert!(there("source-ext-local", cx));
+
+    press("right", &board, cx);
+    assert_eq!(t.ordered(), [Order::ExtSource("local".into())]);
+    t.news(
+        News::Source {
+            source: Source::External,
+            output: Some(crate::ext::OUTPUT.into()),
+        },
+        &board,
+        cx,
+    );
+    cx.executor().advance_clock(Duration::from_secs(1));
+    changed(&board, cx);
+
+    click("more", cx);
+    assert!(there("reload-ext", cx) && !there("leave", cx) && !there("compat", cx));
+    press("escape", &board, cx);
+    press("left", &board, cx);
+    assert_eq!(t.ordered(), [Order::Source(Source::YouTube)]);
+}

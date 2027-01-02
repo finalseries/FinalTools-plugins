@@ -307,8 +307,8 @@ impl Board {
             (_, "up") => self.choose(-1, cx),
             (_, "down") => self.choose(1, cx),
             // As their names are, from left to right.
-            (_, "left") if plain => self.turn_to_source(Source::Roon, cx),
-            (_, "right") if plain => self.turn_to_source(Source::YouTube, cx),
+            (_, "left") if plain => self.step_source(false, cx),
+            (_, "right") if plain => self.step_source(true, cx),
             (_, "pageup") => self.choose(-ROWS, cx),
             (_, "pagedown") => self.choose(ROWS, cx),
             (_, "escape" | "backspace") => self.escape(window, cx),
@@ -1077,6 +1077,10 @@ impl Board {
     pub(super) fn after_all(&self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.player().shown().and_then(|z| z.settings);
         let on = settings.is_some_and(|s| s.radio);
+        let source = self.player().source();
+        if settings.is_none() || source == Source::External {
+            return div().h(px(52.));
+        }
         let tint = self.tint();
         let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
             board.player().set("auto_radio", (!on).into());
@@ -1116,9 +1120,6 @@ impl Board {
         };
         let line = div().h(px(52.)).w_full().px(px(8.)).flex().items_center();
         let line = line.gap(px(12.)).border_t_1().border_color(theme::line());
-        if settings.is_none() {
-            return div().h(px(52.));
-        }
         line.child(
             div()
                 .size(px(40.))
@@ -1153,9 +1154,10 @@ impl Board {
     /// What was searched for, with the kinds to choose from.
     fn results(&mut self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let only = self.panel.as_ref().and_then(|p| p.only);
-        let own = match self.tube() {
-            None => &[Kind::Composer, Kind::Work, Kind::Playlist][..],
-            Some(_) => &[Kind::Playlist, Kind::Video],
+        let own = match self.player().source() {
+            Source::Roon => &[Kind::Composer, Kind::Work, Kind::Playlist][..],
+            Source::YouTube => &[Kind::Playlist, Kind::Video],
+            Source::External => &[Kind::Playlist],
         };
         let kinds = [Kind::Track, Kind::Album, Kind::Artist];
         let kinds = kinds.iter().chain(own).copied().map(Some);
@@ -1387,7 +1389,8 @@ impl Board {
                 .into_any_element(),
             );
         }
-        let here = live.then(|| div().child(rule()).child(self.here_line(cx)));
+        let is_roon = self.player().source() == Source::Roon;
+        let here = (live && is_roon).then(|| div().child(rule()).child(self.here_line(cx)));
         // Under the list, which is as high as it may be.
         let under = if here.is_some() { 64. } else { 0. };
         let high = window.viewport_size().height - px(96. + under);

@@ -31,6 +31,7 @@ pub mod browse;
 pub mod cast;
 mod chinese;
 mod claude;
+pub mod ext;
 pub mod finder;
 pub mod here;
 pub mod kept;
@@ -72,7 +73,7 @@ use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin, Remote};
-use lang::tr;
+use lang::{tr, trf};
 
 use app::Ask;
 use away::{Hotkeys, Say, Times};
@@ -143,6 +144,12 @@ pub struct Engine {
 /// The person looks at the settings.
 struct Sheet {
     kept: Kept,
+    /// Discovered external sources while settings are open.
+    externals: Vec<ext::SourceSummary>,
+    /// Configured Python path for the active external source.
+    python: String,
+    /// Last action status message shown on the settings page.
+    status: Option<(bool, String)>,
     /// The hotkeys that another program has.
     taken: Vec<Press>,
     /// Whether the host keeps records.
@@ -153,8 +160,28 @@ struct Sheet {
 }
 
 impl Sheet {
+    fn active_ext(&self) -> Option<&ext::SourceSummary> {
+        let wanted = self.kept.ext.id.as_deref();
+        wanted
+            .and_then(|id| self.externals.iter().find(|s| s.id == id))
+            .or_else(|| self.externals.first())
+    }
+
     fn page(&mut self) -> Page {
-        let page = page::page(&self.kept, &self.taken);
+        let active = self.active_ext().cloned();
+        let status = self
+            .status
+            .as_ref()
+            .map(|(wrong, text)| (*wrong, text.as_str()));
+        let page = page::page(
+            &self.kept,
+            &self.taken,
+            page::ExtPage {
+                active: active.as_ref(),
+                python: &self.python,
+                status,
+            },
+        );
         self.told = Some(page.clone());
         page
     }
@@ -343,8 +370,22 @@ impl Engine {
             None => None,
         };
         let taken = taken.unwrap_or_else(|| lock(&self.hotkeys).set(&kept.keys));
+        let externals = ext::summaries(self.store.folder());
+        let active_id = kept
+            .ext
+            .id
+            .as_deref()
+            .and_then(|id| externals.iter().find(|s| s.id == id))
+            .or_else(|| externals.first())
+            .map(|s| s.id.as_str());
+        let python = active_id
+            .map(|id| ext::python_text(self.store.folder(), id))
+            .unwrap_or_default();
         *lock(&self.sheet) = Some(Sheet {
             kept,
+            externals,
+            python,
+            status: None,
             taken,
             keeps,
             remote,
@@ -392,6 +433,107 @@ impl Engine {
                 .into());
             }
             order(Order::Forget);
+            return Ok(());
+        } else if id == page::EXT_PYTHON {
+            let path = value.text().unwrap_or_default().trim().to_string();
+            let active_id = lock(&self.sheet)
+                .as_ref()
+                .and_then(|s| s.active_ext().map(|e| e.id.clone()));
+            let Some(active_id) = active_id else {
+                return Ok(());
+            };
+            if !ext::set_python(self.store.folder(), &active_id, &path) {
+                return Err(tr!(
+                    "没能保存 Python 路径，请再试一次",
+                    "Couldn’t save the Python path. Try again."
+                )
+                .into());
+            }
+            order(Order::ClearExtCache);
+            if let Some(sheet) = &mut *lock(&self.sheet) {
+                sheet.python = path;
+                sheet.tell();
+            }
+            return Ok(());
+        } else if id == page::EXT_RELOAD {
+            let externals = ext::summaries(self.store.folder());
+            let active_id = kept
+                .ext
+                .id
+                .as_deref()
+                .and_then(|id| externals.iter().find(|s| s.id == id))
+                .or_else(|| externals.first())
+                .map(|s| s.id.clone());
+            let python = active_id
+                .as_deref()
+                .map(|id| ext::python_text(self.store.folder(), id))
+                .unwrap_or_default();
+            if let Some(running) = &running {
+                lock(&running.player).news(News::External {
+                    all: externals.clone(),
+                    active: active_id.clone(),
+                });
+                lock(&running.player).order(Order::ReloadExt);
+            }
+            if let Some(sheet) = &mut *lock(&self.sheet) {
+                let count = externals.len();
+                sheet.externals = externals;
+                sheet.python = python;
+                sheet.status = Some((
+                    false,
+                    trf!(
+                        "已重新加载，找到 {count} 个外部音源",
+                        "Reloaded: found {count} external source(s)"
+                    ),
+                ));
+                sheet.tell();
+            }
+            return Ok(());
+        } else if let Some(action_id) = id.strip_prefix(page::EXT_ACTION_PREFIX) {
+            let target = lock(&self.sheet).as_ref().and_then(|s| {
+                let active = s.active_ext()?;
+                let action = active.actions.iter().find(|a| a.id == action_id)?;
+                Some((
+                    active.id.clone(),
+                    action.display_label().to_string(),
+                    action.terminal,
+                ))
+            });
+            let Some((source_id, label, terminal)) = target else {
+                return Ok(());
+            };
+            if terminal {
+                let (wrong, text) =
+                    match ext::run_action(self.store.folder(), Some(&source_id), action_id) {
+                        Ok(msg) => (false, msg),
+                        Err(err) => (true, err),
+                    };
+                if let Some(sheet) = &mut *lock(&self.sheet) {
+                    sheet.status = Some((wrong, text));
+                    sheet.tell();
+                }
+                return Ok(());
+            }
+            if let Some(sheet) = &mut *lock(&self.sheet) {
+                sheet.status = Some((
+                    false,
+                    trf!("正在执行「{label}」，请稍等…", "Running “{label}”…"),
+                ));
+                sheet.tell();
+            }
+            let sheet = self.sheet.clone();
+            let folder = self.store.folder().to_path_buf();
+            let action_id = action_id.to_string();
+            std::thread::spawn(move || {
+                let (wrong, text) = match ext::run_action(&folder, Some(&source_id), &action_id) {
+                    Ok(msg) => (false, msg),
+                    Err(err) => (true, err),
+                };
+                if let Some(sheet) = &mut *lock(&sheet) {
+                    sheet.status = Some((wrong, text));
+                    sheet.tell();
+                }
+            });
             return Ok(());
         } else if id == page::COMPAT {
             kept.tube.compat = value.on() == Some(true);
@@ -556,7 +698,7 @@ impl Engine {
             let folder = store.folder().to_path_buf();
             let mut desk = Desk::new(out, kept);
             desk.far = far;
-            source::work(desk, &back, inputs, || Tools::new(&folder));
+            source::work(desk, &folder, &back, inputs, || Tools::new(&folder));
         });
         let running = Running { player, orders };
         self.open = Some(Open {

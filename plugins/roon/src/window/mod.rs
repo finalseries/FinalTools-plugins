@@ -202,6 +202,8 @@ pub struct Board {
     losses: u64,
     /// What was searched for was there.
     source: Source,
+    /// Selected external source ID, when `source == Source::External`.
+    ext_active: Option<String>,
     search: Entity<Field>,
     address: Entity<Field>,
     /// The place of the keys while there is no field.
@@ -312,9 +314,14 @@ impl Board {
                 }
             }));
         }
-        let (look, source, standing) = {
+        let (look, source, ext_active, standing) = {
             let player = lock(&running.player);
-            (player.look(), player.source(), player.tube())
+            (
+                player.look(),
+                player.source(),
+                player.ext_active().map(String::from),
+                player.tube(),
+            )
         };
         // What was done before is nothing new to this one.
         let standing = standing.unwrap_or_default();
@@ -326,6 +333,7 @@ impl Board {
             covers: Covers::default(),
             losses: 0,
             source,
+            ext_active,
             search,
             address,
             own: cx.focus_handle(),
@@ -767,7 +775,7 @@ impl Board {
         self.chosen = None;
         let number = self.typed;
         let pause = match self.player().source() {
-            Source::YouTube => LONGER,
+            Source::YouTube | Source::External => LONGER,
             Source::Roon => PAUSE,
         };
         cx.spawn(async move |board, cx| {

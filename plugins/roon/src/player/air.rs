@@ -119,6 +119,13 @@ impl Player {
         let wanted = self.screens.is_heard() && !self.look.tv_silent;
         // It went by itself.
         let lost = matches!(self.screens.how, How::Not(_));
+        if self.source == Source::External {
+            if self.air != Air::No {
+                self.air = Air::No;
+                self.air_to(false, lost);
+            }
+            return;
+        }
         if self.source == Source::YouTube {
             let on = wanted && !self.tube.compat && self.tube.tv.is_none();
             if on != (self.air == Air::Tube) {
