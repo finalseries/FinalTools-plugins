@@ -109,6 +109,10 @@ fn name(number: u64) -> String {
     format!("log-{number:06}.txt")
 }
 
+pub fn is_own(file: &str) -> bool {
+    number(file).is_some()
+}
+
 /// Only of a name that [`name`] gives: a file that is called almost so is somebody else's.
 fn number(file: &str) -> Option<u64> {
     let digits = file.strip_prefix("log-")?.strip_suffix(".txt")?;

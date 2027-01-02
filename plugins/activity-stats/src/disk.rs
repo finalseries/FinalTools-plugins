@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use held::Held;
 
@@ -21,6 +21,8 @@ pub enum Step {
     Remove,
     /// To say which files there are. It has no name.
     List,
+    /// To have it on the disk that a content took its place, which it did already.
+    Settle,
 }
 
 type Fault = dyn Fn(Step, &str) -> Option<io::Error> + Send + Sync;
@@ -46,6 +48,7 @@ pub struct Staged {
     file: File,
     to: String,
     put: bool,
+    fault: Option<Arc<Fault>>,
     /// So that it is put where it was made.
     _in: Arc<Held>,
 }
@@ -80,10 +83,7 @@ impl Folder {
     }
 
     fn may(&self, step: Step, name: &str) -> io::Result<()> {
-        match self.fault.as_ref().and_then(|f| f(step, name)) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        may(self.fault.as_ref(), step, name)
     }
 
     /// The content, or that it is longer than `most`, for which no more than that is read.
@@ -106,6 +106,27 @@ impl Folder {
         Ok(staged)
     }
 
+    /// The same of what comes bit by bit.
+    pub fn stage_from(&self, name: &str, from: &mut dyn Read) -> io::Result<Staged> {
+        let staged = self.begin(name, from)?;
+        staged.file.sync_all()?;
+        Ok(staged)
+    }
+
+    /// Writes the file `name`, which is of nothing yet, and has it on the disk before it returns. What has the name is the
+    /// rest of a try that failed.
+    pub fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let mut file = match self.make(name) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                self.remove(name)?;
+                self.make(name)?
+            }
+            file => file?,
+        };
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
     fn begin(&self, name: &str, from: &mut dyn Read) -> io::Result<Staged> {
         self.may(Step::Write, name)?;
         let made = self.made()?;
@@ -118,6 +139,7 @@ impl Folder {
             file: made.beside(name)?,
             to: name.to_owned(),
             put: false,
+            fault: self.fault.clone(),
             _in: held.clone(),
         };
         io::copy(from, &mut staged.file)?;
@@ -191,6 +213,20 @@ impl Folder {
         }
         names.sort();
         Ok(names)
+    }
+
+    /// The files in it, with how long each is and when it was last written to.
+    pub fn listing(&self) -> io::Result<Vec<(String, u64, SystemTime)>> {
+        self.may(Step::List, "")?;
+        let mut all = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let of = entry.metadata()?;
+            if let (true, Ok(name)) = (of.is_file(), entry.file_name().into_string()) {
+                all.push((name, of.len(), of.modified()?));
+            }
+        }
+        Ok(all)
     }
 
     /// The names of all that is in it, folders and what is another's too. None when there is no such folder.
@@ -293,6 +329,10 @@ impl Folder {
     }
 }
 
+fn may(fault: Option<&Arc<Fault>>, step: Step, name: &str) -> io::Result<()> {
+    fault.and_then(|f| f(step, name)).map_or(Ok(()), Err)
+}
+
 fn content(file: File, most: u64) -> io::Result<Content> {
     let mut bytes = Vec::new();
     file.take(most + 1).read_to_end(&mut bytes)?;
@@ -315,8 +355,19 @@ fn staged_for(name: &str) -> Option<&str> {
 }
 
 impl Staged {
+    /// The same, and that it is there is on the disk as well before it returns. An error may come after it took its place.
+    pub fn put_for_good(mut self) -> io::Result<()> {
+        self.takes_its_place()?;
+        may(self.fault.as_ref(), Step::Settle, &self.to)?;
+        self.file.sync_all()
+    }
+
     /// In the place of the file, in one step.
     pub fn put(mut self) -> io::Result<()> {
+        self.takes_its_place()
+    }
+
+    fn takes_its_place(&mut self) -> io::Result<()> {
         // A virus scanner has a file for a moment after it was written.
         const TRIES: u32 = 8;
         for n in 1.. {
