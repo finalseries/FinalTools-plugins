@@ -155,7 +155,7 @@ pub fn run(start: Start) {
     run.goes_on();
     tray::pump();
     let lost = run.all_saved();
-    run.life.borrow_mut().lost(lost);
+    run.life.borrow_mut().lost(lost.0, lost.1);
     run.keeper.finish(LAST);
     note(Noted::Ended);
     diagnostics::finish(Duration::from_millis(200));
@@ -173,14 +173,14 @@ struct Run {
 }
 
 impl Run {
-    /// All that was counted until now. What of it is not saved then, as far as is known.
-    fn all_saved(&self) -> Option<Option<Span>> {
-        let is_passed = self.ears.pass();
-        let lost = self.books.finish(LAST)?;
-        // What was counted in the last moment did not come there, and is not saved then.
-        let now = crate::time::now();
-        let last = (!is_passed).then(|| (life::minute(now - 1000), life::minute(now)));
-        Some(life::both(lost, last))
+    /// All that was counted until now. What of it is not saved then, as far as is known, and what did not even come there.
+    fn all_saved(&self) -> (Option<Option<Span>>, Option<Span>) {
+        let late = self.ears.finish().map(|since| {
+            // The clock may have been set back since.
+            let now = crate::time::now();
+            (life::minute(since.min(now)), life::minute(since.max(now)))
+        });
+        (self.books.finish(LAST), late)
     }
 
     /// Called for whatever Windows has for the icon's window, and that also while its menu is open.
@@ -200,8 +200,8 @@ impl Run {
                 // It is not said that it ended as it should before what it has is saved.
                 let lost = ends.then(|| self.all_saved());
                 if let Ok(mut life) = self.life.try_borrow_mut() {
-                    if let Some(lost) = lost {
-                        life.lost(lost);
+                    if let Some((lost, late)) = lost {
+                        life.lost(lost, late);
                     }
                     life.session(ends);
                 }
@@ -341,17 +341,25 @@ impl Hands for Machine {
     }
 
     fn books(&mut self, ask: Ask) {
-        // What is counted has to come there before that, or not before it. Where that takes longer than it may, it comes with the
-        // time when it was, and is recorded if that was before this.
         match ask {
-            Ask::Records(false) => drop(self.ears.records(false)),
-            Ask::Finish => drop(self.ears.pass()),
-            _ => {}
-        }
-        let begins = ask == Ask::Records(true);
-        self.books.ask(ask);
-        if begins {
-            self.ears.records(true);
+            // What was counted before it stops comes there with the time when it was, and is recorded however late that is. What
+            // was done after the same moment is not.
+            Ask::Records(is) => {
+                let at = Windows.now();
+                if !is {
+                    self.ears.records(false, at);
+                }
+                self.books.ask_of(ask, at);
+                if is {
+                    self.ears.records(true, at);
+                }
+            }
+            // All that was counted has to be there first.
+            Ask::Finish => {
+                let books = self.books.clone();
+                self.ears.then(move || books.ask(Ask::Finish));
+            }
+            _ => self.books.ask(ask),
         }
     }
 

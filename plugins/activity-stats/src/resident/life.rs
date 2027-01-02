@@ -223,7 +223,7 @@ fn with_before(before: Option<Broken>, last: Broken) -> Broken {
 }
 
 /// From the first of both to the last.
-pub fn both(a: Option<Span>, b: Option<Span>) -> Option<Span> {
+fn both(a: Option<Span>, b: Option<Span>) -> Option<Span> {
     match (a, b) {
         (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
         (a, b) => a.or(b),
@@ -515,9 +515,9 @@ impl<H: Hands> Life<H> {
     }
 
     /// The program is about to be gone, and that was not saved: the next start says so (AS-EDGE-203). None when nobody has
-    /// said what.
-    pub fn lost(&mut self, lost: Option<Option<Span>>) {
-        let lost = lost.unwrap_or_else(|| self.unsaved());
+    /// said what. `late` is of what was counted and did not come to where it is saved.
+    pub fn lost(&mut self, lost: Option<Option<Span>>, late: Option<Span>) {
+        let lost = both(lost.unwrap_or_else(|| self.unsaved()), late);
         let all = both(self.now.lost, lost.filter(|_| !self.gave_up));
         if self.run.lost != all {
             self.run.lost = all;

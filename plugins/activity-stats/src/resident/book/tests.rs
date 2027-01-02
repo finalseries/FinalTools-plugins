@@ -977,5 +977,13 @@ fn the_thread_says_how_it_is_and_ends_in_time() {
     assert_eq!(there.sum.counts[Count::Keys as usize], 1);
     drop(books);
     while said.recv().is_ok() {}
-    assert!(!temp.0.join("data").join(LOCK).exists());
+    // It lets go of the folder only after it has said the last.
+    let is_there = || temp.0.join("data").join(LOCK).exists();
+    for _ in 0..1000 {
+        if !is_there() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!is_there());
 }

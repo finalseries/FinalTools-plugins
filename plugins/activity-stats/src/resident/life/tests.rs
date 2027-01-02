@@ -1209,7 +1209,7 @@ fn who_ends_it_is_asked_when_something_would_be_lost() {
         trial.take(Event::Gone(1));
         assert!(trial.life.is_over());
         // Who was asked is not told of it once more.
-        trial.life.lost(Some(lost));
+        trial.life.lost(Some(lost), None);
         assert_eq!(trial.last(File::Run)["lost"], serde_json::Value::Null);
 
         // It can be saved after all: then there is nothing to ask.
@@ -1271,7 +1271,7 @@ fn single_keys_that_are_not_saved_are_asked_about() {
     let mut trial = Trial::kept(kept(State::Recording));
     trial.life.hands.clock = 50 * 60_000;
     trial.take(Event::Stats(Box::new(of_stats(&[])), since));
-    trial.life.lost(None);
+    trial.life.lost(None, None);
     let run = trial.last(File::Run);
     assert_eq!(run["lost"], serde_json::json!([60_000, 50 * 60_000]));
 }
@@ -1334,7 +1334,7 @@ fn to_close_the_window_asks_as_well_where_that_ends_it() {
     trial.life.hands.no_window = true;
     trial.take(Event::Icon(Press::End));
     assert!(trial.life.is_over());
-    trial.life.lost(Some(trial.lost));
+    trial.life.lost(Some(trial.lost), None);
     trial.written(Ok(()));
     let mut next = trial.again();
     assert_eq!(next.life.now().lost, trial.lost);
@@ -1354,12 +1354,12 @@ fn what_is_lost_when_others_end_it_is_told_later() {
     assert_eq!(trial.life.hands.books.last(), Some(&Ask::Finish));
     assert_eq!(trial.life.now().leaves, None);
     assert_eq!(trial.last(File::Run)["ended"], "Host");
-    trial.life.lost(Some(trial.lost));
+    trial.life.lost(Some(trial.lost), None);
     trial.written(Ok(()));
     let mut next = trial.again();
     assert_eq!(next.life.now().lost, trial.lost);
     // Both are told when it happens again.
-    next.life.lost(Some(Some((180_000, 240_000))));
+    next.life.lost(Some(Some((180_000, 240_000))), None);
     next.life.session(true);
     let run = next.last(File::Run);
     assert_eq!(run["lost"], serde_json::json!([60_000, 240_000]));
@@ -1370,11 +1370,16 @@ fn what_is_lost_when_others_end_it_is_told_later() {
     assert_eq!(run["lost"], serde_json::json!([60_000, 120_000]));
     assert_eq!(run["ended"], serde_json::Value::Null);
 
+    // All is saved that came there, but not all did.
+    next.life.lost(Some(None), Some((240_000, 300_000)));
+    let run = next.last(File::Run);
+    assert_eq!(run["lost"], serde_json::json!([60_000, 300_000]));
+
     // Nobody has said what was saved.
     let mut trial = Trial::kept(kept(State::Recording));
     trial.life.hands.clock = 300_000;
     says_stats(&mut trial, of_stats(&[]), Some(60_001));
-    trial.life.lost(None);
+    trial.life.lost(None, None);
     let run = trial.last(File::Run);
     assert_eq!(run["lost"], serde_json::json!([60_000, 300_000]));
 }
