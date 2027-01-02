@@ -4,6 +4,7 @@
 pub mod concepts;
 pub mod crash;
 pub mod han;
+pub mod health;
 pub mod lang;
 pub mod matcher;
 pub mod name;

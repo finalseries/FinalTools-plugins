@@ -224,6 +224,7 @@ impl Board {
                     | Page::Needs
                     | Page::Link
                     | Page::Which
+                    | Page::Friends
             );
         let (covers, names, left) = match wall {
             true => self.covers(window),

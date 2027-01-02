@@ -54,6 +54,16 @@ impl Person<'_> {
         emudeck: Option<EmuDeck>,
         cx: &'a mut TestAppContext,
     ) -> Person<'a> {
+        Person::come(own, emudeck, false, cx)
+    }
+
+    /// `friends`: from ES-DE, to play with one.
+    fn come<'a>(
+        own: &Temporary,
+        emudeck: Option<EmuDeck>,
+        friends: bool,
+        cx: &'a mut TestAppContext,
+    ) -> Person<'a> {
         let begin = Begin {
             folder: own.0.join("own"),
             remote: Default::default(),
@@ -62,6 +72,7 @@ impl Person<'_> {
                 made: Some(own.0.join("Documents/games")),
                 ..Setup::default()
             },
+            friends,
             test: true,
         };
         // Other threads wake this one.
@@ -1573,6 +1584,101 @@ fn what_was_not_written_is_said_before_why_it_ended(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(500));
     person.until(|b| b.page == Page::Wall);
     assert!(person.is(|b| reads(b, "没能写下进度")));
+}
+
+/// Who has ES-DE as the panel and pressed the button for a friend. Two games are for two, and one is not.
+fn from_es_de<'a>(own: &Temporary, cx: &'a mut TestAppContext) -> Person<'a> {
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    let mut another = tiny::gba();
+    another[0x300] = 1;
+    fs::write(place.join("Another.gba"), another).unwrap();
+    fs::write(place.join("Two.gba"), tiny::gba()).unwrap();
+    fs::write(place.join("One.gb"), tiny::gb(1)).unwrap();
+    let mut person = Person::come(own, None, true, cx);
+    person.gives(place);
+    person
+}
+
+fn for_friends(board: &Board) -> Vec<&str> {
+    let names = board.matches.iter();
+    names.map(|n| &*board.games[*n].found.name).collect()
+}
+
+#[gpui::test]
+fn whoever_comes_from_es_de_chooses_a_game_for_two(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let mut person = from_es_de(&own, cx);
+    assert_eq!(person.is(|b| b.page), Page::Friends);
+    assert!(person.is(|b| for_friends(b) == ["Another", "Two"]));
+    assert_eq!(person.name(), "Another");
+    person.press("left");
+    assert_eq!(person.name(), "Another");
+    person.press("right");
+    person.press("right");
+    assert_eq!(person.name(), "Two");
+    // What is found later does not take the place of what is picked.
+    let mut third = tiny::gba();
+    third[0x300] = 2;
+    fs::write(own.0.join("games/A third.gba"), third).unwrap();
+    person.does(|b, _| {
+        b.all = false;
+        b.look_for_games();
+    });
+    person.until(|b| b.all && b.matches.len() == 3);
+    assert_eq!(person.name(), "Two");
+
+    person.types("one");
+    assert!(person.is(|b| b.matches.is_empty() && b.page == Page::Friends));
+    person.press("enter");
+    assert_eq!(person.is(|b| b.page), Page::Friends);
+    person.types("two");
+    assert!(person.is(|b| for_friends(b) == ["Two"]));
+    person.press("enter");
+    assert_eq!(person.is(|b| b.page), Page::Link);
+    // Back one page at a time.
+    person.press("escape");
+    assert!(person.is(|b| b.page == Page::Friends && !b.went_back));
+    person.types("");
+    assert_eq!(person.is(|b| b.matches.len()), 3);
+    person.press("escape");
+    assert!(person.is(|b| b.went_back));
+}
+
+#[gpui::test]
+fn it_is_back_to_es_de_when_the_person_ends_it(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let mut person = from_es_de(&own, cx);
+    for ends in [false, true] {
+        person.types("two");
+        person.press("enter");
+        let room = Link::open(friends_offer(&own)).unwrap();
+        let code = waits(&room);
+        person.does(|b, cx| b.join_with(&code, cx));
+        person.until(|b| b.page == Page::Play);
+        let other = friend(&own, room);
+        person.until(|b| {
+            let play = b.session.as_ref().unwrap().play.as_ref().unwrap();
+            play.now().number > 20
+        });
+        if ends {
+            person.press("escape");
+            person.until(|b| b.page == Page::Pause);
+            person.press("escape");
+            assert!(person.is(|b| b.went_back && b.session.is_none()));
+        } else {
+            // Why it ended is to be read first, and they may want to go on.
+            other.end();
+            // What the friend offers next has no save in it.
+            fs::remove_dir_all(own.0.join("friend")).unwrap();
+            person.until(|b| b.page == Page::Friends);
+            assert!(person.reads("对方结束了联机"));
+            assert!(person.is(|b| !b.went_back));
+        }
+    }
+    // The one that was played last is the first of them.
+    person.types("");
+    assert!(person.is(|b| for_friends(b) == ["Two", "Another"]));
 }
 
 /// An EmuDeck whose RetroArch may have saves, and where it has that of this game.

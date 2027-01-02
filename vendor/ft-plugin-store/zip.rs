@@ -136,6 +136,55 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
 
 /// Every entry of the archive, inflated and checked, in directory order.
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
+    read_with(bytes, limits, limits.entries, &mut |raw| {
+        let name = std::str::from_utf8(raw).map_err(|_| Refusal::Name(String::from_utf8_lossy(raw).into_owned()))?;
+        if is_plain_name(name) { Ok(Some(name.to_string())) } else { Err(Refusal::Name(name.to_string())) }
+    })
+}
+
+/// The most entries of an archive that was not made for the store: those that are not taken count here too.
+const MAX_LOOSE: usize = 4096;
+
+/// An archive a person made of their own files: the folder that holds `holder` itself, at the root or as the one folder
+/// that has it, with the plain files right in it, and the names of what else there is in that folder. Names count as
+/// written with `/` or with `\\`. What is taken is held to everything [`read`] asks; of the rest nothing is inflated.
+/// `None` when no folder, or more than one, has `holder`.
+#[allow(clippy::type_complexity)]
+pub fn read_loose(bytes: &[u8], limits: &Limits, holder: &str) -> Result<Option<(Vec<Entry>, Vec<String>)>, Refusal> {
+    let mut roots: Vec<String> = Vec::new();
+    read_with(bytes, limits, MAX_LOOSE, &mut |raw| {
+        let path = String::from_utf8_lossy(raw).replace('\\', "/");
+        roots.extend(path.strip_suffix(holder).filter(|root| root.is_empty() || root.ends_with('/')).filter(|root| root.matches('/').count() <= 1).map(str::to_string));
+        Ok(None)
+    })?;
+    let root = match &roots[..] {
+        [one] => one.clone(),
+        _ if roots.iter().any(String::is_empty) => String::new(),
+        _ => return Ok(None),
+    };
+    let mut left: Vec<String> = Vec::new();
+    let taken = read_with(bytes, limits, MAX_LOOSE, &mut |raw| {
+        let path = String::from_utf8_lossy(raw).replace('\\', "/");
+        let Some(name) = path.strip_prefix(&root).filter(|name| !name.is_empty()) else { return Ok(None) };
+        if is_plain_name(name) {
+            return Ok(Some(name.to_string()));
+        }
+        // A folder in it once, by its own name.
+        let name = name.split('/').next().unwrap_or_default();
+        if !left.iter().any(|l| l == name) {
+            left.push(name.to_string());
+        }
+        Ok(None)
+    })?;
+    Ok(Some((taken, left)))
+}
+
+/// What an entry with these bytes as its name is called in what is read; none to leave it out.
+type Pick<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Option<String>, Refusal>;
+
+/// The entries `pick` gives a name for, in directory order: it is asked about each by the bytes of its name as written. An
+/// archive of more than `most` entries is refused, and so are more than [`Limits::entries`] taken.
+fn read_with(bytes: &[u8], limits: &Limits, most: usize, pick: Pick) -> Result<Vec<Entry>, Refusal> {
     let eocd = find_eocd(bytes).ok_or(Refusal::NotZip)?;
     let disk = u16_at(bytes, eocd + 4).ok_or(Refusal::NotZip)?;
     let dir_disk = u16_at(bytes, eocd + 6).ok_or(Refusal::NotZip)?;
@@ -162,11 +211,11 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
     if bytes[dir_end..eocd].windows(4).any(|w| w == EOCD64 || w == LOCATOR64) {
         return Err(Refusal::Zip64);
     }
-    if usize::from(count) > limits.entries {
+    if usize::from(count) > most {
         return Err(Refusal::TooManyEntries);
     }
-    let mut out = Vec::with_capacity(usize::from(count));
-    let mut lower: Vec<String> = Vec::with_capacity(usize::from(count));
+    let mut out = Vec::new();
+    let mut lower: Vec<String> = Vec::new();
     let mut total = 0u64;
     let mut at = dir_at;
     for _ in 0..count {
@@ -189,9 +238,12 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
             return Err(Refusal::Header);
         }
         let name_bytes = &bytes[name_at..name_at + name_len];
-        let name = std::str::from_utf8(name_bytes).map_err(|_| Refusal::Name(String::from_utf8_lossy(name_bytes).into_owned()))?.to_string();
-        if !is_plain_name(&name) {
-            return Err(Refusal::Name(name));
+        let Some(name) = pick(name_bytes)? else {
+            at = next;
+            continue;
+        };
+        if out.len() == limits.entries {
+            return Err(Refusal::TooManyEntries);
         }
         if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || local_at == 0xFFFF_FFFF || entry_disk != 0 || has_zip64_extra(&bytes[name_at + name_len..name_at + name_len + extra_len]) {
             return Err(Refusal::Zip64);

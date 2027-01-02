@@ -246,6 +246,7 @@ impl Board {
                     height: LARGE.1 as u32,
                     back: self.layer().is_some(),
                     keys: false,
+                    action: None,
                 };
                 let id = "window".into();
                 Tree {

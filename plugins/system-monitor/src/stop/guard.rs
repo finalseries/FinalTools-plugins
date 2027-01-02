@@ -356,6 +356,8 @@ mod tests {
             settings: true,
             previews: true,
             rings: true,
+            switches: true,
+            bar: true,
             answers: true,
             pastes: true,
             host: 4321,

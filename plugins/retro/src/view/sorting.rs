@@ -271,10 +271,10 @@ impl Board {
             return self.ask_console(cx);
         }
         let moved = std::mem::take(&mut self.sorting.moved);
-        self.page = match self.text.is_empty() {
+        self.page = self.home(match self.text.is_empty() {
             true => Page::Wall,
             false => Page::Results,
-        };
+        });
         self.find();
         if !moved.is_empty() {
             // What is new is said when it was read, and what went wrong after it.

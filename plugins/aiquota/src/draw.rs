@@ -541,6 +541,7 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
             height: page.height,
             back: true,
             keys: false,
+            action: None,
         };
         return Tree {
             root: node("window", kind),

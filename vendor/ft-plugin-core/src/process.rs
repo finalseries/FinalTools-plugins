@@ -21,6 +21,20 @@ use crate::API;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 
+/// The last line of the error text a plug-in leaves in its folder, where process `pid` ended with it. By this the host knows which end the
+/// text is about; one about an error the plug-in went on after has no such line.
+pub fn last_word(pid: u32) -> String {
+    format!("(process {pid} ended with this)\n")
+}
+
+/// `text` as a person is to read it, without its [`last_word`].
+pub fn without_last_word(text: &str) -> &str {
+    let at = text.trim_end().rfind('\n').map_or(0, |i| i + 1);
+    let line = text[at..].trim_end();
+    let pid = line.strip_prefix("(process ").and_then(|rest| rest.split(' ').next()?.parse().ok());
+    if pid.is_some_and(|pid| last_word(pid).trim_end() == line) { &text[..at] } else { text }
+}
+
 /// Host to plug-in, about the process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -38,7 +52,8 @@ pub enum ToProcess {
     /// ([`ToProcess::Preview`]), and takes [`crate::protocol::FromPlugin::Preview`]. `rings`: it draws [`crate::ui::Kind::Rings`]. `stays`: whether the plug-in, whose manifest has
     /// `may_stay`, is kept running now. Without it, this host keeps no such plug-in, and would end one for asking. `answers`: it asks
     /// the plug-in ([`ToProcess::Ask`]) and shows what it says. `pastes`: it takes [`crate::protocol::FromPlugin::Paste`] and draws
-    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either. `language`: what the interface is in,
+    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either. `switches`: it draws [`crate::ui::Kind::Switches`]. `bar`: it
+    /// puts the `action` of a [`crate::ui::Kind::Window`] on its bar. `language`: what the interface is in,
     /// as a tag: `zh-CN` or `en` now, and others may come. Empty from a host from before it.
     Hello {
         api: u32,
@@ -70,6 +85,10 @@ pub enum ToProcess {
         answers: bool,
         #[serde(default)]
         pastes: bool,
+        #[serde(default)]
+        switches: bool,
+        #[serde(default)]
+        bar: bool,
         #[serde(default)]
         host: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +254,14 @@ mod tests {
     }
 
     #[test]
+    fn the_last_word_of_an_error_text_is_for_the_host_alone() {
+        for text in ["", "once\n", "a\nb\n", "(process 7) failed\n", "a\n(process cleanup ended with this)\n", "(process 007 ended with this)\n", "(process 7 ended with this) ended with this)\n"] {
+            assert_eq!(without_last_word(text), text);
+            assert_eq!(without_last_word(&format!("{text}{}", last_word(7))), text);
+        }
+    }
+
+    #[test]
     fn an_older_hello_offers_only_the_original_fields() {
         let hello: ToProcess = serde_json::from_str(r#"{"type":"hello","api":2,"data_dir":"test","dark":false,"strip":true}"#).unwrap();
         assert!(matches!(&hello,ToProcess::Hello{strip:true,blocks:false,previews:false,answers:false,pastes:false,stays:None,language,..} if language.is_empty()));
@@ -242,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Language { language: "zh-CN".into() }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, switches: true, bar: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Language { language: "zh-CN".into() }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

@@ -34,6 +34,8 @@ const LAST: Duration = Duration::from_millis(1700);
 pub enum Ask {
     /// The panel was opened.
     Show(Remote),
+    /// What the panel was opened with again, after something else was in it.
+    Back(Remote),
     /// The wall instead of what the panel shows, for this time.
     Wall(Remote),
     Typed(String),
@@ -122,6 +124,8 @@ enum Shown {
 #[derive(Default)]
 struct Desk {
     window: Option<Shown>,
+    /// What is in FinalTools' box. ES-DE has no use for it, and it is still there when the wall comes.
+    typed: String,
     /// When the last window went.
     bare: Option<Instant>,
 }
@@ -132,13 +136,37 @@ impl Desk {
             Ask::Show(remote) => {
                 // Without a word of the end of the last one.
                 self.leave(cx);
+                self.typed.clear();
+                self.show(remote, cx).await;
+            }
+            Ask::Back(remote) => {
+                // Whoever presses twice, or closes the panel at once, asked for it when the wall was still there.
+                if !matches!(self.window, Some(Shown::Wall(_))) {
+                    return;
+                }
+                self.leave(cx);
                 self.show(remote, cx).await;
             }
             Ask::Wall(remote) => {
                 self.leave(cx);
-                self.show_wall(remote, cx).await;
+                self.show_wall(remote, false, cx).await;
             }
-            Ask::Typed(text) => self.tell(cx, |board, cx| board.typed(&text, cx)),
+            Ask::Event(Event::Acted { action, .. }) if action == front::FRIENDS => {
+                let Some(Shown::EsDe(window)) = &self.window else {
+                    return;
+                };
+                let Ok(remote) = window.update(cx, |desk, _, _| desk.hand_back()) else {
+                    return;
+                };
+                self.leave(cx);
+                self.show_wall(remote.clone(), true, cx).await;
+                // ES-DE had the keyboard, and what is typed now is for the box.
+                remote.front();
+            }
+            Ask::Typed(text) => {
+                self.tell(cx, |board, cx| board.typed(&text, cx));
+                self.typed = text;
+            }
             Ask::Event(event) => self.tell(cx, |board, cx| board.event(&event, cx)),
             Ask::Theme(dark) => {
                 theme::set_dark(dark);
@@ -147,7 +175,10 @@ impl Desk {
             Ask::Language => {
                 let _ = match &self.window {
                     Some(Shown::Wall(w)) => w.update(cx, |_, _, cx| cx.notify()),
-                    Some(Shown::EsDe(w)) => w.update(cx, |_, _, cx| cx.notify()),
+                    Some(Shown::EsDe(w)) => w.update(cx, |desk, _, cx| {
+                        desk.stand();
+                        cx.notify();
+                    }),
                     None => Ok(()),
                 };
             }
@@ -176,15 +207,17 @@ impl Desk {
                 return self.show_es_de(remote, program, cx).await;
             }
         }
-        self.show_wall(remote, cx).await;
+        self.show_wall(remote, false, cx).await;
     }
 
-    async fn show_wall(&mut self, remote: Remote, cx: &mut AsyncApp) {
+    /// `friends`: only to play with one.
+    async fn show_wall(&mut self, remote: Remote, friends: bool, cx: &mut AsyncApp) {
         theme::set_dark(remote.dark());
         let begin = Begin {
             folder: remote.data_dir().into(),
             remote: remote.clone(),
             setup: Setup::here(&Folder::new(remote.data_dir())),
+            friends,
             test: false,
         };
         let window = cx.update(|cx| {
@@ -195,6 +228,7 @@ impl Desk {
             })
         });
         self.stand(window.await.ok().map(Shown::Wall), &remote, cx);
+        self.tell(cx, |board, cx| board.typed(&self.typed, cx));
     }
 
     async fn show_es_de(&mut self, remote: Remote, program: PathBuf, cx: &mut AsyncApp) {

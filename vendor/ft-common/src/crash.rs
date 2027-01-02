@@ -388,7 +388,7 @@ fn escape(text: &str, out: &mut String) {
 }
 
 /// The name as the list has it, so that nothing of the name found reaches a report, not even its capitals.
-fn known(module: &str) -> Option<&'static str> {
+pub(crate) fn known(module: &str) -> Option<&'static str> {
     KNOWN.iter().copied().find(|k| k.eq_ignore_ascii_case(module))
 }
 

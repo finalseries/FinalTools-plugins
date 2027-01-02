@@ -400,6 +400,16 @@ impl Job {
         }
     }
 
+    /// The processes in it now, each held; none when Windows does not say.
+    pub fn members(&self) -> Vec<crate::usage::Member> {
+        crate::usage::members(HANDLE(self.0.as_raw_handle())).unwrap_or_default()
+    }
+
+    /// The processor time of every process that is or was in it.
+    pub fn cpu(&self) -> Option<Duration> {
+        crate::usage::job_time(HANDLE(self.0.as_raw_handle())).ok()
+    }
+
     /// Asks Windows to end every process in it now. The job stays usable.
     pub fn end(&self) -> io::Result<()> {
         use windows::Win32::System::JobObjects::TerminateJobObject;
@@ -437,6 +447,24 @@ mod tests {
         assert!(job.has(child.process.id()) && !other.has(child.process.id()));
         assert!(!job.has(std::process::id()) && !job.has(0));
         job.end().unwrap();
+    }
+
+    #[test]
+    fn a_job_tells_who_is_in_it_and_what_they_took() {
+        // The first starts a second, which waits for a line.
+        let (path, line) = cmd("/d /q /c cmd.exe /d /q /c set /p x=");
+        let job = Job::new().unwrap();
+        assert!(job.members().is_empty());
+        let child = start(&path, line, None, Some(&job), "test-writer").unwrap();
+        let t = std::time::Instant::now();
+        while job.members().len() < 2 {
+            assert!(t.elapsed() < Duration::from_secs(10), "{:?}", job.members());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(job.members().iter().any(|m| m.pid() == child.process.id()));
+        job.end().unwrap();
+        wait(&child.process);
+        assert!(job.cpu().is_some(), "also once all are gone");
     }
 
     #[test]

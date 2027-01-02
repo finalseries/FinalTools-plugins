@@ -5,6 +5,7 @@
 
 mod consoles;
 mod faces;
+mod friends;
 pub mod front;
 mod link;
 mod needs;
@@ -84,6 +85,8 @@ pub struct Begin {
     pub folder: PathBuf,
     pub remote: Remote,
     pub setup: Setup,
+    /// Only to play with a friend, for whoever has ES-DE as the panel: a game is chosen first, and it is back to that in the end.
+    pub friends: bool,
     /// The person is at a window of a test, which is not on the screen.
     pub test: bool,
 }
@@ -106,6 +109,8 @@ pub enum Page {
     Link,
     /// The game was played elsewhere too, and it is asked with which save it goes on.
     Which,
+    /// Which game is to be played with a friend, when that is all that this window is for.
+    Friends,
 }
 
 pub struct Game {
@@ -305,6 +310,13 @@ pub struct Board {
     needs: Option<needs::Needs>,
     linking: Option<link::Linking>,
     which: Option<which::Which>,
+    /// This window is only for a game with a friend: [`Begin::friends`].
+    friends: bool,
+    /// The game that is picked for that, and how far they are scrolled.
+    friend: Option<Arc<str>>,
+    friends_at: gpui::ScrollHandle,
+    #[cfg(test)]
+    went_back: bool,
     /// Looks what the other person does.
     link_looks: Task<()>,
     _tasks: [Task<()>; 2],
@@ -371,7 +383,11 @@ impl Board {
             dusk: Arc::new(dusk()),
             dusk_ready: None,
             size: LARGE,
-            page: Page::Wall,
+            page: if begin.friends {
+                Page::Friends
+            } else {
+                Page::Wall
+            },
             before: Page::Wall,
             text: String::new(),
             matches: Vec::new(),
@@ -412,6 +428,11 @@ impl Board {
             needs: None,
             linking: None,
             which: None,
+            friends: begin.friends,
+            friend: None,
+            friends_at: gpui::ScrollHandle::new(),
+            #[cfg(test)]
+            went_back: false,
             link_looks: Task::ready(()),
             _tasks: [hears, asks],
         };
@@ -428,7 +449,7 @@ impl Board {
         let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
         let within = matches!(
             self.page,
-            Page::Consoles | Page::Sort | Page::Needs | Page::Link | Page::Which
+            Page::Consoles | Page::Sort | Page::Needs | Page::Link | Page::Which | Page::Friends
         ) || self.page == Page::Results && self.only.is_some();
         let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
@@ -437,6 +458,7 @@ impl Board {
                 height: LARGE.1 as u32,
                 back,
                 keys,
+                action: None,
             };
             let id = "window".into();
             self.remote.ui(Tree {
@@ -755,7 +777,7 @@ impl Board {
     pub fn game(&self) -> Option<usize> {
         match (&self.session, self.page) {
             (Some(session), _) => Some(session.game),
-            (None, Page::Results) => self.matches.get(self.picked).copied(),
+            (None, Page::Results | Page::Friends) => self.matches.get(self.picked).copied(),
             _ => self.at.map(|s| s.game),
         }
     }
@@ -838,6 +860,11 @@ impl Board {
             return;
         }
         self.text = text.trim().into();
+        if self.page == Page::Friends {
+            self.friend = None;
+            self.find();
+            self.friends_at.scroll_to_item(0);
+        }
         if matches!(self.page, Page::Wall | Page::Results | Page::Consoles) {
             self.menu = false;
             self.only = None;
@@ -856,6 +883,9 @@ impl Board {
     }
 
     fn find(&mut self) {
+        if self.friends {
+            return self.find_for_two();
+        }
         if let Some(only) = &self.only {
             let all = self.games.iter().enumerate();
             let of = all.filter(|(_, g)| g.console() == only);
@@ -1145,9 +1175,20 @@ impl Board {
         play.end()
     }
 
+    /// The person ends the game.
     pub fn leave(&mut self, cx: &mut Context<Self>) {
+        let over = self.friends && self.session.as_ref().is_some_and(|s| s.linked);
+        // What went wrong is said here, and then it is for the person to go.
+        if self.let_go(cx) && over {
+            self.back_to_es_de();
+        }
+    }
+
+    /// Ends the game that is played, if there is one. False when something of it could not be written down.
+    fn let_go(&mut self, cx: &mut Context<Self>) -> bool {
         let trouble = self.end_session();
-        self.page = Page::Wall;
+        let done = trouble.is_none();
+        self.page = self.home(Page::Wall);
         self.only = None;
         self.which = None;
         if let Some(games) = self.later.take() {
@@ -1170,6 +1211,7 @@ impl Board {
         // What was given meanwhile.
         self.ask_console(cx);
         self.changed(cx);
+        done
     }
 
     /// The spots of the game in the middle, before it begins.
@@ -1563,6 +1605,7 @@ impl Board {
             Page::Needs => self.key_needs(key, cx),
             Page::Link => self.key_link(key, cx),
             Page::Which => self.key_which(key, cx),
+            Page::Friends => self.key_friends(key, cx),
         }
     }
 
