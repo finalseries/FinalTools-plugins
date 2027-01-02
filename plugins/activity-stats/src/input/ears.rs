@@ -44,6 +44,8 @@ const PASS: i64 = 250;
 const AGAIN: i64 = 30_000;
 /// After something was done it rests so long, as some mice say a thousand times a second and more that they moved.
 const REST_MS: i64 = 4;
+/// So long before a minute is over it is looked when each was done.
+const NEAR: i64 = 50;
 /// When more than that went by since the last look the computer slept.
 const ASLEEP: i64 = 5_000;
 
@@ -711,19 +713,27 @@ impl<T: Time, D: Desk> Thread<T, D> {
     fn reads(&mut self) {
         let now = self.time.now();
         let minute = |of: Clocks| of.shown.div_euclid(60_000);
-        let end = self.is_to_end();
+        let is_soon_over = now.clocks.shown.rem_euclid(60_000) >= 60_000 - NEAR;
         // Only then it matters when each was done.
-        let all = if end.is_some() || minute(self.read) != minute(now.clocks) {
-            self.desk.reads_with_times(now.clocks.on)
+        let (all, end) = if self.is_to_end().is_some()
+            || is_soon_over
+            || minute(self.read) != minute(now.clocks)
+        {
+            let all = self.desk.reads_with_times(now.clocks.on);
+            // It may have been asked to stop meanwhile.
+            (all, self.is_to_end())
         } else {
             let all = self.desk.reads();
-            let read = self.time.now().clocks.on;
-            // Who asks it to stop after this, or in the same moment, does so after all of that.
-            if self.is_to_end().is_some_and(|end| end.clocks.on < read) {
-                // It took long enough for some of it to be from after that, and nobody can tell which.
+            let read = self.time.now().clocks;
+            // Who asks it to stop after this does so after all of that.
+            if self.is_to_end().is_some_and(|end| end.clocks.on <= read.on) {
+                // Some of it may be from after that, and nobody can tell which.
                 return;
             }
-            all.into_iter().map(|it| (now.clocks.on, it)).collect()
+            // It took long when another minute has begun, and then most of it is from that time.
+            let is_same = minute(read) == minute(now.clocks);
+            let on = if is_same { now.clocks.on } else { read.on };
+            (all.into_iter().map(|it| (on, it)).collect(), None)
         };
         self.read = now.clocks;
         let Some((last, _)) = all.last().copied().filter(|_| self.is_here) else {
@@ -1146,6 +1156,9 @@ mod tests {
         }
 
         fn reads_with_times(&mut self, _: i64) -> Vec<(i64, RAWINPUT)> {
+            if let Some(what) = self.meanwhile.take() {
+                what();
+            }
             self.all.take()
         }
 
@@ -1347,23 +1360,64 @@ mod tests {
         assert_eq!(trial.passed(), [(0, 1, 0)]);
     }
 
-    /// What was read already when it is asked to stop was done before. Where it took longer to read it nobody knows.
+    /// It is asked to stop while it reads many at a time. As long as somebody can tell that all of it was done before that it
+    /// is counted.
     #[test]
     fn what_is_read_while_it_is_asked_to_stop_is_not_mixed_up() {
-        for takes in [0, 5] {
+        for (takes, many) in [(0, 0), (5, 0), (-1, 1)] {
             let mut trial = Trial::new();
             trial.goes(10);
             trial.presses();
             let (clock, shared) = (trial.clock.clone(), trial.thread.shared.clone());
             let what = move || {
-                shared.stops().push_back(clock.now());
-                clock.0.set(clock.0.get() + takes);
+                let mut at = clock.now();
+                at.clocks.on -= takes.min(0);
+                shared.stops().push_back(at);
+                clock.0.set(clock.0.get() + takes.max(0));
             };
             *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
             trial.thread.turns(true);
             trial.stops();
-            assert_eq!(trial.passed(), [(0, 1, 10)][..usize::from(takes == 0)]);
+            assert_eq!(trial.passed(), [(0, 1, 10)][..many], "{takes}");
         }
+    }
+
+    /// The same while it reads one by one.
+    #[test]
+    fn what_is_done_after_it_is_asked_to_stop_is_told_apart() {
+        let mut trial = Trial::new();
+        trial.goes(60);
+        trial.presses();
+        let (clock, shared, all) = (
+            trial.clock.clone(),
+            trial.thread.shared.clone(),
+            trial.desk.all.clone(),
+        );
+        let what = move || {
+            clock.0.set(clock.0.get() + 5);
+            shared.stops().push_back(clock.now());
+            let on = clock.now().clocks.on + 1;
+            all.borrow_mut().push((on, key(0x30, 0)));
+        };
+        *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
+        trial.thread.turns(true);
+        trial.stops();
+        assert_eq!(trial.passed(), [(0, 1, 60)]);
+    }
+
+    /// It began to read on one day, and was stuck in the middle of that until the next.
+    #[test]
+    fn what_takes_until_the_next_day_is_of_that() {
+        let mut trial = Trial::new();
+        trial.goes(10);
+        trial.presses();
+        let clock = trial.clock.clone();
+        let what = move || clock.0.set(clock.0.get() + 1_000);
+        *trial.desk.meanwhile.borrow_mut() = Some(Box::new(what));
+        trial.thread.turns(true);
+        trial.goes(PASS);
+        trial.thread.turns(false);
+        assert_eq!(trial.passed(), [(1, 1, 1_010)]);
     }
 
     /// It was stuck from one day to the next. What was done meanwhile is of when it was, and not of when it is read.
