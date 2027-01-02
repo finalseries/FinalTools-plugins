@@ -120,14 +120,18 @@ pub fn check(id: &str) -> String {
 impl Lack {
     /// What is different, for whoever `lacks` the game or for the other one. `own` is this person's game, and what it is called here.
     pub fn words(&self, lacks: bool, own: (&Make, &str)) -> String {
-        let name = match own.0.is_like(&self.game) {
+        // Who does not lack it plays it.
+        let name = match !lacks || own.0.is_like(&self.game) {
             true => Some(own.1.to_owned()),
-            false => self.game.title(),
+            false => self.says_name(),
+        };
+        // Nothing is the same game as one that says nothing.
+        let Some(name) = name else {
+            return tr!("对方玩的那个游戏，你的游戏库里没有。两边都要有两个人玩的游戏。", "Your friend’s game isn’t in your library. You both need the games you’re both playing.").into();
         };
         let Some(near) = &self.near else {
-            return self.not_there(lacks, name);
+            return self.not_there(lacks, &name);
         };
-        let name = name.unwrap_or_default();
         let (friends, yours) = match lacks {
             true => (&self.game, near),
             false => (near, &self.game),
@@ -148,14 +152,14 @@ impl Lack {
         }
     }
 
-    fn not_there(&self, lacks: bool, name: Option<String>) -> String {
-        let Some(name) = name else {
-            return match lacks {
-                true => tr!("对方玩的那个游戏，你的游戏库里没有。两边都要有两个人玩的游戏。", "Your friend’s game isn’t in your library. You both need the games you’re both playing."),
-                false => tr!("对方的游戏库里没有你的这个游戏。两边都要有两个人玩的游戏。", "Your game isn’t in your friend’s library. You both need the games you’re both playing."),
-            }
-            .into();
-        };
+    /// What the two editions call it, or the code when neither has a name.
+    fn says_name(&self) -> Option<String> {
+        let near = || self.near.as_ref().and_then(Make::title);
+        let code = || self.game.code().map(Into::into);
+        self.game.title().or_else(near).or_else(code)
+    }
+
+    fn not_there(&self, lacks: bool, name: &str) -> String {
         let game = match self.game.edition() {
             Some(edition) => trf!("「{name}」{edition}", "“{name}”, {edition}"),
             None => trf!("「{name}」", "“{name}”"),
@@ -286,6 +290,26 @@ pub mod tests {
     }
 
     #[test]
+    fn a_game_without_a_name_is_named_all_the_same() {
+        let (us, japan) = (make("", "AHSE", 0), make("", "AHSJ", 0));
+        let other = (&make("OTHER", "AXXE", 0), "别的");
+        let of = |game, near| Lack { game, near };
+        let words = of(us, Some(japan)).words(true, other);
+        assert!(words.contains("「AHSE」版本不一样"), "{words}");
+        let words = of(us, Some(make("HILL", "AHSJ", 0))).words(true, other);
+        assert!(words.contains("「HILL」版本不一样"), "{words}");
+        let words = of(us, None).words(true, other);
+        assert!(words.contains("「AHSE」美版（AHSE）"), "{words}");
+        // The person's own game is called as it is here, also when it says nothing.
+        let nothing = Make::default();
+        let words = of(nothing, None).words(false, (&nothing, "家"));
+        assert!(
+            words.contains("你玩的是「家」，朋友的游戏库里没有"),
+            "{words}"
+        );
+    }
+
+    #[test]
     fn it_is_all_in_english_too() {
         lang::with(lang::Lang::En, || {
             let all = [
@@ -299,7 +323,10 @@ pub mod tests {
                 for near in all.map(Some).into_iter().chain([None]) {
                     for lacks in [true, false] {
                         let words = Lack { game, near }.words(lacks, (&all[0], "Hill"));
-                        assert!(!lang::has_chinese(&words), "{words}");
+                        assert!(
+                            !lang::has_chinese(&words) && !words.contains("“”"),
+                            "{words}"
+                        );
                     }
                 }
             }
