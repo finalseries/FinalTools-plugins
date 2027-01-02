@@ -479,7 +479,7 @@ fn what_cannot_be_read_is_not_written_over() {
         (Some(120), Some(false))
     );
     assert!(hub.guarded.is_some() && !hub.kept.screen && !hub.unkept);
-    // What the person did meanwhile stands, and the rest is as it was set.
+    // What the person did meanwhile stands, and the rest is as it was: each of the two for itself.
     hide();
     let mut hub = folder.open(muted());
     choose(&mut hub, 30);
@@ -490,7 +490,16 @@ fn what_cannot_be_read_is_not_written_over() {
         (hub.awake.map(|a| a.minutes), hub.world.holds),
         (Some(30), Some(false))
     );
-    assert!(hub.guarded.is_none() && hub.kept.last == 30);
+    assert!(hub.guarded.is_some() && hub.kept.last == 30);
+    assert!(on_disk(&folder).is_some_and(|on| on.muted && on.awake == hub.awake));
+    hide();
+    let mut hub = folder.open(muted());
+    press(&mut hub, "mic");
+    press(&mut hub, "dark");
+    show();
+    hub.look();
+    assert_eq!(hub.awake.map(|a| a.minutes), Some(30));
+    assert!(hub.guarded.is_none() && !on(&hub).0[2], "it was turned off");
     assert!(on_disk(&folder).is_some_and(|on| !on.muted && on.awake == hub.awake));
 }
 

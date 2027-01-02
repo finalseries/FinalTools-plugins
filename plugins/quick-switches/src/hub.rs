@@ -97,8 +97,8 @@ pub struct Hub<W> {
     kept: Kept,
     /// What was kept could not be read yet, so nothing is written over it.
     unread: bool,
-    /// The person turned something on or off before that.
-    acted: bool,
+    /// Whether the person turned being awake, and the microphones, on or off before that.
+    acted: [bool; 2],
     remote: Option<Remote>,
     awake: Option<Awake>,
     /// The microphones that are there and were muted here: one that comes later is muted too. None while they are not.
@@ -153,7 +153,7 @@ impl<W: World> Hub<W> {
             folder,
             kept: Kept::default(),
             unread: true,
-            acted: false,
+            acted: [false; 2],
             remote: None,
             awake: None,
             guarded: None,
@@ -186,14 +186,13 @@ impl<W: World> Hub<W> {
             .take()
             .filter(|on| !login.is_empty() && on.login == login)
             .unwrap_or_default();
-        if self.acted {
+        let [awake, mics] = self.acted;
+        if awake {
             if let Some(awake) = self.awake {
                 self.kept.last = awake.minutes;
             }
             self.screen();
-            return;
-        }
-        if let Some(awake) = on
+        } else if let Some(awake) = on
             .awake
             .filter(|a| a.minutes == 0 || a.until > self.world.now())
         {
@@ -201,7 +200,7 @@ impl<W: World> Hub<W> {
                 self.awake = Some(awake);
             }
         }
-        self.resumes = on.muted;
+        self.resumes = on.muted && !mics;
     }
 
     /// Until told to end.
@@ -373,7 +372,11 @@ impl<W: World> Hub<W> {
     }
 
     fn does(&mut self, deed: Option<Deed>) {
-        self.acted |= !matches!(deed, None | Some(Deed::Dark(_)));
+        match deed.map(Deed::switch) {
+            Some(Switch::Awake) => self.acted[0] = true,
+            Some(Switch::Mic) => self.acted[1] = true,
+            _ => {}
+        }
         let done = match deed {
             None => return,
             Some(Deed::Awake(minutes)) => {

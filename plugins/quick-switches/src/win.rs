@@ -63,7 +63,8 @@ const A_SECOND: u64 = 10_000_000;
 pub struct Windows {
     to: Sender<Order>,
     awake: Option<Request>,
-    _sleep: Option<Sleep>,
+    /// None while Windows would not tell of it.
+    sleep: Option<Sleep>,
     ear: Option<(IMMDeviceEnumerator, IMMNotificationClient)>,
     watched: HashMap<String, (IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
     // After everything of COM above.
@@ -91,7 +92,7 @@ impl Windows {
             PhantomData,
         );
         Windows {
-            _sleep: Sleep::new(to.clone()),
+            sleep: None,
             to,
             awake: None,
             ear: None,
@@ -106,11 +107,10 @@ struct Sleep(HPOWERNOTIFY);
 
 impl Sleep {
     fn new(to: Sender<Order>) -> Option<Sleep> {
-        // Never freed, as Windows does not say that no call is under way once it is told to stop. There is one for the process.
-        let to: *const Sender<Order> = Box::leak(Box::new(to));
+        let to = Box::into_raw(Box::new(to));
         let how = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
             Callback: Some(slept),
-            Context: to.cast_mut().cast(),
+            Context: to.cast(),
         };
         let mut sleep = std::ptr::null_mut();
         // SAFETY: Windows copies `how`, and what it points to stays. The drop takes it back.
@@ -121,7 +121,14 @@ impl Sleep {
                 &mut sleep,
             )
         };
-        told.is_ok().then_some(Sleep(HPOWERNOTIFY(sleep as _)))
+        if told.is_err() {
+            // SAFETY: made above, and nobody else has it.
+            drop(unsafe { Box::from_raw(to) });
+            return None;
+        }
+        // The sender is never freed, as Windows does not say that no call is under way once it is told to stop. There is one for the
+        // process.
+        Some(Sleep(HPOWERNOTIFY(sleep as _)))
     }
 }
 
@@ -452,6 +459,13 @@ impl World for Windows {
         if let Some(request) = &mut self.awake {
             return request.screen(screen).is_ok();
         }
+        // Without being told that the PC slept it would be said to be on when it is not any more.
+        if self.sleep.is_none() {
+            self.sleep = Sleep::new(self.to.clone());
+        }
+        if self.sleep.is_none() {
+            return false;
+        }
         // Kept only where it does all of it.
         self.awake = Request::new()
             .and_then(|mut request| request.screen(screen).map(|()| request))
@@ -615,8 +629,8 @@ mod tests {
     #[test]
     fn it_is_told_that_the_pc_was_asleep() {
         let (to, told) = channel();
-        let windows = Windows::new(to.clone());
-        assert!(windows._sleep.is_some());
+        let mut windows = Windows::new(to.clone());
+        assert!(windows.hold(Some(false)) && windows.sleep.is_some());
         // As Windows calls it, going to sleep (`PBT_APMSUSPEND`) and after that.
         for what in [4, PBT_APMRESUMEAUTOMATIC] {
             // SAFETY: a sender that is there until the call is over.
