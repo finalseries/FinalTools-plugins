@@ -77,7 +77,7 @@ pub struct Keys {
 pub enum Bye {
     /// The person ended it.
     Ends,
-    /// The other's game is not there, and which edition of it is.
+    /// The other's game is not there. What the sender plays, if that is the same game in another edition.
     Lacks(Option<Make>),
     Version,
     /// The two went different ways.

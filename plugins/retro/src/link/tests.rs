@@ -269,13 +269,17 @@ fn both_hear_which_edition_the_other_has() {
         let fits = end == End::Lacks(same(far, own)) || end == End::Lacked(same(own, far));
         assert!(fits, "{end:?}");
     }
-    // The guest plays something that the room has, and has the room's game in another edition.
+    // The guest plays something that the room has, and has the room's game in another edition. That is nothing for the room to know.
     let room = Offer {
         files: [&us, &other].map(|g| (find::id(g), "B.gba".into())).into(),
         ..of(&us, &[])
     };
     let both = ends(room, of(&other, &[&other, &eu]));
-    assert_eq!(both[0], End::Lacked(same(own, far)));
+    let none = Lack {
+        game: own,
+        near: None,
+    };
+    assert_eq!(both[0], End::Lacked(none));
     assert_eq!(both[1], End::Lacks(same(own, far)));
 }
 

@@ -58,18 +58,24 @@ impl Make {
         std::str::from_utf8(&self.code).ok().filter(|_| code)
     }
 
+    /// Whether the codes say that it is the same game. None when one of the two has none.
+    fn is_by_code(&self, other: &Make) -> Option<bool> {
+        Some(self.code()?[..3] == other.code()?[..3])
+    }
+
     /// Whether it is the same game, in whatever edition.
     fn is_like(&self, other: &Make) -> bool {
-        match (self.code(), other.code()) {
-            (Some(one), Some(two)) => one[..3] == two[..3],
-            // One of them may have been changed by somebody.
-            _ => self.title().is_some() && self.title() == other.title(),
-        }
+        // Without a code one of them may have been changed by somebody.
+        let by_name = || self.title().is_some() && self.title() == other.title();
+        self.is_by_code(other).unwrap_or_else(by_name)
     }
 
     /// The likest of these, if any is the same game. Of two that are as like, the first.
     pub fn nearest(&self, all: &[Make]) -> Option<Make> {
-        let far = |m: &&Make| (m.code != self.code, m.number != self.number);
+        let far = |m: &&Make| {
+            let by_name = self.is_by_code(m).is_none();
+            (m.code != self.code, by_name, m.number != self.number)
+        };
         all.iter()
             .filter(|m| self.is_like(m))
             .min_by_key(far)
@@ -233,6 +239,9 @@ pub mod tests {
         assert_eq!(of("HILL", "AHSE", 0), Some(all[3]));
         assert_eq!(of("HILL", "AHSE", 2), Some(all[2]));
         assert_eq!(of("HILL", "AHSJ", 0), Some(all[1]));
+        // One that says where it was sold tells more than one that is only called the same.
+        let mixed = [make("HILL", "", 0), make("HILL", "AHSP", 1)];
+        assert_eq!(make("HILL", "AHSE", 0).nearest(&mixed), Some(mixed[1]));
         // By its name when one of the two says no more, and never because both say nothing.
         assert_eq!(of("HOME", "AHOE", 0), Some(all[4]));
         assert_eq!(of("HILL", "AZZE", 0), None);

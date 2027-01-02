@@ -102,7 +102,7 @@ pub enum End {
     Left,
     /// Nothing came from the other one for a while.
     Gone,
-    /// The other's game is not here, or this one's is not there.
+    /// The other's game is not here, or this one's is not there. Of the other's library only the game that is played is known.
     Lacks(Lack),
     Lacked(Lack),
     /// The two have another version of this plug-in.
@@ -830,9 +830,12 @@ impl Inside {
         }
         if state.met.is_none() {
             let Some(path) = self.offer.files.get(&to_id(&meet.game)) else {
-                let (game, near) = (meet.make, self.nearest(&meet.make));
+                let game = meet.make;
+                let own = game.nearest(std::slice::from_ref(&self.offer.make));
+                let near = own.or_else(|| game.nearest(&self.offer.makes));
                 let why = End::Lacks(Lack { game, near });
-                return self.end(state, why, Some(Bye::Lacks(near)));
+                // What else is in the library is for this person alone to see.
+                return self.end(state, why, Some(Bye::Lacks(own)));
             };
             let size = meet.size as usize;
             if size > LARGEST || size == 0 && meet.sum != sum(&[]) {
@@ -848,13 +851,6 @@ impl Inside {
             self.say_meet(state);
         }
         self.look(state);
-    }
-
-    /// The edition of a game that is here instead: the person's own before all others.
-    fn nearest(&self, game: &Make) -> Option<Make> {
-        let own = std::slice::from_ref(&self.offer.make);
-        game.nearest(own)
-            .or_else(|| game.nearest(&self.offer.makes))
     }
 
     fn take_part(&self, state: &mut State, at: usize, bytes: Vec<u8>) {
