@@ -1,0 +1,475 @@
+//! What Windows does for [`crate::hub`], on its one thread.
+
+use std::marker::PhantomData;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::mpsc::Sender;
+
+use windows::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, LPARAM, PROPERTYKEY, SYSTEMTIME, WPARAM,
+};
+use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SSHORTTIME};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    eCapture, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::Security::Authentication::Identity::{
+    LsaFreeReturnBuffer, LsaGetLogonSessionData,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenStatistics, TOKEN_QUERY, TOKEN_STATISTICS,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Power::{
+    PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
+    PowerSetRequest,
+};
+use windows::Win32::System::Registry::{
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD,
+};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+    REASON_CONTEXT_0,
+};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+};
+use windows_core::{implement, w, Result, PCWSTR, PWSTR};
+
+use crate::hub::{Mic, Order, World};
+use crate::words::Clock;
+
+const THEMES: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+const APPS: PCWSTR = w!("AppsUseLightTheme");
+const TASKBAR: PCWSTR = w!("SystemUsesLightTheme");
+/// From 1601 to 1970, and how many of a file's units of time a second has.
+const BEFORE_1970: u64 = 11_644_473_600;
+const A_SECOND: u64 = 10_000_000;
+
+pub struct Windows {
+    to: Sender<Order>,
+    awake: Option<Request>,
+    ear: Option<(IMMDeviceEnumerator, IMMNotificationClient)>,
+    // After everything of COM above.
+    _com: Com,
+}
+
+/// COM on this thread, in the apartment where Windows tells of devices.
+struct Com(bool, PhantomData<*const ()>);
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: undoes what `Windows::new` did on this thread. Every object of it is gone: they are dropped before this.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+impl Windows {
+    /// On the thread it is used on.
+    pub fn new(to: Sender<Order>) -> Windows {
+        // SAFETY: undone once by the drop where it succeeded.
+        let com = Com(
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(),
+            PhantomData,
+        );
+        Windows {
+            to,
+            awake: None,
+            ear: None,
+            _com: com,
+        }
+    }
+}
+
+/// What keeps the PC awake for as long as it is there.
+struct Request {
+    handle: HANDLE,
+    screen: bool,
+}
+
+impl Request {
+    fn new() -> Result<Request> {
+        // Shown by `powercfg /requests`, where people look for what keeps their PC awake.
+        let mut why: Vec<u16> = std::ffi::OsStr::new("FinalTools Quick Switches: Keep Awake")
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let context = REASON_CONTEXT {
+            // POWER_REQUEST_CONTEXT_VERSION
+            Version: 0,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: PWSTR(why.as_mut_ptr()),
+            },
+        };
+        // SAFETY: the text is there until the call is over, and Windows copies it. The drop closes the handle.
+        let handle = unsafe { PowerCreateRequest(&context)? };
+        let request = Request {
+            handle,
+            screen: false,
+        };
+        // SAFETY: a live request.
+        unsafe { PowerSetRequest(request.handle, PowerRequestSystemRequired)? };
+        Ok(request)
+    }
+
+    fn screen(&mut self, on: bool) -> Result<()> {
+        if self.screen != on {
+            // SAFETY: a live request; each one that is set is cleared once.
+            unsafe {
+                if on {
+                    PowerSetRequest(self.handle, PowerRequestDisplayRequired)?;
+                } else {
+                    PowerClearRequest(self.handle, PowerRequestDisplayRequired)?;
+                }
+            }
+            self.screen = on;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        // SAFETY: made in `new`; what was asked for with it ends with the handle.
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Tells of microphones that come and go. Windows calls it on threads of its own, where nothing may wait.
+#[implement(IMMNotificationClient)]
+struct Ear(Sender<Order>);
+
+impl Ear_Impl {
+    fn tell(&self) -> Result<()> {
+        let _ = self.0.send(Order::Devices);
+        Ok(())
+    }
+}
+
+impl IMMNotificationClient_Impl for Ear_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        self.tell()
+    }
+
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        self.tell()
+    }
+
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn devices() -> Result<IMMDeviceEnumerator> {
+    // SAFETY: COM is entered on this thread for as long as `Windows` lives.
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+fn volume(device: &IMMDevice) -> Result<IAudioEndpointVolume> {
+    // SAFETY: a live object of this thread.
+    unsafe { device.Activate(CLSCTX_ALL, None) }
+}
+
+fn all_mics() -> Result<Vec<Mic>> {
+    // SAFETY: calls on live objects of this thread; the text Windows gives is copied and then given back, once.
+    unsafe {
+        let all = devices()?.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let one = |i| -> Result<Mic> {
+            let device = all.Item(i)?;
+            let id = device.GetId()?;
+            let text = id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(id.0.cast()));
+            Ok(Mic {
+                id: text,
+                muted: volume(&device)?.GetMute()?.as_bool(),
+            })
+        };
+        Ok((0..all.GetCount()?).filter_map(|i| one(i).ok()).collect())
+    }
+}
+
+fn is_light(name: PCWSTR) -> Option<bool> {
+    let (mut value, mut size) = (0u32, 4u32);
+    // SAFETY: the value and its size are as long as said, and are this function's own.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            THEMES,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok().then_some(value != 0)
+}
+
+fn set_light(name: PCWSTR, light: bool) -> bool {
+    let value = u32::from(light);
+    // SAFETY: the value is as long as said.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            THEMES,
+            name,
+            REG_DWORD.0,
+            Some((&raw const value).cast()),
+            4,
+        )
+    }
+    .is_ok()
+}
+
+/// Tells every window that the colours are other ones. Each has a moment for it, so this is not for the hub's thread.
+fn tell_windows() {
+    std::thread::spawn(|| {
+        let what = w!("ImmersiveColorSet");
+        // SAFETY: the text is a constant.
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(what.0 as isize),
+                SMTO_ABORTIFHUNG,
+                200,
+                None,
+            )
+        };
+    });
+}
+
+/// A second since 1970 as a time here.
+fn local(at: u64) -> Option<SYSTEMTIME> {
+    let units = (at + BEFORE_1970) * A_SECOND;
+    let time = FILETIME {
+        dwLowDateTime: units as u32,
+        dwHighDateTime: (units >> 32) as u32,
+    };
+    let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all three are this function's own.
+    unsafe {
+        FileTimeToSystemTime(&time, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut here).ok()?;
+    }
+    Some(here)
+}
+
+/// Whether the person has Windows write times with AM and PM: `h` in the pattern for them, not `H`.
+fn is_twelve() -> bool {
+    let mut pattern = [0u16; 80];
+    // SAFETY: the buffer's length goes with it. No name is the person's own locale.
+    let long = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SSHORTTIME, Some(&mut pattern)) };
+    pattern[..usize::try_from(long).unwrap_or(0)].contains(&u16::from(b'h'))
+}
+
+impl World for Windows {
+    fn now(&self) -> u64 {
+        // SAFETY: it only gives the time.
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        ((u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)) / A_SECOND)
+            .saturating_sub(BEFORE_1970)
+    }
+
+    fn clock(&self, at: u64) -> Clock {
+        let (at, now) = (
+            local(at).unwrap_or_default(),
+            local(self.now()).unwrap_or_default(),
+        );
+        let day = |t: &SYSTEMTIME| (t.wYear, t.wMonth, t.wDay);
+        Clock {
+            hour: at.wHour.into(),
+            minute: at.wMinute.into(),
+            tomorrow: day(&at) != day(&now),
+            twelve: is_twelve(),
+        }
+    }
+
+    fn login(&self) -> String {
+        let (mut token, mut of, mut long) = (HANDLE::default(), TOKEN_STATISTICS::default(), 0);
+        // SAFETY: the structure is of the length said, and the handle is closed once.
+        let read = unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return String::new();
+            }
+            let read = GetTokenInformation(
+                token,
+                TokenStatistics,
+                Some((&raw mut of).cast()),
+                size_of::<TOKEN_STATISTICS>() as u32,
+                &mut long,
+            );
+            let _ = CloseHandle(token);
+            read
+        };
+        if read.is_err() {
+            return String::new();
+        }
+        let id = of.AuthenticationId;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: what Windows gives is read before it is given back, once.
+        let since = unsafe {
+            if LsaGetLogonSessionData(&id, &mut data).is_err() {
+                return String::new();
+            }
+            let since = (*data).LogonTime;
+            let _ = LsaFreeReturnBuffer(data.cast());
+            since
+        };
+        // The number alone is given out again after Windows was started anew.
+        format!("{:x}-{:x}-{since:x}", id.HighPart, id.LowPart)
+    }
+
+    fn hold(&mut self, screen: Option<bool>) -> bool {
+        let Some(screen) = screen else {
+            self.awake = None;
+            return true;
+        };
+        if self.awake.is_none() {
+            self.awake = Request::new().ok();
+        }
+        self.awake
+            .as_mut()
+            .is_some_and(|r| r.screen(screen).is_ok())
+    }
+
+    fn dark(&mut self) -> bool {
+        is_light(APPS) == Some(false)
+    }
+
+    fn set_dark(&mut self, dark: bool, taskbar: bool) -> bool {
+        let set = set_light(APPS, !dark) && (!taskbar || set_light(TASKBAR, !dark));
+        tell_windows();
+        set
+    }
+
+    fn mics(&mut self) -> Vec<Mic> {
+        all_mics().unwrap_or_default()
+    }
+
+    fn mute(&mut self, mic: &str, muted: bool) -> bool {
+        let id: Vec<u16> = mic.encode_utf16().chain([0]).collect();
+        // SAFETY: calls on live objects of this thread; the text ends with a zero and is there until they are over.
+        let set = || unsafe {
+            volume(&devices()?.GetDevice(PCWSTR(id.as_ptr()))?)?.SetMute(muted, std::ptr::null())
+        };
+        set().is_ok()
+    }
+
+    fn listen(&mut self, on: bool) {
+        if let Some((all, ear)) = self.ear.take_if(|_| !on) {
+            // SAFETY: registered below.
+            let _ = unsafe { all.UnregisterEndpointNotificationCallback(&ear) };
+        }
+        if on && self.ear.is_none() {
+            let ear: IMMNotificationClient = Ear(self.to.clone()).into();
+            // SAFETY: `ear` is kept until it is taken back.
+            self.ear = devices()
+                .ok()
+                .filter(|all| unsafe { all.RegisterEndpointNotificationCallback(&ear) }.is_ok())
+                .map(|all| (all, ear));
+        }
+    }
+}
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        self.listen(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
+
+    use super::*;
+
+    const SYSTEM: u32 = 1;
+    const DISPLAY: u32 = 2;
+
+    /// What the PC is kept from, by whoever it is: `ES_SYSTEM_REQUIRED` and `ES_DISPLAY_REQUIRED`.
+    fn kept_from() -> u32 {
+        let mut state = 0u32;
+        // SAFETY: it is as long as said.
+        let read = unsafe {
+            CallNtPowerInformation(
+                SystemExecutionState,
+                None,
+                0,
+                Some((&raw mut state).cast()),
+                4,
+            )
+        };
+        read.ok().unwrap();
+        state & (SYSTEM | DISPLAY)
+    }
+
+    #[test]
+    fn windows_is_kept_awake_for_as_long_as_it_is_held() {
+        let mut windows = Windows::new(channel().0);
+        let before = kept_from();
+        assert!(windows.hold(Some(true)));
+        assert_eq!(kept_from(), SYSTEM | DISPLAY);
+        assert!(windows.hold(Some(false)) && windows.awake.as_ref().is_some_and(|r| !r.screen));
+        assert_eq!(kept_from() & SYSTEM, SYSTEM);
+        assert!(windows.hold(None) && windows.awake.is_none());
+        // Another program may keep it awake as well.
+        println!("before {before}, after {}", kept_from());
+    }
+
+    /// Everything is set to what it is already: this may be a computer in use.
+    #[test]
+    fn what_is_there_is_found_and_can_be_set() {
+        let mut windows = Windows::new(channel().0);
+        windows.listen(true);
+        let mics = windows.mics();
+        println!(
+            "{} microphones, {} muted",
+            mics.len(),
+            mics.iter().filter(|m| m.muted).count()
+        );
+        for mic in &mics {
+            assert!(windows.mute(&mic.id, mic.muted));
+        }
+        assert_eq!(windows.mics(), mics);
+        assert!(!windows.mute("no such microphone", true));
+        windows.listen(false);
+        assert!(windows.ear.is_none());
+        if let Some(light) = is_light(APPS) {
+            assert!(set_light(APPS, light));
+            assert_eq!((is_light(APPS), windows.dark()), (Some(light), !light));
+        }
+        assert_eq!(is_light(w!("NoSuchValue")), None);
+    }
+
+    #[test]
+    fn the_time_and_the_sign_in_are_read() {
+        let windows = Windows::new(channel().0);
+        assert!(!windows.login().is_empty() && windows.login() == windows.login());
+        let (now, day) = (windows.now(), 24 * 60 * 60);
+        let since = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        assert!(now.abs_diff(since) < 5);
+        let (today, next) = (windows.clock(now), windows.clock(now + day));
+        assert!(today.hour < 24 && today.minute < 60 && next.tomorrow);
+        println!("{today:?}");
+    }
+}

@@ -94,6 +94,7 @@ LANG_CRATE=volume cargo test -q -p lang --test every_text
 | netspeed | 网络诊断 | Network Diagnostics |
 | preview | 文件预览 | File Preview |
 | quick-ring | 快捷圆环 | Quick Ring |
+| quick-switches | 快捷开关 | Quick Switches |
 | retro | 复古游戏 | Retro Games |
 | roon | 音乐 | Music |
 | sendlink | 发链接 | Send Link |

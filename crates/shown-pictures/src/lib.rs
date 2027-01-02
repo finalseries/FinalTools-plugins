@@ -78,6 +78,10 @@ pub fn shown(tree: &Tree) -> BTreeSet<u32> {
                     .filter_map(|d| d.icon.as_ref())
                     .for_each(add);
             }
+            Kind::Switches { switches, .. } => switches
+                .iter()
+                .filter_map(|s| s.icon.as_ref())
+                .for_each(add),
             Kind::Gallery { tiles, .. } => {
                 tiles
                     .iter()

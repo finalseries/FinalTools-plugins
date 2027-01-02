@@ -1,0 +1,79 @@
+{
+  "version": "0.1.0",
+  "released": "2027-01-02",
+  "summary": "保持唤醒、深色外观、麦克风静音，打开就能按",
+  "category": "system",
+  "online": false,
+  "features": [
+    "让电脑保持唤醒：30 分钟、1 小时、2 小时或一直，到时间自动关闭",
+    "打 45 再按回车，就是保持唤醒 45 分钟；1.5h、2小时 也可以",
+    "圆环显示还剩多久，卡片上写着几点自动关闭",
+    "一键切换浅色和深色外观，任务栏和开始菜单可以一起换",
+    "一键静音全部麦克风，静音之后才接上的也一样",
+    "可以只让电脑不睡，屏幕照常熄灭",
+    "用方向键和回车就能全部操作"
+  ],
+  "changes": [
+    "第一版：保持唤醒、深色外观、麦克风静音"
+  ],
+  "news": {
+    "kind": "new",
+    "since": "0.1.0",
+    "date": "2027-01-02",
+    "title": "常用的开关，打开就能按",
+    "lead": "让电脑先别睡、换成深色、静音麦克风，都在一个面板里。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#F3E3DA",
+      "ink": "dark"
+    },
+    "en": {
+      "title": "The switches you use most, one press away",
+      "lead": "Keep your PC awake, go dark, or mute the mic, all in one panel."
+    }
+  },
+  "needs": "需要更新到最新版的 FinalTools",
+  "network": "不联网。只看麦克风有没有静音，不读取声音",
+  "running": "在后台等到时间关闭保持唤醒；可以在「管理中心 › 我的扩展」里关掉",
+  "cost": "免费",
+  "note": "合上笔记本的盖子，电脑照常睡眠；用 ASIO 直接连接硬件的录音软件不受静音影响",
+  "shots": [
+    {
+      "file": "awake.png",
+      "title": "保持唤醒，到时间自动关闭"
+    },
+    {
+      "file": "typed.png",
+      "title": "打 45 就是 45 分钟"
+    },
+    {
+      "file": "muted.png",
+      "title": "深色外观和麦克风静音"
+    }
+  ],
+  "en": {
+    "summary": "Keep your PC awake, go dark, and mute the mic in one press",
+    "features": [
+      "Keep your PC awake for 30 minutes, 1 hour, 2 hours, or always. It turns off by itself when time’s up",
+      "Type 45 and press Enter to stay awake for 45 minutes. 1.5h works, too",
+      "A ring shows how much time is left, and the card says when it turns off",
+      "Switch between light and dark in one press, with or without the taskbar and Start menu",
+      "Mute every microphone at once, including ones you connect later",
+      "Let the display turn off while your PC stays awake",
+      "Do everything with the arrow keys and Enter"
+    ],
+    "changes": [
+      "First version: Keep Awake, Dark Appearance, and Microphone"
+    ],
+    "needs": "Requires the latest version of FinalTools",
+    "network": "Doesn’t go online. Checks only whether a microphone is muted and never reads audio",
+    "running": "Waits in the background to turn off Keep Awake on time. You can turn it off in Management Center › My Extensions",
+    "cost": "Free",
+    "note": "Closing a laptop’s lid still puts it to sleep. Recording apps that use ASIO to reach the hardware directly aren’t muted",
+    "shots": [
+      { "file": "awake-en.png", "title": "Stay awake, then turn off on time" },
+      { "file": "typed-en.png", "title": "Type 45 for 45 minutes" },
+      { "file": "muted-en.png", "title": "Dark appearance and a muted microphone" }
+    ]
+  }
+}
