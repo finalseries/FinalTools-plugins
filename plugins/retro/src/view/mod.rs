@@ -6,6 +6,7 @@
 mod consoles;
 mod faces;
 pub mod front;
+mod link;
 mod needs;
 mod pages;
 pub mod parts;
@@ -37,6 +38,7 @@ use crate::esde;
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
 use crate::kept::{Case, Face, Folder, Kept, CANNOT};
 use crate::library::{self, search, Found, NewSpot, News, Search};
+use crate::link::Link;
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
 use crate::play::{fits, From, Order, Play, State};
@@ -62,6 +64,18 @@ const STARTS: Duration = Duration::from_secs(12);
 /// How long the window waits until FinalTools' is in front.
 const FRONT: Duration = Duration::from_millis(1500);
 
+/// Why it was not started over.
+const NOT_OVER: [Text; 2] = [
+    Text::new(
+        "读不出上次停下的地方，所以没有从头开始",
+        "Couldn’t read where you left off, so the game didn’t start over",
+    ),
+    Text::new(
+        "没能先存下原来的进度，所以没有从头开始",
+        "Couldn’t save your old progress first, so the game didn’t start over",
+    ),
+];
+
 /// What the window begins with.
 pub struct Begin {
     pub folder: PathBuf,
@@ -85,6 +99,8 @@ pub enum Page {
     Sort,
     /// What is missing for a game to be played.
     Needs,
+    /// Another person is waited for, to play with.
+    Link,
 }
 
 pub struct Game {
@@ -146,6 +162,9 @@ struct Session {
     fast: bool,
     /// The buttons that light up on the handheld.
     held: u16,
+    /// Somebody else plays too, and what is waited for of them.
+    linked: bool,
+    waits: Option<Text>,
 }
 
 /// The picture on the stage.
@@ -277,6 +296,9 @@ pub struct Board {
     fresh: Vec<PathBuf>,
     sorting: sorting::Sorting,
     needs: Option<needs::Needs>,
+    linking: Option<link::Linking>,
+    /// Looks what the other person does.
+    link_looks: Task<()>,
     _tasks: [Task<()>; 2],
 }
 
@@ -374,6 +396,8 @@ impl Board {
             fresh: Vec::new(),
             sorting: Default::default(),
             needs: None,
+            linking: None,
+            link_looks: Task::ready(()),
             _tasks: [hears, asks],
         };
         board.look_for_games();
@@ -387,8 +411,10 @@ impl Board {
             return self.test;
         };
         let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
-        let within = matches!(self.page, Page::Consoles | Page::Sort | Page::Needs)
-            || self.page == Page::Results && self.only.is_some();
+        let within = matches!(
+            self.page,
+            Page::Consoles | Page::Sort | Page::Needs | Page::Link
+        ) || self.page == Page::Results && self.only.is_some();
         let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
             let kind = Kind::Window {
@@ -408,6 +434,7 @@ impl Board {
     /// The last thing that is done: the game writes down where it is.
     pub fn close(&mut self) {
         self.search = None;
+        self.linking = None;
         self.end_moving();
         self.end_session();
         // The spot that was kept just before may be told of only now.
@@ -894,6 +921,7 @@ impl Board {
             id: self.games[game].id.to_string(),
             from,
             folder: self.folder.clone(),
+            link: None,
         }
     }
 
@@ -909,6 +937,11 @@ impl Board {
     }
 
     pub fn begin(&mut self, game: usize, from: From, cx: &mut Context<Self>) {
+        self.begin_with(game, from, None, cx);
+    }
+
+    /// `link`: somebody else plays too.
+    fn begin_with(&mut self, game: usize, from: From, link: Option<Link>, cx: &mut Context<Self>) {
         let trouble = self.end_session();
         self.menu = false;
         (self.spots, self.cases) = (false, false);
@@ -928,8 +961,13 @@ impl Board {
         } else {
             self.screen.clear();
         }
-        let order = self.order(game, from);
-        self.reach_out();
+        let linked = link.is_some();
+        let order = Order {
+            link,
+            ..self.order(game, from)
+        };
+        // For a game for two the person may be in another program, and comes back when they like.
+        self.reach_out(!linked);
         let reach = self.reach.clone();
         let volume = self.kept.volume.unwrap_or(LOUD);
         let play = Play::new(order, volume, move || lock(&reach).held());
@@ -941,6 +979,8 @@ impl Board {
             cut: 0,
             fast: false,
             held: 0,
+            linked,
+            waits: None,
         });
         self.plays(cx);
         if let Some(words) = trouble {
@@ -948,12 +988,12 @@ impl Board {
         }
     }
 
-    /// The keyboard is wanted: FinalTools' window is to be in front.
-    fn reach_out(&mut self) {
+    /// The keyboard is wanted. `calls`: FinalTools' window is to be in front.
+    fn reach_out(&mut self, calls: bool) {
         let mut reach = lock(&self.reach);
         reach.place = Place::of(reach.own);
         reach.since = Instant::now();
-        if reach.place.is_none() && reach.test.is_none() {
+        if calls && reach.place.is_none() && reach.test.is_none() {
             self.remote.front();
         }
     }
@@ -970,18 +1010,21 @@ impl Board {
 
     /// Looks at the game that is played. It may stand by itself: the person went to another program, or pressed a trigger.
     fn watch(&mut self, cx: &mut Context<Self>) {
+        self.watch_link(cx);
         let Some(session) = &mut self.session else {
             return;
         };
         let Some(play) = &session.play else { return };
         let trouble = play.trouble();
+        let now = play.now();
+        let apart = now.apart.filter(|_| now.state == State::Stands);
         if self.page == Page::Play {
-            let now = play.now();
             if let Some(picture) = &now.picture {
                 self.screen.show(picture.clone());
             }
             session.fast = now.fast;
             session.held = now.buttons;
+            session.waits = now.waits;
             match now.state {
                 State::Loads | State::Goes => {}
                 State::Fails => {
@@ -1001,6 +1044,10 @@ impl Board {
                 }
             }
         }
+        if let Some(why) = apart {
+            self.went_apart(why, cx);
+        }
+        // After that: what could not be written down is what has to be read.
         if let Some(words) = trouble {
             self.say(move || words.s(), cx);
         }
@@ -1035,7 +1082,7 @@ impl Board {
         match &session.play {
             Some(play) => {
                 play.go(session.cut);
-                self.reach_out();
+                self.reach_out(true);
                 self.plays(cx);
             }
             None => self.begin(game, From::Left, cx),
@@ -1112,6 +1159,8 @@ impl Board {
             cut: 0,
             fast: false,
             held: 0,
+            linked: false,
+            waits: None,
         });
         (self.page, self.spots, self.grows, self.menu) = (Page::Pause, true, true, false);
         self.changed(cx);
@@ -1209,13 +1258,41 @@ impl Board {
             self.leave(cx);
             return self.say(move || words.s(), cx);
         }
+        let Some(kept) = self.keep_left(game, NOT_OVER, cx) else {
+            return;
+        };
+        self.begin(game, From::Start, cx);
+        if kept {
+            self.say(
+                || {
+                    tr!(
+                        "已从头开始，原来的进度在「存档」里",
+                        "Started over. Your old progress is in Saves"
+                    )
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Before the game is switched on: where it was left becomes a spot. Whether there was something to keep. None when it could not
+    /// be kept; then the person is at the wall and was told so: that it could not be read, or not be written.
+    fn keep_left(
+        &mut self,
+        game: usize,
+        [unread, unkept]: [Text; 2],
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
         let id = self.games[game].id.clone();
         let broken = io::ErrorKind::InvalidData;
         let left = match self.folder.left(&id) {
             Ok(Some(moment)) => match fits(&self.order(game, From::Start), &moment) {
                 Ok(true) => Ok(Some(moment)),
                 Ok(false) => Err(broken.into()),
-                Err(words) => return self.fails(game, Some(words), cx),
+                Err(words) => {
+                    self.fails(game, Some(words), cx);
+                    return None;
+                }
             },
             left => left,
         };
@@ -1226,15 +1303,8 @@ impl Board {
         });
         let Ok(left) = left else {
             self.leave(cx);
-            return self.say(
-                || {
-                    tr!(
-                        "读不出上次停下的地方，所以没有从头开始",
-                        "Couldn’t read where you left off, so the game didn’t start over"
-                    )
-                },
-                cx,
-            );
+            self.say(move || unread.s(), cx);
+            return None;
         };
         let kept = left.is_some();
         if let Some(moment) = left {
@@ -1250,29 +1320,11 @@ impl Board {
             let put = self.folder.put_spot(&new.id, number, &moment, &new.picture);
             if put.is_err() || !self.add_spot(new) {
                 self.leave(cx);
-                return self.say(
-                    || {
-                        tr!(
-                            "没能先存下原来的进度，所以没有从头开始",
-                            "Couldn’t save your old progress first, so the game didn’t start over"
-                        )
-                    },
-                    cx,
-                );
+                self.say(move || unkept.s(), cx);
+                return None;
             }
         }
-        self.begin(game, From::Start, cx);
-        if kept {
-            self.say(
-                || {
-                    tr!(
-                        "已从头开始，原来的进度在「存档」里",
-                        "Started over. Your old progress is in Saves"
-                    )
-                },
-                cx,
-            );
-        }
+        Some(kept)
     }
 
     pub fn loud(&mut self, volume: u8, cx: &mut Context<Self>) {
@@ -1323,7 +1375,7 @@ impl Board {
             pad: self.asks.pad,
             ..Asks::default()
         };
-        self.reach_out();
+        self.reach_out(true);
         self.changed(cx);
     }
 
@@ -1477,6 +1529,7 @@ impl Board {
             Page::Consoles => self.key_consoles(key, cx),
             Page::Sort => self.key_sort(key, cx),
             Page::Needs => self.key_needs(key, cx),
+            Page::Link => self.key_link(key, cx),
         }
     }
 
@@ -1539,7 +1592,9 @@ impl Board {
 
     fn key_pause(&mut self, key: &str, cx: &mut Context<Self>) {
         let cut = self.session.as_ref().map_or(0, |s| s.cut);
+        let linked = self.session.as_ref().is_some_and(|s| s.linked);
         match key {
+            "spots" if linked => {}
             "escape" | "left" | "right" if self.cases => {
                 let at = Case::ALL.iter().position(|c| *c == self.kept.case());
                 let at = at.unwrap_or(0) as isize;

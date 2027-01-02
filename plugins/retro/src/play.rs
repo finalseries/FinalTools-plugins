@@ -1,6 +1,8 @@
 //! A game that is played. It has a thread of its own, which goes at the pace of the console, keeps the last minute to go back
 //! to, and writes down what the game saves. The window only looks at what it painted last.
 
+mod linked;
+
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,9 +18,11 @@ use mgba_core::{Game, RATE};
 use crate::find;
 use crate::hands::Held;
 use crate::kept::Folder;
+use crate::link::Link;
 use crate::picture::{pack, unpack, Picture};
 use crate::sound::{self, First, Tube};
 use crate::win::{stay_awake, Alarm};
+pub use linked::words;
 
 /// How far one can go back, in seconds.
 pub const BACK: usize = 60;
@@ -38,6 +42,10 @@ const TRIES: usize = 4;
 const AGAIN: Duration = Duration::from_millis(150);
 
 const UNREAD: Text = Text::new("读不出这个存档", "Couldn’t read this save");
+const UNREADABLE: Text = Text::new(
+    "读不出这个游戏的存档。为了不弄丢它，先不开始",
+    "Couldn’t read this game’s save. The game didn’t start, to keep the save safe",
+);
 const LOST: Text = Text::new(
     "读不出上次停下的地方。为了不弄丢它，先不开始。可以在「···」里选「从头开始」",
     "Couldn’t read where you left off. The game didn’t start, to keep your progress safe. To play from the beginning, choose Start Over in the “···” menu"
@@ -58,6 +66,8 @@ pub struct Order {
     pub id: String,
     pub from: From,
     pub folder: Folder,
+    /// The other person, for a game for two. Then it is switched on, wherever it was left.
+    pub link: Option<Link>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +95,10 @@ pub struct Now {
     /// For how long it was played, in seconds.
     pub seconds: u64,
     pub trouble: Option<Text>,
+    /// What is waited for of the other person, if that is to be said.
+    pub waits: Option<Text>,
+    /// The two do not play together any more, and why.
+    pub apart: Option<Text>,
 }
 
 enum Tell {
@@ -136,7 +150,7 @@ impl Play {
                     }
                 }
             });
-            match Table::new(&order, &now, &pipe, write, hands) {
+            match Table::new(order, &now, &pipe, write, hands) {
                 Ok(table) => {
                     let sound = sound::begin(pipe.clone(), table.rate);
                     // As the thread that plays the sound: with less it has to wait on a busy computer, and there is a gap.
@@ -266,7 +280,7 @@ struct Moment {
 
 /// The game with all that belongs to it.
 struct Table<'a, H> {
-    game: Game,
+    seat: linked::Seat,
     id: String,
     folder: Folder,
     /// Samples a second in the tube. The game's own are made into as many.
@@ -295,8 +309,21 @@ enum Next {
     End,
 }
 
-/// The game with what it saved, and how much of that is written down here.
-fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
+/// What the game saved until now, here or with another emulator, and [`Game::late`] with it.
+pub fn saved(order: &Order) -> Result<(Vec<u8>, i64), Text> {
+    let Opened { game, saved, .. } = open(order)?;
+    Ok((saved, game.late()))
+}
+
+struct Opened {
+    game: Game,
+    saved: Vec<u8>,
+    /// How much of that is written down here.
+    asked: Vec<u8>,
+}
+
+/// The game with what it saved.
+fn open(order: &Order) -> Result<Opened, Text> {
     let Order {
         path, id, folder, ..
     } = order;
@@ -311,26 +338,22 @@ fn open(order: &Order) -> Result<(Game, Vec<u8>), Text> {
             "This file is a different game now, so it didn’t start",
         ));
     }
-    let unreadable = Text::new(
-        "读不出这个游戏的存档。为了不弄丢它，先不开始",
-        "Couldn’t read this game’s save. The game didn’t start, to keep the save safe",
-    );
-    let kept = folder.save(id).map_err(|_| unreadable)?;
+    let kept = folder.save(id).map_err(|_| UNREADABLE)?;
     // One of another emulator is not written down here yet: nothing was asked for it.
     let (saved, asked) = match kept.is_empty() {
-        true => (beside(path).map_err(|_| unreadable)?, Vec::new()),
+        true => (beside(path).map_err(|_| UNREADABLE)?, Vec::new()),
         false => (kept.clone(), kept),
     };
     let game = Game::open(rom, &saved).ok_or(Text::new(
         "这个文件不是能玩的游戏",
         "This file isn’t a game that can be played",
     ))?;
-    Ok((game, asked))
+    Ok(Opened { game, saved, asked })
 }
 
 /// Whether the game of this order can go to a moment. An error says why it cannot even be opened.
 pub fn fits(order: &Order, moment: &[u8]) -> Result<bool, Text> {
-    let (mut game, _) = open(order)?;
+    let mut game = open(order)?.game;
     Ok(game.go_to(moment, false))
 }
 
@@ -351,16 +374,28 @@ fn beside(path: &Path) -> io::Result<Vec<u8>> {
 
 impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     fn new(
-        order: &Order,
+        mut order: Order,
         shared: &'a Shared,
         tube: &'a Tube,
         write: Sender<Job>,
         hands: H,
     ) -> Result<Self, Text> {
-        let (mut game, asked) = open(order)?;
+        let Opened {
+            mut game,
+            saved,
+            asked,
+        } = open(&order)?;
+        let link = order.link.take();
+        if link
+            .as_ref()
+            .is_some_and(|l| !l.brought(&saved, game.late()))
+        {
+            return Err(linked::CHANGED);
+        }
         let Order {
             id, from, folder, ..
-        } = order;
+        } = &order;
+        let from = if link.is_some() { &From::Start } else { from };
         let moment = match from {
             From::Start => None,
             From::Left => folder.left(id).map_err(|_| LOST)?,
@@ -376,10 +411,15 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
                 });
             }
         }
+        // Where most games for the GBA go from the half of it, as soon as they begin.
+        let rate = game.sound_rate().max(65_536);
+        let seat = match link {
+            Some(link) => linked::Seat::Linked(Box::new(linked::Linked::new(game, link)?)),
+            None => linked::Seat::Alone(game),
+        };
         Ok(Table {
-            // Where most games for the GBA go from the half of it, as soon as they begin.
-            rate: game.sound_rate().max(65_536),
-            game,
+            rate,
+            seat,
             id: id.clone(),
             folder: folder.clone(),
             saves: Arc::new(Saves {
@@ -405,13 +445,16 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     fn run(mut self, tells: &Receiver<Tell>) {
         let mut next = Next::Go;
         loop {
+            let linked = self.seat.is_linked();
             next = match next {
+                Next::Go if linked => self.goes_linked(tells),
+                Next::Stand if linked => self.stands_linked(tells),
                 Next::Go => self.goes(tells),
                 Next::Stand => self.stands(tells),
                 Next::End => break,
             };
         }
-        let (saves, last) = (self.saves, self.game.end());
+        let (saves, last) = (self.saves, self.seat.end());
         if !last.is_empty() {
             let _ = self.write.send(Box::new(move || saves.last(&last)));
         }
@@ -419,16 +462,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
 
     /// Until it is to stand or to end. Where it is then is written down.
     fn goes(&mut self, tells: &Receiver<Tell>) -> Next {
-        // What is held as it begins was pressed for something else.
-        let mut stale = (self.hands)().unwrap_or_default();
-        stale.pause = true;
-        let hand = self.rate as f64 * HAND;
-        // As much of nothing, or it would take seconds until there is enough.
-        let nothing = (hand - self.tube.left().unwrap_or(0) as f64).max(0.) as usize;
-        self.tube
-            .put(std::iter::repeat_n([0; 2], nothing), self.rate as usize);
-        self.tube.turn(true);
-        stay_awake(true);
+        let mut stale = self.begins();
         let mut due = Instant::now();
         let next = loop {
             match tells.try_recv() {
@@ -440,20 +474,42 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             let Some(held) = (self.hands)() else {
                 break Next::Stand;
             };
-            stale.buttons &= held.buttons;
-            stale.fast &= held.fast;
-            stale.pause &= held.pause;
-            if held.pause && !stale.pause {
+            let Some(held) = fresh(&mut stale, held) else {
                 break Next::Stand;
-            }
-            let long = self.tick(held.buttons & !stale.buttons, held.fast && !stale.fast);
-            let left = self.tube.left().map_or(hand, |l| l as f64);
-            let bend = ((left - hand) / hand).clamp(-1., 1.) * BEND;
-            due += long.mul_f64(1. + bend);
+            };
+            let long = self.tick(held.buttons, held.fast);
+            due += long.mul_f64(1. + self.bend());
             // After the computer slept, or was too busy: not all of it at once.
             due = due.max(Instant::now() - Duration::from_millis(50));
             self.alarm.wait(due);
         };
+        self.rests();
+        next
+    }
+
+    /// The sound and the computer are made ready for it to go. What is held then was pressed for something else.
+    fn begins(&mut self) -> Held {
+        let mut stale = (self.hands)().unwrap_or_default();
+        stale.pause = true;
+        let hand = self.rate as f64 * HAND;
+        // As much of nothing, or it would take seconds until there is enough.
+        let nothing = (hand - self.tube.left().unwrap_or(0) as f64).max(0.) as usize;
+        self.tube
+            .put(std::iter::repeat_n([0; 2], nothing), self.rate as usize);
+        self.tube.turn(true);
+        stay_awake(true);
+        stale
+    }
+
+    /// How much longer the next picture is to be seen, for there to be as much sound in hand as there should.
+    fn bend(&self) -> f64 {
+        let hand = self.rate as f64 * HAND;
+        let left = self.tube.left().map_or(hand, |l| l as f64);
+        ((left - hand) / hand).clamp(-1., 1.) * BEND
+    }
+
+    /// It stands now. All of it is written down.
+    fn rests(&mut self) {
         stay_awake(false);
         self.tube.turn(false);
         self.remember();
@@ -463,8 +519,8 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         now.state = State::Stands;
         now.fast = false;
         now.buttons = 0;
+        now.waits = None;
         now.past = self.past.iter().map(|m| m.picture.clone()).collect();
-        next
     }
 
     /// One picture for the person, and how long it is to be seen: as long as its sound. A GB makes a longer one when it
@@ -472,18 +528,29 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     fn tick(&mut self, buttons: u16, fast: bool) -> Duration {
         let times = if fast { FAST } else { 1 };
         for _ in 0..times {
-            self.game.frame(buttons);
-            self.game.take_sound(&mut self.sound);
-            // Asked each time: a game for the GBA sets it, and may do so again.
-            let rate = self.game.sound_rate() * times as u32;
-            let (even, last) = (&mut self.even, &mut self.last);
-            sound::convert(&self.sound, rate, even, self.rate, last);
-            self.sound.clear();
+            self.seat.alone().frame(buttons);
+            self.hear(times as u32);
         }
+        self.show(buttons, fast)
+    }
+
+    /// Takes the sound of the picture that was just made, which goes by `times` as fast.
+    fn hear(&mut self, times: u32) {
+        let game = self.seat.own();
+        game.take_sound(&mut self.sound);
+        // Asked each time: a game for the GBA sets it, and may do so again.
+        let rate = game.sound_rate() * times;
+        let (even, last) = (&mut self.even, &mut self.last);
+        sound::convert(&self.sound, rate, even, self.rate, last);
+        self.sound.clear();
+    }
+
+    /// The person sees and hears it, and it is kept what is to be kept. How long it is to be seen.
+    fn show(&mut self, buttons: u16, fast: bool) -> Duration {
         let long = self.even.len() as f64 / f64::from(self.rate);
         self.tube.put(self.even.drain(..), self.rate as usize / 4);
         self.ticks += 1;
-        let picture = Arc::new(Picture::of(&self.game));
+        let picture = Arc::new(Picture::of(self.seat.own()));
         {
             let mut now = lock(self.shared);
             now.state = State::Goes;
@@ -492,10 +559,11 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             now.fast = fast;
             now.buttons = buttons;
             now.seconds = self.ticks / SECOND;
+            now.waits = None;
         }
         // Not all with the same picture.
         match self.ticks % SECOND {
-            0 => self.remember(),
+            0 if !self.seat.is_linked() => self.remember(),
             20 => self.write_save(),
             40 if self.ticks % WRITES == 40 => self.write_left(),
             _ => {}
@@ -505,20 +573,23 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 
     fn remember(&mut self) {
-        let Some(moment) = self.game.moment() else {
-            return;
+        // Nobody goes back in a game for two: there only the picture is looked at.
+        let packed = match self.seat.is_linked() {
+            true => Some(Vec::new()),
+            false => self.seat.own().moment().map(|m| pack(&m)),
         };
+        let Some(packed) = packed else { return };
         if self.past.len() > BACK {
             self.past.pop_front();
         }
         self.past.push_back(Moment {
-            packed: pack(&moment),
-            picture: Arc::new(Picture::of(&self.game)),
+            packed,
+            picture: Arc::new(Picture::of(self.seat.own())),
         });
     }
 
     fn write_save(&mut self) {
-        let saved = self.game.saved();
+        let saved = self.seat.own().saved();
         let failed = self.saves.failed.swap(false, Ordering::Relaxed);
         if saved.is_empty() || saved == self.asked && !failed {
             return;
@@ -529,10 +600,10 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 
     fn write_left(&mut self) {
-        let Some(moment) = self.game.moment() else {
+        let Some(moment) = self.seat.own().moment() else {
             return;
         };
-        let picture = Picture::of(&self.game);
+        let picture = Picture::of(self.seat.own());
         let (id, folder) = (self.id.clone(), self.folder.clone());
         let _ = self
             .write
@@ -571,7 +642,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     fn go_back(&mut self, at: usize) {
         if at + 1 < self.past.len() {
             let moment = unpack(&self.past[at].packed);
-            if moment.is_some_and(|m| self.game.go_to(&m, true)) {
+            if moment.is_some_and(|m| self.seat.alone().go_to(&m, true)) {
                 self.past.truncate(at + 1);
             } else {
                 lock(self.shared).trouble = Some(Text::new(
@@ -585,21 +656,33 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
     }
 }
 
+/// What is held without what was held before it began. None when it is to stand.
+fn fresh(stale: &mut Held, held: Held) -> Option<Held> {
+    stale.buttons &= held.buttons;
+    stale.fast &= held.fast;
+    stale.pause &= held.pause;
+    (!held.pause || stale.pause).then_some(Held {
+        buttons: held.buttons & !stale.buttons,
+        fast: held.fast && !stale.fast,
+        pause: false,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::kept::tests::Temporary;
     use crate::kept::Face;
     use crate::tiny;
     use mgba_core::button;
 
-    struct Test {
-        own: Temporary,
-        held: Arc<Mutex<Option<Held>>>,
+    pub struct Test {
+        pub own: Temporary,
+        pub held: Arc<Mutex<Option<Held>>>,
     }
 
     impl Test {
-        fn new() -> Test {
+        pub fn new() -> Test {
             let own = Temporary::new();
             std::fs::write(own.0.join("Game.gba"), tiny::gba()).unwrap();
             Test {
@@ -608,21 +691,22 @@ mod tests {
             }
         }
 
-        fn folder(&self) -> Folder {
+        pub fn folder(&self) -> Folder {
             Folder::new(&self.own.0.join("own"))
         }
 
-        fn id(&self) -> String {
+        pub fn id(&self) -> String {
             find::id(&tiny::gba())
         }
 
-        fn play(&self, from: From) -> Play {
+        pub fn play(&self, from: From) -> Play {
             let held = self.held.clone();
             let order = Order {
                 path: self.own.0.join("Game.gba"),
                 id: self.id(),
                 from,
                 folder: self.folder(),
+                link: None,
             };
             Play::new(order, 0, move || *held.lock().unwrap())
         }
@@ -632,7 +716,7 @@ mod tests {
         }
     }
 
-    fn until(play: &Play, what: impl Fn(&Now) -> bool) -> Now {
+    pub fn until(play: &Play, what: impl Fn(&Now) -> bool) -> Now {
         let began = Instant::now();
         loop {
             let now = play.now();
@@ -668,17 +752,18 @@ mod tests {
             id: test.id(),
             from: From::Start,
             folder: test.folder(),
+            link: None,
         };
         let (shared, tube) = (Shared::default(), Tube::default());
         let (write, _writes) = channel();
-        let mut table = Table::new(&order, &shared, &tube, write, || None).unwrap();
-        let first = table.game.sound_rate();
+        let mut table = Table::new(order, &shared, &tube, write, || None).unwrap();
+        let first = table.seat.own().sound_rate();
         for fast in [false, true] {
             let long: Duration = (0..60).map(|_| table.tick(0, fast)).sum();
             assert!((long.as_secs_f64() * RATE - 60.).abs() < 1.5, "{long:?}");
         }
         // The game made another rate of it meanwhile, as those that are sold do.
-        assert_ne!(table.game.sound_rate(), first);
+        assert_ne!(table.seat.own().sound_rate(), first);
     }
 
     #[test]
@@ -761,6 +846,7 @@ mod tests {
                 id: id.clone(),
                 from: From::Start,
                 folder: test.folder(),
+                link: None,
             };
             let play = Play::new(order, 0, || Some(Held::default()));
             let now = until(&play, |n| n.number > 5 || n.state == State::Fails);

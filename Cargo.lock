@@ -4493,6 +4493,7 @@ dependencies = [
  "png 0.18.1",
  "program-about",
  "raw-window-handle",
+ "ring",
  "roxmltree",
  "serde",
  "serde_json",

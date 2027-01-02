@@ -89,6 +89,7 @@ impl Render for Board {
             Page::Consoles => self.consoles(window, cx),
             Page::Sort => self.sort_page(cx),
             Page::Needs => self.needs_page(cx),
+            Page::Link => self.link_page(cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -427,8 +428,18 @@ impl Board {
             tr!("从头开始", "Start Over"),
             Board::start_over,
         ));
+        let two: Option<Line> = Some((
+            "two",
+            parts::friends,
+            tr!("和朋友联机…", "Play with a Friend…"),
+            Board::open_link,
+        ));
+        let for_two = self.game().is_some_and(|g| self.is_for_two(g));
         let groups: [Vec<Line>; 4] = [
-            over.filter(|_| played).into_iter().collect(),
+            over.filter(|_| played)
+                .into_iter()
+                .chain(two.filter(|_| for_two))
+                .collect(),
             vec![
                 (
                     "files",
@@ -663,7 +674,20 @@ impl Board {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(tr!("4 倍速", "4× speed"))
         });
-        layer().children(fast).into_any_element()
+        let waits = self.session.as_ref().and_then(|s| s.waits).map(|words| {
+            layer().flex().items_center().justify_center().child(
+                div()
+                    .px(px(22.))
+                    .py(px(12.))
+                    .rounded_full()
+                    .bg(rgba(0x000000b8))
+                    .text_color(gpui::white())
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(words.s()),
+            )
+        });
+        layer().children(fast).children(waits).into_any_element()
     }
 
     fn pause(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -671,6 +695,8 @@ impl Board {
             return layer().into_any_element();
         };
         let begun = session.play.is_some();
+        // Nobody goes back or begins again without the other.
+        let linked = session.linked;
         let ago = session.past.len().saturating_sub(1 + session.cut);
         let night = self
             .screen
@@ -687,6 +713,7 @@ impl Board {
         let scrubs = self.slides == Some(true);
         let words = match ago {
             _ if !begun => tr!("上次停下的地方", "Where you left off").into(),
+            _ if linked => tr!("已暂停，对方也停着", "Paused for both of you").into(),
             0 => tr!("已暂停", "Paused").into(),
             n => trf!(
                 zh: ("{n} 秒前"),
@@ -712,7 +739,7 @@ impl Board {
                         .text_center()
                         .child(words),
                 )
-                .when(begun, |d| d.child(self.ruler(cx)))
+                .when(begun && !linked, |d| d.child(self.ruler(cx)))
                 .into_any_element()
         };
         let spots = self.game().map_or(0, |g| self.count_spots(g));
@@ -768,8 +795,11 @@ impl Board {
                     .on_click(cx.listener(|b, _, _, cx| b.open_keys(cx))),
             )
             .child(
-                named("wall", parts::grid, tr!("游戏库", "Library"))
-                    .on_click(cx.listener(|b, _, _, cx| b.leave(cx))),
+                match linked {
+                    true => named("wall", parts::close, tr!("结束联机", "End Session")),
+                    false => named("wall", parts::grid, tr!("游戏库", "Library")),
+                }
+                .on_click(cx.listener(|b, _, _, cx| b.leave(cx))),
             );
         let go = div()
             .absolute()
@@ -799,7 +829,7 @@ impl Board {
                 layer()
                     .when(scrubs, |d| d.opacity(0.))
                     .child(go)
-                    .child(left)
+                    .when(!linked, |d| d.child(left))
                     .child(right),
             )
             .on_mouse_move(cx.listener(Self::slide))

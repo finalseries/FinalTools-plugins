@@ -90,7 +90,7 @@
     }
   },
   "needs": "FinalTools 0.18.0 或更新，和你自己的游戏文件。其他主机的游戏还要有它的模拟器，没有时会告诉你装哪个",
-  "network": "不联网，存档只留在这台电脑上。只在你点「去官网」时用浏览器打开模拟器的网站。其他主机的模拟器自己会不会联网，由它们决定",
+  "network": "平时不联网。联机时两台电脑直接相连，按键和双方的存档加密传给对方，对方看得到你的 IP 地址；会向 Cloudflare 和 Google 查自己的 IP 地址。其他主机的模拟器会不会联网，由它们决定",
   "running": "关掉面板或切到别的程序，游戏自动暂停并记住进度。用 ES-DE 当界面时，收起面板后它停着不动，最多留半小时",
   "cost": "免费",
   "note": "不带任何游戏。含 mGBA（MPL-2.0），外壳图：mezzb / libretro（CC BY 4.0，有裁剪）。截图是 Skyland、Tobu Tobu Girl 等自制游戏，其他封面是虚构的",
@@ -117,7 +117,7 @@
       "Now in English, whenever FinalTools is"
     ],
     "needs": "FinalTools 0.18.0 or later, and your own game files. Games for other consoles also need an emulator. If you don’t have one, you’re told which to install",
-    "network": "Doesn’t go online. Saves stay on this PC. Your browser opens an emulator’s website only when you click its button. Whether other emulators go online is up to them",
+    "network": "Only online when you play together. Your PCs connect directly and share encrypted button presses and saves. Your friend sees your IP address, which is looked up with Cloudflare and Google",
     "running": "The game pauses and keeps your place when you close the panel or switch to another app. ES-DE then waits where you left it for up to half an hour",
     "cost": "Free",
     "note": "No games included. Contains mGBA (MPL-2.0). Shell art: mezzb / libretro (CC BY 4.0, cropped). Screenshots show homebrew such as Skyland and Tobu Tobu Girl. Other covers are made up",

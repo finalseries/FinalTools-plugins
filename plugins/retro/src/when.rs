@@ -122,6 +122,28 @@ pub fn clock(unix: u64) -> Clock {
     clock
 }
 
+/// How far the clock on the person's wall is ahead of the world's at `unix`, in seconds.
+fn ahead(unix: u64) -> i64 {
+    let here = clock(unix);
+    let minutes = here.day * 24 * 60 + i64::from(here.hour * 60 + here.minute);
+    minutes * 60 - BEFORE_UNIX - unix as i64 / 60 * 60
+}
+
+/// What the clock on the person's wall says at `unix`, as milliseconds since 1970 there.
+pub fn on_the_wall(unix: u64) -> i64 {
+    (unix as i64 + ahead(unix)) * 1000
+}
+
+/// When the clock on the person's wall says so, in milliseconds since 1970, and how many seconds the wall is ahead of that. The two
+/// together are always what the wall says, also in an hour that is left out here in spring: whoever reads the clock with both
+/// reads the same everywhere, as a game for two does ([`mgba_core::Clock`]).
+pub fn from_the_wall(wall: i64) -> (i64, i64) {
+    let seconds = wall.div_euclid(1000);
+    let near = seconds - ahead(seconds.max(0) as u64);
+    let ahead = ahead(near.max(0) as u64);
+    (wall - ahead * 1000, ahead)
+}
+
 /// How many days after 1601-01-01 it is.
 fn day(year: i64, month: i64, date: i64) -> i64 {
     // The year begins in March here, so that its one day more or less is its last.
@@ -145,6 +167,22 @@ mod tests {
             year,
             month,
             date,
+        }
+    }
+
+    #[test]
+    fn the_wall_is_read_back() {
+        for unix in [1_800_000_000, 1_790_000_030, 1_780_000_059] {
+            let wall = on_the_wall(unix);
+            let (back, ahead) = from_the_wall(wall);
+            assert_eq!(back, unix as i64 * 1000);
+            assert_eq!(back + ahead * 1000, wall);
+            assert_eq!(from_the_wall(wall + 123), (back + 123, ahead));
+            // No place is further from the others.
+            assert!((wall / 1000 - unix as i64).abs() <= 14 * 3600);
+            let there = clock(unix);
+            assert_eq!(wall / 60_000 % 60, i64::from(there.minute));
+            assert_eq!(wall / 3_600_000 % 24, i64::from(there.hour));
         }
     }
 
