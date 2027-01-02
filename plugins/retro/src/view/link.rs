@@ -150,6 +150,10 @@ impl Board {
         let Some(linking) = &mut self.linking else {
             return;
         };
+        #[cfg(test)]
+        if linking.still {
+            return;
+        }
         let known = self.kept.known.values();
         let own = known
             .clone()
@@ -160,7 +164,7 @@ impl Board {
             linking.came = known.clone().any(|k| k.id.as_ref() == Some(&id));
             let own = lack.game.nearest(&[linking.make]);
             let all = || known.filter_map(|k| k.make).collect::<Vec<_>>();
-            lack.near = own.or_else(|| lack.game.nearest(&all())).or(lack.near);
+            lack.near = own.or_else(|| lack.game.nearest(&all()));
         }
     }
 

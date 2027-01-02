@@ -1462,6 +1462,16 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     let says = "你的游戏库里没有一样的文件，找到的是欧版（AHSP）。";
     assert!(words.contains(says), "{words}");
 
+    // It is taken away while they connect, and is not spoken of any more.
+    person.does(|b, cx| b.open_link(cx));
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    fs::remove_file(&file).unwrap();
+    person.until(|b| b.has_failed() && b.done);
+    let words = person.is(|b| b.link_words());
+    assert!(words.contains("你的游戏库里没有一样的文件。"), "{words}");
+
     // The right one is put there while they connect.
     person.does(|b, cx| b.open_link(cx));
     let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
