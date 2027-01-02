@@ -21,6 +21,8 @@ pub enum Step {
     Remove,
     /// To say which files there are. It has no name.
     List,
+    /// To have it on the disk that a content took its place, which it did already.
+    Settle,
 }
 
 type Fault = dyn Fn(Step, &str) -> Option<io::Error> + Send + Sync;
@@ -46,6 +48,7 @@ pub struct Staged {
     file: File,
     to: String,
     put: bool,
+    fault: Option<Arc<Fault>>,
     /// So that it is put where it was made.
     _in: Arc<Held>,
 }
@@ -80,10 +83,7 @@ impl Folder {
     }
 
     fn may(&self, step: Step, name: &str) -> io::Result<()> {
-        match self.fault.as_ref().and_then(|f| f(step, name)) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        may(self.fault.as_ref(), step, name)
     }
 
     /// The content, or that it is longer than `most`, for which no more than that is read.
@@ -139,6 +139,7 @@ impl Folder {
             file: made.beside(name)?,
             to: name.to_owned(),
             put: false,
+            fault: self.fault.clone(),
             _in: held.clone(),
         };
         io::copy(from, &mut staged.file)?;
@@ -328,6 +329,10 @@ impl Folder {
     }
 }
 
+fn may(fault: Option<&Arc<Fault>>, step: Step, name: &str) -> io::Result<()> {
+    fault.and_then(|f| f(step, name)).map_or(Ok(()), Err)
+}
+
 fn content(file: File, most: u64) -> io::Result<Content> {
     let mut bytes = Vec::new();
     file.take(most + 1).read_to_end(&mut bytes)?;
@@ -350,9 +355,10 @@ fn staged_for(name: &str) -> Option<&str> {
 }
 
 impl Staged {
-    /// The same, and that it is there is on the disk as well before it returns.
+    /// The same, and that it is there is on the disk as well before it returns. An error may come after it took its place.
     pub fn put_for_good(mut self) -> io::Result<()> {
         self.takes_its_place()?;
+        may(self.fault.as_ref(), Step::Settle, &self.to)?;
         self.file.sync_all()
     }
 

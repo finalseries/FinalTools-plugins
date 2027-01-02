@@ -42,6 +42,7 @@ fn opened(folder: &Folder) -> Set {
         Found::Set(set) => *set,
         Found::Nothing => panic!("there is none"),
         Found::Bad(bad) => panic!("{bad:?}"),
+        Found::Failed(e) => panic!("{e}"),
     }
 }
 
@@ -105,7 +106,7 @@ fn a_day_that_is_written_to_again_is_still_one() {
     let temp = Temp::new();
     let mut set = a_set(&temp, 40);
     // The clock was set back, and right again.
-    for day in [3, 39, 35, 3, 40] {
+    for (day, many) in [(3, 2), (39, 2), (35, 2), (3, 3), (40, 1)] {
         set.save(&news_of(day, 1), true, |_| {}).unwrap();
         let mut times = BTreeMap::new();
         set.each_day(Day(0)..=Day(99), |d, of| {
@@ -113,16 +114,7 @@ fn a_day_that_is_written_to_again_is_still_one() {
         })
         .unwrap();
         assert_eq!(sum(set.folder()), sum(opened(set.folder()).folder()));
-        assert_eq!(
-            times[&day],
-            if day == 3 {
-                times[&3]
-            } else if day == 40 {
-                1
-            } else {
-                2
-            }
-        );
+        assert_eq!(times[&day], many, "{day}");
     }
     let all = sum(set.folder());
     assert_eq!((all.days, all.counts[Count::Left as usize]), (41, 45));
@@ -249,22 +241,142 @@ fn what_failed_is_tried_again_without_a_loss() {
     assert_ne!(files(&Folder::new(&path)), before);
 }
 
+/// An index took its place, but it cannot be said whether it did: no file of either content goes, and what was to be saved,
+/// which is still new to whoever wanted that, is there once in the end.
+#[test]
+fn nothing_goes_while_it_is_not_known_which_index_is_there() {
+    for (times, is_ended) in [(1, false), (2, false), (2, true)] {
+        let temp = Temp::new();
+        let set = a_set(&temp, 40);
+        let (path, before) = (set.folder().path().to_owned(), sum(set.folder()));
+        drop(set);
+        // 0: all is well. 1: the next that settles fails, and then nobody can read the index (2).
+        let state = Arc::new(AtomicUsize::new(0));
+        let of = state.clone();
+        let folder = Folder::with_fault(&path, move |step, name| {
+            let fails = match step {
+                Step::Settle => of
+                    .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok(),
+                Step::Read => name == INDEX && of.load(Ordering::Relaxed) == 2,
+                _ => false,
+            };
+            fails.then(|| io::Error::from_raw_os_error(32))
+        });
+        let (mut set, mut news) = (opened(&folder), News::default());
+        for n in 0..times {
+            news.add(&news_of(5 + 40 * n, 1));
+            state.store(1, Ordering::Relaxed);
+            let done = set.save(&news, true, |_| {});
+            assert!(matches!(done, Err(Refused::Failed(_))));
+            assert_eq!(state.swap(0, Ordering::Relaxed), 2);
+            // Each is whole, should the program end here.
+            let now = sum(&Folder::new(&path));
+            assert_eq!(now.keys, before.keys + 3 * (n as u128 + 1));
+        }
+        if !is_ended {
+            set.is_as_left().map(drop).unwrap();
+            news.add(&news_of(60, 1));
+            set.save(&news, true, |_| {}).unwrap();
+            assert_eq!(sum(&folder).keys, before.keys + 3 * (times as u128 + 1));
+        }
+        drop(set);
+        let set = opened(&Folder::new(&path));
+        let parts = set.index().0.parts.len();
+        assert_eq!(files(set.folder()).len(), parts + 1, "no rest");
+    }
+}
+
+/// What nobody could read again is not written, and what there is stays.
+#[test]
+fn what_would_not_be_taken_is_not_saved() {
+    let with = |change: &dyn Fn(&mut News)| {
+        let mut news = news_of(40, 1);
+        change(&mut news);
+        news
+    };
+    let day = |news: &mut News, change: &dyn Fn(&mut Totals)| {
+        change(news.days.get_mut(&Day(40)).unwrap());
+    };
+    let all = [
+        with(&|n| {
+            day(n, &|d| {
+                d.programs.insert(77, Counts::default());
+            })
+        }),
+        with(&|n| day(n, &|d| drop(d.nets.insert(77, Default::default())))),
+        with(&|n| {
+            day(n, &|d| {
+                d.hours.insert(24, Counts::default());
+            })
+        }),
+        with(&|n| {
+            let long = Program {
+                name: "x".repeat((1 << 16) + 1).into(),
+                ..Program::default()
+            };
+            n.names.programs.insert(4, long);
+        }),
+        with(&|n| {
+            n.days.insert(Day(-1), Totals::default());
+        }),
+        with(&|n| {
+            n.keys.insert(Day(Day::LAST.0 + 1), Keys::new());
+        }),
+    ];
+    let temp = Temp::new();
+    let mut set = a_set(&temp, 40);
+    let before = files(set.folder());
+    for (n, news) in all.iter().enumerate() {
+        let done = set.save(news, true, |_| {});
+        assert!(matches!(done, Err(Refused::Failed(_))), "{n}");
+        assert_eq!(files(set.folder()), before, "{n}");
+    }
+    set.save(&news_of(40, 1), true, |_| {}).unwrap();
+}
+
+/// Nor is what would be too long to be read.
+#[test]
+fn what_is_too_long_would_not_be_taken() {
+    let index = |long| Index {
+        version: VERSION,
+        generation: 1,
+        meta: Meta::default(),
+        parts: vec![Part {
+            what: What::Names,
+            generation: 1,
+            long,
+            check: 0,
+        }],
+    };
+    let taken = |index| would_be_taken(&index, &Files::new(), &Names::default()).is_ok();
+    assert!(taken(index(LONGEST_PART)) && !taken(index(LONGEST_PART + 1)));
+    let mut long = index(1);
+    long.meta.without_copy = (0..=Day::LAST.0).map(Day).collect();
+    assert!(!taken(long), "the index itself");
+}
+
 /// AS-EDGE-207.
 #[test]
 fn what_somebody_changed_is_not_written_over() {
-    for how in 0..6 {
+    for how in 0..8 {
         let temp = Temp::new();
         let mut set = a_set(&temp, 40);
         let path = set.folder().path().to_owned();
-        let part = path.join(set.index().0.parts[1].name());
+        // The days that are written to, and for the last one the month into which yesterday goes.
+        let is_it = |p: &&Part| match p.what {
+            What::Days(month) => how == 7 && month == Day(39).month(),
+            what => how != 7 && what == What::Recent,
+        };
+        let part = path.join(set.index().0.parts.iter().find(is_it).unwrap().name());
         let bytes = std::fs::read(&part).unwrap();
         match how {
             0 => std::fs::remove_dir_all(&path).unwrap(),
             1 => std::fs::remove_file(path.join(INDEX)).unwrap(),
             2 => std::fs::remove_file(&part).unwrap(),
             3 => std::fs::write(&part, vec![0; bytes.len()]).unwrap(),
-            // One that is whole, and as long, but of another time.
-            4 => {
+            // One that is whole, and as long, but of another time, or not even that.
+            4 | 6 | 7 => {
                 let (day, of) = code::read_days(&bytes).unwrap().pop_first().unwrap();
                 let mut days = code::read_days(&bytes).unwrap();
                 let mut other = of.clone();
@@ -272,7 +384,12 @@ fn what_somebody_changed_is_not_written_over() {
                 days.insert(day, other);
                 let other = code::days(&days, VERSION);
                 assert!(other.len() == bytes.len() && other != bytes);
+                let time = std::fs::metadata(&part).unwrap().modified().unwrap();
                 std::fs::write(&part, other).unwrap();
+                if how > 4 {
+                    let file = std::fs::File::options().write(true).open(&part).unwrap();
+                    file.set_modified(time).unwrap();
+                }
             }
             _ => Set::make(&Folder::new(&path), Meta::default()).unwrap(),
         }

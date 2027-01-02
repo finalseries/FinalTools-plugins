@@ -125,6 +125,75 @@ fn what_cannot_be_done_changes_nothing() {
     );
 }
 
+/// A start that cannot move the new one to its place, or meets one it cannot read, leaves it where it is.
+#[test]
+fn what_waits_for_its_place_is_not_lost() {
+    let temp = Temp::new();
+    let place = filled(&temp, 4);
+    let of = |name: &str| temp.0.join("data").join(name);
+    let before = files(&temp, STATS);
+    let wait = || std::fs::rename(of(STATS), of(NEXT)).unwrap();
+    wait();
+    let open = File::open(of(NEXT).join("index.dat")).unwrap();
+    assert!(matches!(place.open(), Found::Failed(_)));
+    assert!(matches!(place.replace(None, |_| {}), Err(Failed::Io(_))));
+    assert_eq!(files(&temp, NEXT), before);
+    drop(open);
+    assert!(matches!(place.open(), Found::Set(_)));
+    assert_eq!(files(&temp, STATS), before);
+
+    // One of a later version, and one that is not whole.
+    let (path, index) = (of(STATS).join("index.dat"), before["index.dat"].clone());
+    let mut later = set::Index::read(&index).unwrap();
+    later.version = VERSION + 1;
+    for (bytes, bad) in [
+        (later.bytes(), Bad::Later),
+        (index[1..].to_vec(), Bad::Damaged),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        let before = files(&temp, STATS);
+        wait();
+        assert!(matches!(place.open(), Found::Bad(of) if of == bad));
+        assert_eq!(files(&temp, STATS), before);
+    }
+    // And when the person has another put in its place it is kept.
+    wait();
+    let before = files(&temp, NEXT);
+    let (_, kept) = place.replace(Some(1), |_| {}).unwrap();
+    assert_eq!(files(&temp, &kept.unwrap()), before);
+}
+
+/// Whichever file it is that cannot be read: it fails and all is as it was, or it is done and says so.
+#[test]
+fn a_replacement_that_fails_has_replaced_nothing() {
+    for reads in 0.. {
+        let temp = Temp::new();
+        drop(filled(&temp, 2));
+        let old = files(&temp, STATS);
+        let left = AtomicUsize::new(reads);
+        let folder = Folder::with_fault(temp.0.join("data"), move |what, _| {
+            let is_over = what == Step::Read
+                && left
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_err();
+            is_over.then(|| io::Error::from_raw_os_error(5))
+        });
+        let place = Place::new(folder).unwrap().unwrap();
+        let done = place.replace(Some(1), |_| {});
+        if let Ok((set, kept)) = done {
+            assert_eq!(
+                (set.folder().path(), kept.as_deref()),
+                (&*temp.0.join("data").join(STATS), Some("kept-1"))
+            );
+            assert_eq!(files(&temp, "kept-1"), old);
+            assert!(reads > 5, "{reads}");
+            break;
+        }
+        assert_eq!(files(&temp, STATS), old, "{reads}");
+        assert_eq!(names(&temp), ["copies", "stats"], "{reads}");
+    }
+}
+
 /// AS-EDGE-213: whatever step it ends at, what was there is whole somewhere, or the new one is.
 #[test]
 fn wherever_a_replacement_ends_one_of_the_two_is_there() {

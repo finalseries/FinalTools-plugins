@@ -6,6 +6,7 @@ use super::set::Doubt;
 /// More than that is no small correction (AS-REQ-216), in milliseconds.
 const APART: i64 = 5 * 60_000;
 const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
 
 /// When something was, by the clock of the person's place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,11 +21,10 @@ impl When {
     pub fn of(at: i64, local: impl Fn(i64) -> i64) -> Option<When> {
         let here = local(at);
         let ahead = here - at;
-        // A moment before this one had the same time, as the clock was that much further ahead.
-        let is_again = [30, 60, 120].iter().any(|by| {
-            let before = at - by * MINUTE;
-            local(before) - before - ahead == by * MINUTE
-        });
+        // Clocks went back by that since a day ago, by whatever it is at that place.
+        let by = local(at - DAY) - (at - DAY) - ahead;
+        // And a moment before this one had the same time.
+        let is_again = by > 0 && local(at - by) == here;
         let minutes = here.div_euclid(MINUTE);
         let day = i32::try_from(minutes.div_euclid(AGAIN.into()))
             .ok()
@@ -75,7 +75,7 @@ impl Watch {
             }),
             least,
         };
-        if now.shown < least || watch.goes_on(now) {
+        if now.shown < least || watch.may_still_be_wrong(now) {
             (watch.right, watch.wrong) = (None, Some(now));
         } else {
             watch.wrong = None;
@@ -87,19 +87,25 @@ impl Watch {
         self.wrong.is_some()
     }
 
-    /// Whether the clock still goes on from the moment at which it was wrong. After the computer was started anew it is only
-    /// known to have gone on for as long as that has been on since.
-    fn goes_on(&self, now: Clocks) -> bool {
+    /// Whether nobody has set the clock right since what was kept of it, as far as that can be known.
+    fn may_still_be_wrong(&self, now: Clocks) -> bool {
+        // Of what was kept only the minute is known.
+        const NEAR: i64 = APART + MINUTE;
         let Some(wrong) = self.wrong else {
             return false;
         };
         let gone = now.shown.saturating_sub(wrong.shown);
-        let since = match now.on >= wrong.on {
-            true => now.on - wrong.on,
-            false => now.on,
-        };
-        // Of what was kept only the minute is known.
-        (gone - since).abs() <= APART + MINUTE
+        let goes_on = now.on >= wrong.on && (gone - (now.on - wrong.on)).abs() <= NEAR;
+        // Or the computer was started anew. Nobody knows how long it was off, but it is on for that long: when less has gone by
+        // somebody set the clock back. When it was earlier than it can be and is not any more, somebody set it forward.
+        let was_possible = wrong.shown >= self.least;
+        goes_on || was_possible && gone >= now.on - NEAR
+    }
+
+    /// The same while this runs, where both moments are known exactly and the computer was on all the time.
+    fn goes_on(&self, now: Clocks) -> bool {
+        self.wrong
+            .is_some_and(|wrong| ((now.shown - wrong.shown) - (now.on - wrong.on)).abs() <= APART)
     }
 
     /// To be called often. Whether the clock is in doubt now.
@@ -150,7 +156,6 @@ mod tests {
     use super::*;
 
     const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
     const YEARS: i64 = 3650 * DAY;
     /// 2027-01-02 08:00.
     const START: i64 = 1_798_876_800_000;
@@ -208,6 +213,26 @@ mod tests {
         assert_eq!(of, [18, 19, 19, 20, 21]);
         let of: Vec<_> = hours(forth - 2 * HOUR).map(When::hour).collect();
         assert_eq!(of, [11, 12, 14, 15, 16]);
+    }
+
+    /// By half an hour, two and three, as some places did. Every minute of them is another, and none before or after is one
+    /// that was there twice.
+    #[test]
+    fn clocks_go_back_by_what_they_like() {
+        let back = START + 10 * HOUR;
+        for by in [30, 120, 180].map(|n| n * MINUTE) {
+            let local = |at| at + 8 * HOUR + if at < back { by } else { 0 };
+            let all: Vec<_> = (-30 * 60..30 * 60)
+                .map(|n| (n * MINUTE, When::of(back + n * MINUTE, local).unwrap()))
+                .collect();
+            for (at, when) in &all {
+                assert_eq!(when.minute >= AGAIN, (0..by).contains(at), "{at} of {by}");
+            }
+            let mut apart: Vec<_> = all.iter().map(|(_, when)| *when).collect();
+            apart.sort();
+            apart.dedup();
+            assert_eq!(apart.len(), all.len());
+        }
     }
 
     #[test]
@@ -270,5 +295,43 @@ mod tests {
         assert!(watch.look(clocks(YEARS + HOUR, HOUR)));
         assert!(watch.look(clocks(-DAY, 2 * HOUR)), "earlier than it can be");
         assert!(!watch.look(clocks(3 * HOUR, 3 * HOUR)));
+    }
+
+    /// How long the computer was off is not known, and is no sign that somebody set the clock.
+    #[test]
+    fn a_clock_that_was_wrong_is_so_after_the_computer_was_off() {
+        let saved = Some(minute(START));
+        let kept = |by, on| {
+            Some(Doubt {
+                at: minute(START + by),
+                on: minute(on),
+            })
+        };
+        let start = |now, doubt| Watch::new(now, saved, doubt).is_doubtful();
+        // Ten years ahead, off for half an hour and on for one, after it had been on for longer or not as long.
+        for on in [5 * HOUR, 10 * MINUTE] {
+            let now = clocks(YEARS + 90 * MINUTE, HOUR);
+            assert!(start(now, kept(YEARS, on)));
+            assert!(!start(clocks(90 * MINUTE, HOUR), kept(YEARS, on)));
+            // A day behind, and the same.
+            assert!(start(clocks(-DAY + 90 * MINUTE, HOUR), kept(-DAY, on)));
+            assert!(!start(clocks(90 * MINUTE, HOUR), kept(-DAY, on)));
+        }
+    }
+
+    /// What was kept is known to the minute, and what comes then exactly.
+    #[test]
+    fn a_clock_that_was_six_minutes_ahead_is_right_again_after_a_start() {
+        let by = 6 * MINUTE;
+        let doubt = Some(Doubt {
+            at: minute(START + by),
+            on: 60,
+        });
+        let now = |by, on| clocks(on - HOUR + by, on);
+        let mut watch = Watch::new(now(by, 2 * HOUR), Some(minute(START)), doubt);
+        assert!(watch.is_doubtful());
+        assert!(watch.look(now(by, 3 * HOUR)));
+        assert!(!watch.look(now(0, 3 * HOUR + MINUTE)));
+        assert!(!watch.look(now(0, 4 * HOUR)));
     }
 }

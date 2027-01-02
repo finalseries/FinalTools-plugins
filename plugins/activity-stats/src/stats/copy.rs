@@ -153,8 +153,9 @@ impl<R: Read> Checked<R> {
     }
 }
 
-/// Looks at a whole copy. `see` gets the index and then each file of the content it is of.
+/// Looks at a whole copy. `see` gets each file of the content it is of, and the index when all of it is known to be whole.
 fn read_all(
+    number: u64,
     from: impl Read,
     mut see: impl FnMut(Option<&Part>, &[u8]) -> Result<(), Bad>,
 ) -> Result<(Head, Whole), Bad> {
@@ -164,6 +165,8 @@ fn read_all(
     };
     let front = from.next(FRONT as u64)?;
     let (head, long) = Head::read(front.as_slice().try_into().expect("as long as that"))?;
+    // Before anything of it is given away.
+    sound(head.number == number)?;
     let index = from.next(long)?;
     let whole = look(&index, |part| {
         let bytes = from.next(part.long)?;
@@ -213,9 +216,7 @@ impl Copies {
     ) -> Result<(Head, Whole), Bad> {
         let path = self.0.path().join(name(number));
         let file = std::fs::File::open(path).map_err(|_| Bad::Damaged)?;
-        let (head, whole) = read_all(file, see)?;
-        sound(head.number == number)?;
-        Ok((head, whole))
+        read_all(number, file, see)
     }
 
     /// Writes the files of it into another folder, the index last. Gives what all of it comes to.
@@ -242,9 +243,12 @@ impl Copies {
     pub fn make(&self, of: &Folder, why: Why, made: u64, day: Day) -> Result<Head, Failed> {
         let bad = |of| Failed::Bad(of);
         let (whole, index) = look_in(of).map_err(bad)?.ok_or(Failed::Bad(Bad::Damaged))?;
-        let all = self.all()?;
+        let last = self.all()?.last().map_or(0, |(n, _)| *n);
+        // The program itself never comes that far.
+        let taken = || io::Error::from(ErrorKind::AlreadyExists);
+        let number = last.checked_add(1).ok_or_else(taken)?;
         let head = Head {
-            number: all.last().map_or(0, |(n, _)| *n) + 1,
+            number,
             why,
             made,
             day,
@@ -267,7 +271,8 @@ impl Copies {
         }
     }
 
-    /// Removes the oldest of those the program makes by itself, so that the newest [`KEPT`] stay.
+    /// Removes the oldest of those the program makes by itself, so that the newest [`KEPT`] stay. Only those that are whole
+    /// count, and one that is not, or cannot be read now, is not removed either.
     pub fn thin_out(&self) -> io::Result<()> {
         let Some(held) = self.0.held()? else {
             return Ok(());
@@ -277,10 +282,11 @@ impl Copies {
             .iter()
             .filter(|(_, h)| h.is_some_and(|h| h.why == Why::Daily));
         let daily: Vec<_> = daily.map(|(n, _)| *n).collect();
-        let over = daily.len().saturating_sub(KEPT);
-        daily[..over]
-            .iter()
-            .try_for_each(|n| held.remove(&name(*n)))
+        if daily.len() <= KEPT {
+            return Ok(());
+        }
+        let whole = daily.iter().rev().filter(|n| self.look(**n).is_ok());
+        whole.skip(KEPT).try_for_each(|n| held.remove(&name(*n)))
     }
 
     pub fn remove(&self, number: u64) -> io::Result<()> {
@@ -379,6 +385,52 @@ mod tests {
         std::fs::write(temp.0.join("copies").join(name(2)), "x").unwrap();
         copies.thin_out().unwrap();
         assert_eq!(is_there(&copies), [1, 2, 3, 4, 5, 6]);
+    }
+
+    /// AS-REQ-222: one that broke behind its first bytes takes the place of none that is whole.
+    #[test]
+    fn what_is_not_whole_does_not_count() {
+        let temp = Temp::new();
+        let set = a_set(&temp, 3);
+        let copies = copies(&temp);
+        let make = |day| {
+            copies.make(set.folder(), Why::Daily, 0, Day(day)).unwrap();
+        };
+        (1..=4).for_each(make);
+        let path = temp.0.join("copies").join(name(4));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        copies.thin_out().unwrap();
+        assert_eq!(is_there(&copies), [1, 2, 3, 4]);
+        make(5);
+        copies.thin_out().unwrap();
+        assert_eq!(is_there(&copies), [2, 3, 4, 5]);
+    }
+
+    /// One under the number of another is not taken, and nothing of it is written.
+    #[test]
+    fn a_copy_with_the_name_of_another_gives_nothing() {
+        let temp = Temp::new();
+        let set = a_set(&temp, 3);
+        let copies = copies(&temp);
+        copies.make(set.folder(), Why::Daily, 0, Day(1)).unwrap();
+        let of = |n| temp.0.join("copies").join(name(n));
+        std::fs::rename(of(1), of(2)).unwrap();
+        let to = Folder::new(temp.0.join("to")).made().unwrap();
+        assert!(copies.unpack(2, &to).is_err());
+        assert!(to.names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn after_the_last_number_there_is_no_other() {
+        let temp = Temp::new();
+        let set = a_set(&temp, 3);
+        let copies = copies(&temp);
+        std::fs::create_dir(temp.0.join("copies")).unwrap();
+        std::fs::write(temp.0.join("copies").join(name(u64::MAX)), "").unwrap();
+        let done = copies.make(set.folder(), Why::Daily, 0, Day(1));
+        assert!(matches!(done, Err(Failed::Io(_))));
+        assert_eq!(is_there(&copies), [u64::MAX]);
     }
 
     /// AS-REQ-222: what is not there, or is not whole, is no reason to remove one that is.

@@ -270,20 +270,9 @@ pub fn look(
             What::Names => whole.names = code::read_names(&bytes)?,
             What::Recent | What::Days(_) => {
                 let days = code::read_days(&bytes)?;
-                for (day, totals) in &days {
-                    let named = totals
-                        .programs
-                        .keys()
-                        .all(|id| *id == NO_PROGRAM || whole.names.programs.contains_key(id));
-                    sound(
-                        named
-                            && totals
-                                .nets
-                                .keys()
-                                .all(|id| whole.names.nets.contains_key(id)),
-                    )?;
-                    whole.sum.add_day(*day, totals);
-                }
+                sound(are_named(&days, &whole.names))?;
+                days.iter()
+                    .for_each(|(day, totals)| whole.sum.add_day(*day, totals));
                 match part.what {
                     What::Days(month) => is_month(&days, month, &whole.recent)?,
                     _ => whole.recent = days,
@@ -301,6 +290,42 @@ pub fn look(
         }
     }
     Ok(whole)
+}
+
+/// What each number in them is of is known.
+fn are_named(days: &BTreeMap<Day, Totals>, names: &Names) -> bool {
+    days.values().all(|of| {
+        let mut programs = of.programs.keys().filter(|id| **id != NO_PROGRAM);
+        programs.all(|id| names.programs.contains_key(id))
+            && of.nets.keys().all(|id| names.nets.contains_key(id))
+    })
+}
+
+/// Whether what is about to be written would be taken when it is read: each file by itself, and with the names there are
+/// then. What is not must not take the place of what is.
+fn would_be_taken(index: &Index, files: &Files, names: &Names) -> Result<(), Bad> {
+    let bytes = index.bytes();
+    sound(bytes.len() as u64 <= LONGEST_INDEX && Index::read(&bytes)? == *index)?;
+    for (what, content) in files {
+        let Some(content) = content else { continue };
+        match what {
+            What::Names => sound(code::read_names(content)? == *names)?,
+            What::Recent | What::Days(_) => {
+                let days = code::read_days(content)?;
+                sound(are_named(&days, names))?;
+                if let What::Days(month) = what {
+                    is_month(&days, *month, &BTreeMap::new())?;
+                }
+            }
+            What::RecentKeys | What::Keys(_) => {
+                let days = code::read_keys(content)?;
+                if let What::Keys(month) = what {
+                    is_month(&days, *month, &BTreeMap::new())?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// No day is counted twice.
@@ -327,6 +352,19 @@ impl From<io::Error> for Refused {
     }
 }
 
+impl Refused {
+    /// Of a file that the index names.
+    fn of_part(e: io::Error) -> Refused {
+        match e.kind() {
+            ErrorKind::NotFound | ErrorKind::InvalidData => Refused::Changed,
+            _ => Refused::Failed(e),
+        }
+    }
+}
+
+/// New files. One without a content is not there any more.
+type Files = Vec<(What, Option<Vec<u8>>)>;
+
 /// The content that is written to.
 pub struct Set {
     folder: Folder,
@@ -340,6 +378,11 @@ pub struct Set {
     times: BTreeMap<String, SystemTime>,
     /// There may be files in the folder that are of no content any more.
     has_rest: bool,
+    /// Each index that may have taken the place of this one, though nobody could say so. Until it is known which is there, all
+    /// files stay. What was saved with it is still new to whoever wanted to save it, so the next one is made of this again.
+    unsure: Vec<Vec<u8>>,
+    /// The highest generation that was written, whatever came of it.
+    tried: u64,
 }
 
 /// What came of looking for it.
@@ -348,6 +391,8 @@ pub enum Found {
     /// There is none.
     Nothing,
     Bad(Bad),
+    /// It could not be put where it belongs now. It is whole as it was, and the next try may do it.
+    Failed(io::Error),
 }
 
 /// The content of a file that may be busy for a moment. None when there is no such file.
@@ -431,6 +476,7 @@ impl Set {
         };
         let mut set = Set {
             folder,
+            tried: whole.index.generation,
             index: whole.index,
             bytes,
             names: whole.names,
@@ -438,6 +484,7 @@ impl Set {
             recent_keys: whole.recent_keys,
             times: BTreeMap::new(),
             has_rest: true,
+            unsure: Vec::new(),
         };
         set.tidy();
         set.times = set.times_now().unwrap_or_default();
@@ -452,7 +499,14 @@ impl Set {
             meta,
             parts: Vec::new(),
         };
+        would_be_taken(&index, &Vec::new(), &Names::default())
+            .map_err(|_| ErrorKind::InvalidData)?;
         folder.stage(INDEX, &index.bytes())?.put_for_good()
+    }
+
+    /// The folder has another name now, and the same in it.
+    pub fn moved(&mut self, to: Folder) {
+        self.folder = to;
     }
 
     pub fn meta(&self) -> &Meta {
@@ -543,20 +597,22 @@ impl Set {
         change: impl FnOnce(&mut Meta),
     ) -> Result<(), Refused> {
         let held = self.is_as_left()?;
-        let generation = self.index.generation + 1;
+        let generation = self.next()?;
         let (mut recent, mut recent_keys) = (self.recent.clone(), self.recent_keys.clone());
         let months = sort_in(&mut recent, &news.days, Totals::add, |month| {
             self.load(What::Days(month), code::read_days)
-        })?;
+        })
+        .map_err(Refused::of_part)?;
         let none = BTreeMap::new();
         let keys = if with_keys { &news.keys } else { &none };
         let months_of_keys = sort_in(&mut recent_keys, keys, add_keys, |month| {
             self.load(What::Keys(month), code::read_keys)
-        })?;
+        })
+        .map_err(Refused::of_part)?;
         let mut names = self.names.clone();
         names.add(&news.names);
 
-        let mut files: Vec<(What, Option<Vec<u8>>)> = Vec::new();
+        let mut files = Files::new();
         if names != self.names {
             files.push((What::Names, Some(code::names(&names))));
         }
@@ -588,7 +644,7 @@ impl Set {
         let mut index = self.index.clone();
         index.generation = generation;
         change(&mut index.meta);
-        self.put(&held, index, &files)?;
+        self.put(&held, index, &files, &names)?;
         (self.names, self.recent, self.recent_keys) = (names, recent, recent_keys);
         Ok(())
     }
@@ -597,7 +653,7 @@ impl Set {
     pub fn convert(&mut self, copy: u64) -> Result<(), Refused> {
         let held = self.is_as_left()?;
         let damaged = || Refused::Failed(ErrorKind::InvalidData.into());
-        let mut files = Vec::new();
+        let mut files = Files::new();
         for part in &self.index.parts {
             let bytes = match part.what {
                 What::Names => code::names(&self.names),
@@ -613,7 +669,7 @@ impl Set {
         let before = look_in(&held).ok().flatten().ok_or_else(damaged)?.0.sum;
         let mut index = self.index.clone();
         index.version = VERSION;
-        index.generation += 1;
+        index.generation = self.next()?;
         index.meta.converted = Some(Converted {
             copy,
             days: BTreeSet::new(),
@@ -628,7 +684,14 @@ impl Set {
         if after.map_err(|_| damaged())?.sum != before {
             return Err(damaged());
         }
-        self.put(&held, index, &files)
+        let names = self.names.clone();
+        self.put(&held, index, &files, &names)
+    }
+
+    /// The generation of what is written next: none of its files has the name of one that there may be.
+    fn next(&self) -> io::Result<u64> {
+        let next = self.tried.checked_add(1);
+        next.ok_or(ErrorKind::InvalidData.into())
     }
 
     /// The new files, then the index in the place of the one before, then the old ones away.
@@ -636,10 +699,20 @@ impl Set {
         &mut self,
         held: &Folder,
         index: Index,
-        files: &[(What, Option<Vec<u8>>)],
+        files: &Files,
+        names: &Names,
     ) -> Result<(), Refused> {
+        // What goes is what was left there, and not what somebody put in its place, whatever time it has (AS-EDGE-207).
+        for (what, _) in files {
+            if let Some(part) = self.part(*what) {
+                is_left(held, part)?;
+            }
+        }
         let index = with_parts(index, files);
+        would_be_taken(&index, files, names)
+            .map_err(|_| Refused::Failed(ErrorKind::InvalidData.into()))?;
         let bytes = index.bytes();
+        self.tried = index.generation;
         let written = || -> io::Result<()> {
             for (what, content) in files {
                 if let Some(content) = content {
@@ -651,11 +724,20 @@ impl Set {
         // An error may come after it took its place.
         self.has_rest = true;
         if let Err(e) = written() {
-            if read(held, INDEX, LONGEST_INDEX) != Ok(Some(bytes.clone())) {
-                self.tidy();
-                return Err(e.into());
+            match read(held, INDEX, LONGEST_INDEX) {
+                Ok(Some(is)) if is == bytes => {}
+                Ok(Some(is)) if is == self.bytes => {
+                    self.unsure.clear();
+                    self.tidy();
+                    return Err(e.into());
+                }
+                _ => {
+                    self.unsure.push(bytes);
+                    return Err(e.into());
+                }
             }
         }
+        self.unsure.clear();
         (self.index, self.bytes) = (index, bytes);
         self.tidy();
         self.times = self.times_now().unwrap_or_default();
@@ -664,7 +746,7 @@ impl Set {
 
     /// Removes the files that are of no content any more. What does not go now is tried again the next time.
     fn tidy(&mut self) {
-        if !self.has_rest {
+        if !self.has_rest || !self.unsure.is_empty() {
             return;
         }
         let Ok(Some(held)) = self.folder.held() else {
@@ -702,7 +784,8 @@ impl Set {
             return Err(Refused::Failed(ErrorKind::PermissionDenied.into()));
         }
         match held.read(INDEX, LONGEST_INDEX) {
-            Ok(Content::Bytes(bytes)) if bytes == self.bytes => {}
+            Ok(Content::Bytes(bytes)) if bytes == self.bytes => self.unsure.clear(),
+            Ok(Content::Bytes(bytes)) if self.unsure.contains(&bytes) => self.unsure = vec![bytes],
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => return Err(Refused::Changed),
         }
@@ -714,10 +797,7 @@ impl Set {
             };
             // It may only have been touched.
             if self.times.get(&name) != Some(time) {
-                match held.read(&name, part.long)? {
-                    Content::Bytes(bytes) if code::check_of(&bytes) == Some(part.check) => {}
-                    _ => return Err(Refused::Changed),
-                }
+                is_left(&held, part)?;
             }
         }
         self.times = now;
@@ -726,7 +806,18 @@ impl Set {
     }
 }
 
-/// The index with these files in the place of those before. One without a content is not there any more.
+/// Whether a file has in it what the index says.
+fn is_left(held: &Folder, part: &Part) -> Result<(), Refused> {
+    match held
+        .read(&part.name(), part.long)
+        .map_err(Refused::of_part)?
+    {
+        Content::Bytes(bytes) if code::check_of(&bytes) == Some(part.check) => Ok(()),
+        _ => Err(Refused::Changed),
+    }
+}
+
+/// The index with these files in the place of those before.
 fn with_parts(mut index: Index, files: &[(What, Option<Vec<u8>>)]) -> Index {
     for (what, bytes) in files {
         index.parts.retain(|p| p.what != *what);

@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::windows::fs::OpenOptionsExt;
+use std::time::Duration;
 
 use super::code::{Bad, VERSION};
 use super::copy::{self, Copies, Failed, Why};
@@ -78,33 +79,54 @@ impl Place {
         Copies(self.folder.inner(COPIES))
     }
 
-    /// What there is. Nothing of it is changed unless it is whole: then what was left over goes, and what another was about to
-    /// take the place of takes it, as the person had agreed to that.
+    /// What there is. Nothing in it is changed unless it is whole: then what was left over goes.
     pub fn open(&self) -> Found {
-        let next = self.folder.inner(NEXT);
         match self.stats().held() {
             Ok(None) => {
-                if matches!(look_in(&next), Ok(Some(_))) && self.moves(NEXT, STATS).is_ok() {
-                    return Set::open(self.stats());
+                if let Err(e) = self.settle() {
+                    return Found::Failed(e);
                 }
-                // Not where nobody can say what it is.
-                let _ = self.clears(&next);
-                Found::Nothing
             }
-            Ok(Some(_)) => {
-                let found = Set::open(self.stats());
-                if matches!(found, Found::Set(_)) {
-                    let _ = self.clears(&next);
-                }
-                found
-            }
-            Err(_) => Found::Bad(Bad::Damaged),
+            Ok(Some(_)) => {}
+            Err(_) => return Found::Bad(Bad::Damaged),
         }
+        let found = Set::open(self.stats());
+        if matches!(found, Found::Set(_)) {
+            let _ = self.clears(&self.folder.inner(NEXT));
+        }
+        found
+    }
+
+    /// Where there is no content, what was about to take the place of one takes it: the person had agreed to that. It does so
+    /// whatever can be said of it, as there is no other, and from then on it is looked at as what there is. It has an index
+    /// only once all of it was written, so what has none is the rest of a try that never came that far.
+    fn settle(&self) -> io::Result<()> {
+        if self.stats().held()?.is_some() {
+            return Ok(());
+        }
+        let Some(next) = self.folder.inner(NEXT).held()? else {
+            return Ok(());
+        };
+        if set::read(&next, set::INDEX, set::LONGEST_INDEX) == Ok(None) {
+            return Ok(());
+        }
+        drop(next);
+        self.moves(NEXT, STATS)
     }
 
     fn moves(&self, from: &str, to: &str) -> io::Result<()> {
+        // Windows moves no folder in which another program has a file open, as some do for a moment.
+        const TRIES: u32 = 5;
         let held = self.folder.held()?.ok_or(ErrorKind::NotFound)?;
-        held.rename(from, to)
+        for n in 1.. {
+            match held.rename(from, to) {
+                Err(e) if n < TRIES && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                done => return done,
+            }
+        }
+        unreachable!("the last try returns")
     }
 
     /// Removes what this program has in one of its folders, and the folder.
@@ -127,8 +149,33 @@ impl Place {
         by: Option<u64>,
         meta: impl FnOnce(&mut Meta),
     ) -> Result<(Box<Set>, Option<String>), Failed> {
+        // One that only waits for its place is what there is.
+        self.settle()?;
         let next = self.folder.inner(NEXT);
         self.clears(&next)?;
+        let ready = self.prepare(&next, by, meta);
+        let done = ready.and_then(|set| Ok((set, self.keep()?)));
+        let (mut set, kept) = done.inspect_err(|_| drop(self.clears(&next)))?;
+        if let Err(e) = self.moves(NEXT, STATS) {
+            // Back where it was. If that fails too, the next start finds the new one.
+            let is_back = kept.is_none_or(|kept| self.moves(&kept, STATS).is_ok());
+            if is_back {
+                let _ = self.clears(&next);
+            }
+            return Err(e.into());
+        }
+        // It was looked at, and nothing that can fail comes after it took its place.
+        set.moved(self.stats());
+        Ok((set, kept))
+    }
+
+    /// Writes all of it beside what there is, and looks at it.
+    fn prepare(
+        &self,
+        next: &Folder,
+        by: Option<u64>,
+        meta: impl FnOnce(&mut Meta),
+    ) -> Result<Box<Set>, Failed> {
         let made = next.made()?;
         let sum = match by {
             Some(number) => self.copies().unpack(number, &made)?,
@@ -145,23 +192,11 @@ impl Place {
         if set.version() == VERSION {
             set.save(&Default::default(), false, meta).map_err(io_of)?;
         }
-        drop(set);
-        let whole = look_in(&next).map_err(Failed::Bad)?;
-        if whole.is_none_or(|(w, _)| w.sum != sum) {
+        let whole = look_in(next).map_err(Failed::Bad)?;
+        if whole.is_none_or(|(w, bytes)| w.sum != sum || bytes != set.index().1) {
             return Err(Failed::Bad(Bad::Damaged));
         }
-        let kept = self.keep()?;
-        if let Err(e) = self.moves(NEXT, STATS) {
-            // Back where it was. If that fails too, the next start finds the new one whole.
-            if let Some(kept) = &kept {
-                let _ = self.moves(kept, STATS);
-            }
-            return Err(e.into());
-        }
-        match Set::open(self.stats()) {
-            Found::Set(set) => Ok((set, kept)),
-            _ => Err(Failed::Bad(Bad::Damaged)),
-        }
+        Ok(set)
     }
 
     /// Gives what there is a name of its own.

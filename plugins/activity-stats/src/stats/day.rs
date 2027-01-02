@@ -219,6 +219,17 @@ pub struct Net {
     pub missed: Minutes,
 }
 
+impl Net {
+    fn add(&mut self, later: &Net) {
+        for (hour, flow) in &later.hours {
+            let to = self.hours.entry(*hour).or_default();
+            more(&mut to.down, flow.down);
+            more(&mut to.up, flow.up);
+        }
+        self.missed.add_all(&later.missed);
+    }
+}
+
 /// When the computer was turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Began {
@@ -284,13 +295,7 @@ impl Totals {
             self.programs.entry(*id).or_default().add(counts);
         }
         for (id, net) in &later.nets {
-            let to = self.nets.entry(*id).or_default();
-            for (hour, flow) in &net.hours {
-                let to = to.hours.entry(*hour).or_default();
-                more(&mut to.down, flow.down);
-                more(&mut to.up, flow.up);
-            }
-            to.missed.add_all(&net.missed);
+            self.nets.entry(*id).or_default().add(net);
         }
         for (to, more) in self.minutes.iter_mut().zip(&later.minutes) {
             to.add_all(more);
@@ -419,10 +424,12 @@ impl News {
                 day.programs.entry(id).or_default().add(&counts);
             }
             let was = std::mem::take(&mut day.nets);
-            day.nets = was
-                .into_iter()
-                .filter_map(|(id, net)| Some((*nets.get(&id)?, net)))
-                .collect();
+            for (id, net) in was {
+                // Two that were the same but for their number are one.
+                if let Some(id) = nets.get(&id) {
+                    day.nets.entry(*id).or_default().add(&net);
+                }
+            }
         }
         let of = |id: &Id| all.programs.get(id).cloned();
         self.names.programs = programs
@@ -448,19 +455,20 @@ fn renumber<'a, T: PartialEq>(
     used: impl Iterator<Item = &'a Id>,
 ) -> BTreeMap<Id, Id> {
     let mut next = to.last_key_value().map_or(NO_PROGRAM, |(id, _)| *id) + 1;
-    let mut numbers = BTreeMap::new();
+    let (mut numbers, mut new) = (BTreeMap::new(), Vec::new());
     for id in used {
         let Some(name) = names.get(id) else { continue };
-        numbers.entry(*id).or_insert_with(|| {
-            let known = to.iter().find(|(_, of)| *of == name);
-            known.map_or_else(
-                || {
-                    next += 1;
-                    next - 1
-                },
-                |(id, _)| *id,
-            )
-        });
+        if numbers.contains_key(id) {
+            continue;
+        }
+        let known = to.iter().map(|(id, of)| (*id, of));
+        let known = known.chain(new.iter().copied()).find(|(_, of)| *of == name);
+        let number = known.map_or(next, |(id, _)| id);
+        if known.is_none() {
+            new.push((next, name));
+            next += 1;
+        }
+        numbers.insert(*id, number);
     }
     numbers
 }
@@ -566,5 +574,35 @@ mod tests {
             news.names.programs,
             [(10, program("c")), (11, program("d"))].into()
         );
+    }
+
+    #[test]
+    fn two_that_become_one_are_added_up() {
+        let net = |hour, down, missed| {
+            let mut net = Net::default();
+            net.hours.insert(hour, Flow { down, up: 1 });
+            net.missed.add(missed, missed + 1);
+            net
+        };
+        let of = |ids: &[Id]| Names {
+            nets: ids.iter().map(|id| (*id, Interface::default())).collect(),
+            programs: ids.iter().map(|id| (*id, Program::default())).collect(),
+        };
+        for to in [of(&[7]), Names::default()] {
+            let mut news = News::default();
+            let day = news.days.entry(Day(1)).or_default();
+            day.nets = [(1, net(5, 10, 3)), (2, net(5, u64::MAX, 8))].into();
+            let keys = Counts::of(&[(Count::Keys, 2)]);
+            day.programs = [(1, keys), (2, keys)].into();
+            news.rebase(&of(&[1, 2]), &to);
+            let day = &news.days[&Day(1)];
+            let nets: Vec<_> = day.nets.values().collect();
+            let mut expected = net(5, u64::MAX, 3);
+            expected.hours.get_mut(&5).unwrap().up = 2;
+            expected.missed.add(8, 9);
+            assert_eq!(nets, [&expected]);
+            let keys: Vec<_> = day.programs.values().map(|c| c.get(Count::Keys)).collect();
+            assert_eq!(keys, [4]);
+        }
     }
 }
