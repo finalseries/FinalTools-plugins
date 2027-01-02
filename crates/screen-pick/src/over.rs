@@ -547,7 +547,6 @@ impl<'a> Over<'a> {
                         }
                         // That was nothing: it goes on.
                         self.goes(x, y);
-                        self.show();
                     } else {
                         self.pressed = Some(Instant::now());
                     }
@@ -558,7 +557,6 @@ impl<'a> Over<'a> {
                     // SAFETY: taken above.
                     let _ = unsafe { ReleaseCapture() };
                     self.goes(self.aim.x, self.aim.y);
-                    self.show();
                 }
                 WM_MOUSEWHEEL if self.aim.from.is_none() && self.pressed.is_none() => {
                     self.aim.turns((told.wParam.0 >> 16) as i16 > 0);

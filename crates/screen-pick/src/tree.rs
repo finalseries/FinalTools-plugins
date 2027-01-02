@@ -73,6 +73,9 @@ struct Seen<N> {
     facts: Facts,
     parent: Option<usize>,
     parts: Option<Vec<usize>>,
+    /// Those of its parts that are scrolled away or cannot be seen. They have no place, but what is in one can stick out of it
+    /// and be seen: a list whose heading is scrolled away can be in that heading.
+    out: Vec<usize>,
 }
 
 pub struct Tree<S: Source> {
@@ -82,6 +85,8 @@ pub struct Tree<S: Source> {
 
 /// So many questions for one point at most: a program with more layers than that is left at what was found.
 const QUESTIONS: usize = 96;
+/// Into so many that are scrolled away it is looked: a long page has thousands.
+const OUT: usize = 8;
 
 impl<S: Source> Tree<S> {
     pub fn new(source: S, window: S::Node, facts: Facts) -> Self {
@@ -90,6 +95,7 @@ impl<S: Source> Tree<S> {
             facts,
             parent: None,
             parts: None,
+            out: Vec::new(),
         };
         Tree {
             source,
@@ -123,7 +129,7 @@ impl<S: Source> Tree<S> {
         while let Some(one) = open.pop() {
             let one = &self.all[one];
             match &one.parts {
-                Some(parts) if !parts.is_empty() => {
+                Some(parts) if !parts.is_empty() || !one.out.is_empty() => {
                     let same = |rect: Rect| rect == place || rect.is_empty();
                     open.extend(parts.iter().filter(|p| same(self.all[**p].facts.rect)));
                 }
@@ -142,8 +148,26 @@ impl<S: Source> Tree<S> {
     pub fn at(&mut self, x: i32, y: i32, going: impl Fn() -> bool) -> Option<Vec<usize>> {
         let mut best = 0;
         let mut open = vec![0];
-        let mut asked = 0;
-        while let Some(one) = open.pop() {
+        let (mut asked, mut looked) = (0, None);
+        // Only where there is nothing else is it looked for in those that are scrolled away.
+        let (mut out, mut left) = (Vec::new(), OUT);
+        loop {
+            let one = match open.pop() {
+                Some(one) => one,
+                None => {
+                    if looked != Some(best) {
+                        looked = Some(best);
+                        out.clone_from(&self.all[best].out);
+                    }
+                    match out.pop() {
+                        Some(one) if left > 0 => {
+                            left -= 1;
+                            one
+                        }
+                        _ => break,
+                    }
+                }
+            };
             let parts = match &self.all[one].parts {
                 Some(parts) => parts.clone(),
                 None if asked == QUESTIONS => continue,
@@ -177,22 +201,25 @@ impl<S: Source> Tree<S> {
             return Vec::new();
         };
         let window = self.all[0].facts.rect;
-        let mut parts = Vec::with_capacity(said.len());
+        let (mut parts, mut out) = (Vec::with_capacity(said.len()), Vec::new());
         for (node, mut facts) in said {
             let whole = facts.rect;
             facts.rect = whole.within(&window);
-            // What is scrolled out of the window, and all in it.
             if facts.away || (facts.rect.is_empty() && !whole.is_empty()) {
-                continue;
+                facts.rect = Rect::default();
+                out.push(self.all.len());
+            } else {
+                parts.push(self.all.len());
             }
-            parts.push(self.all.len());
             self.all.push(Seen {
                 node,
                 facts,
                 parent: Some(one),
                 parts: None,
+                out: Vec::new(),
             });
         }
+        self.all[one].out = out;
         self.all[one].parts = Some(parts.clone());
         parts
     }
@@ -209,7 +236,9 @@ impl<S: Source> Tree<S> {
     ) -> Vec<String> {
         let mut texts: Vec<String> = Vec::new();
         let (mut open, mut left) = (vec![of], most);
-        while let Some(one) = open.pop() {
+        // What is in those that are scrolled away comes last.
+        let (mut out, mut opened) = (Vec::new(), 0);
+        while let Some(one) = open.pop().or_else(|| out.pop()) {
             let facts = &self.all[one].facts;
             let part = facts.rect.within(place);
             if !facts.rect.is_empty() && part.is_empty() {
@@ -240,6 +269,9 @@ impl<S: Source> Tree<S> {
                 None => continue,
             };
             open.extend(parts.into_iter().rev());
+            let more = OUT.saturating_sub(opened);
+            opened += self.all[one].out.len().min(more);
+            out.extend(self.all[one].out.iter().take(more));
         }
         texts
     }
@@ -382,7 +414,41 @@ mod tests {
         let levels = tree.at(150, 950, || true).unwrap();
         assert_eq!(names(&tree, &levels), ["window", "long"]);
         assert_eq!(tree.facts(levels[1]).rect.bottom, 1000);
-        assert_eq!(tree.known(), 2);
+        // Nor is it asked about.
+        assert_eq!(tree.source().asked, [0, 3]);
+    }
+
+    /// As a music player has it: the songs are in the heading over them, and that is scrolled away.
+    #[test]
+    fn what_sticks_out_of_one_that_is_scrolled_away_is_found() {
+        let mut heading = facts(0, -900, 900, -100, "heading");
+        heading.away = true;
+        let mut title = facts(0, -900, 900, -800, "title");
+        title.away = true;
+        let all = [
+            (0, 1, facts(0, 100, 900, 1000, "")),
+            (1, 2, heading),
+            (2, 3, title),
+            (2, 4, facts(0, 100, 900, 1000, "songs")),
+            (4, 5, facts(0, 200, 900, 250, "Blue")),
+        ];
+        let mut tree = app(&all);
+        let levels = tree.at(50, 220, || true).unwrap();
+        assert_eq!(names(&tree, &levels), ["window", "songs", "Blue"]);
+        let place = tree.facts(0).rect;
+        let texts = app(&all).texts(0, &place, 1_000, |_| true, || true);
+        assert_eq!(texts, ["window", "songs", "Blue"]);
+
+        // Of a page that is long there is an end to it.
+        let mut long: Vec<_> = (1..500)
+            .map(|n| (0, n, facts(0, 2000, 900, 2100, "")))
+            .collect();
+        long.push((0, 500, facts(0, 0, 900, 900, "text")));
+        let mut tree = app(&long);
+        tree.at(950, 950, || true).unwrap();
+        assert_eq!(tree.source().asked.len(), 1 + OUT);
+        assert_eq!(tree.at(50, 50, || true).unwrap().len(), 2);
+        assert_eq!(tree.source().asked.len(), 2 + OUT);
     }
 
     #[test]
