@@ -3,7 +3,10 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{answered, by_status, field, Refusal, Said, Turn};
+use std::borrow::Cow;
+
+use super::{answered, by_status, field, said_of, Refusal, Said, Turn};
+use crate::shot::Shot;
 
 pub const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 /// The shape of Google's request and answer this module knows.
@@ -28,38 +31,53 @@ struct Request<'a> {
 #[serde(untagged)]
 enum Input<'a> {
     Message {
-        content: [Text<'a>; 1],
+        content: Vec<Part<'a>>,
         r#type: &'static str,
     },
     Step(&'a Value),
 }
 
 #[derive(Serialize)]
-struct Text<'a> {
-    text: &'a str,
-    r#type: &'static str,
+#[serde(untagged)]
+enum Part<'a> {
+    Picture {
+        data: &'a str,
+        mime_type: &'static str,
+        r#type: &'static str,
+    },
+    Text {
+        text: Cow<'a, str>,
+        r#type: &'static str,
+    },
 }
 
-fn message<'a>(kind: &'static str, text: &'a str) -> Input<'a> {
+fn message<'a>(kind: &'static str, (text, picture): (Cow<'a, str>, Option<&'a str>)) -> Input<'a> {
+    let picture = picture.map(|data| Part::Picture {
+        data,
+        mime_type: "image/png",
+        r#type: "image",
+    });
+    let text = Part::Text {
+        text,
+        r#type: "text",
+    };
     Input::Message {
-        content: [Text {
-            text,
-            r#type: "text",
-        }],
+        content: picture.into_iter().chain([text]).collect(),
         r#type: kind,
     }
 }
 
-pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+pub fn request(model: &str, turns: &[Turn], question: &str, shot: Option<&Shot>) -> Vec<u8> {
     let mut input = Vec::with_capacity(2 * turns.len() + 1);
     for turn in turns {
-        input.push(message("user_input", &turn.question));
+        let asked = said_of(&turn.question, turn.shot.as_deref(), turn.pictured);
+        input.push(message("user_input", asked));
         match turn.steps_for(model) {
             Some(steps) => input.extend(steps.iter().map(Input::Step)),
-            None => input.push(message("model_output", &turn.answer)),
+            None => input.push(message("model_output", (turn.answer.as_str().into(), None))),
         }
     }
-    input.push(message("user_input", question));
+    input.push(message("user_input", said_of(question, shot, false)));
     serde_json::to_vec(&Request {
         input,
         model,

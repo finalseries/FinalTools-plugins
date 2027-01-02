@@ -6,12 +6,17 @@ mod anthropic;
 mod google;
 mod responses;
 
+pub use anthropic::parts;
+
 use ft_plugin_guest::core::protocol::Header;
 use lang::{tr, trf};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::sync::Arc;
 
+use crate::shot::{Asked, Shot};
 use crate::who::Who;
 use lang::Spoken;
 
@@ -23,6 +28,12 @@ pub struct Turn {
     /// The answer was cut short.
     pub cut: bool,
     pub model: String,
+    /// What was pointed at for it. That was on the screen for a moment, and is not kept.
+    #[serde(skip)]
+    pub shot: Option<Arc<Shot>>,
+    /// Something was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pictured: bool,
     /// What the model did, as the service sent it: it is to have its own thoughts back with the next question.
     #[serde(skip)]
     steps: Vec<Value>,
@@ -36,8 +47,16 @@ impl Turn {
             answer,
             cut: false,
             model,
+            shot: None,
+            pictured: false,
             steps: Vec::new(),
         }
+    }
+
+    /// The same, asked with what `asked` was asked with.
+    pub fn about(mut self, asked: &Asked) -> Turn {
+        (self.shot, self.pictured) = (asked.shot.clone(), asked.pictured);
+        self
     }
 
     /// Leaves the words alone: the thoughts are good only for the account they were made with.
@@ -130,18 +149,62 @@ enum Steps {
     InputItems,
 }
 
+/// What is said for a turn whose picture is not there any more.
+pub const UNSEEN: &str = "(I pointed at a part of my screen here. You cannot see it now.)\n";
+
+/// The words of a question, and the picture that goes with them.
+fn said_of<'a>(
+    question: &'a str,
+    shot: Option<&'a Shot>,
+    pictured: bool,
+) -> (Cow<'a, str>, Option<&'a str>) {
+    match shot {
+        Some(shot) => (shot.asked(question).into(), Some(shot.coded())),
+        None if pictured => (format!("{UNSEEN}{question}").into(), None),
+        None => (question.into(), None),
+    }
+}
+
+/// What the person said: a text, or a picture and a text.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Content<'a> {
+    Text(Cow<'a, str>),
+    Parts([Value; 2]),
+}
+
 struct History<'a> {
     model: &'a str,
     turns: &'a [Turn],
     question: &'a str,
+    shot: Option<&'a Shot>,
     steps: Steps,
+}
+
+impl History<'_> {
+    fn content<'a>(
+        &self,
+        question: &'a str,
+        shot: Option<&'a Shot>,
+        pictured: bool,
+    ) -> Content<'a> {
+        let (text, picture) = said_of(question, shot, pictured);
+        let Some(picture) = picture else {
+            return Content::Text(text);
+        };
+        Content::Parts(match self.steps {
+            Steps::AssistantContent => anthropic::parts(&text, picture),
+            Steps::InputItems => responses::parts(&text, picture),
+        })
+    }
 }
 
 impl Serialize for History<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
         for turn in self.turns {
-            seq.serialize_element(&message("user", &turn.question))?;
+            let asked = self.content(&turn.question, turn.shot.as_deref(), turn.pictured);
+            seq.serialize_element(&message("user", asked))?;
             match (turn.steps_for(self.model), &self.steps) {
                 (None, _) => seq.serialize_element(&message("assistant", &turn.answer))?,
                 (Some(steps), Steps::AssistantContent) => {
@@ -154,17 +217,24 @@ impl Serialize for History<'_> {
                 }
             }
         }
-        seq.serialize_element(&message("user", self.question))?;
+        let asked = self.content(self.question, self.shot, false);
+        seq.serialize_element(&message("user", asked))?;
         seq.end()
     }
 }
 
 /// The body that asks `question` after `turns`. The service is asked to keep nothing, so all that was said goes along.
-pub fn request(who: Who, model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+pub fn request(
+    who: Who,
+    model: &str,
+    turns: &[Turn],
+    question: &str,
+    shot: Option<&Shot>,
+) -> Vec<u8> {
     match who {
-        Who::Gemini => google::request(model, turns, question),
-        Who::Claude => anthropic::request(model, turns, question),
-        Who::ChatGpt | Who::Grok => responses::request(model, turns, question),
+        Who::Gemini => google::request(model, turns, question, shot),
+        Who::Claude => anthropic::request(model, turns, question, shot),
+        Who::ChatGpt | Who::Grok => responses::request(model, turns, question, shot),
     }
 }
 
@@ -210,6 +280,8 @@ pub fn answer(
             answer: text,
             cut,
             model: model.into(),
+            shot: None,
+            pictured: false,
             steps,
         }),
     }

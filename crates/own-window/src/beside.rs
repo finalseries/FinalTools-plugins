@@ -2,9 +2,6 @@
 //! process of its own, which FinalTools does not end. There is one at most. While it is there it has an event with a name,
 //! and the panel sets that when it has something for it.
 
-use std::ffi::OsString;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,16 +13,20 @@ use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::{outlive, Remote};
 use lang::tr;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent,
-    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-use windows_core::{HSTRING, PWSTR};
+use windows_core::HSTRING;
+
+#[path = "../../../shared/again.rs"]
+mod again;
+use again::host;
+
+/// Brings FinalTools' input window up, as starting it a second time does. Whether it was started.
+pub fn summon(host: &Path, place: &Place) -> bool {
+    again::summon(host, &place.folder)
+}
 
 /// A plug-in's folder, with the plug-in's id.
 #[derive(Clone, Debug)]
@@ -195,7 +196,7 @@ pub fn leave(place: &Place, remote: Remote, stay: Arc<AtomicBool>) -> bool {
 fn start(place: &Place) -> std::io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg(WINDOW).arg(&place.folder);
-    command.arg(host().unwrap_or_default());
+    command.arg(host().map(|(_, program)| program).unwrap_or_default());
     command.env(lang::VARIABLE, lang::tag());
     // Its working folder is held open for as long as it runs: not one that the store or a removal wants to move.
     command.current_dir(std::env::temp_dir());
@@ -203,52 +204,6 @@ fn start(place: &Place) -> std::io::Result<()> {
     // SAFETY: takes no pointer.
     let _ = unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
-}
-
-/// FinalTools' program: the one that started this one.
-fn host() -> Option<PathBuf> {
-    // SAFETY: the list says how long each entry is, which lives through the calls, and each handle is closed when it is
-    // dropped. At most `length` characters are written to `path`.
-    unsafe {
-        let all = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
-        let mut one = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut there = Process32FirstW(all.0, &mut one).is_ok();
-        while there && one.th32ProcessID != std::process::id() {
-            there = Process32NextW(all.0, &mut one).is_ok();
-        }
-        let parent = there.then_some(one.th32ParentProcessID)?;
-        let parent = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent).ok()?);
-        let mut path = [0u16; 1024];
-        let mut length = path.len() as u32;
-        let to = PWSTR(path.as_mut_ptr());
-        QueryFullProcessImageNameW(parent.0, PROCESS_NAME_WIN32, to, &mut length).ok()?;
-        Some(OsString::from_wide(&path[..length as usize]).into())
-    }
-}
-
-/// Brings FinalTools' input window up, as starting it a second time does. Whether it was started.
-pub fn summon(host: &Path, place: &Place) -> bool {
-    if !host.is_file() {
-        return false;
-    }
-    let mut command = Command::new(host);
-    // The plug-in's folder is in `plugin-data` in FinalTools' own. Told of the one it uses anyway it would take
-    // itself for a run for work on it.
-    let data = place.folder.parent().and_then(Path::parent);
-    let usual = std::env::var_os("LOCALAPPDATA")
-        .map(|local| Path::new(&local).join("FinalTools").join("launcher"));
-    if let Some(data) = data.filter(|d| Some(*d) != usual.as_deref()) {
-        command.arg("--data-dir").arg(data);
-    }
-    let Ok(child) = command.spawn() else {
-        return false;
-    };
-    // SAFETY: takes no pointer.
-    let _ = unsafe { AllowSetForegroundWindow(child.id()) };
-    true
 }
 
 #[cfg(test)]
@@ -311,7 +266,7 @@ mod tests {
 
     #[test]
     fn the_program_that_started_this_one_is_found() {
-        assert!(host().is_some_and(|h| h.is_file()));
+        assert!(host().is_some_and(|(_, program)| program.is_file()));
         assert!(!summon(Path::new("Z:\\none.exe"), &new()));
     }
 }

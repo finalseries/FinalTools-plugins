@@ -1,9 +1,10 @@
 //! Anthropic's Messages API.
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn};
+use crate::shot::Shot;
 
 pub const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 /// The shape of the request and the answer this module knows.
@@ -31,13 +32,23 @@ struct Request<'a> {
     output_config: OutputConfig,
 }
 
-pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+/// Claude Code takes the same.
+pub fn parts(text: &str, picture: &str) -> [Value; 2] {
+    let source = json!({"type": "base64", "media_type": "image/png", "data": picture});
+    [
+        json!({"type": "image", "source": source}),
+        json!({"type": "text", "text": text}),
+    ]
+}
+
+pub fn request(model: &str, turns: &[Turn], question: &str, shot: Option<&Shot>) -> Vec<u8> {
     serde_json::to_vec(&Request {
         max_tokens: MAX_TOKENS,
         messages: History {
             model,
             turns,
             question,
+            shot,
             steps: Steps::AssistantContent,
         },
         model,

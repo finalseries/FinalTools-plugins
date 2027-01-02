@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::Turn;
 use crate::cli::Offer;
+use crate::shot::Asked;
 use crate::who::Who;
 use lang::Spoken;
 
@@ -77,20 +78,24 @@ pub struct Open {
     why: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     why_en: String,
+    /// It was about something on the screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pictured: bool,
 }
 
 impl Open {
-    pub fn new(question: String, why: Spoken) -> Open {
+    pub fn new(asked: Asked, why: Spoken) -> Open {
         let Spoken { zh, en } = why;
         Open {
-            question,
+            question: asked.text,
+            pictured: asked.pictured,
             why: zh,
             why_en: en,
         }
     }
 
     /// The question, and why there is no answer. Of what an earlier version kept, English has only that there is none.
-    pub fn read(self) -> (String, Spoken) {
+    pub fn read(self) -> (Asked, Spoken) {
         let known = [super::LEFT, super::STOPPED];
         let en = if !self.why_en.is_empty() {
             self.why_en
@@ -101,7 +106,12 @@ impl Open {
         } else {
             self.why.clone()
         };
-        (self.question, Spoken { zh: self.why, en })
+        let asked = Asked {
+            text: self.question,
+            shot: None,
+            pictured: self.pictured,
+        };
+        (asked, Spoken { zh: self.why, en })
     }
 }
 
@@ -294,7 +304,10 @@ mod tests {
                 who: Who::Claude,
                 at: id,
                 turns: Vec::new(),
-                open: Some(Open::new("a".into(), said(&"x".repeat(45 << 10)))),
+                open: Some(Open::new(
+                    String::from("a").into(),
+                    said(&"x".repeat(45 << 10)),
+                )),
             });
         }
         let size = kept.record().len();
@@ -390,7 +403,7 @@ mod tests {
         assert_eq!(kept.talks.len(), 2);
         assert_eq!(kept.talks[1].id, 1);
 
-        past.open = Some(Open::new("c".into(), said("no")));
+        past.open = Some(Open::new(String::from("c").into(), said("no")));
         kept.remember(past.clone());
         assert_eq!(kept.talks.len(), 2);
         assert_eq!(kept.talks[0].turns, past.turns[3..]);
@@ -428,7 +441,7 @@ mod tests {
         let mut asked = past(132, WORDS - 1);
         kept.remember(asked.clone());
         assert_eq!(kept.talks[0].turns.len(), 1);
-        asked.open = Some(Open::new("c".into(), said("")));
+        asked.open = Some(Open::new(String::from("c").into(), said("")));
         kept.remember(asked);
         assert_eq!((kept.talks[0].id, kept.talks[0].first()), (132, "c"));
         assert_eq!(Kept::read(&kept.record()), Some(kept));

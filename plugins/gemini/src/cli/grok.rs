@@ -64,10 +64,14 @@ impl Tongue for Grok {
         vec![call(1, "initialize", first)]
     }
 
-    fn ask(&mut self, question: &str) -> Value {
+    fn ask(&mut self, question: &str, picture: Option<&str>) -> Value {
         self.words = Words::default();
         self.asked += 1;
-        let prompt = json!([{"type": "text", "text": question}]);
+        let mut prompt = vec![json!({"type": "text", "text": question})];
+        if let Some(picture) = picture {
+            let picture = json!({"type": "image", "mimeType": "image/png", "data": picture});
+            prompt.insert(0, picture);
+        }
         let params = json!({"sessionId": self.session, "prompt": prompt});
         call(9 + self.asked, "session/prompt", params)
     }

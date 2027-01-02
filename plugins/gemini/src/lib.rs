@@ -16,6 +16,7 @@ mod cli;
 mod offer;
 mod panel;
 mod route;
+mod shot;
 mod who;
 
 #[cfg(windows)]
@@ -23,11 +24,17 @@ mod who;
 mod win;
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
+#[path = "../../../shared/again.rs"]
+mod again;
+
+#[cfg(windows)]
 pub use plugin::Ask;
 
 #[cfg(windows)]
 mod plugin {
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,9 +46,9 @@ mod plugin {
     use crate::app::{send, Why};
     use crate::cli::{self, Live, Wish};
     use crate::offer::offer;
-    use crate::panel::{Desktop, Left, Panel, Place, Question};
+    use crate::panel::{Desktop, Left, Panel, Place, Pointing, Question};
     use crate::who::Who;
-    use crate::win;
+    use crate::{again, win};
 
     struct Windows {
         panel: Weak<Mutex<Panel>>,
@@ -67,6 +74,31 @@ mod plugin {
                 panel.is_some_and(|p| lock(&p).told(number, told))
             };
             cli::start(program.unwrap_or_default(), self.folder.clone(), wish, tell)
+        }
+
+        /// FinalTools' windows make room for what is under them, and come back with what was pointed at.
+        fn point(&self, number: u32) -> Pointing {
+            let pointing = Pointing::default();
+            let stop = Arc::clone(&pointing.0);
+            let (panel, folder) = (self.panel.clone(), self.folder.clone());
+            std::thread::spawn(move || {
+                let host = again::host();
+                if let Some((process, _)) = &host {
+                    screen_pick::uncover(*process);
+                }
+                let picked = screen_pick::pick(&stop);
+                // A panel that is closed wants nothing, and is not to come back.
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(panel) = panel.upgrade() {
+                    lock(&panel).pointed(number, picked);
+                    if let Some((_, program)) = &host {
+                        again::summon(program, &folder);
+                    }
+                }
+            });
+            pointing
         }
 
         fn copy(&self, text: &str) -> bool {
