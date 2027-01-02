@@ -75,6 +75,7 @@ LANG_CRATE=volume cargo test -q -p lang --test every_text
 
 | id | 中文 | 英文 |
 | --- | --- | --- |
+| activity-stats | 活动统计 | Activity Stats |
 | aiquota | AI 额度 | AI Usage |
 | convert | 格式转换 | File Converter |
 | currency | 汇率换算 | Currency |

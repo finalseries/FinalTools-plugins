@@ -1,0 +1,511 @@
+use super::*;
+use crate::status::Appearance;
+
+#[derive(Default)]
+struct Fake {
+    clock: i64,
+    no_icon: bool,
+    no_window: bool,
+    face: Option<Face>,
+    started: Vec<Hello>,
+    said: Vec<ToWindow>,
+    killed: usize,
+    told: Vec<Notice>,
+    jobs: Vec<(File, u64, String, bool, bool)>,
+    asked: Vec<bool>,
+    opened: usize,
+    closed: usize,
+}
+
+impl Hands for Fake {
+    fn starts(&mut self, _: u64, hello: Hello) -> bool {
+        self.started.push(hello);
+        !self.no_window
+    }
+    fn says(&mut self, what: ToWindow) {
+        self.said.push(what);
+    }
+    fn kills(&mut self) {
+        self.killed += 1;
+    }
+    fn icon(&mut self, face: Option<Face>) -> bool {
+        self.face = face.filter(|_| !self.no_icon);
+        face.is_none() || !self.no_icon
+    }
+    fn tells(&mut self, notice: Notice) -> bool {
+        self.told.push(notice);
+        true
+    }
+    fn writes(&mut self, job: Job) {
+        let text = String::from_utf8(job.bytes).unwrap();
+        self.jobs
+            .push((job.file, job.number, text, job.sets_aside, job.installs));
+    }
+    fn clock(&self) -> i64 {
+        self.clock
+    }
+    fn stay(&mut self, on: bool) {
+        self.asked.push(on);
+    }
+    fn opened(&mut self) {
+        self.opened += 1;
+    }
+    fn closed(&mut self) {
+        self.closed += 1;
+    }
+}
+
+fn kept(state: State) -> Kept {
+    Kept {
+        consent: Read::Value(Consent {
+            state,
+            told_staying: true,
+            asked_to_stay: true,
+        }),
+        settings: Read::None,
+        run: Read::Value(Run {
+            ended: Some(EndedBy::Person),
+            ..Run::default()
+        }),
+        installed: true,
+    }
+}
+
+fn new_one() -> Kept {
+    Kept {
+        consent: Read::None,
+        settings: Read::None,
+        run: Read::None,
+        installed: false,
+    }
+}
+
+struct Trial {
+    life: Life<Fake>,
+    at: Instant,
+}
+
+impl Trial {
+    fn with(hands: Fake, kept: Kept, stays: Option<bool>, is_kept: bool) -> Trial {
+        let at = Instant::now();
+        let login = Some("now".to_owned());
+        let life = Life::new(hands, kept, stays, login, is_kept, at);
+        Trial { life, at }
+    }
+
+    /// With its window.
+    fn open(kept: Kept, stays: Option<bool>) -> Trial {
+        let mut trial = Trial::with(Fake::default(), kept, stays, false);
+        trial.take(Event::Open);
+        trial
+    }
+
+    /// Without one, as FinalTools starts it with itself.
+    fn kept(kept: Kept) -> Trial {
+        Trial::with(Fake::default(), kept, Some(true), true)
+    }
+
+    fn take(&mut self, event: Event) {
+        self.life.take(event, self.at);
+    }
+
+    fn says(&mut self, what: ToResident) {
+        let number = self.life.windows;
+        self.take(Event::Window(number, what));
+    }
+
+    /// The person closes the window.
+    fn closes(&mut self) {
+        self.says(ToResident::Closes);
+        self.take(Event::Gone(self.life.windows));
+    }
+
+    fn passes(&mut self, time: Duration) {
+        let until = self.at + time;
+        while let Some(due) = self.life.due().filter(|d| *d <= until) {
+            self.life.hands.clock += (due - self.at).as_millis() as i64;
+            self.at = due;
+            self.life.wait(due);
+        }
+        self.life.hands.clock += (until - self.at).as_millis() as i64;
+        self.at = until;
+    }
+
+    /// The last of each file is kept, or not.
+    fn written(&mut self, done: Result<(), Failure>) {
+        for file in File::ALL {
+            let last = self.life.hands.jobs.iter().rfind(|j| j.0 == file);
+            if let Some(number) = last.map(|j| j.1) {
+                self.take(Event::Written(file, number, done));
+            }
+        }
+    }
+
+    fn last(&self, file: File) -> serde_json::Value {
+        let last = self.life.hands.jobs.iter().rfind(|j| j.0 == file).unwrap();
+        serde_json::from_str(&last.2).unwrap()
+    }
+
+    fn state(&self) -> State {
+        self.life.now().state
+    }
+
+    fn face(&self) -> (State, bool) {
+        let face = self.life.hands.face.expect("there is an icon");
+        (face.state, face.attention)
+    }
+}
+
+#[test]
+fn nothing_is_recorded_before_the_person_agrees() {
+    let mut trial = Trial::open(new_one(), Some(false));
+    assert!(trial.life.hands.started[0].now.welcome);
+    assert_eq!(trial.face(), (State::NotStarted, false));
+    assert!(trial.life.hands.jobs.iter().all(|j| j.0 == File::Run));
+    trial.says(ToResident::NotNow);
+    assert!(!trial.life.now().welcome);
+    assert_eq!(trial.state(), State::NotStarted);
+    let last = trial.life.hands.jobs.iter().rfind(|j| j.0 == File::State);
+    assert!(last.unwrap().4, "it is not asked again");
+    assert!(trial.life.hands.asked.is_empty(), "C4");
+    // Without having agreed it does not stay.
+    trial.closes();
+    assert!(trial.life.is_over());
+    assert_eq!(trial.last(File::Run)["ended"], "Person");
+    assert_eq!(trial.life.hands.face, None);
+}
+
+#[test]
+fn to_close_the_first_page_is_an_answer_and_to_break_down_is_none() {
+    let mut trial = Trial::open(new_one(), Some(false));
+    trial.closes();
+    assert!(!trial.life.now().welcome && trial.life.is_over());
+    assert_eq!(trial.last(File::State)["state"], "NotStarted");
+    let mut trial = Trial::open(new_one(), Some(false));
+    trial.take(Event::Gone(1));
+    assert!(trial.life.now().welcome && trial.life.is_over());
+    assert_eq!(trial.last(File::Run)["ended"], serde_json::Value::Null);
+}
+
+#[test]
+fn who_agrees_has_it_recorded_and_it_stays() {
+    let mut trial = Trial::open(new_one(), Some(false));
+    trial.says(ToResident::Start { with_host: true });
+    assert_eq!(trial.face(), (State::Recording, false));
+    assert_eq!(trial.last(File::Settings)["with_host"], true);
+    assert_eq!(trial.life.hands.asked, [true]);
+    assert!(trial.life.now().asks);
+    // Closed before FinalTools has answered: it waits for that.
+    trial.closes();
+    assert!(!trial.life.is_over());
+    trial.take(Event::Stays(true));
+    assert!(!trial.life.is_over() && !trial.life.now().asks);
+    assert_eq!(trial.life.hands.told, [Notice::GoesOn]);
+    assert_eq!(trial.life.hands.closed, 1);
+    // Only the first time (AS-REQ-106).
+    trial.take(Event::Icon(Press::Open));
+    trial.closes();
+    assert_eq!(trial.life.hands.told.len(), 1);
+    assert_eq!(trial.last(File::State)["told_staying"], true);
+}
+
+#[test]
+fn a_finaltools_that_does_not_answer_is_not_waited_for() {
+    let mut trial = Trial::open(new_one(), Some(false));
+    trial.says(ToResident::Start { with_host: false });
+    trial.closes();
+    trial.passes(ANSWER);
+    assert!(trial.life.is_over());
+}
+
+#[test]
+fn what_the_person_turned_off_in_finaltools_is_not_turned_on_by_itself() {
+    let mut trial = Trial::open(kept(State::Paused), Some(false));
+    trial.says(ToResident::Continue);
+    assert!(trial.life.hands.asked.is_empty());
+    trial.says(ToResident::Stay);
+    assert_eq!(trial.life.hands.asked, [true]);
+    trial.take(Event::Stays(true));
+    assert!(trial.life.now().outlives_window());
+    // Turned off while there is no window.
+    trial.closes();
+    assert!(!trial.life.is_over());
+    trial.take(Event::Stays(false));
+    assert!(trial.life.is_over());
+}
+
+#[test]
+fn what_is_paused_stays_so_until_the_person_goes_on() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.says(ToResident::Pause);
+    assert_eq!(trial.face(), (State::Paused, false));
+    assert_eq!(trial.last(File::State)["state"], "Paused");
+    assert_eq!(trial.last(File::Run)["recorded"], false);
+    for event in [
+        Event::Open,
+        Event::Again,
+        Event::Language,
+        Event::Taskbar,
+        Event::Input(false),
+        Event::Input(true),
+        Event::Stays(true),
+    ] {
+        trial.take(event);
+        assert_eq!(trial.state(), State::Paused);
+    }
+    trial.passes(Duration::from_secs(3 * 24 * 3600));
+    assert_eq!(trial.state(), State::Paused);
+    let again = Trial::kept(kept(State::Paused));
+    assert_eq!(again.face(), (State::Paused, false));
+    trial.says(ToResident::Continue);
+    assert_eq!(trial.state(), State::Recording);
+}
+
+/// AS-EDGE-110
+#[test]
+fn a_state_that_cannot_be_read_is_paused_until_the_person_decides() {
+    for consent in [Read::Unread, Read::None] {
+        let is_there = consent == Read::Unread;
+        let mut trial = Trial::kept(Kept {
+            consent,
+            ..kept(State::Recording)
+        });
+        assert_eq!(trial.face(), (State::Paused, true));
+        let told = [Notice::Problem(Problem::StateUnread)];
+        assert_eq!(trial.life.hands.told, told);
+        assert!(!trial.life.hands.jobs.iter().any(|j| j.0 == File::State));
+        trial.take(Event::Icon(Press::Switch(State::Recording)));
+        assert_eq!(trial.face(), (State::Recording, false));
+        let job = trial.life.hands.jobs.iter().rfind(|j| j.0 == File::State);
+        assert_eq!(job.unwrap().3, is_there, "what was there is put aside");
+        trial.written(Ok(()));
+        trial.take(Event::Icon(Press::Switch(State::Paused)));
+        let job = trial.life.hands.jobs.iter().rfind(|j| j.0 == File::State);
+        assert!(!job.unwrap().3, "and only that");
+    }
+}
+
+/// AS-EDGE-111
+#[test]
+fn a_pause_that_cannot_be_kept_counts_at_once_and_is_tried_again() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.written(Ok(()));
+    trial.says(ToResident::Pause);
+    trial.written(Err(Failure::Full));
+    assert_eq!(trial.face(), (State::Paused, true));
+    assert_eq!(
+        trial.life.now().problems,
+        [Problem::StateNotSaved, Problem::NotSaved]
+    );
+    let before = trial.life.hands.jobs.len();
+    trial.passes(RETRY);
+    assert_eq!(trial.life.hands.jobs.len(), before + 2);
+    // An answer to what was written before says nothing of it.
+    trial.take(Event::Written(File::State, 1, Ok(())));
+    assert_eq!(trial.face(), (State::Paused, true));
+    trial.written(Ok(()));
+    assert_eq!(trial.face(), (State::Paused, false));
+    assert!(trial.life.now().problems.is_empty());
+}
+
+/// AS-REQ-114
+#[test]
+fn the_person_is_told_of_a_problem_once_a_day() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    let fails = |trial: &mut Trial, n: u64| {
+        for _ in 0..n {
+            trial.passes(RETRY);
+            trial.written(Err(Failure::Full));
+        }
+    };
+    trial.written(Err(Failure::Full));
+    let told = Notice::Problem(Problem::NotSaved);
+    assert_eq!(trial.life.hands.told, [told]);
+    fails(&mut trial, 60);
+    assert_eq!(trial.life.hands.told, [told]);
+    // Ended and started once more, it is the same problem.
+    let run = trial.life.run.clone();
+    let mut again = Trial::with(
+        Fake {
+            clock: trial.life.hands.clock,
+            ..Fake::default()
+        },
+        Kept {
+            run: Read::Value(run),
+            ..kept(State::Recording)
+        },
+        Some(true),
+        true,
+    );
+    again.life.run.told = vec![(Problem::NotSaved, again.life.hands.clock)];
+    again.written(Err(Failure::Full));
+    assert!(again.life.hands.told.is_empty());
+    fails(&mut trial, 24 * 360);
+    assert_eq!(trial.life.hands.told, [told, told]);
+    // Once it is over and comes again it is a new one.
+    trial.written(Ok(()));
+    assert_eq!(trial.face(), (State::Recording, false));
+    trial.passes(BEAT);
+    trial.written(Err(Failure::Denied));
+    assert_eq!(trial.life.hands.told.len(), 3);
+}
+
+#[test]
+fn without_anything_to_record_from_it_says_so() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.take(Event::Input(false));
+    assert_eq!(trial.face(), (State::Unable, true));
+    assert_eq!(trial.last(File::Run)["recorded"], false);
+    // What the person wants is still that.
+    trial.take(Event::Icon(Press::Switch(switch(State::Unable))));
+    assert_eq!(trial.face(), (State::Paused, true));
+    trial.take(Event::Icon(Press::Switch(State::Recording)));
+    assert_eq!(trial.state(), State::Unable);
+    assert_eq!(trial.last(File::State)["state"], "Recording");
+    trial.take(Event::Input(true));
+    assert_eq!(trial.face(), (State::Recording, false));
+}
+
+/// AS-EDGE-107
+#[test]
+fn with_no_icon_the_window_takes_its_place() {
+    let hands = Fake {
+        no_icon: true,
+        ..Fake::default()
+    };
+    let mut trial = Trial::with(hands, kept(State::Recording), Some(true), true);
+    trial.passes(Duration::from_secs(29));
+    assert!(trial.life.hands.started.is_empty());
+    trial.passes(Duration::from_secs(1));
+    let hello = trial.life.hands.started.last().unwrap();
+    assert!(hello.behind && hello.now.problems == [Problem::NoIcon]);
+    // The taskbar comes back.
+    trial.life.hands.no_icon = false;
+    trial.take(Event::Taskbar);
+    assert_eq!(trial.face(), (State::Recording, false));
+    trial.closes();
+    assert!(!trial.life.is_over());
+    assert_eq!(trial.life.hands.started.len(), 1);
+}
+
+#[test]
+fn a_window_that_breaks_down_with_no_icon_is_not_started_for_ever() {
+    let hands = Fake {
+        no_icon: true,
+        ..Fake::default()
+    };
+    let mut trial = Trial::with(hands, kept(State::Recording), Some(true), true);
+    trial.passes(REFUSED);
+    trial.take(Event::Gone(1));
+    assert!(trial.life.is_over());
+    assert_eq!(trial.last(File::Run)["ended"], serde_json::Value::Null);
+}
+
+#[test]
+fn it_ends_without_a_question_and_in_time() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.says(ToResident::End);
+    assert_eq!(trial.last(File::Run)["ended"], "Person");
+    assert_eq!(trial.life.hands.said.last(), Some(&ToWindow::Quit));
+    assert!(!trial.life.is_over());
+    // Nothing brings it back.
+    trial.take(Event::Again);
+    trial.says(ToResident::Pause);
+    assert_eq!(trial.state(), State::Recording);
+    // FinalTools ends it meanwhile, and gives less time.
+    trial.take(Event::Quit);
+    assert_eq!(trial.last(File::Run)["ended"], "Person");
+    trial.passes(QUITS);
+    assert!(trial.life.is_over());
+    assert_eq!(trial.life.hands.killed, 1);
+
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.take(Event::Quit);
+    assert!(trial.life.is_over());
+    assert_eq!(trial.last(File::Run)["ended"], "Host");
+}
+
+#[test]
+fn the_end_of_the_session_is_none_that_is_told_of() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    trial.life.session(true);
+    assert_eq!(trial.last(File::Run)["ended"], "Session");
+    trial.life.session(false);
+    assert_eq!(trial.last(File::Run)["ended"], serde_json::Value::Null);
+}
+
+/// AS-REQ-129
+#[test]
+fn what_was_broken_off_is_told_with_what_may_be_missing() {
+    let run = Run {
+        login: Some("now".into()),
+        alive: 120_000,
+        ended: None,
+        recorded: true,
+        told: Vec::new(),
+    };
+    let hands = || Fake {
+        clock: 500_000,
+        ..Fake::default()
+    };
+    let of = |run| Kept {
+        run,
+        ..kept(State::Recording)
+    };
+    let mut trial = Trial::with(hands(), of(Read::Value(run)), Some(true), true);
+    let broken = trial.life.now().broken.unwrap();
+    assert_eq!((broken.from, broken.to), (Some(120_000), 500_000));
+    assert!(broken.recorded);
+    // To the minute, and no more than that is written.
+    assert_eq!(trial.last(File::Run)["alive"], 480_000);
+    trial.take(Event::Open);
+    trial.says(ToResident::Read);
+    assert_eq!(trial.life.now().broken, None);
+    let trial = Trial::with(hands(), of(Read::Unread), Some(true), true);
+    assert_eq!(trial.life.now().broken.unwrap().from, None);
+    let trial = Trial::with(hands(), new_one(), Some(true), false);
+    assert_eq!(trial.life.now().broken, None);
+}
+
+#[test]
+fn how_far_it_got_is_written_every_minute() {
+    let mut trial = Trial::kept(kept(State::Recording));
+    let before = trial.life.hands.jobs.len();
+    trial.passes(Duration::from_secs(600));
+    assert_eq!(trial.life.hands.jobs.len(), before + 10);
+    assert_eq!(trial.last(File::Run)["alive"], 600_000);
+}
+
+#[test]
+fn a_window_that_closed_as_it_was_called_comes_again() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.take(Event::Again);
+    trial.closes();
+    assert_eq!(trial.life.hands.started.len(), 2);
+    trial.take(Event::Again);
+    trial.says(ToResident::Shown(2));
+    trial.closes();
+    assert_eq!(trial.life.hands.started.len(), 2);
+}
+
+#[test]
+fn settings_that_cannot_be_read_are_as_at_the_first_and_recording_goes_on() {
+    let mut trial = Trial::kept(Kept {
+        settings: Read::Unread,
+        ..kept(State::Recording)
+    });
+    assert_eq!(trial.face(), (State::Recording, false));
+    assert_eq!(trial.life.now().problems, [Problem::SettingsUnread]);
+    trial.take(Event::Open);
+    trial.says(ToResident::Appearance(Appearance::Dark));
+    let job = trial
+        .life
+        .hands
+        .jobs
+        .iter()
+        .rfind(|j| j.0 == File::Settings);
+    assert!(job.unwrap().3);
+    trial.written(Ok(()));
+    assert!(trial.life.now().problems.is_empty());
+    assert_eq!(trial.last(File::Settings)["appearance"], "Dark");
+}

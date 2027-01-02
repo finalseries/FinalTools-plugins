@@ -1,0 +1,733 @@
+//! The whole program of a build for tests, as the person and FinalTools have it (AS-REQ-101 to 143 and the edges beside them).
+//! What is kept is in a folder of each test's own, and what is to fail does because of a file there (src/trial.rs).
+//!
+//! These run on a desktop without a taskbar as well. `AS_EXE` is another program to try than the one built for this.
+#![cfg(all(windows, feature = "trial"))]
+
+mod person;
+
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use activity_stats::status::State;
+use activity_stats::words::{self, Word};
+use ft_plugin_run::host::Action;
+use ft_plugin_run::Run;
+use person::unseen::*;
+use person::{
+    pause, picture, private_working_set, processor_time, unseen_window, until, window_process,
+    windows, Person, Place, LONG,
+};
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+fn exe() -> PathBuf {
+    let own = env!("CARGO_BIN_EXE_activity-stats-plugin");
+    std::env::var_os("AS_EXE").map_or_else(|| own.into(), PathBuf::from)
+}
+
+fn seconds(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// Those that say how long something takes are not beside each other.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is(state: State) -> String {
+    let state = words::of_state(state).text();
+    words::STATE_IS.with(&[&state]).to_string()
+}
+
+fn kept(place: &Place, name: &str) -> String {
+    let all = place.read(name).unwrap_or_default();
+    String::from_utf8(all).unwrap()
+}
+
+fn waits_for_kept(place: &Place, name: &str, words: &str) {
+    until(words, seconds(5), || {
+        kept(place, name).contains(words).then_some(())
+    });
+}
+
+fn recording(name: &str) -> (Place, Person) {
+    let place = Place::new(name);
+    place.has_agreed("Recording");
+    let person = place.open(&exe(), Some(true));
+    person.waits_for(&is(State::Recording), LONG);
+    (place, person)
+}
+
+/// What a message box of this program says. It is pressed away.
+fn told_and_closed(run: Run, words: Word) {
+    let process = run.pid();
+    let window = until("the message", LONG, || windows(process).first().copied());
+    let person = Person::beside(run, window);
+    let text = words.text();
+    let first = text.split('\n').next().unwrap();
+    person.waits_for(first, LONG);
+    person.post(WM_CLOSE, 0, 0);
+    is_gone_in(process, seconds(5));
+}
+
+/// AS-REQ-103, 106: nothing before the person agrees, and then it goes on without its window.
+#[test]
+fn nothing_is_recorded_before_the_person_agrees() {
+    let place = Place::new("first");
+    let mut person = place.open(&exe(), Some(false));
+    person.waits_for(&words::WELCOME.text(), LONG);
+    person.waits_for(&is(State::NotStarted), LONG);
+    for what in [
+        words::RECORDS_KEYS,
+        words::NEVER_TEXT,
+        words::NOT_YET,
+        words::HOW_TO_STOP_WHAT,
+    ] {
+        assert!(person.finds(&what.text()), "{}", what.text());
+    }
+    assert_eq!(kept(&place, "state.json"), "");
+    person.presses(words::START);
+    assert!(answers(person.run()), "FinalTools is asked to keep it");
+    person.waits_for(&is(State::Recording), LONG);
+    waits_for_kept(&place, "state.json", "\"Recording\"");
+    person.waits_without(&words::WILL_STOP.text(), LONG);
+    let resident = person.resident;
+    let mut run = person.leaves();
+    run.wait(seconds(3), |a| *a == Action::Close);
+    is_in_the_background(resident);
+    // They are told of that once (AS-REQ-106).
+    let goes_on = |place: &Place| {
+        let told = place.said("told.txt");
+        told.iter().filter(|t| *t == "GoesOn").count()
+    };
+    until("what it says", seconds(5), || {
+        (goes_on(&place) == 1).then_some(())
+    });
+    presses_icon(resident);
+    let run = Person::at(run).leaves();
+    is_in_the_background(resident);
+    pause(300);
+    assert_eq!(goes_on(&place), 1);
+    drop(run);
+}
+
+/// AS-REQ-104: whoever closes the first page has said no, and nothing is left running.
+#[test]
+fn to_close_the_first_page_is_no() {
+    let place = Place::new("closed");
+    let person = place.open(&exe(), Some(true));
+    person.waits_for(&words::WELCOME.text(), LONG);
+    let took = person.closes();
+    assert!(took < seconds(5), "{took:?}");
+    assert!(kept(&place, "state.json").contains("\"NotStarted\""));
+    // They are not asked again, and can begin at any time.
+    let person = place.open(&exe(), Some(true));
+    person.waits_for(&words::NOT_STARTED_WHAT.text(), LONG);
+    assert!(!person.finds(&words::WELCOME_WHAT.text()));
+    person.presses(words::START);
+    person.waits_for(&is(State::Recording), LONG);
+}
+
+/// AS-REQ-110 to 112, AS-SAFE-08: paused from either place within a second, and for good.
+#[test]
+fn what_is_paused_stays_paused() {
+    let (place, person) = recording("paused");
+    let resident = person.resident;
+    let began = Instant::now();
+    chooses(resident, 1);
+    person.waits_for(&is(State::Paused), seconds(5));
+    println!("paused after {:?}, with the menu", began.elapsed());
+    person.waits_to_hear(&is(State::Paused), seconds(5));
+    chooses(resident, 1);
+    person.waits_for(&is(State::Recording), seconds(5));
+    let began = Instant::now();
+    person.presses(words::PAUSE);
+    person.waits_for(&is(State::Paused), seconds(1));
+    println!("paused after {:?}", began.elapsed());
+    waits_for_kept(&place, "state.json", "\"Paused\"");
+    // Ended in each way there is, and started again.
+    kills(resident);
+    is_gone_in(person.pid, seconds(5));
+    drop(person);
+    for n in 0..3 {
+        let mut person = place.open(&exe(), Some(true));
+        person.waits_for(&is(State::Paused), LONG);
+        pause(500);
+        assert!(person.finds(&is(State::Paused)));
+        let resident = person.resident;
+        match n {
+            0 => quits(person.run(), resident),
+            1 => person.presses(words::END),
+            _ => kills(resident),
+        }
+        is_gone_in(resident, seconds(5));
+    }
+    assert!(kept(&place, "state.json").contains("\"Paused\""));
+}
+
+/// AS-REQ-105, AS-EDGE-103: twenty starts within five seconds are one program with one window.
+#[test]
+fn twenty_starts_are_one_window() {
+    let (place, mut person) = recording("twenty");
+    let (resident, own) = (person.resident, person.pid);
+    let began = Instant::now();
+    let others: Vec<_> = (0..20)
+        .map(|_| {
+            let mut run = place.launch(&exe(), Some(true));
+            let _ = run.offer(|h| h.open(None), seconds(5));
+            run
+        })
+        .collect();
+    println!("twenty starts in {:?}", began.elapsed());
+    for run in &others {
+        is_gone_in(run.pid(), seconds(10));
+    }
+    assert_eq!(windows(resident), [person.window]);
+    assert_eq!(window_process(resident), Some(own));
+    assert!(person.finds(&is(State::Recording)));
+    quits(person.run(), resident);
+}
+
+/// AS-EDGE-110: it is paused until the person says, and what could not be read is kept.
+#[test]
+fn what_cannot_be_read_is_taken_for_paused() {
+    for (n, bad) in [
+        &b"{\"version\":1,\"sta"[..],
+        b"",
+        b"{\"version\":99,\"state\":\"Recording\"}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let place = Place::new(&format!("unread-{n}"));
+        place.has_agreed("Recording");
+        place.put("state.json", bad);
+        let person = place.open(&exe(), Some(true));
+        person.waits_for(&words::STATE_UNREAD.text(), LONG);
+        person.waits_for(&is(State::Paused), LONG);
+        assert_eq!(kept(&place, "state.json").as_bytes(), *bad);
+        person.presses(words::KEEP_PAUSED);
+        person.waits_without(&words::STATE_UNREAD.text(), LONG);
+        waits_for_kept(&place, "state.json", "\"Paused\"");
+        assert_eq!(kept(&place, "unread-1-state.json").as_bytes(), *bad);
+        drop(person);
+    }
+    // Another program has it all the while.
+    let place = Place::new("unread-busy");
+    place.has_agreed("Recording");
+    place.wish("state-unread");
+    let person = place.open(&exe(), Some(true));
+    person.waits_for(&words::STATE_UNREAD.text(), LONG);
+    person.waits_for(&is(State::Paused), LONG);
+}
+
+/// AS-EDGE-111, AS-REQ-114: it is so at once, the person is told once, and it is tried again until it is kept.
+#[test]
+fn what_cannot_be_kept_is_told_and_tried_again() {
+    let (place, person) = recording("full");
+    place.wish("save-fails");
+    let began = Instant::now();
+    person.presses(words::PAUSE);
+    person.waits_for(&is(State::Paused), seconds(1));
+    person.waits_for(&words::STATE_NOT_SAVED.text(), seconds(10));
+    println!("told after {:?}", began.elapsed());
+    let told = || place.said("told.txt");
+    until("what it says", seconds(10), || {
+        told()
+            .contains(&"Problem(StateNotSaved)".to_owned())
+            .then_some(())
+    });
+    pause(12_000);
+    let all = told();
+    let of = |what: &str| all.iter().filter(|t| t.contains(what)).count();
+    assert_eq!(of("StateNotSaved"), 1, "{all:?}");
+    assert!(kept(&place, "state.json").contains("\"Recording\""));
+    assert!(place
+        .said("icon.txt")
+        .iter()
+        .any(|i| i.contains("attention: true")));
+    place.unwish("save-fails");
+    person.waits_without(&words::STATE_NOT_SAVED.text(), seconds(12));
+    assert!(kept(&place, "state.json").contains("\"Paused\""));
+}
+
+/// AS-REQ-114, AS-SAFE-08: it says so, goes on by itself, and never where the person has paused it meanwhile.
+#[test]
+fn without_anything_to_record_from_it_says_so_and_goes_on_later() {
+    let (place, person) = recording("no-input");
+    place.wish("no-input");
+    person.waits_for(&is(State::Unable), seconds(10));
+    person.waits_for(&words::NO_INPUT.text(), seconds(10));
+    place.unwish("no-input");
+    person.waits_for(&is(State::Recording), seconds(10));
+    place.wish("no-input");
+    person.waits_for(&is(State::Unable), seconds(10));
+    person.presses(words::PAUSE);
+    person.waits_for(&is(State::Paused), seconds(1));
+    place.unwish("no-input");
+    person.waits_without(&words::NO_INPUT.text(), seconds(10));
+    pause(1000);
+    assert!(person.finds(&is(State::Paused)));
+}
+
+/// AS-REQ-129: what ended by force is told once, and the window alone ends nothing else.
+#[test]
+fn an_end_by_force_is_told_the_next_time() {
+    let (place, mut person) = recording("forced");
+    let resident = person.resident;
+    waits_for_kept(&place, "run.json", "\"recorded\": true");
+    kills(person.pid);
+    is_gone_in(person.pid, seconds(5));
+    pause(1500);
+    is_in_the_background(resident);
+    presses_icon(resident);
+    let run = person.takes_run();
+    let person = Person::at(run);
+    assert!(!person.finds("2027"), "nothing is told of the window alone");
+    kills(resident);
+    is_gone_in(person.pid, seconds(5));
+    drop(person);
+    let mut person = place.open(&exe(), Some(true));
+    let told = words::ENDED_BADLY.with(&["|", "|"]);
+    let first = told.split('|').next().unwrap().to_owned();
+    person.waits_for(&first, LONG);
+    person.presses(words::DISMISS);
+    person.waits_without(&first, LONG);
+    let resident = person.resident;
+    quits(person.run(), resident);
+    drop(person);
+    let person = place.open(&exe(), Some(true));
+    pause(300);
+    assert!(!person.finds(&first));
+}
+
+/// AS-EDGE-101, 104: it says why, and has touched nothing.
+#[test]
+fn it_does_not_run_where_it_must_not() {
+    for (wish, words) in [
+        ("administrator", words::ELEVATED),
+        ("rights-unknown", words::RIGHTS_UNKNOWN),
+    ] {
+        let place = Place::new(wish);
+        place.wish(wish);
+        let mut run = place.launch(&exe(), Some(true));
+        let _ = run.offer(|h| h.open(None), Duration::from_millis(300));
+        told_and_closed(run, words);
+        assert!(!place.data("").exists(), "{wish}");
+    }
+    let place = Place::new("old");
+    place.wish("old-windows");
+    let mut run = place.launch(&exe(), Some(true));
+    let _ = run.offer(|h| h.open(None), Duration::from_millis(300));
+    let process = run.pid();
+    until("the message", LONG, || windows(process).first().copied());
+    assert!(!place.data("").exists());
+}
+
+/// AS-REQ-107, C3: all of it is gone in time, from wherever that is asked for.
+#[test]
+fn it_ends_in_time() {
+    let _alone = alone();
+    for way in [
+        "menu",
+        "window",
+        "FinalTools",
+        "FinalTools without a window",
+    ] {
+        let (place, mut person) = recording("ends");
+        let (resident, own) = (person.resident, person.pid);
+        let began = Instant::now();
+        match way {
+            "menu" => chooses(resident, 2),
+            "window" => person.presses(words::END),
+            "FinalTools" => quits(person.run(), resident),
+            _ => {
+                let mut run = person.leaves();
+                is_in_the_background(resident);
+                quits(&mut run, resident);
+            }
+        }
+        is_gone_in(resident, seconds(5));
+        is_gone_in(own, seconds(5));
+        println!("{way}: {:?}", began.elapsed());
+        let by = if way.starts_with("FinalTools") {
+            "\"Host\""
+        } else {
+            "\"Person\""
+        };
+        assert!(kept(&place, "run.json").contains(by), "{way}");
+    }
+}
+
+/// AS-EDGE-108: Windows asks, and the process may be gone as soon as it has answered.
+#[test]
+fn the_end_of_the_session_is_kept() {
+    let (place, person) = recording("session");
+    let window = unseen_window(person.resident);
+    let asks = |message| {
+        let (w, l) = (WPARAM(0), LPARAM(0));
+        // SAFETY: a message without pointers.
+        unsafe { SendMessageTimeoutW(window, message, w, l, SMTO_NORMAL, 5000, None) };
+    };
+    asks(WM_QUERYENDSESSION);
+    assert!(kept(&place, "run.json").contains("\"Session\""));
+    // It was called off: it goes on, and what is broken off now is told.
+    asks(WM_ENDSESSION);
+    waits_for_kept(&place, "run.json", "null");
+    assert!(person.finds(&is(State::Recording)));
+}
+
+/// AS-REQ-108, C2: FinalTools starts it with itself. It stays only where the person has said so, and has no window.
+#[test]
+fn it_starts_with_finaltools_only_where_that_was_chosen() {
+    let goes = |place: &Place| {
+        let run = place.launch(&exe(), Some(true));
+        let process = run.pid();
+        let end = Instant::now() + seconds(6);
+        while is_there(process) {
+            assert!(windows(process).is_empty(), "nobody asked for a window");
+            assert!(Instant::now() < end, "it is still there");
+            pause(20);
+        }
+    };
+    let place = Place::new("with-host");
+    goes(&place);
+    assert!(!place.data("").exists());
+    // Agreed, but not chosen.
+    place.has_agreed("Recording");
+    goes(&place);
+    place.put(
+        "settings.json",
+        br#"{"version":1,"appearance":"System","with_host":true}"#,
+    );
+    for state in ["Recording", "Paused"] {
+        place.has_agreed(state);
+        let mut run = place.launch(&exe(), Some(true));
+        let process = run.pid();
+        pause(2500);
+        is_in_the_background(process);
+        waits_for_kept(&place, "run.json", "null");
+        quits(&mut run, process);
+    }
+    // FinalTools was started once more in the same sign-in, as by its update: what was running goes on.
+    place.put(
+        "settings.json",
+        br#"{"version":1,"appearance":"System","with_host":false}"#,
+    );
+    let run = place.launch(&exe(), Some(true));
+    let process = run.pid();
+    pause(2500);
+    is_in_the_background(process);
+    // The person ends it, and it does not come back with the next one.
+    chooses(process, 2);
+    is_gone_in(process, seconds(5));
+    drop(run);
+    goes(&place);
+    // Nor what ran in another sign-in.
+    let mut person = place.open(&exe(), Some(true));
+    let resident = person.resident;
+    quits(person.run(), resident);
+    place.wish_with("login", "another");
+    goes(&place);
+}
+
+/// AS-REQ-128: one page that breaks leaves the others and the recording alone.
+#[test]
+fn a_page_that_breaks_breaks_nothing_else() {
+    let (place, person) = recording("breaks");
+    person.presses(words::SETTINGS);
+    person.waits_for(&words::LOG_WHAT.text(), LONG);
+    place.wish("page-fails");
+    person.presses(words::ABOUT);
+    let failed = words::PAGE_FAILED.with(&[&words::ABOUT.text()]);
+    person.waits_for(&failed, LONG);
+    assert!(person.finds(&is(State::Recording)));
+    place.unwish("page-fails");
+    person.presses(words::PRIVACY);
+    person.waits_for(&words::WHO_CAN_READ_WHAT.text(), LONG);
+    person.presses(words::ABOUT);
+    person.waits_for(&failed, LONG);
+    person.presses(words::RETRY);
+    person.waits_for(&words::RIGHTS_WHAT.text(), LONG);
+}
+
+/// AS-REQ-125 to 127, AS-SAFE-03, 05, 09: 10 MB at most, cleared on request, and nothing in it that anybody typed or has.
+#[test]
+fn the_log_is_short_and_says_nothing_of_the_person() {
+    let (place, person) = recording("log");
+    place.wish("clipboard");
+    place.wish_with("breaks", "a-secret-7f3a9c52");
+    until("the mistakes", LONG, || {
+        (!place.said("breaks-done.txt").is_empty()).then_some(())
+    });
+    place.wish("flood");
+    until("20 MB", seconds(60), || {
+        (!place.said("flood-done.txt").is_empty()).then_some(())
+    });
+    let logs = || -> Vec<PathBuf> {
+        let all = place.all_files().into_iter();
+        all.filter(|f| f.parent().unwrap().ends_with("log"))
+            .collect()
+    };
+    until("the last of it", seconds(60), || {
+        let last = logs().into_iter().max()?;
+        let text = std::fs::read_to_string(last).ok()?;
+        text.contains("trial n=79999 ").then_some(())
+    });
+    let size: u64 = logs().iter().map(|f| f.metadata().unwrap().len()).sum();
+    println!("{size} bytes of log");
+    assert!(size > 7_000_000 && size <= 10_000_000, "{size}");
+    for file in place.all_files() {
+        let text = std::fs::read(&file).unwrap();
+        let text = String::from_utf8_lossy(&text).to_lowercase();
+        for name in ["USERNAME", "COMPUTERNAME"] {
+            let name = std::env::var(name).unwrap().to_lowercase();
+            assert!(!text.contains(&name), "{}", file.display());
+        }
+        assert!(!text.contains("7f3a9c52"), "{}", file.display());
+    }
+    person.presses(words::SETTINGS);
+    person.presses(words::INFO_COPY);
+    person.waits_for(&words::INFO_ASK.text(), LONG);
+    let shown = person.things();
+    let shown = shown.iter().find(|t| t.name == *words::INFO_TEXT.text());
+    let shown = shown.unwrap().value.clone();
+    assert!(place.said("copied.txt").is_empty());
+    person.answers(words::INFO_ASK, words::COPY);
+    person.waits_for(&words::INFO_COPIED.text(), LONG);
+    let lines: Vec<_> = shown.lines().map(str::to_owned).collect();
+    assert_eq!(place.said("copied.txt"), lines);
+
+    person.presses(words::LOG_CLEAR);
+    person.answers(words::LOG_ASK, words::CANCEL);
+    assert!(!logs().is_empty());
+    person.presses(words::LOG_CLEAR);
+    person.answers(words::LOG_ASK, words::LOG_CONFIRM);
+    person.waits_for(&words::LOG_CLEARED.text(), LONG);
+    let size: u64 = logs().iter().map(|f| f.metadata().unwrap().len()).sum();
+    assert!(size < 2000, "{size}");
+    assert!(kept(&place, "state.json").contains("\"Recording\""));
+}
+
+/// AS-REQ-134, AS-EDGE-113: what is kept and what is not, and that it asks again when it comes back.
+#[test]
+fn the_data_goes_or_stays_as_the_person_says() {
+    let place = Place::new("removal");
+    place.has_agreed("Recording");
+    let asks = || {
+        let mut run = place.launch(&exe(), None);
+        run.tell(|h| h.removing());
+        let person = Person::at(run);
+        person.waits_for(&words::REMOVE_DATA.text(), LONG);
+        pause(900);
+        person
+    };
+    let answer = |mut person: Person| {
+        let is_answer = |a: &Action| matches!(a, Action::Removal { .. });
+        let Action::Removal { go } = person.run().wait(LONG, is_answer) else {
+            unreachable!()
+        };
+        go
+    };
+    let person = asks();
+    person.presses(words::CANCEL);
+    assert!(!answer(person));
+    let person = asks();
+    person.presses(words::REMOVE);
+    assert!(answer(person));
+    assert!(kept(&place, "state.json").contains("\"Recording\""));
+    // Installed again with the data that stayed: it says what it records before it does.
+    place.is_installed_anew();
+    let person = place.open(&exe(), Some(true));
+    person.waits_for(&words::WELCOME.text(), LONG);
+    person.waits_for(&is(State::NotStarted), LONG);
+    person.closes();
+    place.put("notes.txt", b"somebody else's");
+
+    let person = asks();
+    person.presses(words::REMOVE_DELETE);
+    person.presses(words::REMOVE_GOES_ON);
+    person.waits_for(&words::REMOVE_SURE.text(), LONG);
+    pause(900);
+    assert!(place.data("state.json").exists());
+    person.presses(words::REMOVE_SURE_YES);
+    person.waits_for("notes.txt", LONG);
+    person.presses(words::DONE);
+    assert!(answer(person));
+    assert_eq!(place.names(), ["notes.txt"]);
+}
+
+/// AS-EDGE-106: the taskbar is made anew without the icons that were in it. That is not done here, as it closes each folder the
+/// person has open: the icon is taken away, and the program hears what Windows would say.
+#[test]
+fn the_icon_comes_back_with_the_taskbar() {
+    // SAFETY: the text is written here.
+    if unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_err() {
+        return println!("there is no taskbar on this desktop");
+    }
+    let (_place, person) = recording("taskbar");
+    let window = unseen_window(person.resident);
+    let is_shown = || {
+        let icon = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: window,
+            uID: 1,
+            ..Default::default()
+        };
+        // SAFETY: the structure says its length and outlives the call.
+        unsafe { Shell_NotifyIconGetRect(&icon) }.is_ok()
+    };
+    until("the icon", LONG, || is_shown().then_some(()));
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        ..Default::default()
+    };
+    // SAFETY: the structure says its length and outlives the call; the text is written here, and the message has no pointers.
+    unsafe {
+        assert!(Shell_NotifyIconW(NIM_DELETE, &data).as_bool());
+        assert!(!is_shown());
+        let made = RegisterWindowMessageW(w!("TaskbarCreated"));
+        PostMessageW(Some(window), made, WPARAM(0), LPARAM(0)).unwrap();
+    }
+    let began = Instant::now();
+    until("the icon again", seconds(10), || is_shown().then_some(()));
+    println!("the icon came back after {:?}", began.elapsed());
+    assert!(person.finds(&is(State::Recording)));
+}
+
+/// AS-EDGE-107, AS-SAFE-17: without an icon the window takes its place after half a minute, and closing it ends nothing.
+#[test]
+fn without_an_icon_there_is_a_window() {
+    let place = Place::new("no-icon");
+    place.has_agreed("Recording");
+    place.wish("icon-fails");
+    let person = place.open(&exe(), Some(true));
+    let resident = person.resident;
+    let run = person.leaves();
+    is_in_the_background(resident);
+    let began = Instant::now();
+    until("the window", seconds(45), || {
+        windows(resident).first().copied()
+    });
+    println!("the window came {:?} after the other went", began.elapsed());
+    let person = Person::at(run);
+    person.waits_for(&words::NO_ICON.text(), LONG);
+    person.post(WM_CLOSE, 0, 0);
+    // SAFETY: a call by value.
+    let is_small = || unsafe { IsIconic(person.window) }.as_bool();
+    until("it is only small", seconds(5), || is_small().then_some(()));
+    assert!(is_there(resident) && person.is_there());
+    place.unwish("icon-fails");
+}
+
+/// Twenty of them in a row, which says how long a person waits (AS-REQ-102). `AS_EXE` is to be a release build for that.
+#[test]
+#[ignore = "for a release build, by itself"]
+fn how_long_a_start_takes() {
+    let (place, mut person) = recording("starts");
+    let resident = person.resident;
+    quits(person.run(), resident);
+    drop(person);
+    let mut all = Vec::new();
+    for n in 1..=21 {
+        let began = activity_stats::trial::now();
+        let mut person = place.open(&exe(), Some(true));
+        let ready = until("ready", LONG, || place.said("ready.txt").get(n).cloned());
+        all.push((ready.parse::<u128>().unwrap() - began) / 1000);
+        let resident = person.resident;
+        quits(person.run(), resident);
+    }
+    let first = all.remove(0);
+    all.sort();
+    println!("the first {first} ms, then {all:?}");
+    println!("half of them in {} ms, all in {} ms", all[10], all[19]);
+}
+
+/// What it needs without a window and with one (AS-REQ-130). `AS_SECONDS` is how long each is looked at.
+#[test]
+#[ignore = "for a release build, by itself"]
+fn what_it_needs() {
+    let (place, person) = recording("needs");
+    place.wish("quiet");
+    let long = std::env::var("AS_SECONDS").ok();
+    let long = seconds(long.and_then(|s| s.parse().ok()).unwrap_or(25));
+    let resident = person.resident;
+    let seats = std::thread::available_parallelism().unwrap().get() as f64;
+    let share = |before: Duration, after: Duration, began: Instant| {
+        (after - before).as_secs_f64() / began.elapsed().as_secs_f64() / seats * 100.
+    };
+    let own = person.pid;
+    let both = || processor_time(resident) + processor_time(own);
+    let (before, began) = (both(), Instant::now());
+    pause(long.as_millis() as u64);
+    println!(
+        "with a window: {:.3} %, {:.1} MB and {:.1} MB",
+        share(before, both(), began),
+        private_working_set(own),
+        private_working_set(resident),
+    );
+    let mut run = person.leaves();
+    is_in_the_background(resident);
+    let (before, began) = (processor_time(resident), Instant::now());
+    pause(long.as_millis() as u64);
+    println!(
+        "without one: {:.4} %, {:.1} MB",
+        share(before, processor_time(resident), began),
+        private_working_set(resident)
+    );
+    quits(&mut run, resident);
+}
+
+/// Pictures of every page in the folder `AS_PICTURES`, as Windows may be set.
+#[test]
+#[ignore = "makes pictures"]
+fn pictures() {
+    let to = PathBuf::from(std::env::var_os("AS_PICTURES").expect("a folder"));
+    for look in ["light", "dark", "contrast", "text-200", "pseudo"] {
+        let place = Place::new(&format!("pictures-{look}"));
+        place.wish("quiet");
+        if look != "light" {
+            place.wish(look);
+        }
+        let take = |person: &Person, name: &str| {
+            pause(350);
+            picture(person.window, &to.join(format!("{look}-{name}.bmp")));
+        };
+        let person = place.open(&exe(), Some(false));
+        take(&person, "welcome");
+        drop(person);
+        if look == "pseudo" {
+            continue;
+        }
+        place.has_agreed("Recording");
+        place.put("settings.json", b"broken");
+        let person = place.open(&exe(), Some(false));
+        take(&person, "overview");
+        for (page, name) in [
+            (words::SETTINGS, "settings"),
+            (words::PRIVACY, "privacy"),
+            (words::ABOUT, "about"),
+        ] {
+            person.presses(page);
+            take(&person, name);
+        }
+        person.presses(words::SETTINGS);
+        person.presses(words::INFO_COPY);
+        person.waits_for(&words::INFO_ASK.text(), LONG);
+        take(&person, "question");
+        drop(person);
+        let mut run = place.launch(&exe(), None);
+        run.tell(|h| h.removing());
+        let person = Person::at(run);
+        take(&person, "removal");
+    }
+}

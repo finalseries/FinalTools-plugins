@@ -1,6 +1,6 @@
-# 活动统计：M1 技术验证
+# 活动统计：M1 技术验证与验收
 
-日期：2027-01-02。做 `01` 之前先回答的四个问题。规格的适配见 [SPEC-ADAPTATIONS.md](../plugins/activity-stats/SPEC-ADAPTATIONS.md)。
+日期：2027-01-02。前半是做 `01` 之前先回答的四个问题，后半是[外壳的验收](#m1-外壳验收)。规格的适配见 [SPEC-ADAPTATIONS.md](../plugins/activity-stats/SPEC-ADAPTATIONS.md)。
 
 **环境**：Windows 11 组建 26300，20 个逻辑处理器，一个 2560×1440 的屏幕，一般权限。测试时别的程序正在编译，处理器接近满载，所以时间与处理器数字不是验收数据。
 
@@ -14,7 +14,7 @@
 | V2 | 8,000 Hz 鼠标的距离误差、交换左右键 | 做得到：误差 1% 以内，左右键不受交换影响。真的鼠标未执行 |
 | V3 | 键盘图逐键、表格逐格读屏 | 做得到：接口上每个键、每一格都单独读出。没有用讲述人实际听过 |
 | V4 | 登录后多久被带起 | 从登录算 30 秒做不到，已批准改为从 FinalTools 启动起算（C2） |
-| V4 | 自行结束后会不会被拉起 | 不会，依据是已有的验收记录 |
+| V4 | 自行结束后会不会被拉起 | 不会，依据是已有的验收记录。在真的 FinalTools 里用活动统计重做：**未执行** |
 | V4 | 卸载 FinalTools 时问不问插件的数据 | 不问，上架前要改宿主（C8） |
 
 ## V1 切换应用时的按键
@@ -81,6 +81,89 @@
 - 光是 Windows 开始处理这份清单，三次都已经超过 30 秒。插件就算有自己的启动项，也在同一份清单里，一样做不到。
 - FinalTools 启动之后多久带起插件，没有量：要重新启动正在使用的 FinalTools。
 
-**自行结束后。** `may_stay` 的说明写着崩溃后不会自己再启动（`vendor/ft-plugin-core/src/manifest.rs`）。系统监控在真的 FinalTools 里选「完全结束」之后可以接着移除（[M11 §3.1](system-monitor-m11.md)），测试里强制结束后也没有自己回来（[M9](system-monitor-m9.md)，SM-EDGE-903）。这次没有用活动统计重做，M1 做好外壳后再验。
+**自行结束后。** `may_stay` 的说明写着崩溃后不会自己再启动（`vendor/ft-plugin-core/src/manifest.rs`）。系统监控在真的 FinalTools 里选「完全结束」之后可以接着移除（[M11 §3.1](system-monitor-m11.md)），测试里强制结束后也没有自己回来（[M9](system-monitor-m9.md)，SM-EDGE-903）。
+
+外壳做好之后试过用活动统计重做，没有做成：
+
+- 把发行版放进扩展文件夹，正在运行的 FinalTools 0.21 没有认到它，要重新启动 FinalTools。电脑主人正在使用它，所以没有重启。放进去的文件夹已删除。
+- 换一个数据文件夹另开一份也不行，第二份仍然交给正在运行的那一份。
+
+插件这一侧已经验过：程序里没有任何启动项、计划任务或会把自己再启动的进程；记录进程被强制结束后，窗口进程也跟着结束，没有留下进程。
 
 **卸载 FinalTools。** [GAPS.md §5.1](../GAPS.md) 在 2026-12-27 查过：程序删完之后才问是否删除它自己的数据文件夹，不提插件。活动统计的数据在另一个文件夹，所以会留下来，用户不会被问到。没有在现在的 0.21.0 上重查：FinalTools 的源代码不在允许读取的范围内。照 C8 留到上架前处理。
+
+## M1 外壳验收
+
+环境同上。启动时间在电脑闲着时量；资源量了两个 10 分钟，期间有时在编译别的程序。代码里还没有统计功能（M2 起），所以「不记录」验的是状态：记录中、已暂停、尚未开始、无法记录。
+
+| 检查 | 结果 |
+|---|---|
+| 单元测试与不在屏幕上的窗口测试 | 88 项通过，带与不带 `trial` 都做 |
+| `tests/trial.rs`：整个程序，由 FinalTools 自己的宿主代码打开，用读屏接口操作 | 17 项通过，在没有任务栏的独立桌面上做；其中用到图标的 6 项另在真的桌面上通过 |
+| `tests/host.rs`：要发布的程序 | 通过 |
+| 启动（发行版，连续 20 次，先做一次不计） | 中位 302 毫秒，最慢 365 毫秒（门槛 1,000 与 2,500）。两次之间没有隔 5 秒 |
+| 窗口开着 10 分钟 | 处理器 0.090%（门槛 2%），专用工作集 14.5 MB ＋ 1.6 MB（门槛 250 MB） |
+| 只留图标 10 分钟 | 处理器 0.0003%（门槛 0.5%），专用工作集 1.5 MB（门槛 150 MB，另守 10 MB） |
+| 走过每一页时反复读 TCP 与 UDP 表 | 23 个进程、读 1,153 次，0 条；同时用测试程序自己的连接确认读得到 |
+| 画面 | 浅色、深色、对比主题、文字 200% 各 7 张，加长一半的测试文字 1 张，逐张看过，没有切字或重叠 |
+
+**做的时候发现并改掉的：**
+
+- 程序旁边放了同名的 `sspicli.dll` 之类时会被载入：`winmm.dll` 与 `secur32.dll` 一开始就载入，它们再要的库先从程序旁边找。现在这两个也等程序说明「只从 System32 找」之后才载入。
+- 问题解除之后，读屏仍读得到那一句旧的警告。现在一起消失。
+- 诊断记录每写一行就重新打开一次文件，一次来很多行时要写几十秒。现在一起写完再关。
+
+### 逐条
+
+「通过」指插件版的规定（见适配变更）已经验过。
+
+| 条款 | 结论 | 依据或还差什么 |
+|---|---|---|
+| AS-REQ-101 | 通过 | 一般权限打开；`asInvoker` |
+| AS-REQ-102 | 通过 | 见上；没有在开机 10 分钟后另做 |
+| AS-REQ-103、104 | 通过 | `nothing_is_recorded_before_the_person_agrees`、`to_close_the_first_page_is_no` |
+| AS-REQ-105、AS-EDGE-103 | 通过 | `twenty_starts_are_one_window` |
+| AS-REQ-106、107 | 通过 | 从图标、窗口、FinalTools 与没有窗口时各结束一次 |
+| AS-REQ-108 | 部分 | 由宿主代码启动时没有窗口、图标出现。从真的 FinalTools 启动起算 30 秒：未执行 |
+| AS-REQ-109、110 | 部分 | 四种形状与角标在灰阶下不同，由测试比对；真的任务栏上图标与菜单可用。没有人用鼠标和键盘在任务栏上点过 |
+| AS-REQ-111～113 | 部分 | 状态 1 秒内改变，重新启动后不变。有没有停记等 M2～M4 |
+| AS-REQ-114 | 通过 | 保存失败、读不出来、没有输入来源三种；只通知一次 |
+| AS-REQ-115 | 部分 | 通知用「遵守勿扰」的方式送出。没有打开勿扰实际看过 |
+| AS-REQ-116～119 | 不适用 | C2 |
+| AS-REQ-120、121 | 部分 | 没有提高权限、服务、驱动、计划任务或挂钩的代码。系统状态清单的前后比对留到上架前 |
+| AS-REQ-122 | 部分 | 见上。8 小时：未执行，等统计功能齐了一起做 |
+| AS-REQ-123～127 | 通过 | `the_log_is_short_and_says_nothing_of_the_person`，写入 20 MB 后不到 10 MB。隐私说明写明统计还没有接上 |
+| AS-REQ-128、129 | 通过 | `a_page_that_breaks_breaks_nothing_else`、`an_end_by_force_is_told_the_next_time` |
+| AS-REQ-130 | 通过 | 见上；每个里程碑重量一次 |
+| AS-REQ-131～133、135，AS-EDGE-102、112 | 未执行 | 由 FinalTools 商店进行（C6、C7），上架前在真的 FinalTools 里做 |
+| AS-REQ-134、AS-EDGE-113 | 部分 | `the_data_goes_or_stays_as_the_person_says`，用宿主代码。在真的 FinalTools 里移除与重装：未执行 |
+| AS-REQ-136～139 | 部分 | 键盘走得到每个控件，名称、类型、状态与变化都经读屏接口核对。讲述人没有实听 |
+| AS-REQ-140 | 部分 | 每种外观各看过；没有在运行中切换这台电脑的主题 |
+| AS-REQ-141 | 通过 | `text_and_what_can_be_pressed_stand_out` 计算每一种文字的对比 |
+| AS-REQ-142 | 未执行 | 没有第二个屏幕（D6） |
+| AS-REQ-143 | 通过 | C10；缺一种语言编译不过，加长文字看过首页 |
+| AS-EDGE-101 | 部分 | 用测试版假装旧组建。真的旧系统与 ARM64：未执行（D6） |
+| AS-EDGE-104 | 部分 | 本机用测试版假装；云端检查的机器本来就是管理员，`tests/host.rs` 在那里验真的。关闭用户账户控制：未执行 |
+| AS-EDGE-105、109 | 未执行 | 两个账号与睡眠留到 M11 |
+| AS-EDGE-106 | 部分 | 拿掉图标再送出 Windows 的那条消息，21 毫秒后回来。没有真的重启资源管理器：会关掉电脑主人打开的三十多个文件夹窗口 |
+| AS-EDGE-107 | 通过 | `without_an_icon_there_is_a_window`，用假装拿不到图标 |
+| AS-EDGE-108 | 部分 | 送出 Windows 登出时的消息。没有真的登出或关机 |
+| AS-EDGE-110、111 | 通过 | `what_cannot_be_read_is_taken_for_paused`、`what_cannot_be_kept_is_told_and_tried_again` |
+| AS-EDGE-114 | 通过 | `tests/host.rs`，近百个同名的库放在三个位置 |
+| AS-EDGE-115 | 部分 | 位置的计算有测试。没有真的拔掉屏幕 |
+| AS-EDGE-116 | 通过 | 最小 640×480，文字 200% 时每个控件都到得了 |
+
+**安全不变量。** AS-SAFE-01、03、05、09、14、16、17 在外壳里能做的部分都验过。AS-SAFE-02 只验了「说明可能少记多久」。AS-SAFE-10 见 AS-REQ-122，AS-SAFE-11 见 AS-REQ-120。AS-SAFE-06、07、08、12、13 要有统计资料才验得到，留给 M2 以后。AS-SAFE-04 与 15 在外壳里没有相关的功能。
+
+### 怎么重做
+
+```sh
+cargo test -p activity-stats
+cargo test -p activity-stats --features trial --test trial
+cargo build --release --bins -p activity-stats --features trial --target-dir target/trial-full
+AS_EXE=target/trial-full/release/activity-stats-plugin.exe cargo test -p activity-stats --features trial --test trial -- --ignored --nocapture how_long_a_start_takes
+AS_SECONDS=600 AS_EXE=…… cargo test -p activity-stats --features trial --test trial -- --ignored --nocapture what_it_needs
+AS_PICTURES=<文件夹> cargo test -p activity-stats --features trial --test trial -- --ignored pictures
+```
+
+`tests/host.rs` 会用到真的 `%LOCALAPPDATA%\ActivityStats`。已经有这个文件夹时它直接失败，不会动里面的东西。

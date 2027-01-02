@@ -1,0 +1,94 @@
+[package]
+name = "activity-stats"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "活动统计, a FinalTools plug-in in a window of its own: how much this computer is used, counted and never written down word for word."
+
+[features]
+# The ways to make it fail, and the language for tests, which the acceptance needs (docs/activity-stats-m1.md). Never in what
+# is packed: tools/pack.sh builds without features, and tests/host.rs looks that nothing of it is in the program.
+trial = []
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `activity-stats.exe`.
+[[bin]]
+name = "activity-stats-plugin"
+path = "src/main.rs"
+
+# A library that leaves a mark when it is loaded, to stand beside the program under the names of the system's.
+[[example]]
+name = "planted"
+crate-type = ["cdylib"]
+
+# The acceptance that needs the ways to make it fail: cargo test -p activity-stats --features trial
+[[test]]
+name = "trial"
+required-features = ["trial"]
+
+[dependencies]
+lang = { path = "../../crates/lang", version = "0.1.0" }
+
+[target.'cfg(windows)'.dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+own-window = { path = "../../crates/own-window", version = "0.0.0" }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemServices",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[target.'cfg(windows)'.dev-dependencies]
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# Windows that are not on the screen, for `src/shell/tests.rs`.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+windows-core = "0.101"
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_Storage_Xps",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+]

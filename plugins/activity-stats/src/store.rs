@@ -1,0 +1,521 @@
+//! What is kept from one start to the next, but for what is recorded: whether the person has paused it, the settings, and how
+//! far the program got. Each is a small file, written whole or not at all. Only the process FinalTools starts writes them.
+
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::disk::{Content, Folder};
+use crate::status::{Problem, Settings, State};
+
+pub const STATE: &str = "state.json";
+pub const SETTINGS: &str = "settings.json";
+pub const RUN: &str = "run.json";
+/// In the folder FinalTools has for the plug-in, which goes when that is removed: so a plug-in that was installed anew says
+/// once more what it records before it does (AS-EDGE-113).
+pub const INSTALLED: &str = "installed.txt";
+
+/// What could not be read is kept under such a name before another is written in its place.
+const ASIDE: &str = "unread-";
+
+/// Longer than any of them ever is.
+const MOST: u64 = 64 << 10;
+/// Another program has a file for a moment.
+const TRIES: u32 = 10;
+const BETWEEN: Duration = Duration::from_millis(50);
+
+/// The version of the files. One that is higher was written by a later version of this program.
+const VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum File {
+    State,
+    Settings,
+    Run,
+}
+
+impl File {
+    pub const ALL: [File; 3] = [File::State, File::Settings, File::Run];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            File::State => STATE,
+            File::Settings => SETTINGS,
+            File::Run => RUN,
+        }
+    }
+
+    pub fn problem(self) -> Problem {
+        match self {
+            File::State => Problem::StateNotSaved,
+            File::Settings => Problem::SettingsNotSaved,
+            File::Run => Problem::NotSaved,
+        }
+    }
+}
+
+/// Whether a file of the folder is one of these, or was put aside from one.
+pub fn is_own(name: &str) -> bool {
+    File::ALL
+        .iter()
+        .any(|f| name == f.name() || of_aside(name) == Some(f.name()))
+}
+
+fn aside(name: &str, number: u32) -> String {
+    format!("{ASIDE}{number}-{name}")
+}
+
+fn of_aside(name: &str) -> Option<&str> {
+    let (number, of) = name.strip_prefix(ASIDE)?.split_once('-')?;
+    let n: u32 = number.parse().ok()?;
+    (aside(of, n) == name).then_some(of)
+}
+
+/// What the person has said to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Consent {
+    pub state: State,
+    /// They were told that the program goes on when its window is closed (AS-REQ-106).
+    pub told_staying: bool,
+    /// FinalTools was asked to keep it running. When the person turns that off there, it is not asked again by itself.
+    pub asked_to_stay: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndedBy {
+    Person,
+    Host,
+    Session,
+}
+
+/// How far the program got, written again and again while it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    /// The person's sign-in it was of.
+    pub login: Option<String>,
+    /// Milliseconds since 1970, without the seconds: no file says more of when something was (AS-REQ-201).
+    pub alive: i64,
+    /// None as long as it runs, so that one that was broken off is told.
+    pub ended: Option<EndedBy>,
+    pub recorded: bool,
+    /// When the person was told of each problem there still is (AS-REQ-114).
+    #[serde(default)]
+    pub told: Vec<(Problem, i64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Written<T> {
+    version: u32,
+    #[serde(flatten)]
+    of: T,
+}
+
+pub fn bytes(of: &impl Serialize) -> Vec<u8> {
+    let of = Written {
+        version: VERSION,
+        of,
+    };
+    serde_json::to_vec_pretty(&of).expect("numbers, names and lists")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Read<T> {
+    Value(T),
+    /// There is no such file.
+    None,
+    /// It is damaged, of a later version, or cannot be opened.
+    Unread,
+}
+
+impl<T> Read<T> {
+    pub fn value(self) -> Option<T> {
+        match self {
+            Read::Value(of) => Some(of),
+            _ => None,
+        }
+    }
+}
+
+fn read<T: DeserializeOwned>(folder: &Folder, file: File) -> Read<T> {
+    for n in 1.. {
+        match folder.read(file.name(), MOST) {
+            Ok(Content::Bytes(bytes)) => {
+                return match serde_json::from_slice::<Written<T>>(&bytes) {
+                    Ok(of) if of.version == VERSION => Read::Value(of.of),
+                    _ => Read::Unread,
+                };
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Read::None,
+            Err(_) if n < TRIES => std::thread::sleep(BETWEEN),
+            _ => return Read::Unread,
+        }
+    }
+    unreachable!("the last try returns")
+}
+
+/// All of them, as they are at the start. Nothing is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub consent: Read<Consent>,
+    pub settings: Read<Settings>,
+    pub run: Read<Run>,
+    /// The person has answered the first page since the plug-in was installed.
+    pub installed: bool,
+}
+
+impl Kept {
+    /// As if none of it could be read: the disk does not answer.
+    pub const UNREAD: Kept = Kept {
+        consent: Read::Unread,
+        settings: Read::Unread,
+        run: Read::Unread,
+        installed: true,
+    };
+
+    pub fn read(folder: &Folder, mark: &std::path::Path) -> Kept {
+        Kept {
+            consent: read(folder, File::State),
+            settings: read(folder, File::Settings),
+            run: read(folder, File::Run),
+            installed: mark.exists(),
+        }
+    }
+
+    /// Whether the program is to be there when FinalTools starts it with itself: the person chose that, or it was running when
+    /// FinalTools ended in the same sign-in (C2).
+    pub fn starts_with_host(&self, login: Option<&str>) -> bool {
+        let has_agreed = match &self.consent {
+            Read::Value(of) => of.state != State::NotStarted,
+            // They may have: it comes up paused, and says so (AS-EDGE-110).
+            _ => true,
+        };
+        let chose = matches!(&self.settings, Read::Value(of) if of.with_host);
+        let went_on = match &self.run {
+            Read::Value(run) => {
+                login.is_some()
+                    && run.login.as_deref() == login
+                    && run.ended != Some(EndedBy::Person)
+            }
+            _ => false,
+        };
+        self.installed && has_agreed && (chose || went_on)
+    }
+}
+
+/// Why something could not be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Full,
+    Denied,
+    Busy,
+    Other(i32),
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Failure {
+        match e.raw_os_error() {
+            Some(112 | 39) => Failure::Full,
+            Some(5 | 19) => Failure::Denied,
+            Some(32 | 33) => Failure::Busy,
+            code => Failure::Other(code.unwrap_or(-1)),
+        }
+    }
+}
+
+impl Failure {
+    pub fn code(self) -> i32 {
+        match self {
+            Failure::Full => 112,
+            Failure::Denied => 5,
+            Failure::Busy => 32,
+            Failure::Other(code) => code,
+        }
+    }
+}
+
+/// A whole new content for a file.
+pub struct Job {
+    pub file: File,
+    pub number: u64,
+    pub bytes: Vec<u8>,
+    /// What is there could not be read, and is kept under another name first.
+    pub sets_aside: bool,
+    /// That the person has answered is to be kept as well.
+    pub installs: bool,
+}
+
+enum Ask {
+    Write(Job),
+    Done(Sender<()>),
+}
+
+/// The thread that writes: a disk that is slow holds nothing else up.
+#[derive(Clone)]
+pub struct Keeper(Sender<Ask>);
+
+impl Keeper {
+    /// `tell` hears what became of each, by its number.
+    pub fn start(
+        folder: Folder,
+        mark: PathBuf,
+        tell: impl Fn(File, u64, Result<(), Failure>) + Send + 'static,
+    ) -> Keeper {
+        let (to, asks) = channel();
+        std::thread::spawn(move || work(&folder, &mark, &asks, tell));
+        Keeper(to)
+    }
+
+    pub fn write(&self, job: Job) {
+        let _ = self.0.send(Ask::Write(job));
+    }
+
+    /// Waits until all that was asked before is done, and not longer than that.
+    pub fn finish(&self, limit: Duration) -> bool {
+        let (to, done) = channel();
+        self.0.send(Ask::Done(to)).is_ok() && done.recv_timeout(limit).is_ok()
+    }
+}
+
+fn work(
+    folder: &Folder,
+    mark: &std::path::Path,
+    asks: &Receiver<Ask>,
+    tell: impl Fn(File, u64, Result<(), Failure>),
+) {
+    let mut waiting: Vec<Ask> = Vec::new();
+    loop {
+        if waiting.is_empty() {
+            match asks.recv() {
+                Ok(ask) => waiting.push(ask),
+                Err(_) => return,
+            }
+        }
+        waiting.extend(asks.try_iter());
+        match waiting.remove(0) {
+            Ask::Done(to) => drop(to.send(())),
+            // A later one of the same file has all of this one.
+            Ask::Write(job)
+                if waiting
+                    .iter()
+                    .any(|a| matches!(a, Ask::Write(later) if later.file == job.file)) => {}
+            Ask::Write(job) => {
+                let done = write(folder, mark, &job);
+                tell(job.file, job.number, done.map_err(Failure::from));
+            }
+        }
+    }
+}
+
+fn write(folder: &Folder, mark: &std::path::Path, job: &Job) -> io::Result<()> {
+    if job.sets_aside {
+        set_aside(folder, job.file.name())?;
+    }
+    folder.write(job.file.name(), &job.bytes)?;
+    if job.installs && !mark.exists() {
+        if let Some(own) = mark.parent() {
+            std::fs::create_dir_all(own)?;
+        }
+        std::fs::write(mark, "")?;
+    }
+    Ok(())
+}
+
+/// Nothing that is there is written over.
+fn set_aside(folder: &Folder, name: &str) -> io::Result<()> {
+    let from = folder.path().join(name);
+    let is_there = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
+    if !is_there(&from) {
+        return Ok(());
+    }
+    let free = (1..1000).map(|n| folder.path().join(aside(name, n)));
+    let to = free
+        .into_iter()
+        .find(|to| !is_there(to))
+        .ok_or(ErrorKind::AlreadyExists)?;
+    let until = Instant::now() + Duration::from_millis(400);
+    loop {
+        match std::fs::rename(&from, &to) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < until => {
+                std::thread::sleep(BETWEEN);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Reads `f` on another thread, and not longer than that.
+pub fn in_time<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (to, of) = channel();
+    std::thread::spawn(move || to.send(f()));
+    of.recv_timeout(limit).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::tests::Temp;
+    use crate::disk::Step;
+
+    fn job(file: File, number: u64, bytes: &[u8]) -> Job {
+        Job {
+            file,
+            number,
+            bytes: bytes.to_vec(),
+            sets_aside: false,
+            installs: false,
+        }
+    }
+
+    fn agreed(state: State) -> Consent {
+        Consent {
+            state,
+            ..Consent::default()
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_what_is_read() {
+        let temp = Temp::new();
+        let folder = Folder::new(&temp.0);
+        let mark = temp.0.join("host").join(INSTALLED);
+        let none = Kept::read(&folder, &mark);
+        assert_eq!(none.consent, Read::None);
+        assert!(!none.installed);
+
+        let (tell, told) = channel();
+        let keeper = Keeper::start(folder.clone(), mark.clone(), move |file, n, done| {
+            tell.send((file, n, done)).unwrap();
+        });
+        let consent = Consent {
+            state: State::Paused,
+            told_staying: true,
+            asked_to_stay: false,
+        };
+        let run = Run {
+            login: Some("1-2".into()),
+            alive: 60_000,
+            ended: Some(EndedBy::Session),
+            recorded: true,
+            told: vec![(Problem::NotSaved, 5)],
+        };
+        keeper.write(Job {
+            installs: true,
+            ..job(File::State, 1, &bytes(&consent))
+        });
+        keeper.write(job(File::Run, 2, &bytes(&run)));
+        assert!(keeper.finish(Duration::from_secs(5)));
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [(File::State, 1, Ok(())), (File::Run, 2, Ok(()))]
+        );
+        let kept = Kept::read(&folder, &mark);
+        assert_eq!(kept.consent, Read::Value(consent));
+        assert_eq!(kept.run, Read::Value(run));
+        assert_eq!(kept.settings, Read::None);
+        assert!(kept.installed);
+        assert!(folder.names().unwrap().iter().all(|n| is_own(n)));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_written_over() {
+        let temp = Temp::new();
+        let folder = Folder::new(&temp.0);
+        let mark = temp.0.join(INSTALLED);
+        let later =
+            br#"{"version":2,"state":"Recording","told_staying":false,"asked_to_stay":false}"#;
+        for (n, bad) in [&b"{"[..], b"", b"\0\0\0\0", later].iter().enumerate() {
+            std::fs::write(temp.0.join(STATE), bad).unwrap();
+            assert_eq!(Kept::read(&folder, &mark).consent, Read::Unread);
+            let new = bytes(&agreed(State::Recording));
+            let job = Job {
+                sets_aside: true,
+                ..job(File::State, 1, &new)
+            };
+            write(&folder, &mark, &job).unwrap();
+            let name = aside(STATE, n as u32 + 1);
+            assert_eq!(std::fs::read(temp.0.join(&name)).unwrap(), *bad);
+            assert!(is_own(&name));
+            let read = Kept::read(&folder, &mark).consent;
+            assert_eq!(read, Read::Value(agreed(State::Recording)));
+        }
+        assert!(!is_own("unread-01-state.json") && !is_own("unread-1-other.json"));
+    }
+
+    #[test]
+    fn a_disk_that_is_full_leaves_what_was_there() {
+        let temp = Temp::new();
+        std::fs::write(temp.0.join(STATE), "old").unwrap();
+        let folder = Folder::with_fault(&temp.0, |step, _| {
+            (step == Step::Write).then(|| io::Error::from_raw_os_error(112))
+        });
+        let done = write(&folder, &temp.0.join("m"), &job(File::State, 1, b"new"));
+        assert_eq!(Failure::from(done.unwrap_err()), Failure::Full);
+        assert_eq!(std::fs::read(temp.0.join(STATE)).unwrap(), b"old");
+        assert!(!temp.0.join("m").exists());
+    }
+
+    /// C2: by the person's choice, or because it was running in this very sign-in.
+    #[test]
+    fn it_starts_with_finaltools_only_as_the_person_wants() {
+        let run = |login: &str, ended| {
+            Read::Value(Run {
+                login: Some(login.into()),
+                ended,
+                ..Run::default()
+            })
+        };
+        let kept = |state, with_host, run| Kept {
+            consent: Read::Value(agreed(state)),
+            settings: Read::Value(Settings {
+                with_host,
+                ..Settings::default()
+            }),
+            run,
+            installed: true,
+        };
+        let now = Some("now");
+        let is = |kept: Kept| kept.starts_with_host(now);
+        // The same sign-in: FinalTools was updated, or broke down.
+        assert!(is(kept(
+            State::Recording,
+            false,
+            run("now", Some(EndedBy::Host))
+        )));
+        assert!(is(kept(State::Paused, false, run("now", None))));
+        // The person ended it.
+        assert!(!is(kept(
+            State::Recording,
+            false,
+            run("now", Some(EndedBy::Person))
+        )));
+        // Another sign-in, or one that is not known.
+        assert!(!is(kept(
+            State::Recording,
+            false,
+            run("old", Some(EndedBy::Session))
+        )));
+        assert!(!is(kept(State::Recording, false, Read::Unread)));
+        let same = kept(State::Recording, false, run("now", Some(EndedBy::Host)));
+        assert!(!same.starts_with_host(None));
+        // Chosen.
+        assert!(is(kept(
+            State::Recording,
+            true,
+            run("old", Some(EndedBy::Person))
+        )));
+        // Never agreed to, and installed anew.
+        assert!(!is(kept(State::NotStarted, true, run("now", None))));
+        let anew = Kept {
+            installed: false,
+            ..kept(State::Recording, true, run("now", None))
+        };
+        assert!(!is(anew));
+    }
+}

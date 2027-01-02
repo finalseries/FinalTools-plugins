@@ -1,0 +1,20 @@
+{
+  "api": 2,
+  "id": "activity-stats",
+  "name": "活动统计",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "统计这台电脑的使用情况：按键和点击次数、鼠标移动距离、每个应用的使用时间。只数次数和时间，不记录你打的文字。你同意之前什么都不记录，随时可以暂停。不联网，数据只留在这台电脑上。",
+  "keywords": ["活动统计", "huodong", "tongji", "按键统计", "使用时间", "activity", "stats", "screen time"],
+  "entry": "activity-stats.exe",
+  "icon": "icon.png",
+  "panel": false,
+  "close_first": true,
+  "may_stay": true,
+  "removal": "活动统计的数据会留在 %LOCALAPPDATA%\\ActivityStats，不会一起删除。想删除时，可以自己删掉这个文件夹。",
+  "en": {
+    "name": "Activity Stats",
+    "description": "See how you use this PC: key presses, clicks, mouse distance, and time in each app. It only counts, and never records what you type. Nothing is recorded until you agree, and you can pause at any time. It never goes online and keeps its data on this PC.",
+    "removal": "Your Activity Stats data stays in %LOCALAPPDATA%\\ActivityStats and isn’t deleted with it. To delete it, delete that folder yourself."
+  }
+}

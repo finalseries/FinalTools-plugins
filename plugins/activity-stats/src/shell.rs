@@ -1,0 +1,801 @@
+//! The window: which page it shows, what is told at its top, and the one question it may be asking. How things are it only
+//! shows: [`crate::resident`] decides, and is asked for everything that is pressed here.
+//!
+//! [`view`] draws it, and [`controls`] has what can be pressed.
+
+mod aloud;
+mod controls;
+pub mod farewell;
+pub mod icons;
+mod pages;
+mod saying;
+mod view;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    actions, px, Context, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
+};
+
+use crate::app::window::Leaving;
+use crate::between::{Hello, ToResident, ToWindow, Way};
+use crate::diagnostics::{self, note, Event, Summary};
+use crate::frame::{Area as Place, Frame};
+use crate::mail::Mail;
+use crate::status::{Broken, Now, Problem, State};
+use crate::system::{self, Look, News};
+use crate::theme::{palette, Palette};
+use crate::words::{self, Word};
+use aloud::{Aloud, NEWS_STAY};
+use controls::{Controls, Region};
+use saying::Saying;
+
+actions!(
+    activity_stats,
+    [Next, Previous, Dismiss, Down, Up, PageDown, PageUp, Home, End]
+);
+
+/// A question's answer does not count sooner than this after it came up, or came to the front again (AS-SAFE-03).
+const READY: Duration = Duration::from_millis(500);
+
+pub enum Letter {
+    /// From the process that has the icon.
+    Resident(ToWindow),
+    News(News),
+    /// How much there is in the log.
+    Log(Option<Summary>),
+    LogCleared(bool),
+    /// The text for [`Question::CopyInfo`].
+    Info(String),
+}
+
+/// What the window is opened with.
+pub struct Start {
+    pub leaving: Arc<Leaving>,
+    pub(crate) mail: Mail<Letter>,
+    pub look: Look,
+    pub build: u32,
+    /// Nobody else of this computer may read what is in the folder of the data.
+    pub private: bool,
+    /// That folder, as people are told of it.
+    pub shown_as: String,
+    pub frame: Option<Frame>,
+    /// To the process that has the icon, and what that said first.
+    pub way: Way,
+    pub hello: Hello,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Page {
+    Overview,
+    Settings,
+    Privacy,
+    About,
+}
+
+/// Those that can be used, and no others: what is still to be made has none.
+pub const PAGES: [Page; 4] = [Page::Overview, Page::Settings, Page::Privacy, Page::About];
+
+impl Page {
+    pub fn name(self) -> Word {
+        match self {
+            Page::Overview => words::OVERVIEW,
+            Page::Settings => words::SETTINGS,
+            Page::Privacy => words::PRIVACY,
+            Page::About => words::ABOUT,
+        }
+    }
+
+    /// Its name in the file and among the controls.
+    fn key(self) -> &'static str {
+        match self {
+            Page::Overview => "page-overview",
+            Page::Settings => "page-settings",
+            Page::Privacy => "page-privacy",
+            Page::About => "page-about",
+        }
+    }
+}
+
+/// What is asked before it is done.
+#[derive(Clone, Debug, PartialEq)]
+enum Question {
+    ClearLog,
+    /// With all of the text that will be in the clipboard.
+    CopyInfo(SharedString),
+}
+
+struct Asking {
+    question: Question,
+    /// An answer other than the one that changes nothing counts from then on. None until it has been drawn.
+    ready: Option<Instant>,
+    armed: Armed,
+    /// The control that brought it up.
+    back: Option<SharedString>,
+}
+
+/// A press of a button counts by when it began, and each way to press says that for itself: what else goes down or up
+/// meanwhile makes no early press count.
+#[derive(Default)]
+struct Armed {
+    pointer: bool,
+    enter: bool,
+    space: bool,
+    /// Of the press that ends just now.
+    counts: bool,
+}
+
+impl Armed {
+    fn pointer_down(&mut self, event: &MouseDownEvent, is_ready: bool) {
+        if event.button == MouseButton::Left {
+            self.pointer = is_ready;
+        }
+    }
+
+    fn pointer_up(&mut self, event: &MouseUpEvent) {
+        if event.button == MouseButton::Left {
+            self.counts = std::mem::take(&mut self.pointer);
+        }
+    }
+
+    /// One that is held down says so again and again, and is not pressed anew.
+    fn key_down(&mut self, event: &KeyDownEvent, is_ready: bool) {
+        if event.is_held {
+            return;
+        }
+        if let Some(key) = self.key(&event.keystroke) {
+            *key = is_ready;
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent) {
+        if let Some(key) = self.key(&event.keystroke) {
+            self.counts = std::mem::take(key);
+        }
+    }
+
+    /// Both may be down at once.
+    fn key(&mut self, keystroke: &Keystroke) -> Option<&mut bool> {
+        match &*keystroke.key {
+            "enter" => Some(&mut self.enter),
+            "space" => Some(&mut self.space),
+            _ => None,
+        }
+    }
+
+    /// By a screen reader, which presses all at once.
+    fn at_once(&mut self, is_ready: bool) {
+        self.counts = is_ready;
+    }
+
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.counts)
+    }
+}
+
+/// Whether a button is pressed with that key.
+fn presses(keystroke: &Keystroke) -> bool {
+    matches!(&*keystroke.key, "enter" | "space")
+}
+
+impl Asking {
+    fn is_ready(&self) -> bool {
+        self.ready.is_some_and(|at| Instant::now() >= at)
+    }
+}
+
+/// Something told at the top of the window, on every page.
+struct Notice {
+    key: &'static str,
+    title: SharedString,
+    what: Option<SharedString>,
+    /// It has the mark of what needs attention.
+    is_problem: bool,
+    does: &'static [Does],
+}
+
+impl Notice {
+    fn whole(&self) -> SharedString {
+        match &self.what {
+            Some(what) => format!("{} {what}", self.title).into(),
+            None => self.title.clone(),
+        }
+    }
+}
+
+/// What can be done about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Does {
+    Dismiss,
+    Continue,
+    KeepPaused,
+    Allow,
+}
+
+pub struct Shell {
+    leaving: Arc<Leaving>,
+    mail: Mail<Letter>,
+    way: Way,
+    now: Now,
+    look: Look,
+    build: u32,
+    private: bool,
+    shown_as: String,
+
+    page: Page,
+    /// What is chosen on the first page, and only said with the answer to that.
+    with_host: bool,
+    /// Pages that broke down, until the person has them tried again.
+    broken: HashSet<Page>,
+    asking: Option<Asking>,
+    /// How many questions there have been.
+    asked: u64,
+    /// None until it is known, and then whether it could be had.
+    log: Option<Option<Summary>>,
+    /// The word on what was just done.
+    done: Option<Saying>,
+    /// Notices the person has read.
+    dismissed: HashSet<&'static str>,
+    /// The notices that were read out.
+    told: HashSet<SharedString>,
+    /// What a screen reader reads out by itself.
+    aloud: Aloud,
+    /// A screen reader does not hear what is there from the first moment on.
+    heard: bool,
+
+    /// The window is so low, for the size of text there is, that all below the pages' names is scrolled as one.
+    is_low: bool,
+    controls: RefCell<Controls>,
+    page_scroll: ScrollHandle,
+    notices_scroll: ScrollHandle,
+    /// They do not all fit in the last frame.
+    notices_are_long: bool,
+    question_scroll: ScrollHandle,
+    dressed: Option<bool>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// `12.3 MB`, and the like.
+fn length(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        1000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+/// Moves what is scrolled there by so much, given its height.
+fn scroll_by(handle: &ScrollHandle, by: impl Fn(Pixels) -> Pixels) {
+    let mut offset = handle.offset();
+    offset.y = (offset.y + by(handle.bounds().size.height)).clamp(-handle.max_offset().y, px(0.));
+    handle.set_offset(offset);
+}
+
+/// When it was, for the person: to the minute.
+fn when(milliseconds: i64) -> String {
+    let mut text = crate::time::text(system::local(milliseconds));
+    text.truncate(text.len() - ":00".len());
+    text
+}
+
+/// How the program ended the last time.
+fn told_of(broken: Broken) -> SharedString {
+    let to = when(broken.to);
+    match broken.from {
+        _ if !broken.recorded => words::ENDED_BADLY_IDLE.text(),
+        Some(from) => words::ENDED_BADLY.with(&[&when(from), &to]),
+        None => words::ENDED_BADLY_UNKNOWN.with(&[&to]),
+    }
+}
+
+impl Shell {
+    pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Shell {
+        let mail = start.mail;
+        if let Some(own) = system::handle(window) {
+            let to = mail.clone();
+            let leaving = start.leaving.clone();
+            system::listen(own, move |news| match news {
+                // Now: the process may be ended as soon as this returns.
+                News::SessionEnds => leaving.finish(),
+                News::Look => to.send(Letter::News(news)),
+                News::SessionStays | News::Minimized(_) => {}
+            });
+        }
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, _| this.may_close(window))
+                .unwrap_or(true)
+        });
+        let letters = mail.clone();
+        cx.spawn_in(window, async move |this, cx| loop {
+            let letter = letters.next().await;
+            let taken = this.update_in(cx, |this, window, cx| this.take(letter, window, cx));
+            if taken.is_err() {
+                return;
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.heard = true;
+                this.read_out(cx);
+            });
+        })
+        .detach();
+        let subscriptions = vec![
+            cx.observe_window_bounds(window, |this, window, _| this.placed(window)),
+            cx.observe_window_activation(window, |this, window, _| {
+                if window.is_window_active() {
+                    this.wait_again();
+                }
+            }),
+        ];
+        let before = start.frame.as_ref().map(|f| f.page.as_str());
+        let page = PAGES.into_iter().find(|p| Some(p.key()) == before);
+        let now = start.hello.now;
+        // What is asked first is there first.
+        let page = page.filter(|_| !now.welcome).unwrap_or(Page::Overview);
+        let mut shell = Shell {
+            leaving: start.leaving,
+            mail,
+            way: start.way,
+            with_host: now.settings.with_host,
+            now,
+            look: start.look,
+            build: start.build,
+            private: start.private,
+            shown_as: start.shown_as,
+            page,
+            broken: HashSet::new(),
+            asking: None,
+            asked: 0,
+            log: None,
+            done: None,
+            dismissed: HashSet::new(),
+            told: HashSet::new(),
+            aloud: Aloud::default(),
+            heard: false,
+            is_low: false,
+            controls: RefCell::default(),
+            page_scroll: ScrollHandle::new(),
+            notices_scroll: ScrollHandle::new(),
+            notices_are_long: false,
+            question_scroll: ScrollHandle::new(),
+            dressed: None,
+            _subscriptions: subscriptions,
+        };
+        shell.dress(window);
+        shell.read_log();
+        shell.placed(window);
+        let first = shell.controls.get_mut().handle(shell.page.key(), cx);
+        window.focus(&first, cx);
+        #[cfg(feature = "trial")]
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |_, _, _| {
+                crate::trial::say("ready.txt", &crate::trial::now().to_string());
+            });
+            cx.notify();
+        });
+        shell
+    }
+
+    fn colors(&self) -> Palette {
+        palette(self.now.settings.appearance as usize, &self.look)
+    }
+
+    /// The size of text and the title bar, as Windows and the settings want them now.
+    fn dress(&mut self, window: &mut Window) {
+        window.set_rem_size(px(16. * self.look.text));
+        let dark = self.colors().dark;
+        if self.dressed.replace(dark) != Some(dark) {
+            own_window::dress(window, dark, include_bytes!("window.png"));
+        }
+    }
+
+    /// Notes where the window is, for the next start.
+    fn placed(&self, window: &Window) {
+        let bounds = window.window_bounds();
+        let maximized = !matches!(bounds, gpui::WindowBounds::Windowed(_));
+        let bounds = bounds.get_bounds();
+        let scale = window.scale_factor();
+        let area = Place {
+            x: f32::from(bounds.origin.x) * scale,
+            y: f32::from(bounds.origin.y) * scale,
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+        };
+        self.leaving.is_at(Frame {
+            area,
+            maximized,
+            page: self.page.key().to_owned(),
+        });
+    }
+
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.page_scroll.set_offset(gpui::Point::default());
+            self.done = None;
+            self.placed(window);
+            if page == Page::Settings {
+                self.read_log();
+            }
+        }
+        cx.notify();
+    }
+
+    fn say(&self, what: ToResident) {
+        self.way.say(what);
+    }
+
+    fn read_log(&self) {
+        let mail = self.mail.clone();
+        std::thread::spawn(move || mail.send(Letter::Log(diagnostics::summary())));
+    }
+
+    pub(crate) fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
+        match letter {
+            Letter::Resident(ToWindow::Show(number)) => {
+                if let Some(own) = system::handle(window) {
+                    system::bring_forward(own);
+                }
+                self.wait_again();
+                self.say(ToResident::Shown(number));
+            }
+            Letter::Resident(ToWindow::Now(now)) => self.is_now(now, window),
+            Letter::Resident(ToWindow::Language(language)) => {
+                lang::told(&language);
+                // What it has to copy is in the other one.
+                self.settle(window, cx);
+                if let Some(done) = &mut self.done {
+                    done.in_another_language();
+                }
+                window.set_window_title(&words::NAME.text());
+            }
+            // These two are heard before they come here.
+            Letter::Resident(ToWindow::Hello(_) | ToWindow::Quit) => {}
+            Letter::News(_) => {
+                self.look = Look::now();
+                self.dress(window);
+            }
+            Letter::Log(log) => self.log = Some(log),
+            Letter::LogCleared(is_done) => {
+                self.is_done(match is_done {
+                    true => words::LOG_CLEARED,
+                    false => words::LOG_NOT_CLEARED,
+                });
+                self.read_log();
+            }
+            Letter::Info(text) => self.ask(Question::CopyInfo(text.into()), window, cx),
+        }
+        self.read_out(cx);
+        cx.notify();
+    }
+
+    fn is_now(&mut self, now: Now, window: &mut Window) {
+        let before = std::mem::replace(&mut self.now, now);
+        // The same is something new when it comes again.
+        for problem in Problem::ALL {
+            if !self.now.problems.contains(&problem) {
+                self.dismissed.remove(key_of(problem));
+            }
+        }
+        if self.now.state != before.state {
+            let state = words::of_state(self.now.state).text();
+            self.aloud.news(&words::STATE_IS.with(&[&state]));
+            self.done = None;
+        }
+        if self.now.settings.appearance != before.settings.appearance {
+            self.dress(window);
+        }
+    }
+
+    fn is_done(&mut self, word: Word) {
+        self.done = Some(word.into());
+    }
+
+    /// What is to be told, the most pressing first.
+    fn notices(&self) -> Vec<Notice> {
+        let mut all: Vec<_> = self
+            .now
+            .problems
+            .iter()
+            .filter(|p| !self.dismissed.contains(key_of(**p)))
+            .map(|problem| {
+                let [title, what] = words::of(*problem);
+                Notice {
+                    key: key_of(*problem),
+                    title: title.text(),
+                    what: Some(what.text()),
+                    is_problem: true,
+                    does: match problem {
+                        Problem::StateUnread => &[Does::Continue, Does::KeepPaused],
+                        // Nothing is the matter any more once it is read.
+                        Problem::SettingsUnread => &[Does::Dismiss],
+                        _ => &[],
+                    },
+                }
+            })
+            .collect();
+        let of = |key, title, does| Notice {
+            key,
+            title,
+            what: None,
+            is_problem: false,
+            does,
+        };
+        if let Some(broken) = self.now.broken {
+            all.push(of("broken", told_of(broken), &[Does::Dismiss]));
+        }
+        let hangs_on_window = self.now.state != State::NotStarted && !self.now.asks;
+        match self.now.stays {
+            _ if !hangs_on_window || self.dismissed.contains("stays") => {}
+            Some(true) => {}
+            Some(false) => all.push(of(
+                "stays",
+                words::WILL_STOP.text(),
+                &[Does::Allow, Does::Dismiss],
+            )),
+            None => all.push(of("stays", words::CANNOT_STAY.text(), &[Does::Dismiss])),
+        }
+        if let Some(done) = &self.done {
+            all.push(of("done", done.text(), &[Does::Dismiss]));
+        }
+        all
+    }
+
+    /// Has a screen reader read out what is new at the top, wherever it is.
+    fn read_out(&mut self, cx: &mut Context<Self>) {
+        if !self.heard {
+            return;
+        }
+        let now: Vec<_> = self.notices().iter().map(Notice::whole).collect();
+        let new = now.iter().filter(|t| !self.told.contains(*t));
+        let new: Vec<_> = new.map(|t| t.as_str()).collect();
+        if !new.is_empty() {
+            self.aloud.news(&new.join(" "));
+            cx.notify();
+        }
+        // Nobody who looks there later is to find what is over.
+        if self.told.iter().any(|t| !now.contains(t)) {
+            self.aloud.clears();
+            cx.notify();
+        }
+        self.told = now.into_iter().collect();
+    }
+
+    /// What is to be read out is drawn now.
+    fn said_is_drawn(&mut self, cx: &mut Context<Self>) {
+        if !self.aloud.is_drawn() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NEWS_STAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.aloud.goes_on() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn does(&mut self, does: Does, key: &'static str, cx: &mut Context<Self>) {
+        match does {
+            Does::Dismiss => match key {
+                "done" => self.done = None,
+                "broken" => self.say(ToResident::Read),
+                _ => drop(self.dismissed.insert(key)),
+            },
+            Does::Continue => self.say(ToResident::Continue),
+            Does::KeepPaused => self.say(ToResident::Pause),
+            Does::Allow => self.say(ToResident::Stay),
+        }
+        // The same is something new when it comes again.
+        self.read_out(cx);
+        cx.notify();
+    }
+
+    /// The one button for recording.
+    fn switch(&mut self) {
+        self.say(match self.now.state {
+            State::NotStarted | State::Paused => ToResident::Continue,
+            State::Recording | State::Unable => ToResident::Pause,
+        });
+    }
+
+    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle(window, cx);
+        let controls = self.controls.get_mut();
+        let back = controls.focused(window);
+        let first = controls.handle(controls::CANCEL, cx);
+        self.asked += 1;
+        let number = self.asked;
+        self.asking = Some(Asking {
+            question,
+            ready: None,
+            armed: Armed::default(),
+            back,
+        });
+        self.question_scroll.set_offset(gpui::Point::default());
+        window.focus(&first, cx);
+        // It counts from when it can be seen, however long that takes: the second frame begins when the first is there.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, _| this.is_drawn(number));
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// The question of that number can be seen. Another may have come instead of it.
+    fn is_drawn(&mut self, number: u64) {
+        let asking = self.asking.as_mut().filter(|_| self.asked == number);
+        if let Some(asking) = asking {
+            asking.ready.get_or_insert_with(|| Instant::now() + READY);
+        }
+    }
+
+    /// The question is as if it had just come up. One that has not been drawn waits for that all the same.
+    fn wait_again(&mut self) {
+        if let Some(asking) = &mut self.asking {
+            asking.ready = asking.ready.map(|_| Instant::now() + READY);
+            asking.armed = Armed::default();
+        }
+    }
+
+    /// The question goes, and the keyboard is where it was before it.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
+        let asking = self.asking.take()?;
+        let back = asking.back.unwrap_or_else(|| self.page.key().into());
+        let back = self.controls.get_mut().handle(back, cx);
+        window.focus(&back, cx);
+        cx.notify();
+        Some(asking.question)
+    }
+
+    /// The button that does it is pressed, or let go.
+    fn arm(&mut self, with: impl FnOnce(&mut Armed, bool)) {
+        if let Some(asking) = &mut self.asking {
+            let is_ready = asking.is_ready();
+            with(&mut asking.armed, is_ready);
+        }
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asking = self.asking.as_mut();
+        if !asking.is_some_and(|a| a.armed.take() && a.is_ready()) {
+            return;
+        }
+        match self.settle(window, cx) {
+            Some(Question::ClearLog) => {
+                let mail = self.mail.clone();
+                std::thread::spawn(move || mail.send(Letter::LogCleared(diagnostics::clear())));
+            }
+            Some(Question::CopyInfo(text)) => {
+                self.is_done(match copy(&text) {
+                    true => words::INFO_COPIED,
+                    false => words::INFO_NOT_COPIED,
+                });
+                self.read_out(cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Puts together what a report needs. It comes back with the question that shows it. No name of the computer, of the
+    /// account or of a file is in it (AS-REQ-125, 126).
+    fn collect_info(&self) {
+        let (now, build, mail) = (self.now.clone(), self.build.to_string(), self.mail.clone());
+        std::thread::spawn(move || {
+            let on = |is| if is { words::ON } else { words::OFF };
+            let line = |what: Word, is: SharedString| {
+                words::INFO_LINE.with(&[&what.text(), &is]).to_string()
+            };
+            let codes: Vec<_> = now.problems.iter().map(|p| p.code().to_string()).collect();
+            let codes = match codes.is_empty() {
+                true => words::INFO_NONE.text(),
+                false => codes.join(" ").into(),
+            };
+            let stays = now.stays.map_or(words::UNAVAILABLE, on);
+            let mut lines = vec![
+                words::INFO_PROGRAM
+                    .with(&[env!("CARGO_PKG_VERSION"), &build])
+                    .to_string(),
+                line(words::INFO_STATE, words::of_state(now.state).text()),
+                line(words::INFO_PROBLEMS, codes),
+                line(words::WITH_HOST, on(now.settings.with_host).text()),
+                line(words::BACKGROUND, stays.text()),
+            ];
+            match diagnostics::summary().zip(diagnostics::last()) {
+                Some((log, last)) => {
+                    let of = [log.files.to_string(), length(log.bytes)];
+                    lines.push(words::INFO_LOG.with(&[&of[0], &of[1]]).to_string());
+                    lines.push(last);
+                }
+                None => lines.push(words::INFO_NO_LOG.text().to_string()),
+            }
+            mail.send(Letter::Info(lines.join("\n")));
+        });
+    }
+
+    /// Whether the window may close now. Where there is no icon in the taskbar it stays there itself, as long as anything is
+    /// recorded: nobody would know of it otherwise (AS-EDGE-107).
+    fn may_close(&mut self, window: &mut Window) -> bool {
+        if self.now.problems.contains(&Problem::NoIcon) && self.now.outlives_window() {
+            window.minimize_window();
+            return false;
+        }
+        self.say(ToResident::Closes);
+        self.leaving.finish();
+        true
+    }
+
+    /// A page broke down while it was drawn.
+    fn broke(&mut self, page: Page) {
+        note(Event::PageFailed(page as u32));
+        self.broken.insert(page);
+        let text = words::PAGE_FAILED.with(&[&page.name().text()]);
+        let what = words::PAGE_FAILED_WHAT.text();
+        self.aloud.news(&format!("{text} {what}"));
+    }
+
+    fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.broken.remove(&page);
+        self.aloud.clears();
+        cx.notify();
+    }
+
+    /// Moves what is shown by so much, given its height: the question if there is one, what is told at the top if the
+    /// keyboard is there and not all of it fits, or else the page.
+    fn scroll(&self, by: impl Fn(Pixels) -> Pixels, window: &Window, cx: &mut Context<Self>) {
+        let is_at_notices = self.controls.borrow().region(window) == Some(Region::Notices);
+        let handle = match self.asking {
+            Some(_) => &self.question_scroll,
+            None if is_at_notices && self.notices_are_long => &self.notices_scroll,
+            None => &self.page_scroll,
+        };
+        scroll_by(handle, by);
+        cx.notify();
+    }
+
+    /// What is scrolled there, with the controls in it.
+    fn scrolled(&self, region: Region) -> Option<&ScrollHandle> {
+        match region {
+            Region::Notices => Some(&self.notices_scroll),
+            Region::Page => Some(&self.page_scroll),
+            // Only the text is; the answers stay below it.
+            Region::Question => None,
+        }
+    }
+}
+
+fn key_of(problem: Problem) -> &'static str {
+    match problem {
+        Problem::StateUnread => "state-unread",
+        Problem::NoInput => "no-input",
+        Problem::StateNotSaved => "state-not-saved",
+        Problem::NotSaved => "not-saved",
+        Problem::SettingsUnread => "settings-unread",
+        Problem::SettingsNotSaved => "settings-not-saved",
+        Problem::NoIcon => "no-icon",
+    }
+}
+
+fn copy(text: &str) -> bool {
+    #[cfg(feature = "trial")]
+    if crate::trial::wants("clipboard") {
+        crate::trial::say("copied.txt", text);
+        return true;
+    }
+    crate::clipboard::copy(text).is_ok()
+}
+
+#[cfg(test)]
+mod tests;

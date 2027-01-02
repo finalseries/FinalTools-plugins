@@ -43,6 +43,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "activity-stats"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "lang",
+ "own-window",
+ "program-about",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
