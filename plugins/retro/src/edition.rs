@@ -182,8 +182,8 @@ impl Lack {
         let game = self.named(name);
         match near.edition() {
             Some(yours) if self.game.edition().is_some_and(|e| e != yours) => trf!(
-                "朋友玩的是{game}，你的游戏库里只有{yours}。\n两边都要有两个人玩的游戏，而且是同一个版本。",
-                "Your friend is playing {game}. Your library only has the {yours}.\nYou both need the games you’re both playing, in the same version."
+                "朋友玩的是{game}，你的游戏库里没有这一版，有的是{yours}。\n两边都要有两个人玩的游戏，而且是同一个版本。",
+                "Your friend is playing {game}. Your library doesn’t have that version, but has the {yours}.\nYou both need the games you’re both playing, in the same version."
             ),
             _ => trf!(
                 "朋友玩的是{game}，你的游戏库里也有，但文件内容不一样。\n在游戏库里选你的那一个，再点「和朋友联机」，就看得到它的核对码，可以和朋友对一下。",
@@ -289,8 +289,14 @@ pub mod tests {
         // And what is in the library is not what the check code on the page is of.
         let other = (&make("OTHER", "AXXE", 0), "别的");
         let words = lack.words(true, other);
-        let says = "朋友玩的是「HILL」美版（AHSE），你的游戏库里只有欧版（AHSP）";
+        let says = "朋友玩的是「HILL」美版（AHSE），你的游戏库里没有这一版，有的是欧版（AHSP）";
         assert!(words.contains(says) && !words.contains("核对码"), "{words}");
+
+        // There may be more of them than the one that is named.
+        let all = [eu, make("HILL", "AHSJ", 0)];
+        let near = us.nearest(&all);
+        let words = Lack { game: us, near }.words(true, other);
+        assert!(words.contains(says) && !words.contains("只有"), "{words}");
 
         let changed = Lack {
             game: us,
