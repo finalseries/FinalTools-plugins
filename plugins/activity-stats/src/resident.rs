@@ -342,22 +342,22 @@ impl Hands for Machine {
 
     fn books(&mut self, ask: Ask) {
         match ask {
-            // What was counted before it stops comes there with the time when it was, and is recorded however late that is. What
-            // was done after the same moment is not.
-            Ask::Records(is) => {
-                let at = Windows.now();
-                if !is {
-                    self.ears.records(false, at);
-                }
+            // What was counted before it stops comes there with the time when it was, and is recorded however late that is.
+            // What was done after the same moment is not.
+            Ask::Records(false) => {
+                let at = self.ears.stops();
                 self.books.ask_of(ask, at);
-                if is {
-                    self.ears.records(true, at);
-                }
             }
-            // All that was counted has to be there first.
+            Ask::Records(true) => {
+                self.books.ask(ask);
+                self.ears.starts();
+            }
+            // All that was counted has to be there first. Where nothing more can come, what is there is saved.
             Ask::Finish => {
                 let books = self.books.clone();
-                self.ears.then(move || books.ask(Ask::Finish));
+                if !self.ears.then(move || books.ask(Ask::Finish)) {
+                    self.books.ask(Ask::Finish);
+                }
             }
             _ => self.books.ask(ask),
         }

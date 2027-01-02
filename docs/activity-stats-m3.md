@@ -6,9 +6,9 @@
 
 - **来源**：Windows 的 Raw Input。Windows 把每次输入另外抄一份给记录进程，别的程序不用等它，它也没有办法拦下或改变输入。没有用键盘钩子，没有注入，也没有驱动。
 - 只在记录时向 Windows 登记。暂停、无法记录或结束时取消登记，而不是收到之后丢掉。
-- 在自己的线程成批读取。游标移动过之后休息 4 毫秒再读下一批，所以高回报率的鼠标不会让它一直醒着。
-- 计到的内容每 250 毫秒交给保存的线程一次；分钟改变时先交。每一批带着它发生时的时间，所以晚一点才交出去也归在原来的小时与日期。
-- 停止记录以按下的那一刻为准。读取的线程就算过了很久才轮到，也会逐笔核对 Windows 给的输入时间：之前的照样保存，之后的不计。停止前最后几毫秒的移动距离不计，因为那时已经不知道游标原本在哪里。
+- 在自己的线程读取，连同 Windows 给每一笔输入的时间。有输入之后休息 4 毫秒再读下一批，所以高回报率的鼠标不会让它一直醒着。
+- 计到的内容每 250 毫秒交给保存的线程一次；分钟改变时先交。归在哪个小时、哪一天，看的是输入的时间，不是读到或交出去的时间。
+- 停止记录以按下的那一刻为准。读取的线程就算过了很久才轮到，也会逐笔核对输入的时间：之前的照样保存，之后的不计。Windows 的时间最细到 16 毫秒，分不清先后的算作之后。停止前最后几毫秒的移动距离也不计，因为那时已经不知道游标原本在哪里。
 - 结束时读取的线程若在 0.15 秒内没有回应，就从最早一笔还没交出去的时间起，记下可能没有保存的时段，下次启动时告诉使用者。
 - 只有次数离开这个线程。按着哪些键只在内存里，到放开为止；不记顺序，也不记时间。
 
@@ -62,7 +62,7 @@
 
 **量的时候发现并改掉的：**
 
-- 大量移动结束后，读取的线程停不下来，一直占用 4% 的处理器。成批读取之后，Windows 的「有新输入」标记还留着，等待就立刻返回。现在读之前先清掉标记。
+- 大量移动结束后，读取的线程停不下来，一直占用 4% 的处理器。读取之后，Windows 的「有新输入」标记还留着，等待就立刻返回。现在读之前先清掉标记。
 - 启动时如果读取的线程还没有建好自己的窗口，「开始记录」送不到，之后就什么都不计。现在等它建好才算启动；建不起来时每 30 秒再试。
 
 重做：见 `tests/live.rs` 开头。
@@ -80,7 +80,7 @@
 | AS-REQ-321 | `what_windows_refuses_is_told_and_all_else_goes_on`；整个程序 `what_windows_refuses_is_said_and_comes_back` |
 | AS-REQ-322、323 | 模拟输入 `many_at_once_are_all_counted`、`nothing_waits_for_the_program` |
 | AS-SAFE-05、06 | 没有新的数据栏位，见[数据说明](activity-stats-data.md) |
-| AS-SAFE-08 | `what_is_done_after_it_is_to_stop_is_not_counted`、`what_was_counted_before_it_stopped_is_kept`、`what_is_read_while_it_is_asked_to_stop_is_not_counted`；模拟输入 `what_is_done_while_it_is_paused_is_not_counted` |
+| AS-SAFE-08 | `what_is_done_after_it_is_to_stop_is_not_counted`、`what_was_counted_before_it_stopped_is_kept`、`what_is_read_while_it_is_asked_to_stop_is_told_apart`；模拟输入 `what_is_done_while_it_is_paused_is_not_counted` |
 
 未执行：
 
