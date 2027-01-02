@@ -222,7 +222,7 @@ impl Away {
                     "Open Music and connect once first"
                 ));
             };
-            if kept.source == Source::YouTube {
+            if kept.source != Source::Roon {
                 // What is to be played is only known while it plays.
                 return self.say(tr!(
                     "请先打开播放器，选一首歌",

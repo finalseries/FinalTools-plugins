@@ -447,7 +447,8 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let on = now.radio;
-        let words = match (self.tube().is_some(), on) {
+        let local = self.player().source() != Source::Roon;
+        let words = match (local, on) {
             (false, true) => tr!(
                 "Roon Radio：开。队列播完后继续放类似的音乐",
                 "Roon Radio: On. Similar music keeps playing when the queue ends"
@@ -781,17 +782,12 @@ impl Board {
             return match (found.busy, found.failed) {
                 (true, _) => waiting().into_any_element(),
                 (_, true) => {
-                    let how = match self.tube() {
-                        None => tr!(
-                            "Roon 没有回答，按 Enter 再试一次",
-                            "Roon didn’t respond. Press Enter to try again."
-                        ),
-                        Some(_) => tr!(
-                            "YouTube 没有回答，按 Enter 再试一次",
-                            "YouTube didn’t respond. Press Enter to try again."
-                        ),
-                    };
-                    note(tr!("没能搜索", "Couldn’t search"), how).into_any_element()
+                    let who = self.called(self.player().source());
+                    let how = trf!(
+                        "{who} 没有回答，按 Enter 再试一次",
+                        "{who} didn’t respond. Press Enter to try again."
+                    );
+                    note(tr!("没能搜索", "Couldn’t search"), &how).into_any_element()
                 }
                 _ if !found.sections.is_empty() => {
                     let what = kind(self.panel.as_ref().and_then(|p| p.only));
@@ -954,17 +950,12 @@ impl Board {
         let body = match (entries.is_empty(), opened.busy, opened.failed) {
             (true, true, _) => waiting().into_any_element(),
             (true, _, true) => {
-                let how = match self.tube() {
-                    None => tr!(
-                        "Roon 没有回答，返回后再试一次",
-                        "Roon didn’t respond. Go back and try again."
-                    ),
-                    Some(_) => tr!(
-                        "YouTube 没有回答，返回后再试一次",
-                        "YouTube didn’t respond. Go back and try again."
-                    ),
-                };
-                note(tr!("没能打开", "Couldn’t open this"), how).into_any_element()
+                let who = self.called(self.player().source());
+                let how = trf!(
+                    "{who} 没有回答，返回后再试一次",
+                    "{who} didn’t respond. Go back and try again."
+                );
+                note(tr!("没能打开", "Couldn’t open this"), &how).into_any_element()
             }
             (true, ..) if opened.own => {
                 let how = tr!(
@@ -1040,7 +1031,7 @@ impl Board {
     fn before_zones(&mut self, view: View, cx: &mut Context<Self>) -> AnyElement {
         match view {
             // It is there in a moment.
-            _ if self.tube().is_some() => waiting().into_any_element(),
+            _ if self.player().source() != Source::Roon => waiting().into_any_element(),
             View::Zones(zones) if !zones.all.is_empty() => self.zones(&zones, cx),
             View::Zones(_) => note(
                 tr!("没有播放区域", "No zones"),

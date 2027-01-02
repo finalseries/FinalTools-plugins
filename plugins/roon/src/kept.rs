@@ -17,9 +17,32 @@ use crate::win;
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     YouTube,
+    External,
     #[default]
     #[serde(other)]
     Roon,
+}
+
+/// How a local external source is played.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Ext {
+    /// Selected external source folder id under `<plugin-data>/sources/`.
+    pub id: Option<String>,
+    pub volume: f64,
+    pub muted: bool,
+    pub shuffle: bool,
+}
+
+impl Default for Ext {
+    fn default() -> Ext {
+        Ext {
+            id: None,
+            volume: 50.0,
+            muted: false,
+            shuffle: false,
+        }
+    }
 }
 
 /// How YouTube is played.
@@ -137,6 +160,7 @@ pub struct Kept {
     pub look: Look,
     pub source: Source,
     pub tube: Tube,
+    pub ext: Ext,
     /// The lists on YouTube that songs were put in last, the last one first. They are offered before the others.
     pub lists: Vec<String>,
     pub here: Speaker,
@@ -168,7 +192,9 @@ impl Kept {
     /// Something works without the window: a hotkey, or what is shown over the input box, of a server that let this in or of
     /// what goes on playing here.
     pub fn works_alone(&self) -> bool {
-        self.keys != Keys::default() || self.may_connect() || self.source == Source::YouTube
+        self.keys != Keys::default()
+            || self.may_connect()
+            || matches!(self.source, Source::YouTube | Source::External)
     }
 
     /// Whether there is a server to connect to, the one used last, which gave its leave.
@@ -301,6 +327,7 @@ mod tests {
                 volume: 30.0,
                 ..Tube::default()
             },
+            ext: Ext::default(),
             lists: vec!["PL1".into()],
             here: Speaker {
                 on: true,

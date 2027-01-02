@@ -8,6 +8,7 @@ use ft_plugin_guest::core::settings::{Group, Kind, Page, Trouble, Value};
 
 use lang::{tr, trf, Text};
 
+use crate::ext::SourceSummary;
 use crate::kept::{Kept, Look, Source};
 use crate::keys::{Combo, Keys, Press};
 use crate::lyrics::Sites;
@@ -29,13 +30,25 @@ const KEYS: [(Press, &str, Text); 3] = [
 pub const FILL: &str = "keys-fill";
 pub const COMPAT: &str = "compat";
 pub const FORGET: &str = "forget";
+pub const EXT_PYTHON: &str = "ext.python";
+pub const EXT_RELOAD: &str = "ext.reload";
+pub const EXT_STATUS: &str = "ext.status";
+pub const EXT_ACTION_PREFIX: &str = "ext.action.";
 const STRIPS: [(&str, Text); 2] = [
     ("words", Text::new("三行歌词", "Three lines")),
     ("classic", Text::new("经典", "Classic")),
 ];
 
+/// State for the active external music source shown on the settings page.
+#[derive(Clone, Debug, Default)]
+pub struct ExtPage<'a> {
+    pub active: Option<&'a SourceSummary>,
+    pub python: &'a str,
+    pub status: Option<(bool, &'a str)>,
+}
+
 /// `taken` are the hotkeys that another program has.
-pub fn page(kept: &Kept, taken: &[Press]) -> Page {
+pub fn page(kept: &Kept, taken: &[Press], ext: ExtPage<'_>) -> Page {
     let look = &kept.look;
     let sites = Sites {
         library: look.library,
@@ -66,7 +79,23 @@ pub fn page(kept: &Kept, taken: &[Press]) -> Page {
         .group(words)
         .group(strip)
         .group(keys(&kept.keys))
-        .group(source(kept));
+        .group(source(kept, &ext));
+    if kept.source != Source::External {
+        if let Some(active) = ext.active {
+            page = page
+                .group(Group::titled(tr!("外部音源", "External Sources")).link(
+                    "ext-link",
+                    active.display_name(),
+                    "external",
+                    "",
+                ))
+                .page(
+                    "external",
+                    active.display_name(),
+                    vec![external_group(&ext)],
+                );
+        }
+    }
     page = page.page(
         "words",
         tr!("来源、翻译和特效", "Sources, translation, and effects"),
@@ -145,7 +174,7 @@ fn keys(keys: &Keys) -> Group {
     )
 }
 
-fn source(kept: &Kept) -> Group {
+fn source(kept: &Kept, ext: &ExtPage<'_>) -> Group {
     match kept.source {
         Source::Roon => Group::titled("Roon")
             .toggle("afar", tr!("媒体键也管别处的音箱", "Media keys control other speakers too"), kept.look.afar)
@@ -160,7 +189,59 @@ fn source(kept: &Kept) -> Group {
                 tr!("清空", "Clear"),
             )
             .detail(tr!("推荐靠它来猜，只留在这台电脑", "Recommendations are based on it. It’s kept only on this PC.")),
+        Source::External => external_group(ext),
     }
+}
+
+fn external_group(ext: &ExtPage<'_>) -> Group {
+    let title = ext
+        .active
+        .map(SourceSummary::display_name)
+        .unwrap_or_else(|| tr!("外部音源", "External Source"));
+    let mut group = Group::titled(title);
+    if let Some(active) = ext.active {
+        if let Some(detail) = active.display_detail() {
+            group = group.note(detail);
+        }
+        if active.python {
+            group = group.text(
+                EXT_PYTHON,
+                tr!("Python 解释器或文件夹", "Python executable or folder"),
+                ext.python,
+                tr!(
+                    "留空自动查找；可填 python.exe、py.exe 或它们所在的文件夹路径",
+                    "Leave empty to auto-detect, or enter a python.exe, py.exe, or folder path"
+                ),
+            );
+        }
+        for action in &active.actions {
+            let row_id = format!("{EXT_ACTION_PREFIX}{}", action.id);
+            group = group.button(&row_id, action.display_label());
+            if let Some(detail) = action.display_detail() {
+                group = group.detail(detail);
+            }
+        }
+    }
+    group = group
+        .button(
+            EXT_RELOAD,
+            tr!("重新加载外部音源", "Reload External Sources"),
+        )
+        .detail(tr!(
+            "重新扫描本地外部音源目录并刷新配置",
+            "Rescan the local external sources folder and refresh settings"
+        ));
+    if let Some((wrong, text)) = ext.status {
+        group = group.row(
+            EXT_STATUS,
+            tr!("状态", "Status"),
+            Kind::Info {
+                value: text.into(),
+                level: if wrong { Level::Warning } else { Level::Info },
+            },
+        );
+    }
+    group
 }
 
 /// Changes how it looks, if that is what this row is for.
@@ -260,7 +341,7 @@ mod tests {
                 if on {
                     kept.keys = kept.keys.filled();
                 }
-                let page = page(&kept, &[Press::Next]);
+                let page = page(&kept, &[Press::Next], ExtPage::default());
                 assert_eq!(page.check(0), Ok(()));
                 assert_eq!(page.row(FILL).is_none(), on);
                 assert_eq!(page.row(COMPAT).is_some(), source == Source::YouTube);
@@ -283,6 +364,7 @@ mod tests {
                 ..Kept::default()
             },
             &[],
+            ExtPage::default(),
         );
         let shown = Kind::Hotkey {
             value: "ctrl+alt+right".into(),
@@ -309,7 +391,7 @@ mod tests {
                     ..Kept::default()
                 };
                 (kept.look.lyrics, kept.look.lrclib) = (true, true);
-                let page = page(&kept, &[Press::Next]);
+                let page = page(&kept, &[Press::Next], ExtPage::default());
                 assert_eq!(page.check(0), Ok(()));
                 let all = format!("{page:?}");
                 assert!(!lang::has_chinese(&all), "{all}");
@@ -328,6 +410,42 @@ mod tests {
                 assert!(!lang::has_chinese(&why), "{why}");
             }
             assert!(!lang::has_chinese(&format!("{:?}", unknown())));
+
+            let sample = crate::ext::SourceSummary {
+                id: "local".into(),
+                name: "本地曲库".into(),
+                en: Some("Local Library".into()),
+                detail: Some("说明".into()),
+                detail_en: Some("Local library adapter".into()),
+                python: true,
+                actions: vec![crate::ext::ActionSummary {
+                    id: "check".into(),
+                    label: "测试".into(),
+                    en: Some("Test".into()),
+                    detail: Some("检查连接".into()),
+                    detail_en: Some("Check connection".into()),
+                    terminal: false,
+                }],
+            };
+            let ext_kept = Kept {
+                source: Source::External,
+                ..Kept::default()
+            };
+            let ext_page = page(
+                &ext_kept,
+                &[],
+                ExtPage {
+                    active: Some(&sample),
+                    python: r"C:\Python\python.exe",
+                    status: Some((false, "Ready")),
+                },
+            );
+            assert_eq!(ext_page.check(0), Ok(()));
+            assert!(ext_page.row(EXT_PYTHON).is_some());
+            assert!(ext_page.row(EXT_RELOAD).is_some());
+            assert!(ext_page.row("ext.action.check").is_some());
+            let ext_all = format!("{ext_page:?}");
+            assert!(!lang::has_chinese(&ext_all), "{ext_all}");
         });
     }
 }

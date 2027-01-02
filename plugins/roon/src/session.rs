@@ -32,7 +32,7 @@ fn seen(player: &Player) -> Seen<'_> {
         let name = here::name();
         player.here().is_some() && zone.outputs.iter().any(|o| o.name == name)
     };
-    if player.source() != Source::YouTube && !player.look().afar && !speaker() {
+    if player.source() == Source::Roon && !player.look().afar && !speaker() {
         return Seen::Elsewhere;
     }
     let status = match zone.state {

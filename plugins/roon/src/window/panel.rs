@@ -307,8 +307,8 @@ impl Board {
             (_, "up") => self.choose(-1, cx),
             (_, "down") => self.choose(1, cx),
             // As their names are, from left to right.
-            (_, "left") if plain => self.turn_to_source(Source::Roon, cx),
-            (_, "right") if plain => self.turn_to_source(Source::YouTube, cx),
+            (_, "left") if plain => self.step_source(false, cx),
+            (_, "right") if plain => self.step_source(true, cx),
             (_, "pageup") => self.choose(-ROWS, cx),
             (_, "pagedown") => self.choose(ROWS, cx),
             (_, "escape" | "backspace") => self.escape(window, cx),
@@ -1085,7 +1085,8 @@ impl Board {
             "队列播完后，继续放类似的音乐",
             "Starts when the queue ends."
         );
-        let (title, how, words) = match (on, self.tube().is_some()) {
+        let local = self.player().source() != Source::Roon;
+        let (title, how, words) = match (on, local) {
             (true, false) => (
                 tr!("之后由 Roon Radio 继续", "Roon Radio plays next"),
                 after,
@@ -1153,9 +1154,10 @@ impl Board {
     /// What was searched for, with the kinds to choose from.
     fn results(&mut self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let only = self.panel.as_ref().and_then(|p| p.only);
-        let own = match self.tube() {
-            None => &[Kind::Composer, Kind::Work, Kind::Playlist][..],
-            Some(_) => &[Kind::Playlist, Kind::Video],
+        let own = match self.player().source() {
+            Source::Roon => &[Kind::Composer, Kind::Work, Kind::Playlist][..],
+            Source::YouTube => &[Kind::Playlist, Kind::Video],
+            Source::External => &[Kind::Playlist],
         };
         let kinds = [Kind::Track, Kind::Album, Kind::Artist];
         let kinds = kinds.iter().chain(own).copied().map(Some);
@@ -1387,7 +1389,8 @@ impl Board {
                 .into_any_element(),
             );
         }
-        let here = live.then(|| div().child(rule()).child(self.here_line(cx)));
+        let here = (live && self.player().source() == Source::Roon)
+            .then(|| div().child(rule()).child(self.here_line(cx)));
         // Under the list, which is as high as it may be.
         let under = if here.is_some() { 64. } else { 0. };
         let high = window.viewport_size().height - px(96. + under);

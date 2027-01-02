@@ -173,7 +173,33 @@ yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着�
 
 ## 设置
 
-「管理中心 › 我的扩展 › 音乐」：要不要显示歌词、歌词的来源、翻译和特效、长条的样子、全局快捷键、媒体键管不管别处的音箱（来源是 Roon 时）、兼容播放模式和清空听歌记录（来源是 YouTube 时）。需要比 0.17.0 更新的 FinalTools；更早的版本没有这一页，这些都在播放器右上角的「更多」里，内容一样。
+「管理中心 › 我的扩展 › 音乐」：要不要显示歌词、歌词的来源、翻译和特效、长条的样子、全局快捷键、媒体键管不管别处的音箱（来源是 Roon 时）、兼容播放模式和清空听歌记录（来源是 YouTube 时），以及本机安装的外部音源选项。需要比 0.17.0 更新的 FinalTools；更早的版本没有这一页，这些都在播放器右上角的「更多」里，内容一样。
+
+## 外部音源
+
+本插件也支持通过本机脚本或命令行程序接入自定义音乐来源（例如本地曲库、自建 Navidrome / Subsonic 服务等）。没有安装外部音源时，界面不会显示多余入口。
+
+在插件数据目录的 `sources/<id>/` 下放入 `source.json` 即可自动识别（`<id>` 仅含小写字母、数字、`-` 或 `_`）：
+
+```json
+{
+  "name": "本地曲库",
+  "en": "Local Library",
+  "command": ["python", "provider.py"],
+  "actions": [
+    { "id": "check", "label": "测试连接", "en": "Test connection", "mode": "check" }
+  ]
+}
+```
+
+插件按子进程方式调用 `<command> <mode> [--参数 值 ...] --root <目录>`，从标准输出读取单条 JSON 响应（`{"ok": true, "data": ...}` 或 `{"ok": false, "code": "login|offline|notfound|missing|refused", "message": "..."}`），支持以下模式：
+
+- `search`（`--query`、`--limit`、可选 `--kind`）：返回 `{tracks, albums, artists, playlists}`
+- `resolve`（`--query`）：可选，把直接贴入的链接或 URI 解析为单首曲目或列表，无法解析时返回 `null`
+- `list`（`--kind`、`--id`）：返回 `{title, subtitle, image, tracks}`
+- `meta`（`--kind`、`--id`）：返回 `{title, subtitle, image}`
+- `track`（`--id`）：返回单曲信息 `{id, title, artist, album, length, image}`
+- `audio`（`--id`、`--root <cache目录>`）：返回可由 Windows 播放的音频文件路径 `{path}`
 
 ## 媒体键
 

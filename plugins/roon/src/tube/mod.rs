@@ -11,12 +11,12 @@ pub mod deck;
 mod guess;
 mod kit;
 #[allow(unsafe_code)]
-mod media;
+pub(crate) mod media;
 #[allow(unsafe_code)]
 mod native;
 mod quick;
 pub mod shelf;
-mod tape;
+pub(crate) mod tape;
 mod taste;
 pub mod tv;
 #[allow(unsafe_code)]
@@ -771,8 +771,9 @@ impl<W: Way> Tube<W> {
                     Some(_) => self.desk.save_or_warn(),
                     None => self.desk.close(),
                 },
-                // From a server that was left.
-                Ok(Input::Heard(..) | Input::Here(..)) | Err(RecvTimeoutError::Timeout) => {}
+                // From a server or external source that was left.
+                Ok(Input::Heard(..) | Input::Here(..) | Input::Ext(_))
+                | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break End::Stop,
             }
             self.look_at_the_time();
@@ -827,6 +828,12 @@ impl<W: Way> Tube<W> {
                     self.desk.save_or_warn();
                     return Some(End::Switch);
                 }
+            }
+            Order::ExtSource(id) => {
+                self.desk.kept.source = crate::kept::Source::External;
+                self.desk.kept.ext.id = Some(id);
+                self.desk.save_or_warn();
+                return Some(End::Switch);
             }
             Order::Press { by, .. } if Instant::now() > by => self.desk.way.tell(News::Failed),
             Order::Control { zone, what } | Order::Press { zone, what, .. } if zone == OUTPUT => {

@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
+use crate::ext;
 use crate::link::Input;
 use crate::phrase::Phrase;
 use crate::tube::shelf::{CANCELLED, GUESS, LIBRARY, LIST, TASTE};
@@ -440,8 +441,8 @@ impl Finder {
     /// Searches in every way `text` can be written. What it finds comes bit by bit.
     pub fn search(&self, text: &str, output: &str) {
         let ways = match output {
-            // The site finds a word however it is written.
-            OUTPUT => vec![text.to_string()],
+            // The site or external provider searches the query directly.
+            OUTPUT | ext::OUTPUT => vec![text.to_string()],
             _ => chinese::ways(text),
         };
         let number = {
@@ -754,9 +755,13 @@ impl Finder {
         }
     }
 
-    /// The person may be about to play `entry`. To walk there is what tells it. Only YouTube is told: a server has all it needs.
+    /// The person may be about to play `entry`. To walk there is what tells it. Only local sources need this: a server has all it needs.
     pub fn look_at(&self, entry: &Entry, output: &str) {
-        if output != OUTPUT || entry.kind != Kind::Track || entry.opens || self.acting() {
+        if !matches!(output, OUTPUT | ext::OUTPUT)
+            || entry.kind != Kind::Track
+            || entry.opens
+            || self.acting()
+        {
             return;
         }
         let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());

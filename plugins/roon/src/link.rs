@@ -187,6 +187,10 @@ pub enum Order {
     Leave,
     /// The music comes from there from now on.
     Source(Source),
+    /// Switch to the external music source with this folder ID.
+    ExtSource(String),
+    /// Rescan local external music sources and refresh their runtime lookup.
+    ReloadExt,
     /// YouTube is played by a browser that is not seen, or not.
     Compat(bool),
     /// It is, because the other way did not do it, until the player is opened the next time. That is not remembered.
@@ -225,6 +229,11 @@ pub enum News {
     Source {
         source: Source,
         output: Option<String>,
+    },
+    /// Discovered local external music sources and which one is active.
+    External {
+        all: Vec<crate::ext::SourceSummary>,
+        active: Option<String>,
     },
     /// How it is with this computer as one of Roon's speakers; none when it is not to be one.
     Here(Option<here::Standing>),
@@ -300,6 +309,8 @@ pub enum Input {
     Here(u64, here::Standing),
     /// For the source that is YouTube.
     Tube(tube::Heard),
+    /// For a local external music source.
+    Ext(crate::ext::Heard),
     /// What is not saved yet is to be saved now, and all goes on. The other end is dropped once that is done.
     Save(Sender<()>),
 }
@@ -587,7 +598,7 @@ impl<W: Way> Link<W> {
                 }
                 Ok(Input::Here(from, standing)) => self.speaks(from, standing),
                 Ok(Input::Save(_done)) => self.desk.close(),
-                Ok(Input::Heard(..) | Input::Call { .. } | Input::Tube(_)) => {}
+                Ok(Input::Heard(..) | Input::Call { .. } | Input::Tube(_) | Input::Ext(_)) => {}
                 Err(RecvTimeoutError::Timeout) => return End::Again,
                 Err(RecvTimeoutError::Disconnected) => return End::Stop,
             }
@@ -603,6 +614,12 @@ impl<W: Way> Link<W> {
                     return None;
                 }
                 self.desk.kept.source = source;
+                self.desk.save_or_warn();
+                return Some(End::Switch);
+            }
+            Order::ExtSource(id) => {
+                self.desk.kept.source = Source::External;
+                self.desk.kept.ext.id = Some(id);
                 self.desk.save_or_warn();
                 return Some(End::Switch);
             }
@@ -722,7 +739,7 @@ impl<W: Way> Link<W> {
                     self.desk.close();
                     None
                 }
-                Ok(Input::Tube(_)) => None,
+                Ok(Input::Tube(_) | Input::Ext(_)) => None,
                 Ok(Input::Heard(from, _)) if from != number => None,
                 Ok(Input::Heard(_, Some(bytes))) => {
                     (talk.heard, talk.alive_asked) = (Instant::now(), false);

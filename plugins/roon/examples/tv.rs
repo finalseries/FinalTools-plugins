@@ -126,7 +126,9 @@ fn main() {
     let site = lyrics::internet();
     lyrics::follow(player.clone(), site, folder.clone(), rings_too);
     let back = orders.clone();
-    std::thread::spawn(move || roon::source::work(desk, &back, inputs, || Tools::new(&folder)));
+    std::thread::spawn(move || {
+        roon::source::work(desk, &folder, &back, inputs, || Tools::new(&folder))
+    });
     let dial: Dial = match at.ip().is_loopback() {
         true => Arc::new(|at| {
             let socket = TcpStream::connect(at)?;
