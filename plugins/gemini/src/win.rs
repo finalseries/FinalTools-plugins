@@ -3,7 +3,6 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::outlive;
@@ -12,8 +11,8 @@ use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, FILETIME, HANDLE, HGLOBAL, HWND, LPARAM, SYSTEMTIME,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED, SAFEARRAY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -116,6 +115,9 @@ pub fn installed(who: Who) -> bool {
 
 /// Whether an app opens addresses that begin so.
 fn opens(scheme: PCWSTR) -> bool {
+    // Windows uses COM for it. Without its own, this would use that of any other thread, and crash where that one ends with
+    // it in the middle. A thread that has another kind has its own.
+    let _com = Com::new();
     let mut length = 0;
     // SAFETY: only the length of the app's name is asked for.
     let found = unsafe {
@@ -265,11 +267,6 @@ struct Com;
 
 impl Com {
     fn new() -> Result<Com> {
-        // Kept for the whole process. A panel that closes and opens again has one thread leave while another comes, and when
-        // the last one leaves, UI Automation is taken out of memory with its own threads still in it.
-        static STAYS: Once = Once::new();
-        // SAFETY: it only counts one more that uses COM, and is never taken back.
-        STAYS.call_once(|| _ = unsafe { CoIncrementMTAUsage() });
         // SAFETY: undone once, by `drop`, on the same thread, since this never leaves it; and only when it was done.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
         Ok(Com)
