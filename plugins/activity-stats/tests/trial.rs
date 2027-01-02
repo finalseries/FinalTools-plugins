@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use activity_stats::between::{write, Hello, ToWindow};
 use activity_stats::diagnostics::is_line;
+use activity_stats::disk::Folder;
+use activity_stats::stats::{day::Count, set};
 use activity_stats::status::State;
 use activity_stats::words::{self, Word};
 use ft_plugin_run::host::Action;
@@ -23,6 +25,7 @@ use person::{
 };
 use windows::core::w;
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
@@ -62,7 +65,12 @@ fn waits_until_it_goes_on(place: &Place) {
 }
 
 fn recording(name: &str) -> (Place, Person) {
+    recording_with(name, |_| ())
+}
+
+fn recording_with(name: &str, wishes: impl Fn(&Place)) -> (Place, Person) {
     let place = Place::new(name);
+    wishes(&place);
     place.has_agreed("Recording");
     let person = place.open(&exe(), Some(true));
     person.waits_for(&is(State::Recording), LONG);
@@ -299,7 +307,6 @@ fn an_end_by_force_is_told_the_next_time() {
     presses_icon(resident);
     let run = person.takes_run();
     let person = Person::at(run);
-    let first = |of: Word| of.with(&["|", "|"]).split('|').next().unwrap().to_owned();
     for of in [
         words::ENDED_BADLY,
         words::ENDED_BADLY_UNKNOWN,
@@ -321,6 +328,376 @@ fn an_end_by_force_is_told_the_next_time() {
     let person = place.open(&exe(), Some(true));
     pause(300);
     assert!(!person.finds(&first));
+}
+
+/// How often a key was pressed by what is saved. None where nothing is.
+fn saved_keys(place: &Place) -> Option<u128> {
+    let found = set::look_in(&Folder::new(place.data("stats"))).expect("it is whole");
+    found.map(|(of, _)| of.sum.counts[Count::Keys as usize])
+}
+
+/// The person chose that.
+fn starts_with_finaltools(place: &Place) {
+    let chosen = br#"{"version":1,"appearance":"System","with_host":true}"#;
+    place.put("settings.json", chosen);
+}
+
+fn types(place: &Place) {
+    place.wish("quick");
+    place.wish("types");
+}
+
+fn waits_until_saved(place: &Place) {
+    until("what is saved", LONG, || {
+        // As it is saved a file goes that was just looked for.
+        let found = set::look_in(&Folder::new(place.data("stats")));
+        found
+            .ok()?
+            .filter(|(of, _)| of.sum.counts[Count::Keys as usize] > 0)
+    });
+}
+
+/// How often each key was pressed by what there is in a folder. None where it cannot be read, as it is saved just now.
+fn keys_in(folder: &std::path::Path) -> Option<(u128, std::collections::BTreeMap<u16, u64>)> {
+    let found = set::look_in(&Folder::new(folder)).ok()?;
+    let Some((of, _)) = found else {
+        return Some(Default::default());
+    };
+    let mut keys = std::collections::BTreeMap::new();
+    for (key, many) in of.recent_keys.values().flatten() {
+        *keys.entry(*key).or_default() += *many;
+    }
+    Some((of.sum.counts[Count::Keys as usize], keys))
+}
+
+/// AS-REQ-205 to 208 by the clock on the wall: three keys at three times, and a look at all there is every few seconds.
+/// `AS_MINUTES` has it shorter to try this itself.
+#[test]
+#[ignore = "takes more than two hours"]
+fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
+    let minutes = std::env::var("AS_MINUTES").ok();
+    let minutes: u64 = minutes.and_then(|m| m.parse().ok()).unwrap_or(130);
+    let (place, mut person) = recording("hours");
+    let resident = person.resident;
+    let began = Instant::now();
+    let mut presses = vec![(90, 46), (30, 48), (5, 30)];
+    let mut does = vec![(70, "pause"), (20, "pages"), (10, "pause")];
+    let (mut pressed, mut at) = (0, Instant::now());
+    let (mut before, mut times) = (None, Vec::new());
+    while began.elapsed() < seconds(minutes * 60) {
+        pause(5000);
+        let now = began.elapsed().as_secs() / 60;
+        if let Some((_, key)) = presses.pop_if(|(m, _)| *m <= now) {
+            place.wish_with("press", &format!("{key} 50"));
+            (pressed, at) = (pressed + 50, Instant::now());
+        }
+        match does.pop_if(|(m, _)| *m <= now) {
+            Some((_, "pause")) => {
+                person.presses(words::PAUSE);
+                person.waits_for(&is(State::Paused), LONG);
+                pause(3000);
+                person.presses(words::CONTINUE);
+                person.waits_for(&is(State::Recording), LONG);
+            }
+            Some(_) => {
+                person.presses(words::PRIVACY);
+                person.presses(words::OVERVIEW);
+            }
+            None => {}
+        }
+        let Some((all, keys)) = keys_in(&place.data("stats")) else {
+            continue;
+        };
+        assert!(
+            all == pressed || at.elapsed() <= seconds(60),
+            "{all} of {pressed}"
+        );
+        if before.as_ref() != Some(&keys) {
+            times.push((began.elapsed().as_secs(), keys.clone()));
+            before = Some(keys);
+        }
+        // Nor is any of it in the copy.
+        let copies = std::fs::read_dir(place.data("copies")).ok();
+        assert!(copies.is_none_or(|all| all.count() <= 2));
+    }
+    println!("after so many seconds the single keys were {times:?}");
+    println!("{:.1} MB", private_working_set(resident));
+    let apart = times.windows(2).map(|t| t[1].0 - t[0].0);
+    assert!(apart.skip(1).all(|s| s >= 3590) && times.get(1).is_none_or(|t| t.0 >= 3590));
+    quits(person.run(), resident);
+    let (all, keys) = keys_in(&place.data("stats")).unwrap();
+    println!("at the end {keys:?}");
+    assert_eq!(all, pressed);
+    assert_eq!(u128::from(keys.values().sum::<u64>()), pressed);
+}
+
+/// Nothing more goes on the disk of that folder, until what this gives is removed.
+fn fills(folder: &std::path::Path) -> PathBuf {
+    let rest = folder.join("rest");
+    std::fs::create_dir(&rest).unwrap();
+    // First all the room, in smaller and smaller pieces, and then what there is for files so small that they need none.
+    for long in [1 << 20, 1 << 16, 1 << 12, 600] {
+        for n in 0.. {
+            let name = rest.join(format!("{long}-{n}"));
+            let done = std::fs::write(name, vec![7; long]);
+            if let Err(e) = done {
+                assert_eq!(e.raw_os_error(), Some(112), "{e}");
+                break;
+            }
+        }
+    }
+    rest
+}
+
+fn with_rights(folder: &std::path::Path, how: &[&str]) {
+    let done = std::process::Command::new("icacls")
+        .arg(folder)
+        .args(how)
+        .output();
+    assert!(done.unwrap().status.success());
+}
+
+/// AS-REQ-211 to 213, AS-EDGE-201, 202, where it is Windows that does not let it be saved: 1,000 presses are there when it
+/// does once more, and not before. `AS_WAITS` is how many seconds that takes.
+fn what_windows_does_not_save(why: Word, stops: impl Fn(&Place), lets: impl Fn(&Place)) {
+    let (place, mut person) = recording_with("not-saved", |place| place.wish("quick"));
+    place.wish_with("press", "30 7");
+    waits_until_saved(&place);
+    // The copy of the day comes right after that.
+    pause(1500);
+    stops(&place);
+    let before = files(&place, "stats");
+    place.wish_with("press", "30 1000");
+    person.waits_for(&words::STATS_NOT_SAVED.text(), LONG);
+    person.waits_for(&why.text(), LONG);
+    let waits = std::env::var("AS_WAITS").ok();
+    pause(waits.and_then(|w| w.parse().ok()).unwrap_or(2) * 1000);
+    assert!(files(&place, "stats") == before, "all is as it was");
+    println!("{:.1} MB", private_working_set(person.resident));
+    person.presses(words::END);
+    person.waits_for(&words::LEAVE_ASK.text(), seconds(5));
+    pause(700);
+    key_to(person.window, VK_RETURN);
+    person.waits_without(&words::LEAVE_ASK.text(), LONG);
+    assert!(is_there(person.resident) && is_there(person.pid));
+    let began = Instant::now();
+    lets(&place);
+    until("all of it", seconds(60), || {
+        (keys_in(&place.data("stats"))?.0 == 1007).then_some(())
+    });
+    println!("there after {:?}", began.elapsed());
+    person.waits_without(&words::STATS_NOT_SAVED.text(), LONG);
+    let resident = person.resident;
+    quits(person.run(), resident);
+    assert_eq!(keys_in(&place.data("stats")).unwrap().1[&30], 1007);
+}
+
+#[test]
+fn what_windows_does_not_let_it_write_is_kept() {
+    what_windows_does_not_save(
+        words::WHY_DENIED,
+        |place| with_rights(&place.data("stats"), &["/deny", "*S-1-1-0:(WD,AD)"]),
+        |place| with_rights(&place.data("stats"), &["/remove:d", "*S-1-1-0"]),
+    );
+}
+
+/// `AS_SMALL` is a folder on a small disk that nobody else needs.
+#[test]
+#[ignore = "fills a disk"]
+fn what_a_full_disk_does_not_take_is_kept() {
+    std::env::var_os("AS_SMALL").expect("a folder on a small disk");
+    what_windows_does_not_save(
+        words::WHY_FULL,
+        |place| drop(fills(place.folder().parent().unwrap())),
+        |place| std::fs::remove_dir_all(place.folder().with_file_name("rest")).unwrap(),
+    );
+}
+
+/// AS-EDGE-214: at each end the single keys are saved, and nothing of the time before stays.
+#[test]
+fn what_is_ended_again_and_again_has_all_of_it() {
+    let place = Place::new("again");
+    place.has_agreed("Recording");
+    starts_with_finaltools(&place);
+    for n in 1..=10 {
+        let key = 30 + n % 2;
+        place.wish_with("press", &format!("{key} 10 {n}"));
+        let mut run = place.launch(&exe(), Some(true));
+        waits_until_it_goes_on(&place);
+        pause(300);
+        let resident = run.pid();
+        quits(&mut run, resident);
+        is_gone_in(resident, seconds(5));
+        let (all, keys) = keys_in(&place.data("stats")).unwrap();
+        assert_eq!((all, keys.values().sum()), (u128::from(n * 10), n * 10));
+        let files = files(&place, "stats").len();
+        assert!(files <= 4, "{files} files");
+    }
+}
+
+/// What of a text is there before the first thing that is put into it.
+fn first(of: Word) -> String {
+    of.with(&["|", "|"]).split('|').next().unwrap().to_owned()
+}
+
+/// So often it is ended by force in the middle of saving, and one whole content is there each time, with all that was
+/// counted more than a moment before (AS-REQ-205, 209, AS-SAFE-13).
+fn ends_by_force(times: u32) {
+    let place = Place::new("forced-saves");
+    place.has_agreed("Recording");
+    starts_with_finaltools(&place);
+    types(&place);
+    let mut before = 0;
+    let mut most = 0;
+    for n in 0..times {
+        let run = place.launch(&exe(), Some(true));
+        let typed = || place.said("typed.txt").len();
+        let first = typed();
+        until("a key", LONG, || (typed() > first).then_some(()));
+        pause(250 + u64::from(n * 37 % 400));
+        let resident = run.pid();
+        kills(resident);
+        is_gone_in(resident, seconds(5));
+        drop(run);
+        let ended = activity_stats::trial::now();
+        let typed = place.said("typed.txt");
+        let keys = saved_keys(&place).unwrap_or(0) as usize;
+        // Each start may have lost the end of what was typed, and none of what was there before.
+        assert!(
+            keys >= before && keys <= typed.len(),
+            "{keys} of {}",
+            typed.len()
+        );
+        let here = &typed[first..];
+        let lost = here.len().saturating_sub(keys - before);
+        let of_lost = here[here.len() - lost..].first();
+        let long = of_lost.map_or(0, |t| ended - t.parse::<u128>().unwrap()) / 1000;
+        most = most.max(long);
+        before = keys;
+    }
+    println!("{times} times, {before} saved, at most the last {most} ms were not");
+    assert!(before > 0);
+    // The disk of a computer that is busy may take its time.
+    assert!(most < 5000, "{most} ms");
+}
+
+#[test]
+fn what_is_saved_is_whole_wherever_it_ends() {
+    ends_by_force(6);
+}
+
+/// AS-REQ-209 has it 200 times. `AS_TIMES` has how many of them this one does.
+#[test]
+#[ignore = "takes minutes"]
+fn what_is_saved_is_whole_wherever_it_ends_many_times() {
+    let times = std::env::var("AS_TIMES").ok();
+    ends_by_force(times.and_then(|t| t.parse().ok()).unwrap_or(200));
+}
+
+/// AS-REQ-211, 213, AS-EDGE-201 to 203.
+#[test]
+fn what_cannot_be_saved_is_asked_about_before_it_ends() {
+    for (fault, why) in [
+        ("stats-full", words::WHY_FULL),
+        ("stats-denied", words::WHY_DENIED),
+    ] {
+        let (place, person) = recording_with(fault, types);
+        waits_until_saved(&place);
+        place.wish(fault);
+        person.waits_for(&words::STATS_NOT_SAVED.text(), LONG);
+        person.waits_for(&why.text(), LONG);
+        let (resident, own) = (person.resident, person.pid);
+        person.presses(words::END);
+        person.answers(words::LEAVE_ASK, words::RETURN);
+        assert!(person.finds(&is(State::Recording)));
+        person.presses(words::END);
+        person.waits_for(&words::LEAVE_ASK.text(), seconds(5));
+        pause(2000);
+        person.presses(words::ABANDON);
+        let began = Instant::now();
+        is_gone_in(resident, seconds(5));
+        is_gone_in(own, seconds(5));
+        println!("{fault}: {:?}", began.elapsed());
+        assert!(kept(&place, "run.json").contains("\"Person\""));
+        drop(person);
+        // Who knows it is not told once more. FinalTools asks nobody, and then the next start says it.
+        let mut person = place.open(&exe(), Some(true));
+        person.waits_for(&words::STATS_NOT_SAVED.text(), LONG);
+        assert!(!person.finds(&first(words::LOST)));
+        let resident = person.resident;
+        let began = Instant::now();
+        quits(person.run(), resident);
+        is_gone_in(resident, seconds(5));
+        assert!(began.elapsed() <= seconds(2), "{:?}", began.elapsed());
+        drop(person);
+        place.unwish(fault);
+        let person = place.open(&exe(), Some(true));
+        person.waits_for(&first(words::LOST), LONG);
+        person.presses(words::DISMISS);
+        person.waits_without(&first(words::LOST), LONG);
+        waits_for_kept(&place, "run.json", "\"lost\": null");
+    }
+}
+
+fn files(place: &Place, folder: &str) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let all = std::fs::read_dir(place.data(folder)).unwrap();
+    let mut all: Vec<_> = all
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+        .collect();
+    all.sort();
+    all
+}
+
+/// Something was recorded, with a copy of it, and one of its files is not as it was written.
+fn is_damaged(place: &Place) {
+    place.has_agreed("Recording");
+    types(place);
+    let mut person = place.open(&exe(), Some(true));
+    until("a copy", LONG, || {
+        let copies = std::fs::read_dir(place.data("copies")).ok()?;
+        let names = copies.filter_map(|e| e.ok()?.file_name().into_string().ok());
+        names.filter(|n| n == "copy-1.dat").count().checked_sub(1)
+    });
+    place.unwish("types");
+    let resident = person.resident;
+    quits(person.run(), resident);
+    drop(person);
+    let (name, mut bytes) = files(place, "stats").pop().unwrap();
+    let half = bytes.len() / 2;
+    bytes[half] ^= 1;
+    std::fs::write(place.data("stats").join(name), bytes).unwrap();
+}
+
+/// AS-REQ-218, 219: nothing is written over, and the person goes on with a copy.
+#[test]
+fn what_is_damaged_is_kept_and_a_copy_goes_on() {
+    let place = Place::new("damaged");
+    is_damaged(&place);
+    let files = |folder| files(&place, folder);
+    let before = files("stats");
+    let person = place.open(&exe(), Some(true));
+    person.waits_for(&words::STATS_DAMAGED.text(), LONG);
+    person.waits_for(&is(State::Unable), LONG);
+    pause(1000);
+    assert_eq!(files("stats"), before);
+    person.presses(words::USE_COPY);
+    person.answers(words::COPY_ASK, words::COPY_CONFIRM);
+    person.waits_for(&is(State::Recording), LONG);
+    person.waits_for(&first(words::KEPT_AS), LONG);
+    assert_eq!(files("kept-1"), before);
+    assert!(saved_keys(&place).unwrap() > 0);
+}
+
+/// AS-REQ-216.
+#[test]
+fn a_clock_that_was_set_is_told_until_the_person_says_it_is_right() {
+    let (place, person) = recording_with("clock", |place| place.wish("quick"));
+    place.wish_with("clock", "31536000000");
+    person.waits_for(&words::CLOCK_DOUBT.text(), LONG);
+    assert!(person.finds(&is(State::Recording)));
+    person.presses(words::CLOCK_RIGHT);
+    person.waits_without(&words::CLOCK_DOUBT.text(), LONG);
 }
 
 /// AS-EDGE-101, 104: it says why, and has touched nothing.
@@ -498,10 +875,7 @@ fn it_starts_with_finaltools_only_where_that_was_chosen() {
     // Agreed, but not chosen.
     place.has_agreed("Recording");
     goes(&place);
-    place.put(
-        "settings.json",
-        br#"{"version":1,"appearance":"System","with_host":true}"#,
-    );
+    starts_with_finaltools(&place);
     for state in ["Recording", "Paused"] {
         place.has_agreed(state);
         let mut run = place.launch(&exe(), Some(true));
@@ -566,8 +940,17 @@ fn has_only_its_own(place: &Place, said: &str) {
     let files = place.all_files();
     assert!(!files.is_empty());
     for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
         let name = file.file_name().unwrap().to_str().unwrap();
+        // Nobody else may open it, and nothing is in it.
+        if name == "stats.lock" {
+            continue;
+        }
+        if name.ends_with(".dat") {
+            let bytes = std::fs::read(&file).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(said), "{name}");
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains(said), "{name}");
         if name.ends_with(".txt") {
             let other = text.lines().find(|l| !is_line(l));
@@ -603,7 +986,7 @@ fn is_expected(file: &str, name: &str, value: &serde_json::Value) -> bool {
     match (file, name) {
         (_, "version") => value == 1,
         ("state.json", "state") => is_one_of(&["Recording"]),
-        ("state.json", "told_staying" | "asked_to_stay") => value.is_boolean(),
+        ("state.json", "told_staying" | "asked_to_stay" | "had_stats") => value.is_boolean(),
         ("state.json", "told_not_saved") => is_number_or_none,
         ("settings.json", "appearance") => is_one_of(&["System"]),
         ("settings.json", "with_host") => value.is_boolean(),
@@ -622,6 +1005,7 @@ fn is_expected(file: &str, name: &str, value: &serde_json::Value) -> bool {
                     ("recorded", of("recorded").is_boolean()),
                 ])
         }
+        ("run.json", "lost") => value.is_null(),
         // Nothing was the matter.
         ("run.json", "told") => value.as_array().is_some_and(Vec::is_empty),
         ("window.json", "area") => {
@@ -912,5 +1296,27 @@ fn pictures() {
         run.tell(|h| h.removing());
         let person = Person::at(run);
         take(&person, "removal");
+        drop(person);
+
+        let place = Place::new(&format!("pictures-of-stats-{look}"));
+        is_damaged(&place);
+        if look != "light" {
+            place.wish(look);
+        }
+        let person = place.open(&exe(), Some(true));
+        person.waits_for(&words::STATS_DAMAGED.text(), LONG);
+        take(&person, "damaged");
+        person.presses(words::USE_COPY);
+        person.waits_for(&words::COPY_ASK.text(), LONG);
+        take(&person, "copies");
+        person.answers(words::COPY_ASK, words::COPY_CONFIRM);
+        person.waits_for(&is(State::Recording), LONG);
+        place.wish("types");
+        place.wish("stats-full");
+        person.waits_for(&words::STATS_NOT_SAVED.text(), LONG);
+        take(&person, "not-saved");
+        person.presses(words::END);
+        person.waits_for(&words::LEAVE_ASK.text(), LONG);
+        take(&person, "leave");
     }
 }

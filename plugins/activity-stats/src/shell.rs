@@ -26,7 +26,8 @@ use crate::between::{Hello, ToResident, ToWindow, Way};
 use crate::diagnostics::{self, note, Event, Summary};
 use crate::frame::{Area as Place, Frame};
 use crate::mail::Mail;
-use crate::status::{Broken, Now, Problem, State};
+use crate::status::{Broken, Choice, Copied, Now, Problem, Span, State};
+use crate::store::Failure;
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
@@ -108,6 +109,11 @@ enum Question {
     ClearLog,
     /// With all of the text that will be in the clipboard.
     CopyInfo(SharedString),
+    /// Which of these is to take the place of what cannot be used: that of the number, which is the newest at first.
+    UseCopy(Vec<Copied>, u64),
+    StartAnew,
+    /// That would be lost when it ends now (AS-REQ-213).
+    Leave(Span),
 }
 
 struct Asking {
@@ -215,6 +221,12 @@ enum Does {
     Continue,
     KeepPaused,
     Allow,
+    /// About what was recorded and cannot be used (AS-REQ-218).
+    UseCopy,
+    StartAnew,
+    Later,
+    Choose,
+    ClockIsRight,
 }
 
 pub struct Shell {
@@ -244,6 +256,8 @@ pub struct Shell {
     log: Option<Option<Summary>>,
     /// The word on what was just done.
     done: Option<Saying>,
+    /// What is to become of what cannot be used the person decides another time.
+    puts_off: bool,
     /// Notices the person has read.
     dismissed: HashSet<&'static str>,
     /// The notices that were read out.
@@ -286,6 +300,16 @@ fn when(milliseconds: i64) -> String {
     let mut text = crate::time::text(system::local(milliseconds));
     text.truncate(text.len() - ":00".len());
     text
+}
+
+/// Why something could not be saved.
+fn why(of: Failure) -> SharedString {
+    match of {
+        Failure::Full => words::WHY_FULL.text(),
+        Failure::Denied => words::WHY_DENIED.text(),
+        Failure::Busy => words::WHY_BUSY.text(),
+        Failure::Other(code) => words::WHY_OTHER.with(&[&code.to_string()]),
+    }
 }
 
 /// How the program ended the last time.
@@ -367,6 +391,7 @@ impl Shell {
             clear_by: None,
             log: None,
             done: None,
+            puts_off: false,
             dismissed: HashSet::new(),
             told: HashSet::new(),
             aloud: Aloud::default(),
@@ -393,6 +418,7 @@ impl Shell {
             });
             cx.notify();
         });
+        shell.asks_to_leave(window, cx);
         shell
     }
 
@@ -471,7 +497,7 @@ impl Shell {
                 }
                 self.say(ToResident::Shown(number));
             }
-            Letter::Resident(ToWindow::Now(now)) => self.is_now(now, window),
+            Letter::Resident(ToWindow::Now(now)) => self.is_now(now, window, cx),
             Letter::Resident(ToWindow::Language(language)) => {
                 lang::told(&language);
                 self.in_another_language(window, cx);
@@ -512,14 +538,33 @@ impl Shell {
             self.collect_info();
         }
         // What it has to copy is in the other one.
-        self.settle(window, cx);
+        if matches!(self.question(), Some(Question::CopyInfo(_))) {
+            self.settle(window, cx);
+        }
         if let Some(done) = &mut self.done {
             done.in_another_language();
         }
         window.set_window_title(&words::NAME.text());
     }
 
-    fn is_now(&mut self, now: Now, window: &mut Window) {
+    fn question(&self) -> Option<&Question> {
+        self.asking.as_ref().map(|a| &a.question)
+    }
+
+    /// The person wants to end it, and something would be lost by that.
+    fn asks_to_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asks = match self.question() {
+            Some(Question::Leave(of)) => Some(*of),
+            _ => None,
+        };
+        match self.now.leaves {
+            Some(of) if asks != Some(of) => self.ask(Question::Leave(of), window, cx),
+            None if asks.is_some() => drop(self.settle(window, cx)),
+            _ => {}
+        }
+    }
+
+    fn is_now(&mut self, now: Now, window: &mut Window, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.now, now);
         // The same is something new when it comes again.
         for problem in Problem::ALL {
@@ -530,6 +575,17 @@ impl Shell {
         if self.now.stays != before.stays {
             self.dismissed.remove("stays");
         }
+        if self.now.stats.choice != before.stats.choice {
+            // What was to be chosen from is not there any more.
+            if matches!(
+                self.question(),
+                Some(Question::UseCopy(..) | Question::StartAnew)
+            ) {
+                self.settle(window, cx);
+            }
+            self.puts_off &= self.now.stats.choice.is_some();
+        }
+        self.asks_to_leave(window, cx);
         if self.now.state != before.state {
             let state = words::of_state(self.now.state).text();
             self.aloud.news(&words::STATE_IS.with(&[&state]));
@@ -555,18 +611,13 @@ impl Shell {
             .iter()
             .filter(|p| !self.dismissed.contains(key_of(**p)))
             .map(|problem| {
-                let [title, what] = words::of(*problem);
+                let (what, does) = self.about(*problem);
                 Notice {
                     key: key_of(*problem),
-                    title: title.text(),
-                    what: Some(what.text()),
+                    title: words::of(*problem)[0].text(),
+                    what: Some(what),
                     is_problem: true,
-                    does: match problem {
-                        Problem::StateUnread => &[Does::Continue, Does::KeepPaused],
-                        // Nothing is the matter any more once it is read.
-                        Problem::SettingsUnread => &[Does::Dismiss],
-                        _ => &[],
-                    },
+                    does,
                 }
             })
             .collect();
@@ -579,6 +630,15 @@ impl Shell {
         };
         if let Some(broken) = self.now.broken {
             all.push(of("broken", told_of(broken), &[Does::Dismiss]));
+        }
+        if let Some((from, to)) = self.now.lost {
+            let lost = words::LOST.with(&[&when(from), &when(to)]);
+            all.push(of("lost", lost, &[Does::Dismiss]));
+        }
+        if let Some(name) = &self.now.stats.kept {
+            let place = format!("{}\\{name}", self.shown_as);
+            let kept = words::KEPT_AS.with(&[&place]);
+            all.push(of("kept", kept, &[Does::Dismiss]));
         }
         let hangs_on_window = self.now.state != State::NotStarted && !self.now.asks;
         match self.now.stays {
@@ -595,6 +655,52 @@ impl Shell {
             all.push(of("done", done.text(), &[Does::Dismiss]));
         }
         all
+    }
+
+    /// What a problem means, and what can be done about it.
+    fn about(&self, problem: Problem) -> (SharedString, &'static [Does]) {
+        let what = words::of(problem)[1];
+        let stats = &self.now.stats;
+        match problem {
+            Problem::StateUnread => (what.text(), &[Does::Continue, Does::KeepPaused]),
+            // Nothing is the matter any more once it is read.
+            Problem::SettingsUnread => (what.text(), &[Does::Dismiss]),
+            Problem::ClockDoubt => (what.text(), &[Does::ClockIsRight]),
+            Problem::StatsNotSaved => {
+                let why = stats.why.map(why).unwrap_or_default();
+                let since = stats.unsaved.map(when).unwrap_or_default();
+                (what.with(&[&why, &since]), &[])
+            }
+            Problem::StatsDamaged | Problem::StatsMissing | Problem::StatsChanged => {
+                let Some(choice) = &stats.choice else {
+                    return (what.text(), &[]);
+                };
+                self.about_choice(what, choice)
+            }
+            _ => (what.text(), &[]),
+        }
+    }
+
+    fn about_choice(&self, what: Word, choice: &Choice) -> (SharedString, &'static [Does]) {
+        let has_copies = !choice.copies.is_empty();
+        let can = match has_copies {
+            true => words::CHOOSE_WHAT,
+            false => words::CHOOSE_NONE,
+        };
+        let failed = choice.failed.then(|| words::CHOOSE_FAILED.text());
+        let all = [Some(what.text()), failed, Some(can.text())];
+        // There is a space after a sentence in English, and none in Chinese.
+        let between = match lang::current() {
+            lang::Lang::Zh => "",
+            lang::Lang::En => " ",
+        };
+        let all: Vec<_> = all.iter().flatten().map(|t| t.as_str()).collect();
+        let does: &[Does] = match (self.puts_off, has_copies) {
+            (true, _) => &[Does::Choose],
+            (false, true) => &[Does::UseCopy, Does::StartAnew, Does::Later],
+            (false, false) => &[Does::StartAnew, Does::Later],
+        };
+        (all.join(between).into(), does)
     }
 
     /// Has a screen reader read out what is new at the top, wherever it is.
@@ -633,16 +739,29 @@ impl Shell {
         .detach();
     }
 
-    fn does(&mut self, does: Does, key: &'static str, cx: &mut Context<Self>) {
+    fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match does {
             Does::Dismiss => match key {
                 "done" => self.done = None,
                 "broken" => self.say(ToResident::Read),
+                "lost" => self.say(ToResident::ReadLost),
+                "kept" => self.say(ToResident::ReadKept),
                 _ => drop(self.dismissed.insert(key)),
             },
             Does::Continue => self.say(ToResident::Continue),
             Does::KeepPaused => self.say(ToResident::Pause),
             Does::Allow => self.say(ToResident::Stay),
+            Does::UseCopy => {
+                let copies = self.now.stats.choice.iter().flat_map(|c| &c.copies);
+                let copies: Vec<_> = copies.copied().collect();
+                if let Some(newest) = copies.first().map(|c| c.number) {
+                    self.ask(Question::UseCopy(copies, newest), window, cx);
+                }
+            }
+            Does::StartAnew => self.ask(Question::StartAnew, window, cx),
+            Does::Later => self.puts_off = true,
+            Does::Choose => self.puts_off = false,
+            Does::ClockIsRight => self.say(ToResident::ClockIsRight),
         }
         // The same is something new when it comes again.
         self.read_out(cx);
@@ -707,6 +826,22 @@ impl Shell {
         Some(asking.question)
     }
 
+    /// The person wants nothing of it.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Question::Leave(_)) = self.settle(window, cx) {
+            self.now.leaves = None;
+            self.say(ToResident::Return);
+        }
+    }
+
+    /// Another copy is the one that is to be used, if that is confirmed.
+    fn choose_copy(&mut self, number: u64, cx: &mut Context<Self>) {
+        if let Some(Question::UseCopy(_, chosen)) = self.asking.as_mut().map(|a| &mut a.question) {
+            *chosen = number;
+            cx.notify();
+        }
+    }
+
     /// The button that does it is pressed, or let go.
     fn arm(&mut self, with: impl FnOnce(&mut Armed, bool)) {
         if let Some(asking) = &mut self.asking {
@@ -734,6 +869,12 @@ impl Shell {
                     false => words::INFO_NOT_COPIED,
                 });
                 self.read_out(cx);
+            }
+            Some(Question::UseCopy(_, number)) => self.say(ToResident::Choose(Some(number))),
+            Some(Question::StartAnew) => self.say(ToResident::Choose(None)),
+            Some(Question::Leave(_)) => {
+                self.now.leaves = None;
+                self.say(ToResident::Abandon);
             }
             None => {}
         }
@@ -824,6 +965,7 @@ impl Shell {
         match region {
             Region::Notices => Some(&self.notices_scroll),
             Region::Page => Some(&self.page_scroll),
+            Region::Choices => Some(&self.question_scroll),
             // Only the text is; the answers stay below it.
             Region::Question => None,
         }
@@ -832,6 +974,15 @@ impl Shell {
 
 fn key_of(problem: Problem) -> &'static str {
     match problem {
+        Problem::StatsLater => "stats-later",
+        Problem::StatsDamaged => "stats-damaged",
+        Problem::StatsMissing => "stats-missing",
+        Problem::StatsNotConverted => "stats-not-converted",
+        Problem::StatsBusy => "stats-busy",
+        Problem::StatsChanged => "stats-changed",
+        Problem::StatsNotSaved => "stats-not-saved",
+        Problem::ClockDoubt => "clock-doubt",
+        Problem::NoCopies => "no-copies",
         Problem::StateUnread => "state-unread",
         Problem::NoInput => "no-input",
         Problem::StateNotSaved => "state-not-saved",

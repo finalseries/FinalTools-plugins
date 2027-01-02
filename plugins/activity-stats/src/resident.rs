@@ -4,6 +4,7 @@
 //!
 //! [`life`] decides, [`tray`] is what is asked of Windows, and [`child`] is the other process.
 
+pub mod book;
 mod child;
 pub mod life;
 #[allow(unsafe_code)]
@@ -22,9 +23,11 @@ use ft_plugin_guest::Remote;
 use crate::between::{Hello, ToWindow};
 use crate::diagnostics::{self, note, Event as Noted};
 use crate::disk::Folder;
+use crate::stats::when::Clocks;
 use crate::status::{Problem, State};
-use crate::store::{Job, Keeper, Kept};
+use crate::store::{Job, Keeper, Kept, Read};
 use crate::{system, words};
+use book::{Ask, Books, Say, Time, Times};
 use child::Child;
 use life::{Event, Face, Hands, Life, Notice};
 use tray::{Heard, Tray};
@@ -32,7 +35,25 @@ use tray::{Heard, Tray};
 pub use tray::{CLASS, ICON};
 
 /// How long the last that is written may take, of the two seconds FinalTools gives for the end.
-const LAST: Duration = Duration::from_millis(450);
+const LAST: Duration = Duration::from_millis(400);
+
+/// As Windows has it.
+struct Windows;
+
+impl Time for Windows {
+    fn now(&self) -> Times {
+        let (on, awake) = system::on_and_awake();
+        let shown = crate::time::now();
+        Times {
+            clocks: Clocks { shown, on },
+            awake,
+        }
+    }
+
+    fn local(&self, at: i64) -> i64 {
+        system::local(at)
+    }
+}
 
 /// The way to [`Life`] from any thread. What is sent before there is anybody to take it waits.
 #[derive(Clone)]
@@ -76,6 +97,18 @@ pub fn run(start: Start) {
     start.way.window.store(tray.number(), Ordering::Release);
     note(Noted::Started(start.is_kept));
     let to = start.way.clone();
+    // Where that cannot be read, what is left in the folder says it.
+    let had = match &start.kept.consent {
+        Read::Value(of) => of.had_stats,
+        Read::None | Read::Unread => false,
+    };
+    let books = Books::start(start.folder.clone(), Windows, had, move |say| {
+        to.send(match say {
+            Say::Stats(stats, since) => Event::Stats(stats, since),
+            Say::Finished(lost) => Event::Finished(lost),
+        });
+    });
+    let to = start.way.clone();
     let keeper = Keeper::start(start.folder, start.mark, move |file, number, done| {
         if let Err(why) = done {
             note(Noted::NotWritten(file as u32, why.code()));
@@ -89,6 +122,7 @@ pub fn run(start: Start) {
         way: start.way.clone(),
         remote: start.remote,
         keeper: keeper.clone(),
+        books: books.clone(),
     };
     let broke_off = start.kept.broke_off();
     let at = Instant::now();
@@ -97,12 +131,13 @@ pub fn run(start: Start) {
         note(Noted::EndedBadlyBefore);
     }
     #[cfg(feature = "trial")]
-    crate::trial::watch(start.way.clone());
+    crate::trial::watch(start.way.clone(), books.clone());
     let run = Rc::new(Run {
         life: RefCell::new(life),
         events: start.events,
         way: start.way,
         keeper,
+        books,
         noted: RefCell::default(),
     });
     let own = run.clone();
@@ -110,6 +145,8 @@ pub fn run(start: Start) {
     // What came before there was a window to be woken by.
     run.goes_on();
     tray::pump();
+    let lost = run.books.finish(LAST);
+    run.life.borrow_mut().lost(lost);
     run.keeper.finish(LAST);
     note(Noted::Ended);
     diagnostics::finish(Duration::from_millis(200));
@@ -120,6 +157,7 @@ struct Run {
     events: Receiver<Event>,
     way: Way,
     keeper: Keeper,
+    books: Books,
     /// What the log has of how things are.
     noted: RefCell<(Option<State>, Vec<Problem>)>,
 }
@@ -139,7 +177,12 @@ impl Run {
                 }
             }
             Heard::Session(ends) => {
+                // It is not said that it ended as it should before what it has is saved.
+                let lost = ends.then(|| self.books.finish(LAST));
                 if let Ok(mut life) = self.life.try_borrow_mut() {
+                    if let Some(lost) = lost {
+                        life.lost(lost);
+                    }
                     life.session(ends);
                 }
                 // The process may be gone as soon as this returns (AS-EDGE-108).
@@ -201,6 +244,7 @@ struct Machine {
     way: Way,
     remote: Remote,
     keeper: Keeper,
+    books: Books,
 }
 
 impl Hands for Machine {
@@ -273,6 +317,10 @@ impl Hands for Machine {
 
     fn writes(&mut self, job: Job) {
         self.keeper.write(job);
+    }
+
+    fn books(&mut self, ask: Ask) {
+        self.books.ask(ask);
     }
 
     fn clock(&self) -> i64 {

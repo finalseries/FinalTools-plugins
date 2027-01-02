@@ -355,13 +355,21 @@ impl Place {
         self.folder().join(name)
     }
 
-    fn folder(&self) -> PathBuf {
-        self.0.join("data")
+    pub fn folder(&self) -> PathBuf {
+        self.beside_data().join("data")
+    }
+
+    /// On another disk where `AS_SMALL` says so.
+    fn beside_data(&self) -> PathBuf {
+        match std::env::var_os("AS_SMALL") {
+            Some(small) => PathBuf::from(small).join(self.0.file_name().unwrap()),
+            None => self.0.clone(),
+        }
     }
 
     /// As if the plug-in was removed and installed again.
     pub fn is_installed_anew(&self) {
-        let _ = std::fs::remove_file(self.0.join("installed.txt"));
+        let _ = std::fs::remove_file(self.beside_data().join("installed.txt"));
     }
 
     /// As if the person had said that before.
@@ -369,7 +377,7 @@ impl Place {
         let told = r#""told_staying":true,"asked_to_stay":true"#;
         let consent = format!(r#"{{"version":1,"state":"{state}",{told}}}"#);
         self.put("state.json", consent.as_bytes());
-        std::fs::write(self.0.join("installed.txt"), "").unwrap();
+        std::fs::write(self.beside_data().join("installed.txt"), "").unwrap();
     }
 
     pub fn put(&self, name: &str, bytes: &[u8]) {
@@ -478,8 +486,9 @@ impl Drop for Variable {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.beside_data());
         for _ in 0..50 {
-            if std::fs::remove_dir_all(&self.0).is_ok() {
+            if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() {
                 return;
             }
             pause(20);

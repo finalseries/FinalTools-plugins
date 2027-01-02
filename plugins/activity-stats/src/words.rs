@@ -137,7 +137,7 @@ words! {
     DATA_PLACE = "数据只放在这台电脑上：{}", "Your data stays on this PC: {}";
 
     // The overview.
-    NOT_YET = "统计功能还在制作。这个测试版本只会记住你选的状态，不会产生任何次数或时间。", "The statistics are still being made. This test version remembers the status you choose and doesn’t produce any counts or times.";
+    NOT_YET = "统计功能还在制作。这个测试版本只会记住你选的状态和哪些时间在记录，不会产生任何次数或使用时间。", "The statistics are still being made. This test version remembers the status you choose and when it was recording, and doesn’t produce any counts or times in use.";
     NOT_STARTED_WHAT = "你还没有同意记录，所以什么都没有记录。想开始时，随时可以按“开始记录”。", "You haven’t agreed to recording, so nothing is recorded. You can start at any time with Start Recording.";
     RECORDING_WHAT = "从你开始或继续的那一刻起记录。", "It records from the moment you started or resumed.";
     PAUSED_WHAT = "现在什么都不记录。暂停的这段时间以后会显示为“未记录”，不会补算。要继续时按“继续记录”。", "Nothing is recorded now. This time will show as “Not recorded” and isn’t filled in later. To go on, choose Resume Recording.";
@@ -156,6 +156,38 @@ words! {
     STATE_NOT_SAVED_WHAT = "你选的状态已经生效，但下次启动时可能不会维持。每 10 秒会再试一次。请检查磁盘空间，以及数据文件夹能不能写入。", "The status you chose is in effect but may not last after the next start. It tries again every 10 seconds. Check the free space and whether the data folder can be written to.";
     NOT_SAVED = "记录的进度没有保存下来", "Couldn’t save the recording progress";
     NOT_SAVED_WHAT = "已经保存的内容不受影响。如果这时意外结束，下次写出的可能少记的时间会比较长。每 10 秒会再试一次。请检查磁盘空间，以及数据文件夹能不能写入。", "What’s already saved isn’t affected. If Activity Stats quits unexpectedly now, the time that may be missing will be longer. It tries again every 10 seconds. Check the free space and whether the data folder can be written to.";
+    STATS_LATER = "统计数据来自更新的版本", "Your statistics are from a newer version";
+    STATS_LATER_WHAT = "现在什么都不记录，文件没有改动。请在 FinalTools 的扩展商店更新活动统计。", "Nothing is recorded now, and the files weren’t changed. Update Activity Stats in the FinalTools extension store.";
+    STATS_DAMAGED = "统计数据读不出来", "Couldn’t read your statistics";
+    STATS_DAMAGED_WHAT = "现在什么都不记录，文件没有改动。", "Nothing is recorded now, and the files weren’t changed.";
+    STATS_MISSING = "找不到统计数据", "Couldn’t find your statistics";
+    STATS_MISSING_WHAT = "以前有记录，但文件不在了，所以现在什么都不记录。如果是你移走的，放回原处后会自动接着用。", "There were statistics before, but the files are gone, so nothing is recorded now. If you moved them, put them back and it goes on with them.";
+    STATS_NOT_CONVERTED = "统计数据没有转换成新的格式", "Couldn’t convert your statistics to the new format";
+    STATS_NOT_CONVERTED_WHAT = "现在什么都不记录，原来的文件没有改动。每分钟会再试一次。请检查磁盘空间，以及数据文件夹能不能写入。", "Nothing is recorded now, and the original files weren’t changed. It tries again every minute. Check the free space and whether the data folder can be written to.";
+    STATS_BUSY = "统计数据打不开", "Couldn’t open your statistics";
+    STATS_BUSY_WHAT = "可能有别的程序正在使用它，或者磁盘没有回应。这段时间会显示为“未记录”。能打开之后会自动接着记录。", "Another app may be using them, or the disk isn’t responding. This time will show as “Not recorded.” Recording goes on once they can be opened.";
+    STATS_CHANGED = "统计数据被移走或改动了", "Your statistics were moved or changed";
+    STATS_CHANGED_WHAT = "活动统计运行的时候，有别的程序动了文件。之后的内容还留在内存里，没有保存。如果是你移走的，放回原处后会自动接着保存。", "Another app touched the files while Activity Stats was running. What came after that is only in memory and isn’t saved. If you moved them, put them back and saving goes on.";
+    STATS_NOT_SAVED = "统计没有保存下来", "Couldn’t save your statistics";
+    STATS_NOT_SAVED_WHAT = "{}{} 之后的内容还没有保存，先留在内存里。已经保存的不受影响。每 15 秒会再试一次。", "{} What came after {} isn’t saved yet and is only in memory. What’s already saved isn’t affected. It tries again every 15 seconds.";
+    WHY_FULL = "磁盘空间不够。", "The disk is full.";
+    WHY_DENIED = "数据文件夹不能写入。", "The data folder can’t be written to.";
+    WHY_BUSY = "别的程序正在使用文件。", "Another app is using the files.";
+    WHY_OTHER = "写入时出错（代码 {}）。", "An error came up while saving (code {}).";
+    CLOCK_DOUBT = "这台电脑的时间可能不对", "This PC’s clock may be wrong";
+    CLOCK_DOUBT_WHAT = "显示的时间和实际经过的时间对不上。现在照样记录，但会标成“时间存疑”。时间改正后会自动恢复；如果现在的时间就是对的，请按“时间没有错”。", "The time shown doesn’t match the time that has passed. Recording goes on, but it’s marked as “Time in doubt.” This ends once the clock is corrected. If the time is right as it is, choose The Time Is Right.";
+    CLOCK_RIGHT = "时间没有错", "The Time Is Right";
+    NO_COPIES = "好几天没有留下自动副本", "No automatic copies for several days";
+    NO_COPIES_WHAT = "统计照常保存，但万一文件损坏，就没有最近的副本可以用。请检查磁盘空间，以及数据文件夹能不能写入。", "Your statistics are still being saved, but if the files get damaged there’s no recent copy to use. Check the free space and whether the data folder can be written to.";
+    CHOOSE_WHAT = "可以改用自动副本，或者保留现在的文件、重新开始记录。", "You can use an automatic copy, or keep the files as they are and start over.";
+    CHOOSE_NONE = "没有完整的自动副本可以用，只能保留现在的文件、重新开始记录。", "There’s no complete automatic copy to use. You can only keep the files as they are and start over.";
+    CHOOSE_FAILED = "刚才没有换成，文件没有改动。请再试一次。", "That didn’t work, and the files weren’t changed. Try again.";
+    CHOOSE = "选择怎么处理…", "Choose What to Do…";
+    USE_COPY = "改用自动副本…", "Use an Automatic Copy…";
+    START_ANEW = "重新开始…", "Start Over…";
+    LATER = "先不处理", "Not Now";
+    KEPT_AS = "换下来的文件都留在 {}，没有改动。", "The files that were replaced are kept in {}, unchanged.";
+    LOST = "上次结束时，{} 到 {} 的内容没有保存下来。", "When Activity Stats quit last time, what was recorded between {} and {} couldn’t be saved.";
     SETTINGS_UNREAD = "读不出设置", "Couldn’t read the settings";
     SETTINGS_UNREAD_WHAT = "已经使用默认值：外观跟随 Windows，不随 FinalTools 启动。记录不受影响。读不出来的文件在下次改设置时会另外留一份。", "The defaults are used: the appearance follows Windows, and it doesn’t start with FinalTools. Recording isn’t affected. A copy of the unreadable file is kept when you next change a setting.";
     SETTINGS_NOT_SAVED = "设置没有保存下来", "Couldn’t save the settings";
@@ -198,6 +230,20 @@ words! {
 
     // What is asked.
     CANCEL = "取消", "Cancel";
+    COPY_ASK = "要改用哪一份自动副本？", "Which automatic copy do you want to use?";
+    COPY_ASK_WHAT = "会从这份副本接着记录。{} 之后保存过的内容，副本里没有。", "Recording goes on from this copy. It doesn’t have what was saved after {}.";
+    COPIES = "自动副本", "Automatic copies";
+    COPY_IS = "{}：{} 天，按键 {} 次，点击 {} 次，使用 {}", "{}: {} [day|days], {} key [press|presses], {} [click|clicks], {} in use";
+    HOURS = "{} 小时 {} 分", "{} hr {} min";
+    COPY_CONFIRM = "改用这一份", "Use This Copy";
+    ANEW_ASK = "要重新开始记录吗？", "Start over?";
+    ANEW_ASK_WHAT = "会从零开始，活动统计不再显示以前的内容。", "It starts from zero, and Activity Stats no longer shows what was there before.";
+    ANEW_CONFIRM = "重新开始", "Start Over";
+    FILES_STAY = "现在的文件会留在 {} 里，不会改动，也不会删除。", "The files there are now stay in {}. They aren’t changed or deleted.";
+    LEAVE_ASK = "还有内容没有保存，仍要结束吗？", "Some statistics aren’t saved. Quit anyway?";
+    LEAVE_ASK_WHAT = "{} 到 {} 的内容还没有保存下来，现在结束就会少掉。返回的话会继续记录，也会继续试着保存。", "What was recorded between {} and {} isn’t saved, and it’s lost if you quit now. If you go back, recording and saving go on.";
+    RETURN = "返回", "Go Back";
+    ABANDON = "放弃并结束", "Discard and Quit";
     LOG_ASK = "要清除诊断记录吗？", "Clear the diagnostic log?";
     LOG_ASK_WHAT = "会永久删除所有诊断记录。统计、状态和设置不受影响。", "This permanently deletes all diagnostic logs. Statistics, status, and settings aren’t affected.";
     LOG_CONFIRM = "清除", "Clear Log";
@@ -222,9 +268,11 @@ words! {
     OFF = "关", "Off";
 
     // The privacy page.
-    PRIVACY_TEST = "这是测试版本：下面写的是活动统计会记录的内容，但统计功能还没有接上，所以现在只保存你选的状态、设置、运行到什么时候和诊断记录。", "This is a test version. Below is what Activity Stats is made to record, but the statistics aren’t connected yet. For now it keeps only the status you choose, your settings, how long it ran, and the diagnostic log.";
+    PRIVACY_TEST = "这是测试版本：下面写的是活动统计会记录的内容，但次数和使用时间还没有接上。所以现在只保存你选的状态、设置、哪些时间在记录、运行到什么时候和诊断记录。", "This is a test version. Below is what Activity Stats is made to record, but the counts and times in use aren’t connected yet. For now it keeps only the status you choose, your settings, when it was recording, how long it ran, and the diagnostic log.";
     HOW_LONG = "保留多久", "How long it’s kept";
     HOW_LONG_WHAT = "一直保留，直到你删除。移除活动统计时可以选择一起删除；也可以先结束活动统计，再自己删除上面的文件夹。", "Until you delete it. You can have it deleted when you remove Activity Stats. You can also quit Activity Stats and delete the folder above yourself.";
+    HOW_SAVED = "次数和时间大约每分钟保存一次，每个键的次数每小时保存一次。意外结束时，会少掉还没保存的部分。", "Counts and times are saved about every minute, and the count of each key every hour. If Activity Stats quits unexpectedly, what wasn’t saved yet is lost.";
+    HOW_COPIED = "有记录的日子会自动留一份副本，最多留最近 3 份，放在同一个文件夹里。它们能应付文件损坏，但磁盘坏掉时会一起不见。", "On days with something recorded it makes an automatic copy. The latest 3 are kept in the same folder. They help when a file is damaged, but not when the disk fails.";
     WHO_CAN_READ = "谁能读到", "Who can read it";
     WHO_CAN_READ_WHAT = "数据没有加密。能用你的 Windows 账号运行程序的人，就能读取。", "The data isn’t encrypted. Anyone who can run apps with your Windows account can read it.";
     KEYS_SHOW = "每天各键的次数不含先后顺序，但看得出那天用过哪些键。", "The daily count of each key has no order, but it shows which keys were used that day.";
@@ -284,6 +332,15 @@ words! {
 /// What is wrong, and what it means and can be done about it. Some have it in one.
 pub fn of(problem: Problem) -> [Word; 2] {
     match problem {
+        Problem::StatsLater => [STATS_LATER, STATS_LATER_WHAT],
+        Problem::StatsDamaged => [STATS_DAMAGED, STATS_DAMAGED_WHAT],
+        Problem::StatsMissing => [STATS_MISSING, STATS_MISSING_WHAT],
+        Problem::StatsNotConverted => [STATS_NOT_CONVERTED, STATS_NOT_CONVERTED_WHAT],
+        Problem::StatsBusy => [STATS_BUSY, STATS_BUSY_WHAT],
+        Problem::StatsChanged => [STATS_CHANGED, STATS_CHANGED_WHAT],
+        Problem::StatsNotSaved => [STATS_NOT_SAVED, STATS_NOT_SAVED_WHAT],
+        Problem::ClockDoubt => [CLOCK_DOUBT, CLOCK_DOUBT_WHAT],
+        Problem::NoCopies => [NO_COPIES, NO_COPIES_WHAT],
         Problem::StateUnread => [STATE_UNREAD, STATE_UNREAD_WHAT],
         Problem::NoInput => [NO_INPUT, NO_INPUT_WHAT],
         Problem::StateNotSaved => [STATE_NOT_SAVED, STATE_NOT_SAVED_WHAT],

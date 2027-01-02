@@ -718,7 +718,13 @@ impl Set {
                     held.write_new(&name(*what, index.generation), content)?;
                 }
             }
-            held.stage(INDEX, &bytes)?.put_for_good()
+            // The folder took a new file just now. So when Windows does not let this one take its place, as it says where
+            // another program has that open, that is the reason (AS-EDGE-204).
+            let busy = |e: io::Error| match e.raw_os_error() {
+                Some(5) => io::Error::from_raw_os_error(32),
+                _ => e,
+            };
+            held.stage(INDEX, &bytes)?.put_for_good().map_err(busy)
         };
         // An error may come after it took its place.
         self.has_rest = true;

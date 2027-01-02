@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::store::Failure;
+
 /// Whether anything is recorded. There are four, and each has a mark of its own (AS-REQ-109).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
@@ -26,14 +28,32 @@ impl State {
 /// Something the person is to know of. It stays until it is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Problem {
+    /// A later version of this program wrote what was recorded (AS-EDGE-206).
+    StatsLater,
+    /// It cannot be read, or not all of it is as it was written (AS-REQ-218).
+    StatsDamaged,
+    /// There was something, and it is not there (AS-EDGE-208).
+    StatsMissing,
+    /// What an earlier version wrote could not be made one of this (AS-REQ-221).
+    StatsNotConverted,
+    /// Another program has it, and has had it for long.
+    StatsBusy,
+    /// Somebody removed or changed it while this runs (AS-EDGE-207).
+    StatsChanged,
     /// Whether the person had paused it could not be read (AS-EDGE-110).
     StateUnread,
     /// There is nothing that what is recorded could come from.
     NoInput,
     /// Whether it is paused could not be kept (AS-EDGE-111).
     StateNotSaved,
+    /// What was counted could not be saved, and waits here (AS-REQ-211).
+    StatsNotSaved,
+    /// What the computer shows for the time may be wrong (AS-REQ-216).
+    ClockDoubt,
     /// What is recorded, and until when, could not be kept (AS-REQ-114).
     NotSaved,
+    /// For days no copy could be made (AS-REQ-223).
+    NoCopies,
     SettingsUnread,
     SettingsNotSaved,
     /// There is no icon in the taskbar, and has not been for so long that the window takes its place (AS-EDGE-107).
@@ -41,11 +61,20 @@ pub enum Problem {
 }
 
 impl Problem {
-    pub const ALL: [Problem; 7] = [
+    pub const ALL: [Problem; 16] = [
+        Problem::StatsLater,
+        Problem::StatsDamaged,
+        Problem::StatsMissing,
+        Problem::StatsNotConverted,
+        Problem::StatsBusy,
+        Problem::StatsChanged,
         Problem::StateUnread,
         Problem::NoInput,
         Problem::StateNotSaved,
+        Problem::StatsNotSaved,
+        Problem::ClockDoubt,
         Problem::NotSaved,
+        Problem::NoCopies,
         Problem::SettingsUnread,
         Problem::SettingsNotSaved,
         Problem::NoIcon,
@@ -54,18 +83,57 @@ impl Problem {
     /// Whether the icon has the mark for it, and the person is told of it once (AS-REQ-114). The others are only said in the
     /// window: nothing of what is recorded hangs on them.
     pub fn needs_attention(self) -> bool {
-        match self {
-            Problem::StateUnread
-            | Problem::NoInput
-            | Problem::StateNotSaved
-            | Problem::NotSaved => true,
-            Problem::SettingsUnread | Problem::SettingsNotSaved | Problem::NoIcon => false,
-        }
+        !matches!(
+            self,
+            Problem::SettingsUnread | Problem::SettingsNotSaved | Problem::NoIcon
+        )
+    }
+
+    /// Whether it is one of what was recorded, of which [`crate::resident::book`] says whether it is there.
+    pub fn is_of_stats(self) -> bool {
+        self.stops_recording() && self != Problem::NoInput
+            || matches!(
+                self,
+                Problem::StatsChanged
+                    | Problem::StatsNotSaved
+                    | Problem::ClockDoubt
+                    | Problem::NoCopies
+            )
+    }
+
+    /// Whether nothing can be recorded as long as there is this.
+    pub fn stops_recording(self) -> bool {
+        matches!(
+            self,
+            Problem::StatsLater
+                | Problem::StatsDamaged
+                | Problem::StatsMissing
+                | Problem::StatsNotConverted
+                | Problem::StatsBusy
+                | Problem::NoInput
+        )
     }
 
     /// For the log and the information for a report.
     pub fn code(self) -> u32 {
-        self as u32 + 1
+        match self {
+            Problem::StateUnread => 1,
+            Problem::NoInput => 2,
+            Problem::StateNotSaved => 3,
+            Problem::NotSaved => 4,
+            Problem::SettingsUnread => 5,
+            Problem::SettingsNotSaved => 6,
+            Problem::NoIcon => 7,
+            Problem::StatsLater => 8,
+            Problem::StatsDamaged => 9,
+            Problem::StatsMissing => 10,
+            Problem::StatsNotConverted => 11,
+            Problem::StatsBusy => 12,
+            Problem::StatsChanged => 13,
+            Problem::StatsNotSaved => 14,
+            Problem::ClockDoubt => 15,
+            Problem::NoCopies => 16,
+        }
     }
 }
 
@@ -77,6 +145,47 @@ pub struct Broken {
     pub to: i64,
     /// It was recording.
     pub recorded: bool,
+}
+
+/// From when to when, in milliseconds since 1970, and without the seconds.
+pub type Span = (i64, i64);
+
+/// A copy that can take the place of what cannot be used, and what there is in it (AS-REQ-219).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Copied {
+    pub number: u64,
+    /// In milliseconds since 1970.
+    pub made: i64,
+    pub days: u64,
+    pub keys: u64,
+    pub clicks: u64,
+    /// In seconds.
+    pub used: u64,
+}
+
+/// What the person can choose where what was recorded cannot be used (AS-REQ-218).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    /// The newest first. Without one that is whole there is none to choose (AS-EDGE-209).
+    pub copies: Vec<Copied>,
+    /// What was chosen last could not be done, and all is as it was.
+    pub failed: bool,
+}
+
+/// How it is with what was recorded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    pub problems: Vec<Problem>,
+    /// There is something, or was.
+    pub had: bool,
+    /// Something was saved since the program was started.
+    pub saved: bool,
+    /// Since when something could not be saved, and why.
+    pub unsaved: Option<i64>,
+    pub why: Option<Failure>,
+    pub choice: Option<Choice>,
+    /// Under which name what was there before the last choice is kept, until the person has read it.
+    pub kept: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +216,11 @@ pub struct Now {
     /// The most pressing first.
     pub problems: Vec<Problem>,
     pub broken: Option<Broken>,
+    /// From when to when something was not saved the last time (AS-EDGE-203).
+    pub lost: Option<Span>,
+    pub stats: Stats,
+    /// The person wants to end it, and that would be lost: they are asked (AS-REQ-213).
+    pub leaves: Option<Span>,
     /// Whether FinalTools keeps the program running without a window. None when this FinalTools cannot.
     pub stays: Option<bool>,
     /// It was asked to, and has not answered yet.

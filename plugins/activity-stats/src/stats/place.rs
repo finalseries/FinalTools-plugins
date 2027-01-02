@@ -245,4 +245,4 @@ fn io_of(refused: Refused) -> Failed {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

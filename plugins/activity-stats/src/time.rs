@@ -4,10 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Milliseconds since 1970, before it too.
 pub fn now() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(since) => since.as_millis() as i64,
         Err(before) => -(before.duration().as_millis() as i64),
-    }
+    };
+    #[cfg(feature = "trial")]
+    let now = now + crate::trial::apart();
+    now
 }
 
 /// The year, the month and the day of the days since 1970.
