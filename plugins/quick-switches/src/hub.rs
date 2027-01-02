@@ -435,8 +435,6 @@ impl<W: World> Hub<W> {
         let now = self.world.now();
         if self.awake.is_some_and(|a| a.minutes > 0 && a.until <= now) {
             self.does(Some(Deed::Sleep));
-        } else if self.unkept {
-            self.keep();
         }
         let mut mics = Mics::None;
         if self.open.is_some() || self.guarded.is_some() || self.resumes {
@@ -449,6 +447,9 @@ impl<W: World> Hub<W> {
                 self.guard();
                 mics = self.mics();
             }
+            self.unkept = true;
+        }
+        if self.unkept {
             self.keep();
         }
         if self.open.is_some() {
