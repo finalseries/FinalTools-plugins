@@ -15,6 +15,7 @@ use super::parts::{self, icon, main, other, On};
 use super::stage::{layer, round};
 use super::{lock, theme, Board, Page};
 use crate::edition::{check, Make};
+use crate::find;
 use crate::link::code::Code;
 use crate::link::{End, Link, Offer, Phase};
 use crate::play::{saved, words, From};
@@ -135,9 +136,16 @@ impl Board {
         self.changed(cx);
     }
 
+    /// What a game says of itself. It is read here when it was not looked up yet, as in a library from before that was done.
     fn make(&self, game: usize) -> Make {
-        let known = self.kept.known.get(&self.games[game].found.path);
-        known.and_then(|k| k.make).unwrap_or_default()
+        let game = &self.games[game];
+        let known = self.kept.known.get(&game.found.path);
+        let read = || {
+            let rom = find::read(&game.found.path).ok().flatten();
+            rom.filter(|rom| *find::id(rom) == *game.id)
+        };
+        let known = known.and_then(|k| k.make);
+        known.unwrap_or_else(|| read().map(|rom| Make::of(&rom)).unwrap_or_default())
     }
 
     pub(super) fn close_link(&mut self, cx: &mut Context<Self>) {
@@ -155,8 +163,8 @@ impl Board {
 
     /// What this computer brings to a game for two. An error says why it cannot.
     fn offer(&self) -> Result<Offer, Text> {
-        let linking = self.linking.as_ref();
-        let game = linking.and_then(|l| self.games.iter().position(|g| g.id == l.game));
+        let linking = self.linking.as_ref().ok_or(NOT_HERE)?;
+        let game = self.games.iter().position(|g| g.id == linking.game);
         let game = game.ok_or(NOT_HERE)?;
         let order = self.order(game, From::Start);
         let (save, late) = saved(&order)?;
@@ -169,7 +177,8 @@ impl Board {
             game: order.id,
             save,
             files,
-            make: self.make(game),
+            // The same that the page shows.
+            make: linking.make,
             makes,
             // As it is now. The link adds how long the room waits until both are there.
             clock: when::on_the_wall(when::now()),

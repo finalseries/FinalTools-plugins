@@ -1409,7 +1409,11 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
     fs::write(place.join("Hill Story (Europe).gba"), &mine).unwrap();
     let mut person = Person::new(&own, cx);
     person.gives(place);
-    person.does(|b, cx| b.open_link(cx));
+    // Also when the library is from before that was looked up, and is being read once more just now.
+    person.does(|b, cx| {
+        b.kept.known.values_mut().for_each(|k| k.make = None);
+        b.open_link(cx);
+    });
     // The two can compare it before they begin.
     let words = person.is(|b| b.link_words());
     let check = crate::edition::check(&crate::find::id(&mine));
