@@ -122,7 +122,7 @@ impl Board {
         self.linking = Some(Linking {
             game: self.games[game].id.clone(),
             name: self.games[game].found.name.clone(),
-            make: self.make(game),
+            make: self.make(game).unwrap_or_default(),
             link: None,
             guest: false,
             phase: Phase::Opens,
@@ -136,16 +136,17 @@ impl Board {
         self.changed(cx);
     }
 
-    /// What a game says of itself. It is read here when it was not looked up yet, as in a library from before that was done.
-    fn make(&self, game: usize) -> Make {
+    /// What a game says of itself. It is read here when it was not looked up yet, as in a library from before that was done. None
+    /// when another program has the file just now.
+    fn make(&self, game: usize) -> Option<Make> {
         let game = &self.games[game];
         let known = self.kept.known.get(&game.found.path);
         let read = || {
             let rom = find::read(&game.found.path).ok().flatten();
-            rom.filter(|rom| *find::id(rom) == *game.id)
+            let rom = rom.filter(|rom| *find::id(rom) == *game.id)?;
+            Some(Make::of(&rom))
         };
-        let known = known.and_then(|k| k.make);
-        known.unwrap_or_else(|| read().map(|rom| Make::of(&rom)).unwrap_or_default())
+        known.and_then(|k| k.make).or_else(read)
     }
 
     pub(super) fn close_link(&mut self, cx: &mut Context<Self>) {
@@ -162,10 +163,15 @@ impl Board {
     }
 
     /// What this computer brings to a game for two. An error says why it cannot.
-    fn offer(&self) -> Result<Offer, Text> {
+    fn offer(&mut self) -> Result<Offer, Text> {
         let linking = self.linking.as_ref().ok_or(NOT_HERE)?;
         let game = self.games.iter().position(|g| g.id == linking.game);
         let game = game.ok_or(NOT_HERE)?;
+        // It may not have been there when the page was opened. The page shows the same that is sent.
+        let found = self.make(game);
+        let linking = self.linking.as_mut().ok_or(NOT_HERE)?;
+        linking.make = found.unwrap_or(linking.make);
+        let make = linking.make;
         let order = self.order(game, From::Start);
         let (save, late) = saved(&order)?;
         let known = self.kept.known.iter().filter(|(_, k)| k.gba);
@@ -177,8 +183,7 @@ impl Board {
             game: order.id,
             save,
             files,
-            // The same that the page shows.
-            make: linking.make,
+            make,
             makes,
             // As it is now. The link adds how long the room waits until both are there.
             clock: when::on_the_wall(when::now()),

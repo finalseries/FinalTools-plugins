@@ -1401,6 +1401,8 @@ fn one_gives_up_waiting(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+
     use crate::link::tests::edition;
     let own = Temporary::new();
     let place = own.0.join("games");
@@ -1414,6 +1416,14 @@ fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
         b.kept.known.values_mut().for_each(|k| k.make = None);
         b.open_link(cx);
     });
+    // Another program has the file while the page is opened, and not any more when they begin.
+    let file = own.0.join("games/Hill Story (Europe).gba");
+    let held = fs::File::options().read(true).share_mode(0).open(&file);
+    person.does(|b, cx| b.open_link(cx));
+    assert!(!person.is(|b| b.link_words()).contains("AHSP"));
+    drop(held);
+    person.press("enter");
+    person.press("escape");
     // The two can compare it before they begin.
     let words = person.is(|b| b.link_words());
     let check = crate::edition::check(&crate::find::id(&mine));

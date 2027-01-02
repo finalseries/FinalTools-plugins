@@ -156,8 +156,8 @@ impl Lack {
                 "You both have the {edition} of “{name}”, but the files are different.\nOne may be modified or incomplete. Compare the check codes, use files that match, then connect again."
             ),
             _ => trf!(
-                "你们的「{name}」不是同一个版本，文件内容不一样。\n对一下两边的核对码，换成一样的文件，再联机一次。",
-                "You have different versions of “{name}”. The files don’t match.\nCompare the check codes, use files that match, then connect again."
+                "你们的「{name}」文件内容不一样，可能不是同一个版本。\n对一下两边的核对码，换成一样的文件，再联机一次。",
+                "Your files of “{name}” are different. They may not be the same version.\nCompare the check codes, use files that match, then connect again."
             ),
         }
     }
@@ -199,9 +199,10 @@ impl Lack {
                 "朋友玩的是{game}，你的游戏库里没有。\n两边都要有两个人玩的游戏。",
                 "Your friend is playing {game}. It isn’t in your library.\nYou both need the games you’re both playing."
             ),
+            // The other one does not say what else it has.
             false => trf!(
-                "你玩的是{game}，朋友的游戏库里没有。\n两边都要有两个人玩的游戏。",
-                "You’re playing {game}. It isn’t in your friend’s library.\nYou both need the games you’re both playing."
+                "你玩的是{game}，朋友的游戏库里没有一样的文件。\n两边都要有两个人玩的游戏，而且文件要一样。",
+                "You’re playing {game}. Your friend’s library doesn’t have a file that matches.\nYou both need the games you’re both playing, with files that match."
             ),
         }
     }
@@ -316,7 +317,7 @@ pub mod tests {
         };
         assert!(of_home
             .words(true, (&home, "家"))
-            .contains("「家」不是同一个版本"));
+            .contains("「家」文件内容不一样"));
 
         let none = Lack {
             game: us,
