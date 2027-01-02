@@ -1,5 +1,5 @@
 {
-  "version": "0.8.0",
+  "version": "0.9.0",
   "released": "2027-01-03",
   "summary": "打一句话，直接在面板里看 AI 边写边答",
   "category": "ask",
@@ -9,25 +9,114 @@
     "用你电脑上 Claude Code、Codex、Grok CLI 已经登录的账号，不用密钥",
     "整个窗口是现在问的那一家的颜色：← → 换一家，颜色跟着扫过来；模型点一下就换",
     "之前的对话按日期列在左边，点一下就能接着问；各家的对话分开，互不相传",
+    "按 Ctrl+G 指着屏幕上的按钮、报错或任意一块问，不用先截图；密码框里的内容不读",
     "可以问很长的问题：输入框跟着变高，贴上的长文字收成一张小卡片",
     "也可以发到 Gemini、Claude、ChatGPT、Grok 的应用或网页，或者用自己的 API 密钥",
     "没成功时会写明原因和怎么办，问题还在输入框里"
   ],
   "changes": [
-    "翻译搬到「翻译」扩展里了：复制一句话，第一行就是，还能译成外文。这里不再出现「用 问 AI 翻译」",
-    "修好关掉面板马上再打开时，偶尔会自己退出的问题"
+    "按 Ctrl+G 指着屏幕问：点一下选中按钮、输入框或段落，或者拖动框出一块，再打问题",
+    "发送前看得到会一起发出去的画面和文字，可以不发文字，也可以整个拿掉；不存进对话记录",
+    "选着应用或网页时，会自动换到能看画面、在面板里回答的那一家"
   ],
+  "news": {
+    "kind": "feature",
+    "since": "0.9.0",
+    "date": "2027-01-03",
+    "title": "看不懂哪里，指着它问",
+    "lead": "指到屏幕上的按钮或报错，点一下就能问 AI。",
+    "cover": {
+      "file": "news-cover.png",
+      "background": "#3A2E6E",
+      "ink": "light"
+    },
+    "points": [
+      "不用先截图再解释",
+      "发送前看得到会发什么",
+      "密码框里的内容不读"
+    ],
+    "before": "要先截图，再到网页里贴上，还要说明是哪一处。",
+    "now": "按 Ctrl+G 点一下那里，直接打问题。",
+    "sections": [
+      {
+        "title": "指到哪里，哪里就亮",
+        "text": "在面板里按 Ctrl+G，屏幕变暗。指针移到的按钮、输入框或段落会亮起来，点一下就选中；滚轮可以选大一点或小一点。",
+        "shot": "point.png"
+      },
+      {
+        "title": "也可以框一块",
+        "text": "图表、图片或游戏画面，按住拖动就能框出来。只有框里的那一块会发出去。"
+      },
+      {
+        "title": "看过才发送",
+        "text": "选中的画面和读到的文字先放在面板里，按 Enter 才发给你选的那一家。文字可以不发，画面可以拿掉，两样都不存进对话记录。",
+        "shot": "picked.png"
+      }
+    ],
+    "steps": [
+      "打开 问 AI，按 Ctrl+G",
+      "点一下看不懂的地方",
+      "打问题，按 Enter"
+    ],
+    "requires": "登录过 Claude Code、Codex 或 Grok CLI，或有 API 密钥",
+    "en": {
+      "title": "Don’t get it? Point at it and ask",
+      "lead": "Point at a button or an error on your screen, click, and ask AI about it.",
+      "points": [
+        "No screenshot to take",
+        "See what’s sent before it goes",
+        "Password boxes aren’t read"
+      ],
+      "before": "You had to take a screenshot, paste it into a website, and explain which part you meant.",
+      "now": "Press Ctrl+G, click the spot, and type your question.",
+      "sections": [
+        {
+          "title": "It lights up as you point",
+          "text": "Press Ctrl+G in the panel and the screen dims. The button, box, or paragraph under the pointer lights up. Click to choose it, or scroll for a larger or smaller part."
+        },
+        {
+          "title": "Or drag around an area",
+          "text": "For a chart, a picture, or a game, drag around the part you mean. Only what’s inside the frame is sent."
+        },
+        {
+          "title": "Nothing’s sent until you say so",
+          "text": "The picture and text wait in the panel until you press Enter. Leave out the text or remove the picture. Neither is kept."
+        }
+      ],
+      "steps": [
+        "Open Ask AI and press Ctrl+G",
+        "Click what you don’t understand",
+        "Type your question and press Enter"
+      ],
+      "requires": "Claude Code, Codex, or Grok CLI signed in, or an API key"
+    }
+  },
   "needs": "装好并登录 Claude Code、Codex 或 Grok CLI；没有的话，在那一家的应用或网页登录过，或者有 API 密钥",
-  "network": "问题会发给你选的那一家；上网和登录由它的程序负责，插件自己只在用 API 时连它的接口",
+  "network": "问题和你指的画面会发给你选的那一家；上网和登录由它的程序负责，插件自己只在用 API 时连它的接口",
   "running": "关掉面板就结束",
   "cost": "插件免费；用命令行程序算在你的订阅额度里，用 API 时按那一家的价格算",
   "note": "不是 Google、Anthropic、OpenAI 或 xAI 的产品。Anthropic 对别的程序使用订阅有限制，用之前请看 README",
   "shots": [
-    { "file": "ask.png", "title": "整个窗口是所选那一家的颜色" },
-    { "file": "answer.png", "title": "直接在面板里回答，可以追问" },
-    { "file": "before.png", "title": "之前的对话都在左边" },
-    { "file": "app.png", "title": "也可以发到 Gemini 桌面版" },
-    { "file": "settings.png", "title": "每一家分别记住" }
+    {
+      "file": "ask.png",
+      "title": "整个窗口是所选那一家的颜色"
+    },
+    {
+      "file": "answer.png",
+      "title": "直接在面板里回答，可以追问"
+    },
+    {
+      "file": "before.png",
+      "title": "之前的对话都在左边"
+    },
+    {
+      "file": "app.png",
+      "title": "也可以发到 Gemini 桌面版"
+    },
+    {
+      "file": "settings.png",
+      "title": "每一家分别记住"
+    }
   ],
   "en": {
     "summary": "Ask in a few words and watch AI write the answer right in the panel",
@@ -36,25 +125,42 @@
       "Uses the accounts already signed in to Claude Code, Codex, or Grok CLI on your PC. No API key needed",
       "The window takes the color of the AI you’re asking. Press ← → to switch and the new color sweeps in. Click a model to change it",
       "Earlier chats are listed by date on the left. Click one to continue it. Each AI’s chats are kept apart and never shared with the others",
+      "Press Ctrl+G to point at a button, an error, or any area on your screen and ask about it, with no screenshot to take. Text in password boxes is never read",
       "Ask long questions: the text box grows as you type, and long text you paste folds into a small card",
       "Or send your question to the Gemini, Claude, ChatGPT, or Grok app or website, or use your own API key",
       "If something goes wrong, it tells you why and what to do. Your question stays in the text box"
     ],
     "changes": [
-      "Translating has moved to the Translate extension: copy a sentence and it’s on the first line, now into other languages too. “Translate with Ask AI” no longer appears here",
-      "Fixed an occasional crash when you close the panel and open it again right away"
+      "Press Ctrl+G to ask about your screen: click a button, box, or paragraph, or drag around an area, then type your question",
+      "See the picture and text before they’re sent. Leave out the text or remove it all. Neither is kept in your chats",
+      "If you’ve chosen an app or website, it switches to an AI that answers in the panel and can see the picture"
     ],
     "needs": "Claude Code, Codex, or Grok CLI, installed and signed in. Otherwise, an account signed in to one of the apps or websites, or an API key",
-    "network": "Questions go to the company you choose. Its own program handles sign-in and the connection. The extension itself connects to the company only when you use an API key",
+    "network": "Questions, and what you point at, go to the company you choose. Its own program handles sign-in and the connection. The extension itself connects to the company only when you use an API key",
     "running": "Stops when you close the panel",
     "cost": "The extension is free. Command-line programs use your subscription. With an API key, you pay that company’s prices",
     "note": "Not a product of Google, Anthropic, OpenAI, or xAI. Anthropic limits how other programs can use a subscription. Read the README before you use it",
     "shots": [
-      { "file": "ask-en.png", "title": "The window takes the color of the AI you choose" },
-      { "file": "answer-en.png", "title": "Answers in the panel, ready for a follow-up" },
-      { "file": "before-en.png", "title": "Earlier chats are on the left" },
-      { "file": "app-en.png", "title": "Or send it to the Gemini app" },
-      { "file": "settings-en.png", "title": "Settings are kept for each AI" }
+      {
+        "file": "ask-en.png",
+        "title": "The window takes the color of the AI you choose"
+      },
+      {
+        "file": "answer-en.png",
+        "title": "Answers in the panel, ready for a follow-up"
+      },
+      {
+        "file": "before-en.png",
+        "title": "Earlier chats are on the left"
+      },
+      {
+        "file": "app-en.png",
+        "title": "Or send it to the Gemini app"
+      },
+      {
+        "file": "settings-en.png",
+        "title": "Settings are kept for each AI"
+      }
     ]
   }
 }

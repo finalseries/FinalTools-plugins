@@ -14,6 +14,7 @@ doctest = false
 # The header of a request the host sends.
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 lang = { path = "../lang", version = "0.1.0" }
+screen-pick = { path = "../screen-pick", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

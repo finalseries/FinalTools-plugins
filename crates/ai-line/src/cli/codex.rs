@@ -68,13 +68,18 @@ impl Tongue for Codex {
         ]
     }
 
-    fn ask(&mut self, question: &str) -> Value {
+    fn ask(&mut self, question: &str, picture: Option<&str>) -> Value {
         self.words = Words::default();
         self.asked += 1;
+        let mut input = vec![json!({"type": "text", "text": question})];
+        if let Some(picture) = picture {
+            let url = format!("data:image/png;base64,{picture}");
+            input.insert(0, json!({"type": "image", "url": url}));
+        }
         let mut params = json!({
             "threadId": self.thread,
             "effort": self.effort,
-            "input": [{"type": "text", "text": question}],
+            "input": input,
         });
         if !self.model.is_empty() {
             params["model"] = json!(self.model);

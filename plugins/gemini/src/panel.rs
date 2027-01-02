@@ -19,13 +19,16 @@ mod page;
 mod view;
 
 use ft_plugin_guest::core::protocol::{
-    FromPlugin, HttpOutcome, Level, Method, RecordOutcome, RequestId, SaveOutcome, ToPlugin,
-    MAX_WAIT,
+    FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, SaveOutcome,
+    ToPlugin, MAX_WAIT,
 };
 use ft_plugin_guest::core::settings::Page;
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
 use lang::{tr, trf, Text};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ai_line::api::{self, Turn};
@@ -33,9 +36,11 @@ use ai_line::cli::{self, Live, Lost, Offer, Task, Told, Wish};
 use ai_line::who::Who;
 use kept::{Kept, Open, Past, Way};
 use lang::Spoken;
+use screen_pick::Picked;
 
 use crate::app::{Step, Why};
 use crate::route::{route, web, Route};
+use ai_line::shot::{Asked, Shot};
 
 /// How long another that is chosen has to stay so before its program is started.
 const STAY: Duration = Duration::from_millis(250);
@@ -64,6 +69,13 @@ const AUTO: &str = "auto";
 const PARKED: usize = 3;
 /// Characters of a talk that a program which was not there is told of it.
 const CARRIED: usize = 40_000;
+
+/// Asked about what was pointed at when nothing is typed.
+const WHAT: Text = Text::new("这是什么？", "What is this?");
+/// Pictures a talk has at most, and how long they may be together as they are sent: a service takes no more than 20 MB at
+/// once, and with a key all of them go along with each question.
+const PICTURES: usize = 6;
+const PICTURED: usize = 12 << 20;
 
 /// Said where nothing that is set would be there the next time.
 const UNKEPT: Text = Text::new(
@@ -99,12 +111,24 @@ pub trait Desktop: Send {
     fn program(&self, who: Who) -> bool;
     /// Starts that program. [`Panel::told`] hears what comes of it, by `number`, on another thread.
     fn start(&self, number: u32, wish: Wish) -> Box<dyn Live>;
+    /// Has the person point at something on the screen. [`Panel::pointed`] hears what, by `number`, on another thread.
+    fn point(&self, number: u32) -> Pointing;
     fn copy(&self, text: &str) -> bool;
     fn browse(&self, url: &str) -> bool;
     /// In Unix seconds.
     fn now(&self) -> u64;
     /// When yesterday and this day began here, in the same.
     fn days(&self) -> [u64; 2];
+}
+
+/// The person points at something. It is over when this is dropped.
+#[derive(Default)]
+pub struct Pointing(pub Arc<AtomicBool>);
+
+impl Drop for Pointing {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// A question for the Gemini app, which a thread is to send.
@@ -124,7 +148,7 @@ pub struct Left {
 }
 
 struct Asking {
-    question: String,
+    question: Asked,
     model: String,
     by: By,
     /// What has come of the answer.
@@ -143,7 +167,9 @@ impl Asking {
     fn part(&self) -> Option<Turn> {
         let text = self.text.trim();
         (!text.is_empty()).then(|| {
-            let mut turn = Turn::plain(self.question.clone(), text.into(), self.model.clone());
+            let question = self.question.text.clone();
+            let turn = Turn::plain(question, text.into(), self.model.clone());
+            let mut turn = turn.about(&self.question);
             turn.cut = true;
             turn
         })
@@ -183,7 +209,7 @@ struct Talk {
     /// until it was seen.
     lost: Spoken,
     /// The last question, where nothing at all came of it.
-    failed: Option<String>,
+    failed: Option<Asked>,
     /// Another model was chosen since the last question.
     another: bool,
     /// The key that is being typed, while the person changes it.
@@ -203,10 +229,24 @@ impl Talk {
     }
 
     /// What was said before `question`, which may have been asked already: then it is asked anew.
-    fn before(&self, question: &str) -> &[Turn] {
+    fn before(&self, question: &Asked) -> &[Turn] {
         let again = self.turns.iter().rev();
-        let again = again.take_while(|t| t.question == question).count();
+        let again = again.take_while(|t| question.is_of(t)).count();
         &self.turns[..self.turns.len() - again]
+    }
+
+    /// Lets the oldest pictures go where there are too many for `question` to go along with all that was said before it.
+    fn make_room(&mut self, question: &Asked) {
+        let (before, shot) = (self.before(question).len(), question.shot.as_deref());
+        let size = |shot: Option<&Shot>| shot.map_or(0, |shot| shot.coded().len());
+        let (mut count, mut long) = (usize::from(shot.is_some()), size(shot));
+        for turn in self.turns[..before].iter_mut().rev() {
+            count += usize::from(turn.shot.is_some());
+            long += size(turn.shot.as_deref());
+            if count > PICTURES || long > PICTURED {
+                turn.shot = None;
+            }
+        }
     }
 }
 
@@ -249,6 +289,14 @@ pub struct Panel {
     parked: Vec<(Who, Talk)>,
     /// No plan was known when it opened, so whom to ask first can still change until the person does something.
     opening: Opening,
+    /// The person is pointing at something, by its number.
+    pointing: Option<(u32, Pointing)>,
+    /// What they pointed at, for the next question.
+    shot: Option<Arc<Shot>>,
+    /// All that was read there is shown, and not its beginning alone.
+    reads_all: bool,
+    /// The pictures of the last tree: the host lets go of one that the next does not show.
+    pictures: Vec<PictureId>,
 }
 
 /// What came since the panel opened.
@@ -352,6 +400,10 @@ impl Panel {
             talks,
             parked: Vec::new(),
             opening: Opening::Over,
+            pointing: None,
+            shot: None,
+            reads_all: false,
+            pictures: Vec::new(),
         };
         if seen && !panel.kept.last {
             let known = |who: Who| panel.kept.of(who).plan.is_some();
@@ -727,6 +779,7 @@ impl Panel {
             && !talk.news
             && !self.text.trim().is_empty()
             && !text.trim().is_empty()
+            && self.outward(&self.text).is_some() == self.outward(text).is_some()
     }
 
     fn write(&mut self, text: String) {
@@ -764,6 +817,8 @@ impl Panel {
             }
             Event::Acted { action, .. } => return self.act(&action),
             Event::Clicked { id } => match id.as_str() {
+                "unpoint" => self.shot = None,
+                "read_all" => self.reads_all = !self.reads_all,
                 "get_key" => self.browse(self.who().keys(), false),
                 "change_key" => self.talk_mut().draft = Some(String::new()),
                 "keep_key" => {
@@ -800,6 +855,12 @@ impl Panel {
                     self.kept.of_mut(who).deep = on;
                 }
                 "history" => self.keep_talks(on),
+                // Nobody else has it until it is asked about.
+                "words" => {
+                    if let Some(shot) = self.shot.as_mut().and_then(Arc::get_mut) {
+                        shot.with_words = on;
+                    }
+                }
                 _ => {}
             },
             Event::RowClicked { list, row } if list == "talks" => match row.parse() {
@@ -817,6 +878,8 @@ impl Panel {
 
     fn act(&mut self, action: &str) -> Option<Question> {
         match action {
+            "point" => self.point(),
+            "unpoint" => self.shot = None,
             "ask" if self.failed.is_some() && self.here() => return self.send_out(),
             "ask" => return self.enter(),
             "out" => return self.send_out(),
@@ -991,18 +1054,25 @@ impl Panel {
 
     /// The question that Enter asks once more, with nothing in the input box: one that has no answer or not all of it, and
     /// any other once the person chose another model for it.
-    fn again(&self) -> Option<&String> {
+    fn again(&self) -> Option<Asked> {
         let talk = self.talk();
-        if !self.text.trim().is_empty() || talk.asking.is_some() || !self.here() {
+        if !self.text.trim().is_empty()
+            || self.shot.is_some()
+            || talk.asking.is_some()
+            || !self.here()
+        {
             return None;
         }
-        if talk.failed.is_some() {
-            return talk.failed.as_ref();
-        }
-        let model = self.model(self.who());
-        let last = talk.turns.last()?;
-        let another = talk.another && last.model != model;
-        (last.cut || another).then_some(&last.question)
+        let asked = if talk.failed.is_some() {
+            talk.failed.clone()
+        } else {
+            let model = self.model(self.who());
+            let last = talk.turns.last()?;
+            let another = talk.another && last.model != model;
+            (last.cut || another).then(|| Asked::of(last))
+        };
+        // Without its picture, which is not kept, it would be about nothing.
+        asked.filter(|a| !a.pictured || a.shot.is_some())
     }
 
     /// Keeps the talk with `who` as it is now, with what there is of an answer, or the question that has none.
@@ -1021,7 +1091,9 @@ impl Panel {
         };
         let open = open.map(|(question, why)| Open::new(question.clone(), why));
         let turns = talk.turns.iter().cloned().chain(part);
-        let turns: Vec<_> = turns.skip(talk.unkept).collect();
+        let mut turns: Vec<_> = turns.skip(talk.unkept).collect();
+        // The pictures are not for keeping.
+        turns.iter_mut().for_each(|t| t.shot = None);
         if turns.is_empty() && open.is_none() {
             return;
         }
@@ -1141,12 +1213,14 @@ impl Panel {
     }
 
     fn enter(&mut self) -> Option<Question> {
-        let mut text = self.text.trim().to_string();
-        if text.is_empty() {
-            text = self.again()?.clone();
-        }
+        let text = self.text.trim().to_string();
+        let asked = match &self.shot {
+            Some(shot) if text.is_empty() => Asked::new(WHAT.s().into(), Some(shot.clone())),
+            None if text.is_empty() => self.again()?,
+            shot => Asked::new(text, shot.clone()),
+        };
         // Pasted here instead of the field for it, it would be told to somebody.
-        if self.is_key(&text) {
+        if self.is_key(&asked.text) {
             self.talk_mut().trouble = Text::new(
                 "输入框里像是一个密钥，没有发送：先把它删掉",
                 "This looks like an API key, so it wasn’t sent. Delete it first.",
@@ -1155,21 +1229,91 @@ impl Panel {
             return None;
         }
         if self.here() {
-            self.ask(text);
+            self.ask(asked);
             return None;
         }
-        self.carry(text)
+        // It would be asked about nothing.
+        if asked.shot.is_some() {
+            return None;
+        }
+        self.carry(asked.text)
+    }
+
+    /// Has the person point at something on the screen, in the place of what they pointed at before.
+    fn point(&mut self) {
+        if self.pointing.is_none() && self.sending.is_none() {
+            let number = self.number();
+            self.pointing = Some((number, self.desktop.point(number)));
+        }
+    }
+
+    /// What was pointed at; none when the person wanted nothing after all.
+    pub fn pointed(&mut self, number: u32, picked: io::Result<Option<Picked>>) {
+        if self.pointing.as_ref().is_none_or(|(of, _)| *of != number) {
+            return;
+        }
+        self.pointing = None;
+        match picked {
+            Ok(Some(picked)) => {
+                self.talk_mut().go_on();
+                self.shot = Some(Arc::new(Shot::new(number, picked)));
+                self.reads_all = false;
+                self.setting = false;
+                self.failed = None;
+                // An app and a page take a text alone.
+                if let Some(who) = self.sighted().filter(|_| !self.here()) {
+                    self.choose(who);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.talk_mut().trouble = Text::new(
+                    "没能截到屏幕上的画面，请再试一次",
+                    "Couldn’t take a picture of the screen. Try again.",
+                )
+                .into();
+            }
+        }
+        self.tend(STAY);
+        self.save();
+        self.draw();
+    }
+
+    /// The first who answers here, and so can be shown something: one the person has a plan with, if any.
+    fn sighted(&self) -> Option<Who> {
+        let here = |who: &Who| match self.way(*who) {
+            Way::App => false,
+            Way::Program => true,
+            Way::Here => !self.kept.of(*who).key.is_empty(),
+        };
+        let all: Vec<_> = Who::ALL.into_iter().filter(here).collect();
+        let paid = all.iter().find(|who| self.kept.of(**who).paid());
+        paid.or(all.first()).copied()
+    }
+
+    /// The question that would be taken to the app or the page with `text` in the input box: not one about what they cannot
+    /// be shown.
+    fn outward<'a>(&'a self, text: &'a str) -> Option<&'a str> {
+        if self.shot.is_some() {
+            return None;
+        }
+        let text = text.trim();
+        let talk = self.talk();
+        let last = talk.asking.as_ref().map(|a| &a.question);
+        let last = last.or(talk.failed.as_ref());
+        let last = last.map(|a| (a.text.as_str(), a.pictured));
+        let turn = talk.turns.last();
+        let last = last.or(turn.map(|t| (t.question.as_str(), t.pictured)));
+        // An earlier FinalTools leaves what was asked in the box.
+        if !text.is_empty() && last.is_none_or(|(last, _)| last != text) {
+            return Some(text);
+        }
+        last.filter(|(_, pictured)| !pictured).map(|(last, _)| last)
     }
 
     /// Takes a question to the app or the page of the one that is chosen, which goes on being asked as it is.
     fn send_out(&mut self) -> Option<Question> {
-        let mut text = self.text.trim().to_string();
-        if text.is_empty() {
-            let talk = self.talk();
-            let last = talk.asking.as_ref().map(|a| &a.question);
-            let last = last.or(talk.failed.as_ref());
-            text = last.or(talk.turns.last().map(|t| &t.question))?.clone();
-        }
+        let text = self.outward(&self.text)?.to_string();
         if self.is_key(&text) {
             return None;
         }
@@ -1228,7 +1372,7 @@ impl Panel {
     /// Copies the question and opens the page, whatever else there is to send it with.
     fn paste(&mut self, page: &str) {
         let text = self.text.trim();
-        if text.is_empty() {
+        if text.is_empty() || self.shot.is_some() {
             return;
         }
         if self.desktop.copy(text) {
@@ -1273,7 +1417,7 @@ impl Panel {
         }
     }
 
-    fn ask(&mut self, question: String) {
+    fn ask(&mut self, question: Asked) {
         let who = self.who();
         let (way, model) = (self.way(who), self.model(who));
         let key = self.kept.of(who).key.clone();
@@ -1284,7 +1428,7 @@ impl Panel {
         self.setting = false;
         // The box keeps what was asked, and Enter in it once more would be paid for once more. Another model is a reason to.
         let last = self.talk().turns.last();
-        let last = last.filter(|t| t.question == question);
+        let last = last.filter(|t| question.is_of(t));
         let again = last.is_some();
         if last.is_some_and(|t| !t.cut && t.model == model) {
             self.talk_mut().trouble = Text::new(
@@ -1294,12 +1438,14 @@ impl Panel {
             return;
         }
         let talk = self.talk_mut();
+        talk.make_room(&question);
         talk.trouble = Spoken::default();
         talk.lost = Spoken::default();
         talk.failed = None;
         talk.another = false;
         let by = if way == Way::Here {
-            let body = api::request(who, &model, talk.before(&question), &question);
+            let (before, shot) = (talk.before(&question), question.shot.as_deref());
+            let body = api::request(who, &model, before, &question.text, shot);
             let request = RequestId(self.number());
             let http = FromPlugin::Http {
                 request,
@@ -1319,17 +1465,23 @@ impl Panel {
                 self.start(self.wish(who, Duration::ZERO));
             }
             let talk = self.talk_mut();
+            let text = match &question.shot {
+                Some(shot) => shot.asked(&question.text),
+                None => question.text.clone(),
+            };
             let text = match &talk.line {
-                Some(line) if line.fed => question.clone(),
-                _ => carried(talk.before(&question), &question),
+                Some(line) if line.fed => text,
+                _ => carried(talk.before(&question), &text),
             };
             if let Some(line) = &mut talk.line {
                 line.fed = true;
-                line.live.ask(text);
+                line.live.ask(text, question.shot.clone());
             }
             By::Program
         };
         self.taken += 1;
+        // The next question is about the same thing without it: who answers still knows it.
+        self.shot = None;
         self.opening = Opening::Over;
         let view = self.number();
         let talk = self.talk_mut();
@@ -1370,7 +1522,8 @@ impl Panel {
         };
         let turn = match outcome {
             HttpOutcome::Response { status, .. } => {
-                api::answer(who, &asked.model, &asked.question, status, body)
+                api::answer(who, &asked.model, &asked.question.text, status, body)
+                    .map(|turn| turn.about(&asked.question))
             }
             HttpOutcome::TooLarge => {
                 Err(Text::new("回答太大了，收不下", "The answer was too large to receive.").into())
@@ -1395,7 +1548,7 @@ impl Panel {
     }
 
     /// What came of the question `who` was asked; `asked` is that where there is nothing else of it.
-    fn settle(&mut self, who: Who, turn: Result<Turn, Spoken>, asked: Option<String>) {
+    fn settle(&mut self, who: Who, turn: Result<Turn, Spoken>, asked: Option<Asked>) {
         let news = !self.sees(who);
         let talk = &mut self.talks[who as usize];
         talk.news = news;
@@ -1563,7 +1716,9 @@ fn carried(before: &[Turn], question: &str) -> String {
     let mut left = CARRIED;
     let mut said = Vec::new();
     for turn in before.iter().rev() {
-        let one = format!("[User]\n{}\n\n[You]\n{}\n\n", turn.question, turn.answer);
+        let unseen = if turn.pictured { api::UNSEEN } else { "" };
+        let (question, answer) = (&turn.question, &turn.answer);
+        let one = format!("[User]\n{unseen}{question}\n\n[You]\n{answer}\n\n");
         let long = one.chars().count();
         if long > left {
             break;

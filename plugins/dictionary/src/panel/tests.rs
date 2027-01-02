@@ -6,6 +6,7 @@ use ft_plugin_guest::{deliver, sent, Host, Plugin};
 
 use super::*;
 use crate::kinds::{Example, Sense, Word};
+use ai_line::shot::Shot;
 
 mod passages;
 
@@ -37,7 +38,7 @@ struct Started {
 struct Asks(Arc<Mutex<Vec<String>>>);
 
 impl Live for Asks {
-    fn ask(&self, question: String) {
+    fn ask(&self, question: String, _: Option<Arc<Shot>>) {
         self.0.lock().unwrap().push(question);
     }
 }

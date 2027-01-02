@@ -1,9 +1,10 @@
 //! OpenAI's Responses API, which xAI has as well.
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn};
+use crate::shot::Shot;
 
 pub const OPENAI: &str = "https://api.openai.com/v1/responses";
 pub const XAI: &str = "https://api.x.ai/v1/responses";
@@ -20,7 +21,15 @@ struct Request<'a> {
     store: bool,
 }
 
-pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+pub fn parts(text: &str, picture: &str) -> [Value; 2] {
+    let picture = format!("data:image/png;base64,{picture}");
+    [
+        json!({"type": "input_image", "image_url": picture}),
+        json!({"type": "input_text", "text": text}),
+    ]
+}
+
+pub fn request(model: &str, turns: &[Turn], question: &str, shot: Option<&Shot>) -> Vec<u8> {
     serde_json::to_vec(&Request {
         // The service keeps nothing, so its thoughts come along, sealed.
         include: ["reasoning.encrypted_content"],
@@ -28,6 +37,7 @@ pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
             model,
             turns,
             question,
+            shot,
             steps: Steps::InputItems,
         },
         model,

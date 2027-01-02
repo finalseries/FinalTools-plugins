@@ -5,25 +5,29 @@
 //! The last component says what of all this is what of a talk ([`Chat`]): FinalTools draws it as one, in the colours of whom
 //! is asked.
 
+use ft_plugin_guest::core::protocol::FromPlugin;
 use ft_plugin_guest::core::ui::{
-    Action, Chat, ChatGroup, ChatTurn, Kind, ListRow, Node, RowButton, TextStyle, Tree, MAX_NODES,
-    MAX_SELECT, MAX_TEXT,
+    Action, Chat, ChatGroup, ChatTurn, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree,
+    MAX_NODES, MAX_SELECT, MAX_TEXT,
 };
 use ft_plugin_guest::core::wire::MAX_JSON;
 
 use lang::{tr, trf, Lang};
 
 use super::kept::Way;
-use super::{looks, Asking, By, Panel, Past, Talk, AUTO, STOPPED};
+use super::{looks, Asked, Asking, By, Panel, Past, Talk, AUTO, STOPPED, WHAT};
 use crate::answer;
 use crate::app::{Step, Why};
 use crate::route::Route;
 use ai_line::api::Turn;
 use ai_line::cli::{self, Offer};
+use ai_line::shot::Shot;
 use ai_line::who::Who;
 
 /// Characters of a question as the name of its talk, more than there is room for.
 const MAX_NAME: usize = 40;
+/// And of what was read on the screen, as long as the person does not want all of it.
+const READ: usize = 160;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Sidebar {
@@ -77,8 +81,36 @@ impl Panel {
             || !self.parked.is_empty()
             || self.talks.iter().any(|talk| talk.asking.is_some());
         let shown = pending.then(|| sidebar.clone());
-        self.remote.ui(self.tree_with(sidebar));
+        let tree = self.tree_with(sidebar);
+        self.send_pictures(&tree);
+        self.remote.ui(tree);
         self.shown = shown;
+    }
+
+    /// Those that the last tree did not show: the host has let them go, or never had them.
+    fn send_pictures(&mut self, tree: &Tree) {
+        let talks = self.talks.iter().flat_map(|talk| {
+            let asked = [
+                talk.asking.as_ref().map(|a| &a.question),
+                talk.failed.as_ref(),
+            ];
+            let asked = asked.into_iter().flatten().map(|a| &a.shot);
+            asked.chain(talk.turns.iter().map(|t| &t.shot))
+        });
+        let all = talks.chain([&self.shot]).flatten();
+        let id = |shot: &Shot| shot.picture();
+        let mut shown = Vec::new();
+        for shot in all {
+            let is = |n: &Node| matches!(&n.kind, Kind::Picture { picture: Picture::Sent { picture }, .. } if *picture == id(shot));
+            if !shown.contains(&id(shot)) && any(&tree.root, &is) {
+                shown.push(id(shot));
+                if !self.pictures.contains(&id(shot)) {
+                    let picture = FromPlugin::Picture { picture: id(shot) };
+                    self.remote.send(&picture, shot.small());
+                }
+            }
+        }
+        self.pictures = shown;
     }
 
     #[cfg(test)]
@@ -128,11 +160,13 @@ impl Panel {
         } else {
             self.talk_part(&mut children)
         };
+        if !self.setting {
+            self.shot_part(&mut children);
+        }
         let at = children.len();
         let talk = self.talk();
         let begun = self.begun();
         let answers = begun && !talk.turns.is_empty();
-        let asked = talk.asking.is_some() || talk.failed.is_some();
         if answers {
             actions.push(action(
                 "copy",
@@ -165,9 +199,21 @@ impl Panel {
         self.others_part(&mut children);
         // What is always there comes after what is there for now, in the same order.
         if !self.setting && !app {
-            let some = !self.text.trim().is_empty() || asked || answers;
+            let some = self.outward(&self.text).is_some();
             let out = trf!("拿到 {} 里问", "Ask in the {}", self.place(self.who()));
             actions.push(action("out", &out, "ctrl+e", some));
+        }
+        if !self.setting && !busy {
+            let (label, gone) = match &self.shot {
+                Some(_) => (tr!("重新指一处", "Point at Something Else"), true),
+                None => (tr!("指着屏幕问", "Point at the Screen"), false),
+            };
+            let free = self.pointing.is_none();
+            actions.push(action("point", label, "ctrl+g", free));
+            if gone {
+                let label = tr!("拿掉选中的画面", "Remove Picture");
+                actions.push(action("unpoint", label, "ctrl+shift+g", true));
+            }
         }
         if models.len() > 1 {
             actions.push(action(
@@ -197,7 +243,8 @@ impl Panel {
             model: String::new(),
             groups,
             waiting,
-            begins: !begun && !self.setting,
+            // What was pointed at is to be seen without scrolling, with all that would be told of it.
+            begins: !begun && !self.setting && self.shot.is_none(),
             busy: busy || begun && talk.asking.is_some(),
             taken: self.taken,
             ..Chat::default()
@@ -231,6 +278,47 @@ impl Panel {
         Tree {
             root: node("root", Kind::Row { children }),
         }
+    }
+
+    /// What was pointed at for the next question, with all that would be told of it.
+    fn shot_part(&self, children: &mut Vec<Node>) {
+        let Some(shot) = &self.shot else { return };
+        if !self.here() {
+            let who = self.who().name();
+            let why = trf!(
+                "{who} 在它自己的应用或网页里回答，收不到选中的画面：按 ← → 换成在这里回答的，或按 Ctrl+Shift+G 拿掉画面。",
+                "{who} answers in its own app or website, which can’t get the picture. Press ← → to choose an AI that answers here, or Ctrl+Shift+G to remove the picture."
+            );
+            children.push(text("blind", &why, TextStyle::Body));
+        }
+        children.push(picture("shot", shot));
+        let words = shot.words();
+        let long = words.chars().count();
+        let mut buttons = vec![button("unpoint", tr!("拿掉", "Remove"))];
+        if long > 0 {
+            let label = trf!(
+                "把读到的文字一起发（{long} 字）",
+                "Send the text found there too ({long} characters)"
+            );
+            children.push(toggle("words", &label, shot.with_words));
+            if shot.with_words {
+                let shown = if self.reads_all {
+                    words
+                } else {
+                    cut(&words, READ)
+                };
+                children.push(text("read", &plain(&shown), TextStyle::Hint));
+                if long > READ {
+                    let label = if self.reads_all {
+                        tr!("收起文字", "Show Less")
+                    } else {
+                        tr!("看全部文字", "Show All Text")
+                    };
+                    buttons.push(button("read_all", label));
+                }
+            }
+        }
+        children.push(node("shot_row", Kind::Row { children: buttons }));
     }
 
     /// Those of the rows whose talks are being answered.
@@ -284,7 +372,10 @@ impl Panel {
                 continue;
             };
             if !self.kept.talks.iter().any(|t| t.id == id) {
-                let first = talk.turns.first().map_or(&asking.question, |t| &t.question);
+                let first = talk
+                    .turns
+                    .first()
+                    .map_or(&asking.question.text, |t| &t.question);
                 let row = row(
                     id.to_string(),
                     first,
@@ -443,7 +534,7 @@ impl Panel {
                 children.push(text("other", &other, TextStyle::Hint));
             }
         }
-        vec![action("ask", &label, "", some)]
+        vec![action("ask", &label, "", some && self.shot.is_none())]
     }
 
     /// What must be there before anything is answered here. The key can be taken away in the middle of a talk, whose
@@ -695,10 +786,12 @@ impl Panel {
             ];
         }
         let again = self.again().is_some();
-        let some = again || !self.text.trim().is_empty();
+        let empty = self.text.trim().is_empty();
+        let some = again || !empty || self.shot.is_some();
         let new = talk.turns.is_empty() && talk.failed.is_none();
         let name = who.name();
         let ask = match (again, talk.turns.is_empty()) {
+            _ if empty && self.shot.is_some() => trf!("问 {name}：{WHAT}", "Ask {name}: {WHAT}"),
             (true, _) => trf!("重新问 {name}", "Ask {name} Again"),
             (_, true) => trf!("问 {name}", "Ask {name}"),
             _ => trf!("追问 {name}", "Follow Up with {name}"),
@@ -716,6 +809,13 @@ impl Panel {
                 ).into(),
             };
             children.push(text("does", &does, TextStyle::Hint));
+            if self.shot.is_none() {
+                let point = tr!(
+                    "按 Ctrl+G 指着屏幕上的东西问。",
+                    "Press Ctrl+G to ask about something on your screen."
+                );
+                children.push(text("points", point, TextStyle::Hint));
+            }
         }
         vec![action("ask", &ask, "", some)]
     }
@@ -776,7 +876,10 @@ impl Panel {
             (_, Some(question)) => Some((question, &String::new(), &String::new())),
             _ => None,
         };
-        let part = part.map(|(q, a, m)| Turn::plain(q.clone(), a.clone(), m.clone()));
+        let turn = |(q, a, m): (&Asked, &String, &String)| {
+            Turn::plain(q.text.clone(), a.clone(), m.clone()).about(q)
+        };
+        let part = part.map(turn);
         let all: Vec<_> = talk.turns.iter().chain(&part).collect();
         let last = all.len() - 1;
         let mut turns = Vec::new();
@@ -788,6 +891,15 @@ impl Panel {
             let id = |what: &str| format!("{what}.{i}");
             let question = plain(&turn.question);
             children.push(text(&id("q"), &question, TextStyle::Title));
+            if let Some(shot) = &turn.shot {
+                children.push(picture(&id("pic"), shot));
+            } else if turn.pictured {
+                let gone = tr!(
+                    "问的是当时屏幕上的一处；画面不会保存。",
+                    "Asked about something on the screen. Its picture isn’t kept."
+                );
+                children.push(text(&id("pic"), gone, TextStyle::Hint));
+            }
             if mixed && !failed && asking.is_none() {
                 let model = self.label(who, &turn.model);
                 children.push(text(&id("by"), &model, TextStyle::Hint));
@@ -799,7 +911,9 @@ impl Panel {
                 self.asking_part(asking, children);
             }
             if turn.cut || shown.cut {
-                let again = self.again().is_some() || turn.question == self.text.trim();
+                // Typed once more, one about a picture is another question.
+                let typed = !turn.pictured && turn.question == self.text.trim();
+                let again = self.again().is_some() || typed;
                 let note = if turn.cut && i == last && again {
                     tr!(
                         "没有写完就停了；再按一次 Enter 重新问。",
@@ -940,6 +1054,29 @@ fn node(id: &str, kind: Kind) -> Node {
         id: id.into(),
         kind,
     }
+}
+
+/// Whether one of them, or anything in one, is so.
+fn any(node: &Node, is: &impl Fn(&Node) -> bool) -> bool {
+    let inner = match &node.kind {
+        Kind::Row { children } | Kind::Column { children } => children.as_slice(),
+        _ => &[],
+    };
+    is(node) || inner.iter().any(|n| any(n, is))
+}
+
+fn picture(id: &str, shot: &Shot) -> Node {
+    node(
+        id,
+        Kind::Picture {
+            picture: Picture::Sent {
+                picture: shot.picture(),
+            },
+            caption: shot.caption(),
+            large: false,
+            spots: Vec::new(),
+        },
+    )
 }
 
 fn message(children: &mut Vec<Node>, id: &str, body: &str) {

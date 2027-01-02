@@ -18,11 +18,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::shot::Shot;
 use crate::who::Who;
 use crate::win;
 
@@ -84,8 +86,8 @@ struct Heard {
 trait Tongue: Send {
     /// What is said first.
     fn hello(&mut self) -> Vec<Value>;
-    /// Asks. Only once it was ready, and has done with the question before.
-    fn ask(&mut self, question: &str) -> Value;
+    /// Asks, with a picture in base64 where there is one. Only once it was ready, and has done with the question before.
+    fn ask(&mut self, question: &str, picture: Option<&str>) -> Value;
     fn hear(&mut self, said: &Value, heard: &mut Heard);
 }
 
@@ -137,22 +139,23 @@ impl Wish {
 
 /// A program that answers here. It ends when this is dropped.
 pub trait Live: Send {
-    fn ask(&self, question: String);
+    /// `question` is the whole of the text, and the picture goes with it.
+    fn ask(&self, question: String, shot: Option<Arc<Shot>>);
 }
 
 enum Into {
     Said(Value),
     /// It says no more.
     Closed,
-    Ask(String),
+    Ask(String, Option<Arc<Shot>>),
     End,
 }
 
 struct Line(Sender<Into>);
 
 impl Live for Line {
-    fn ask(&self, question: String) {
-        let _ = self.0.send(Into::Ask(question));
+    fn ask(&self, question: String, shot: Option<Arc<Shot>>) {
+        let _ = self.0.send(Into::Ask(question, shot));
     }
 }
 
@@ -210,7 +213,9 @@ fn answering() -> String {
         "You answer questions typed into a small panel on the user's desktop. Today is {year}-{month:02}-{day:02}. \
          Answer in the language of the question. Begin with the answer itself; be brief unless more is asked for. \
          Search the web when the answer may have changed since you were trained, and link what you rely on. \
-         Use simple Markdown: no tables, images or LaTeX. You have no files, commands or other tools; do not offer to use any."
+         Use simple Markdown: no tables, images or LaTeX. \
+         A question may come with a picture of a part of the user's screen: say what it means to them, not only what it shows. \
+         You have no files, commands or other tools; do not offer to use any."
     )
 }
 
@@ -410,7 +415,7 @@ fn run<S: Say>(
     mut tell: impl FnMut(Told) -> bool,
 ) {
     let mut asked = match orders.recv_timeout(wait) {
-        Ok(Into::Ask(question)) => Some(question),
+        Ok(Into::Ask(question, shot)) => Some((question, shot)),
         Err(RecvTimeoutError::Timeout) => None,
         _ => return,
     };
@@ -454,7 +459,7 @@ fn run<S: Say>(
                 }
                 told = heard.told;
             }
-            Ok(Into::Ask(question)) => asked = Some(question),
+            Ok(Into::Ask(question, shot)) => asked = Some((question, shot)),
             Ok(Into::Closed) => told.push(Told::Lost(Lost::Ended)),
             Ok(Into::End) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
@@ -488,10 +493,11 @@ fn run<S: Say>(
             return;
         }
         if ready && !busy {
-            if let Some(question) = asked.take() {
+            if let Some((question, shot)) = asked.take() {
                 busy = true;
                 until = Instant::now() + SILENCE;
-                talk.say(&tongue.ask(&plain(&question)));
+                let picture = shot.as_ref().map(|shot| shot.coded());
+                talk.say(&tongue.ask(&plain(&question), picture));
             }
         }
     }

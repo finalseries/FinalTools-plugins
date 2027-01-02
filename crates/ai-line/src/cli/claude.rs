@@ -5,6 +5,8 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
+use crate::api::parts;
+
 use super::{command_in, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
 
 /// Its own word for the model that is fast and good enough for a question in passing.
@@ -71,9 +73,12 @@ impl Tongue for Claude {
         vec![json!({"type": "control_request", "request_id": "1", "request": request})]
     }
 
-    fn ask(&mut self, question: &str) -> Value {
+    fn ask(&mut self, question: &str, picture: Option<&str>) -> Value {
         self.words = Words::default();
-        let content = json!([{"type": "text", "text": question}]);
+        let content = match picture {
+            Some(picture) => json!(parts(question, picture)),
+            None => json!([{"type": "text", "text": question}]),
+        };
         json!({"type": "user", "message": {"role": "user", "content": content},
             "parent_tool_use_id": null, "session_id": ""})
     }

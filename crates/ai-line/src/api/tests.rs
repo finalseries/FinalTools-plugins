@@ -43,7 +43,7 @@ fn read(who: Who, body: &Value) -> Result<Turn, Spoken> {
 
 /// What is asked after `turns`: the messages, as the service has them.
 fn asked(who: Who, model: usize, turns: &[Turn]) -> Vec<Value> {
-    let sent = request(who, who.models()[model].id, turns, "那晚霞呢");
+    let sent = request(who, who.models()[model].id, turns, "那晚霞呢", None);
     let sent: Value = serde_json::from_slice(&sent).unwrap();
     assert_eq!(sent["model"], who.models()[model].id);
     let list = if who == Who::Claude {
@@ -146,7 +146,7 @@ fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
         question, words, question, words,
         {"content": [{"text": "", "type": "text"}], "type": "user_input"}
     ], "model": model, "store": false});
-    let sent = request(who, model, &[turn, other, forgot], "");
+    let sent = request(who, model, &[turn, other, forgot], "", None);
     assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
     assert_eq!(std::str::from_utf8(&sent).unwrap(), expected.to_string());
 }
@@ -190,10 +190,10 @@ fn messages_and_responses_keep_the_service_steps_and_repeat_the_same_request() {
             })
         };
         let turns = [turn, other, forgot];
-        let sent = request(who, model, &turns, "\\\t新問題");
+        let sent = request(who, model, &turns, "\\\t新問題", None);
         assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
         assert_eq!(sent, expected.to_string().as_bytes());
-        assert_eq!(request(who, model, &turns, "\\\t新問題"), sent);
+        assert_eq!(request(who, model, &turns, "\\\t新問題", None), sent);
     }
 }
 
@@ -375,4 +375,53 @@ fn every_refusal_is_in_english_too() {
             "{odd}"
         );
     });
+}
+
+#[test]
+fn a_picture_goes_with_its_question_as_each_service_takes_it() {
+    let shot = Shot::new(1, crate::shot::tests::picked());
+    let data = "data:image/png;base64,Zm9vYg==";
+    for (who, list, picture, text) in [
+        (
+            Who::Gemini,
+            "input",
+            json!({"type": "image", "mime_type": "image/png", "data": "Zm9vYg=="}),
+            "text",
+        ),
+        (
+            Who::Claude,
+            "messages",
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Zm9vYg=="}}),
+            "text",
+        ),
+        (
+            Who::ChatGpt,
+            "input",
+            json!({"type": "input_image", "image_url": data}),
+            "input_text",
+        ),
+        (
+            Who::Grok,
+            "input",
+            json!({"type": "input_image", "image_url": data}),
+            "input_text",
+        ),
+    ] {
+        let model = who.models()[0].id;
+        let mut before = Turn::plain("before".into(), "answer".into(), model.into());
+        before.pictured = true;
+        let sent = request(who, model, &[before], "q", Some(&shot));
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        let said = sent[list].as_array().unwrap();
+        assert!(said[0]["content"]
+            .to_string()
+            .contains("You cannot see it now"));
+        let last = &said[said.len() - 1]["content"];
+        assert_eq!(last[0], picture);
+        assert_eq!(last[1]["type"], text);
+        assert!(last[1]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("</screen>\n\nq"));
+    }
 }

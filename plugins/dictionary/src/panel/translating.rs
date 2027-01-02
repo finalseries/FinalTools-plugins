@@ -379,7 +379,7 @@ impl Panel {
                 }
                 if let Some(line) = &mut self.talk.line {
                     line.asked += 1;
-                    line.live.ask(question);
+                    line.live.ask(question, None);
                 }
             }
             By::Key(who) => {
@@ -388,7 +388,7 @@ impl Panel {
                 };
                 self.talk.line = None;
                 let question = format!("{}\n\n{question}", translate::MANNER);
-                let body = api::request(who, translate::model(who), &[], &question);
+                let body = api::request(who, translate::model(who), &[], &question, None);
                 let request = self.begin(Job::Translate(key.0.clone(), by));
                 let http = FromPlugin::Http {
                     request,

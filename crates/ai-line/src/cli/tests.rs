@@ -48,7 +48,7 @@ fn claude_code_is_understood() {
     let expected = Told::Ready(vec![offer("sonnet", "Sonnet 5.6")]);
     assert_eq!(hear(&mut claude, &[ready]).told, [expected]);
 
-    let asked = claude.ask("天为什么蓝");
+    let asked = claude.ask("天为什么蓝", None);
     assert_eq!(asked["message"]["content"][0]["text"], "天为什么蓝");
     let event = |event: Value| json!({"type": "stream_event", "event": event});
     let block =
@@ -80,7 +80,7 @@ fn claude_code_is_understood() {
     ];
     assert_eq!(hear(&mut claude, &lines).told, told);
     // One that did not say its words as they came.
-    claude.ask("a");
+    claude.ask("a", None);
     assert_eq!(hear(&mut claude, &[done]).told, [words("二三"), Told::Done]);
 
     let may = json!({"type": "control_request", "request_id": "7", "request": {"subtype": "can_use_tool"}});
@@ -129,7 +129,7 @@ fn codex_is_understood() {
     let ready = Told::Ready(vec![offer("gpt-6.3-astra", "6.3 Astra")]);
     assert_eq!(hear(&mut codex, &lines).told, [ready]);
 
-    let turn = codex.ask("a");
+    let turn = codex.ask("a", None);
     assert_eq!(
         (&turn["params"]["threadId"], &turn["params"]["model"]),
         (&json!("t"), &json!("gpt-6.2-sol"))
@@ -190,7 +190,7 @@ fn the_grok_cli_is_understood() {
     let new = json!({"id": 2, "result": {"sessionId": "s", "models": models}});
     let ready = Told::Ready(vec![offer("grok-4.7", "4.7")]);
     assert_eq!(hear(&mut grok, &[new]).told, [ready]);
-    assert_eq!(grok.ask("a")["params"]["sessionId"], "s");
+    assert_eq!(grok.ask("a", None)["params"]["sessionId"], "s");
     let update = |kind: &str, text: &str| {
         let update = json!({"sessionUpdate": kind, "content": {"text": text}});
         json!({"method": "session/update", "params": {"update": update}})
@@ -330,7 +330,7 @@ impl Tongue for Echo {
         vec![]
     }
 
-    fn ask(&mut self, question: &str) -> Value {
+    fn ask(&mut self, question: &str, _: Option<&str>) -> Value {
         let _ = self.0.send(question.into());
         Value::Null
     }
@@ -356,7 +356,7 @@ fn a_question_waits_until_the_program_is_ready_and_words_come_together() {
     });
     let said = |word: &str| send.send(Into::Said(json!(word))).unwrap();
     // It is started for the question, long before it would be without one.
-    send.send(Into::Ask("a".into())).unwrap();
+    send.send(Into::Ask("a".into(), None)).unwrap();
     std::thread::sleep(Duration::from_millis(30));
     assert!(questions.try_recv().is_err());
     said("ready");
@@ -364,7 +364,7 @@ fn a_question_waits_until_the_program_is_ready_and_words_come_together() {
     for word in ["一", "二", "三", "done"] {
         said(word);
     }
-    send.send(Into::Ask("b".into())).unwrap();
+    send.send(Into::Ask("b".into(), None)).unwrap();
     assert_eq!(questions.recv().unwrap(), "b");
     send.send(Into::Closed).unwrap();
     run.join().unwrap();
@@ -389,7 +389,7 @@ fn one_that_talks_but_does_not_get_ready_is_given_up() {
     let (send, orders) = channel();
     let (tell, told) = channel();
     let start = Duration::from_millis(200);
-    send.send(Into::Ask("a".into())).unwrap();
+    send.send(Into::Ask("a".into(), None)).unwrap();
     std::thread::spawn(move || {
         while send.send(Into::Said(Value::Null)).is_ok() {
             std::thread::sleep(Duration::from_millis(5));
@@ -486,10 +486,30 @@ fn the_programs_answer() {
             "/help",
         ] {
             println!("{} {} ms: {question}", who.id(), began.elapsed().as_millis());
-            live.ask(question.into());
+            live.ask(question.into(), None);
             hear(&|t| *t == Told::Done);
         }
     }
+}
+
+#[test]
+fn a_picture_comes_before_the_question_as_each_takes_it() {
+    let asked = claude::Claude::default().ask("q", Some("cGlj"));
+    let source = json!({"type": "base64", "media_type": "image/png", "data": "cGlj"});
+    assert_eq!(
+        asked["message"]["content"],
+        json!([{"type": "image", "source": source}, {"type": "text", "text": "q"}])
+    );
+    let asked = codex::Codex::default().ask("q", Some("cGlj"));
+    assert_eq!(
+        asked["params"]["input"],
+        json!([{"type": "image", "url": "data:image/png;base64,cGlj"}, {"type": "text", "text": "q"}])
+    );
+    let asked = grok::Grok::default().ask("q", Some("cGlj"));
+    assert_eq!(
+        asked["params"]["prompt"],
+        json!([{"type": "image", "mimeType": "image/png", "data": "cGlj"}, {"type": "text", "text": "q"}])
+    );
 }
 
 /// One that works on a text has no search, and takes a quick model where nobody chose one.
@@ -512,7 +532,7 @@ fn codex_works_on_a_text_with_less() {
         {"id": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra"},
         {"id": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol"}]);
     hear(&mut codex, &[json!({"id": 2, "result": {"data": models}})]);
-    assert_eq!(codex.ask("abc")["params"]["model"], "gpt-6.2-sol");
+    assert_eq!(codex.ask("abc", None)["params"]["model"], "gpt-6.2-sol");
 }
 
 /// Whether one that is to work on a text has really nothing else, and how long it takes: FT_ASK_WHO names one.
@@ -538,7 +558,10 @@ fn one_that_works_on_a_text_has_no_tools() {
         let live = start(program, folder.0.clone(), wish, move |t| {
             tell.send(t).is_ok()
         });
-        live.ask("The exact names of every tool or function you can call, or NONE.".into());
+        live.ask(
+            "The exact names of every tool or function you can call, or NONE.".into(),
+            None,
+        );
         loop {
             let told = told.recv_timeout(Duration::from_secs(60)).unwrap();
             println!("{} {} ms: {told:?}", who.id(), began.elapsed().as_millis());

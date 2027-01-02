@@ -459,7 +459,7 @@ mod tests {
                 ask("Retries are idempotent, so it is safe to replay a failed request.\nSee `retry_after` for the back-off.", Way::Home, Lang::Chinese),
             ] {
                 let began = Instant::now();
-                live.ask(ask.question());
+                live.ask(ask.question(), None);
                 let (mut all, mut first) = (String::new(), None);
                 loop {
                     match told.recv_timeout(Duration::from_secs(60)).unwrap() {
