@@ -302,8 +302,8 @@ fn are_named(days: &BTreeMap<Day, Totals>, names: &Names) -> bool {
 }
 
 /// Whether what is about to be written would be taken when it is read: each file by itself, and with the names there are
-/// then. What is not must not take the place of what is.
-fn would_be_taken(index: &Index, files: &Files, names: &Names) -> Result<(), Bad> {
+/// then. What is not must not take the place of what is. Gives the bytes of the index.
+fn would_be_taken(index: &Index, files: &Files, names: &Names) -> Result<Vec<u8>, Bad> {
     let bytes = index.bytes();
     sound(bytes.len() as u64 <= LONGEST_INDEX && Index::read(&bytes)? == *index)?;
     for (what, content) in files {
@@ -325,7 +325,7 @@ fn would_be_taken(index: &Index, files: &Files, names: &Names) -> Result<(), Bad
             }
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// No day is counted twice.
@@ -499,9 +499,9 @@ impl Set {
             meta,
             parts: Vec::new(),
         };
-        would_be_taken(&index, &Vec::new(), &Names::default())
+        let bytes = would_be_taken(&index, &Files::new(), &Names::default())
             .map_err(|_| ErrorKind::InvalidData)?;
-        folder.stage(INDEX, &index.bytes())?.put_for_good()
+        folder.stage(INDEX, &bytes)?.put_for_good()
     }
 
     /// The folder has another name now, and the same in it.
@@ -709,9 +709,8 @@ impl Set {
             }
         }
         let index = with_parts(index, files);
-        would_be_taken(&index, files, names)
+        let bytes = would_be_taken(&index, files, names)
             .map_err(|_| Refused::Failed(ErrorKind::InvalidData.into()))?;
-        let bytes = index.bytes();
         self.tried = index.generation;
         let written = || -> io::Result<()> {
             for (what, content) in files {
@@ -785,7 +784,13 @@ impl Set {
         }
         match held.read(INDEX, LONGEST_INDEX) {
             Ok(Content::Bytes(bytes)) if bytes == self.bytes => self.unsure.clear(),
-            Ok(Content::Bytes(bytes)) if self.unsure.contains(&bytes) => self.unsure = vec![bytes],
+            Ok(Content::Bytes(bytes)) if self.unsure.contains(&bytes) => {
+                // Its own files go with the next save, and so have to be what was left there as well.
+                let index = Index::read(&bytes).map_err(|_| Refused::Changed)?;
+                let mut new = index.parts.iter().filter(|p| !self.index.parts.contains(p));
+                new.try_for_each(|part| is_left(&held, part))?;
+                self.unsure = vec![bytes];
+            }
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => return Err(Refused::Changed),
         }

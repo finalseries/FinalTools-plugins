@@ -245,7 +245,7 @@ fn what_failed_is_tried_again_without_a_loss() {
 /// which is still new to whoever wanted that, is there once in the end.
 #[test]
 fn nothing_goes_while_it_is_not_known_which_index_is_there() {
-    for (times, is_ended) in [(1, false), (2, false), (2, true)] {
+    for (times, then) in [(1, "saves"), (2, "saves"), (2, "ends"), (1, "changes")] {
         let temp = Temp::new();
         let set = a_set(&temp, 40);
         let (path, before) = (set.folder().path().to_owned(), sum(set.folder()));
@@ -274,7 +274,19 @@ fn nothing_goes_while_it_is_not_known_which_index_is_there() {
             let now = sum(&Folder::new(&path));
             assert_eq!(now.keys, before.keys + 3 * (n as u128 + 1));
         }
-        if !is_ended {
+        if then == "changes" {
+            // Somebody else writes to a file that only the new index names.
+            let index = look_in(&Folder::new(&path)).unwrap().unwrap().0.index;
+            let part = index.parts.iter().find(|p| p.what == What::Recent).unwrap();
+            std::fs::write(path.join(part.name()), "mine").unwrap();
+            let before = files(&folder);
+            assert!(matches!(set.is_as_left(), Err(Refused::Changed)));
+            let done = set.save(&news, true, |_| {});
+            assert!(matches!(done, Err(Refused::Changed)));
+            assert_eq!(files(&folder), before);
+            continue;
+        }
+        if then == "saves" {
             set.is_as_left().map(drop).unwrap();
             news.add(&news_of(60, 1));
             set.save(&news, true, |_| {}).unwrap();
