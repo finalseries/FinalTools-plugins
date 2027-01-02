@@ -1,17 +1,18 @@
 {
   "api": 2,
   "id": "dictionary",
-  "name": "查词",
-  "version": "0.4.0",
+  "name": "翻译",
+  "version": "0.5.0",
   "author": "FinalTools",
-  "description": "复制一个英文或日语词再打开 FinalTools，第一行就是读音和意思。打「fy ubiquitous」或「fy 食べる」看意思和例句，按 Enter 听发音；打「fy 无处不在」找英文怎么说，按 Ctrl+J 换成日语。常用词在本机查，断网也能用；例句、新词和中文找外文会连到有道词典，发送你查的那个词。FinalTools 是英文界面时，可以反过来查中文：看拼音和英文意思。不是有道的产品。",
-  "keywords": ["fy", "查词", "词典", "dict", "dictionary"],
+  "description": "复制一句话再打开 FinalTools，按 Enter 就翻译：外文译成中文，中文译成英文、日语或你选的语言，给出三种语气，再按 Enter 贴回原处。复制一个英文或日语词，第一行就是读音和意思。打「tr」加一个空格，后面接单词或句子也行。句子由你电脑上登录的 Claude、ChatGPT 或 Grok 翻译，也可以用自己的 API 密钥，按 Enter 才发送。常用词在本机查；例句和新词会连到有道词典，发送你查的那个词。不是这几家公司的产品。",
+  "keywords": ["tr", "翻译", "translate", "查词", "词典", "dict", "dictionary"],
   "settings": true,
-  "answers": { "attached": 120, "typed": "latin", "scripts": ["kana", "han"] },
+  "lines": true,
+  "answers": { "attached": 2000, "typed": "latin", "scripts": ["kana", "han"] },
   "entry": "dictionary.exe",
   "icon": "icon.png",
   "en": {
-    "name": "Dictionary",
-    "description": "Copy a Chinese or Japanese word, open FinalTools, and see how it’s said and what it means. Type “fy 无处不在” or “fy 食べる” for meanings and examples, and press Enter to hear it. Type “fy ubiquitous” to find the Chinese, with pinyin, and press Enter to paste it. Common words work offline. For examples, audio, and words that aren’t on this PC, the word you look up is sent to Youdao Dictionary. You can turn this off. Not a Youdao product."
+    "name": "Translate",
+    "description": "Copy a sentence, open FinalTools, and press Enter to translate it into English, or from English into a language you choose. Press Enter again to paste or copy it. Copy a Chinese or Japanese word to see what it means, or type “tr” and a word or sentence. Uses Claude, ChatGPT, or Grok as signed in on your PC, or your own API key. Sentences are sent only when you press Enter. For examples and words not on this PC, the word is sent to Youdao Dictionary. Both can be turned off. Not a product of these companies."
   }
 }

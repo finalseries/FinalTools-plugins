@@ -294,7 +294,7 @@
   "collections": [
     {
       "title": "打一句话就行",
-      "lead": "问 AI、换汇率、查单词、开灯",
+      "lead": "问 AI、翻译、换汇率、开灯",
       "background": "#3A2E6E",
       "ink": "light",
       "plugins": [
@@ -305,7 +305,7 @@
       ],
       "en": {
         "title": "Just type it",
-        "lead": "Ask AI, convert money, look up words, turn on lights"
+        "lead": "Ask AI, translate, convert money, turn on lights"
       }
     },
     {

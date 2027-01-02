@@ -64,6 +64,16 @@ pub fn tongue(word: &str) -> Tongue {
     }
 }
 
+/// Whether `word` is written as one of this language is.
+pub fn in_tongue(word: &str, tongue: Tongue) -> bool {
+    let close = |c: char| han(c) || kana(c);
+    match tongue {
+        Tongue::English => word.contains(char::is_alphabetic) && !word.contains(close),
+        Tongue::Japanese => word.contains(close),
+        Tongue::Chinese => word.contains(han) && !word.contains(kana),
+    }
+}
+
 /// `text` without what is not seen, and with plain letters and digits.
 fn plainly(text: &str) -> String {
     text.chars().filter(|&c| !unseen(c)).map(plain).collect()

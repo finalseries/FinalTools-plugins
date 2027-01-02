@@ -1,33 +1,159 @@
-//! What the result list offers for a text that was copied: a passage in another language can be put into that of the
-//! interface, Chinese or English. Nothing is sent for it before the person presses Enter on that row.
+//! A passage: what is no word for a dictionary, and is put into another language. Whether a text is one, and from which language
+//! into which, is told here by its letters and its commonest words, without asking anybody.
+//!
+//! One language: the letters and words by which languages are told apart.
 
-use ft_plugin_guest::core::process::AskFrom;
-use ft_plugin_guest::core::protocol::Answer;
-use lang::{tr, trf, Lang};
+use crate::japanese::kana;
+use crate::kinds::{Lang, Tongue};
+use crate::terms::han;
 
-/// What is asked for `text`. The translation is to be in the language of the interface.
-pub fn question(text: &str) -> String {
-    trf!(
-        "把下面的文字翻译成中文，只写译文：\n\n{text}",
-        "Translate the text below into English. Write only the translation:\n\n{text}"
-    )
+/// Which way a passage goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// Into the language of the interface, for the person to read.
+    Home,
+    /// Out of it, for somebody else to read.
+    Away,
 }
 
-pub fn offer(text: &str, from: AskFrom) -> Option<Answer> {
-    (from == AskFrom::Attached && foreign(text)).then(|| Answer {
-        title: tr!("用 问 AI 翻译", "Translate with Ask AI").into(),
-        text: text.into(),
-        enter: tr!("翻译", "Translate").into(),
-        offer: true,
-        ..Answer::default()
-    })
+/// Chinese of fewer characters than this is a name or an expression, unless it is marked as a sentence.
+const SENTENCE: usize = 8;
+const MARKED: usize = 3;
+/// The same of English, in words.
+const WORDS: usize = 4;
+
+/// What becomes of a text that was copied and nobody has said anything about. `own`: a sentence in the person's own language is
+/// one to translate too.
+pub fn copied(text: &str, lang: Lang, own: bool) -> Option<Way> {
+    if foreign(text, lang) {
+        Some(Way::Home)
+    } else {
+        (own && sentence(text, lang)).then_some(Way::Away)
+    }
+}
+
+/// The same of a text that is behind the keyword, and so is meant to be looked up or translated, whatever it looks like. One
+/// word in Latin letters, a number, an address or a key is no passage.
+pub fn meant(text: &str, lang: Lang) -> Option<Way> {
+    let words = words(text);
+    let count = count(&words);
+    let close = count.han + count.kana + count.hangul;
+    let spoken = words.iter().filter(|w| w.contains(char::is_alphabetic));
+    if close < 2 && (spoken.count() < 2 || count.latin + count.apart < 3) {
+        return None;
+    }
+    let others = count.latin + count.apart;
+    let own = match lang {
+        Lang::Chinese => {
+            // Japanese has kana between its Chinese characters, and Chinese with some English in it is Chinese.
+            count.han > 0 && (count.kana + count.hangul) * 4 < count.han && others <= count.han * 4
+        }
+        Lang::English => count.latin > close * 3 + count.apart && !not_english(text),
+    };
+    Some(if own { Way::Away } else { Way::Home })
+}
+
+/// Whether the direction may be the wrong one, so that the person is offered the other: a text in two languages, or one in Latin
+/// letters where English is the person's own.
+pub fn unsure(text: &str, lang: Lang) -> bool {
+    let count = count(&words(text));
+    let close = count.han + count.kana + count.hangul;
+    match lang {
+        Lang::Chinese => count.han >= 2 && close - count.han + count.latin + count.apart >= 4,
+        Lang::English => count.latin >= 4,
+    }
+}
+
+/// What a passage is in, where that is a language whose words can be looked up here.
+pub fn tongue(text: &str, lang: Lang) -> Option<Tongue> {
+    let words = words(text);
+    let count = count(&words);
+    let close = count.han + count.kana + count.hangul;
+    if count.hangul * 4 >= close.max(1) || count.apart > count.latin + close {
+        None
+    } else if count.kana * 4 >= close.max(1) {
+        Some(Tongue::Japanese)
+    } else if close * 3 > count.latin {
+        (lang == Lang::English).then_some(Tongue::Chinese)
+    } else {
+        let common = |of: &[&str]| words.iter().filter(|w| of.contains(&&*bare(w))).count();
+        let english = common(ENGLISH) + common(SHARED) >= common(OTHERS);
+        (lang == Lang::Chinese && english).then_some(Tongue::English)
+    }
+}
+
+/// Letters of each kind.
+#[derive(Default)]
+struct Count {
+    han: usize,
+    kana: usize,
+    hangul: usize,
+    latin: usize,
+    /// Of any other alphabet.
+    apart: usize,
+    /// Signs that code has more of than a sentence.
+    marks: usize,
+}
+
+fn count(words: &[&str]) -> Count {
+    let mut count = Count::default();
+    for c in words.iter().flat_map(|w| w.chars()) {
+        match c {
+            _ if kana(c) => count.kana += 1,
+            _ if han(c) => count.han += 1,
+            '\u{ac00}'..='\u{d7a3}' => count.hangul += 1,
+            _ if mark(c) => count.marks += 1,
+            _ if c.is_ascii_alphabetic() => count.latin += 1,
+            '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' if c.is_alphabetic() => {
+                count.latin += 1;
+            }
+            _ if c.is_alphabetic() => count.apart += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+fn bare(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase()
+}
+
+/// Whether `text` is a whole sentence in the language of the interface. A name, a heading or code that was copied is to be left
+/// alone: the person most likely wants to search for it.
+fn sentence(text: &str, lang: Lang) -> bool {
+    if code(text) || gives(text) {
+        return false;
+    }
+    let words = words(text);
+    let count = count(&words);
+    match lang {
+        Lang::Chinese => {
+            let marked = text.contains(['。', '！', '？', '，', '；', '…', '!', '?']);
+            let enough = count.han >= if marked { MARKED } else { SENTENCE };
+            let others = count.kana + count.hangul + count.apart;
+            enough && others == 0 && count.latin <= count.han * 4 && count.marks < count.han * 2
+        }
+        Lang::English => {
+            let common = words.iter().any(|w| {
+                let word = bare(w);
+                ENGLISH.contains(&&*word) || SHARED.contains(&&*word)
+            });
+            let spoken = words.iter().filter(|w| w.contains(char::is_alphabetic));
+            common
+                && spoken.count() >= WORDS
+                && count.latin > count.marks * 6
+                && count.latin > (count.han + count.kana + count.hangul) * 3 + count.apart
+                && !not_english(text)
+        }
+    }
 }
 
 /// Whether the person is not taken to read `text` in the language of the interface.
-fn foreign(text: &str) -> bool {
-    match lang::current() {
-        Lang::Zh => not_chinese(text),
-        Lang::En => not_english(text),
+fn foreign(text: &str, lang: Lang) -> bool {
+    match lang {
+        Lang::Chinese => not_chinese(text),
+        Lang::English => not_english(text),
     }
 }
 
@@ -370,8 +496,10 @@ mod tests {
         }
     }
 
+    const WAYS: [Lang; 2] = [Lang::Chinese, Lang::English];
+
     #[test]
-    fn a_passage_in_another_language_is_offered() {
+    fn a_copied_passage_in_another_language_comes_home() {
         for text in [
             "It is safe to retry failed requests.",
             "blorp zzyzx",
@@ -383,66 +511,150 @@ mod tests {
             "실패한 요청은 다시 시도할 수 있습니다",
             "In 2026 the quota was raised to 500 requests,\nand it is reset every hour.",
         ] {
-            let offer = offer(text, AskFrom::Attached).expect(text);
-            assert!(offer.offer && offer.text == text && offer.enter == "翻译");
+            assert_eq!(
+                copied(text, Lang::Chinese, false),
+                Some(Way::Home),
+                "{text}"
+            );
+            assert_eq!(meant(text, Lang::Chinese), Some(Way::Home), "{text}");
+        }
+        for text in [
+            "明天下午三点开会",
+            "失敗したリクエストは再試行できます",
+            "실패한 요청은 다시 시도할 수 있습니다",
+            "Повторите попытку позже",
+            "Les requêtes échouées peuvent être relancées.",
+            "Das ist nicht mein Hund",
+            "No se puede abrir el archivo para editar los datos",
+        ] {
+            assert_eq!(
+                copied(text, Lang::English, false),
+                Some(Way::Home),
+                "{text}"
+            );
+            assert_eq!(meant(text, Lang::English), Some(Way::Home), "{text}");
         }
     }
 
     #[test]
-    fn in_english_what_is_not_english_is_offered_to_be_put_into_it() {
-        lang::with(Lang::En, || {
-            for text in [
-                "明天下午三点开会",
-                "失敗したリクエストは再試行できます",
-                "실패한 요청은 다시 시도할 수 있습니다",
-                "Повторите попытку позже",
-                "Les requêtes échouées peuvent être relancées.",
-                "Das ist nicht mein Hund",
-                "No se puede abrir el archivo para editar los datos",
-            ] {
-                let offer = offer(text, AskFrom::Attached).expect(text);
-                assert_eq!(
-                    (&*offer.title, &*offer.enter),
-                    ("Translate with Ask AI", "Translate")
-                );
-            }
-            for text in [
-                "It is safe to retry failed requests.",
-                "The café on the corner is open",
-                "The song 後来 by René is on the list",
-                "Export Backup Now",
-                "blorp zzyzx",
-                "明天",
-                "https://example.com/한국어문서",
-                "let größe = zahl(eins, zwei);",
-                "12,50 € 2026-12-31 08:00",
-            ] {
-                assert_eq!(offer(text, AskFrom::Attached), None, "{text}");
-            }
-            assert!(question("你好").starts_with("Translate the text below into English."));
-        });
+    fn a_copied_sentence_of_ones_own_goes_away_where_that_is_wanted() {
+        for (lang, text) in [
+            (Lang::Chinese, "明天下午三点开会"),
+            (Lang::Chinese, "我同意。"),
+            (Lang::Chinese, "你到了吗？"),
+            (
+                Lang::Chinese,
+                "请把 pull request 的标题改成中文，再通知大家",
+            ),
+            (Lang::Chinese, "2026年12月31日去北京的票已经买好了"),
+            (
+                Lang::Chinese,
+                "参考 https://example.com/docs 里的做法，今天改完",
+            ),
+            (Lang::English, "It is safe to retry failed requests."),
+            (Lang::English, "The café on the corner is open"),
+            (Lang::English, "Can you send it to me?"),
+        ] {
+            assert_eq!(copied(text, lang, true), Some(Way::Away), "{text}");
+            assert_eq!(copied(text, lang, false), None, "{text}");
+            assert_eq!(meant(text, lang), Some(Way::Away), "{text}");
+        }
     }
 
     #[test]
-    fn what_needs_no_translation_is_left_alone() {
+    fn what_was_copied_and_is_no_sentence_is_left_alone() {
         for text in [
             "",
             "ubiquitous",
-            "明天下午三点开会",
-            "请把 pull request 的标题改成中文，再通知大家",
+            "供应链",
+            "供应链管理系统",
+            "张三",
+            "print(\"明天下午三点开会\")",
+            "title: '明天下午三点开会，别忘了'",
+            "const 使用者名称 = 123456",
             "https://example.com/a b",
             "https://example.com/こんにちは",
             "https://example.com/한국어문서 https://example.com/일본어문서",
             "www.example.com/こんにちは",
+            "https://example.com/首页：中文使用指南，第一章",
             "A B",
             "let x = foo(bar); if (x) { return 0; }",
             "SELECT id, name FROM users WHERE id = 1;",
             "2026-12-31 08:00 12.50 USD",
         ] {
-            assert_eq!(offer(text, AskFrom::Attached), None, "{text}");
+            assert_eq!(copied(text, Lang::Chinese, true), None, "{text}");
         }
-        for from in [AskFrom::Typed, AskFrom::Keyword] {
-            assert_eq!(offer("It is safe to retry.", from), None, "{from:?}");
+        for text in [
+            "Export Backup Now",
+            "blorp zzyzx",
+            "明天",
+            "https://example.com/한국어문서",
+            "let größe = zahl(eins, zwei);",
+            "echo \"it is safe to retry\"",
+            "12,50 € 2026-12-31 08:00",
+        ] {
+            assert_eq!(copied(text, Lang::English, true), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn behind_the_keyword_whatever_says_something_is_a_passage() {
+        for (text, chinese, english) in [
+            ("我同意", Way::Away, Way::Home),
+            ("你好", Way::Away, Way::Home),
+            ("把 README 和 CHANGELOG 都更新一下", Way::Away, Way::Home),
+            ("deep fake", Way::Home, Way::Away),
+            ("食べた人は誰", Way::Home, Way::Home),
+            ("The song 後来 by René is on the list", Way::Home, Way::Away),
+            ("Привет всем", Way::Home, Way::Home),
+        ] {
+            assert_eq!(meant(text, Lang::Chinese), Some(chinese), "{text}");
+            assert_eq!(meant(text, Lang::English), Some(english), "{text}");
+        }
+        for text in [
+            "",
+            "ubiquitous",
+            "Tr0ub4dor&3",
+            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+            "https://example.com/a",
+            "2048",
+            "2026-12-31 08:00",
+            "A B",
+            "爱",
+        ] {
+            for lang in WAYS {
+                assert_eq!(meant(text, lang), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_passage_in_two_languages_may_go_either_way() {
+        assert!(unsure("请把 pull request 的标题改一下", Lang::Chinese));
+        assert!(!unsure("请把标题改一下", Lang::Chinese));
+        assert!(!unsure("It is safe to retry.", Lang::Chinese));
+        // French without a word that gives it away is taken for English.
+        assert!(unsure("Bonjour mes amis", Lang::English));
+        assert!(!unsure("明天下午三点开会", Lang::English));
+    }
+
+    #[test]
+    fn words_are_picked_only_out_of_what_can_be_looked_up() {
+        for (text, chinese, english) in [
+            ("It is safe to retry.", Some(Tongue::English), None),
+            ("Retry failed requests", Some(Tongue::English), None),
+            ("Les requêtes échouées dans la salle", None, None),
+            (
+                "失敗したリクエスト",
+                Some(Tongue::Japanese),
+                Some(Tongue::Japanese),
+            ),
+            ("明天下午三点开会", None, Some(Tongue::Chinese)),
+            ("실패한 요청은 다시", None, None),
+            ("Привет всем", None, None),
+        ] {
+            assert_eq!(tongue(text, Lang::Chinese), chinese, "{text}");
+            assert_eq!(tongue(text, Lang::English), english, "{text}");
         }
     }
 }

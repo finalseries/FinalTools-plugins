@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{HttpOutcome, Method, RequestId, SaveOutcome};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
@@ -262,5 +263,44 @@ fn in_english_a_chinese_word_is_explained() {
     run.tell(|h| h.language("zh-CN"));
     let actions = run.tell(|h| h.input("quota"));
     assert!(reads(tree(&actions), "senses").contains("配额"));
+    run.quit();
+}
+
+/// From the row of the result list to what is pasted, with the program of one who is signed in here.
+#[test]
+#[ignore = "asks a signed-in program, out of its plan"]
+fn a_copied_sentence_is_translated() {
+    let mut run = Run::start(program(), |_| ());
+    for (text, title) in [
+        ("明天的会改到三点，你有空吗？", "翻译成英文"),
+        ("It is safe to retry failed requests.", "翻译成中文"),
+    ] {
+        let mut actions = run.tell(|h| _ = h.ask(text, AskFrom::Attached));
+        let row = actions.pop().expect("a row");
+        let said = format!("{row:?}");
+        assert!(said.contains(title), "{said}");
+        println!("{said}");
+
+        let Action::Answer { ask, .. } = row else {
+            unreachable!()
+        };
+        let began = Instant::now();
+        run.tell(|h| h.open_from(Some(ask), Some(Record::Empty)));
+        run.tell(|h| h.input(text));
+        let entered = Event::Entered { text: text.into() };
+        run.tell(|h| h.event(entered));
+        // Its first version is whole once Enter does something with it.
+        let whole = |a: &Action| {
+            let Action::Ui(tree) = a else { return false };
+            let Some(Kind::Actions { actions }) = tree.find("actions").map(|n| &n.kind) else {
+                return false;
+            };
+            actions[0].enabled && ["give", "take"].contains(&&*actions[0].id)
+        };
+        let done = run.wait(LONG, whole);
+        println!("{} ms", began.elapsed().as_millis());
+        println!("{}", reads(tree(&[done]), "said0"));
+        run.tell(|h| h.close());
+    }
     run.quit();
 }

@@ -1,6 +1,9 @@
-//! What the host keeps between two openings: what the person chose, the words they starred and those they looked up
-//! last. It encrypts it for their Windows account.
+//! What the host keeps between two openings: what the person chose, their keys, the words they starred and those they looked up
+//! last. It encrypts it for their Windows account. What was translated is not among it.
 
+use std::collections::BTreeMap;
+
+use ai_line::who::Who;
 use serde::{Deserialize, Serialize};
 
 use crate::kinds::{Accent, Lang, Term, Tongue};
@@ -77,6 +80,51 @@ enum KeptTongue {
     Chinese,
 }
 
+/// What is set for passages.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Translate {
+    /// None as long as the person has not said.
+    pub on: Option<bool>,
+    /// A copied sentence in the person's own language is left alone.
+    pub only_others: bool,
+    /// Who is asked ([`crate::translate::By::id`]), or none for whoever there is.
+    pub by: Option<String>,
+    keys: BTreeMap<String, String>,
+    /// The ids of languages ([`crate::translate::To`]): the one chosen last, and the usual ones.
+    pub to: String,
+    pub usual: Vec<String>,
+    /// Those nobody was signed in to the last time.
+    pub out: Vec<Who>,
+}
+
+impl Translate {
+    pub fn key(&self, who: Who) -> Option<&str> {
+        self.keys.get(who.id()).map(String::as_str)
+    }
+
+    /// An empty one takes away what there was.
+    pub fn set_key(&mut self, who: Who, key: &str) {
+        if key.is_empty() {
+            self.keys.remove(who.id());
+        } else {
+            self.keys.insert(who.id().into(), key.into());
+        }
+    }
+}
+
+/// Without the keys.
+impl std::fmt::Debug for Translate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&String> = self.keys.keys().collect();
+        write!(
+            f,
+            "{:?} {:?} {:?} {keys:?} {:?} {:?} {:?}",
+            self.on, self.only_others, self.by, self.to, self.usual, self.out
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Kept {
@@ -90,6 +138,7 @@ pub struct Kept {
     pub to: Tongue,
     /// What is looked up is put among those seen.
     pub remember: bool,
+    pub translate: Translate,
     starred: Vec<Note>,
     seen: Vec<Note>,
 }
@@ -102,6 +151,7 @@ impl Default for Kept {
             accent: Accent::Us,
             to: Tongue::English,
             remember: true,
+            translate: Translate::default(),
             starred: Vec::new(),
             seen: Vec::new(),
         }
@@ -264,6 +314,10 @@ mod tests {
         (kept.online, kept.accent) = (false, Accent::Uk);
         assert!(kept.star(&en("love"), "n. 爱", 5));
         kept.saw(&en("quota"), "n. 配额", 6);
+        kept.translate.set_key(Who::Grok, "xai-secret");
+        kept.translate.to = "ja".into();
+        assert_eq!(kept.translate.key(Who::Grok), Some("xai-secret"));
+        assert!(!format!("{kept:?}").contains("secret"));
         assert_eq!(Kept::read(&kept.record()), Ok(kept));
         assert_eq!(Kept::read(br#"{"v":1}"#), Ok(Kept::default()));
     }

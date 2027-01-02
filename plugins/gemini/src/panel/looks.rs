@@ -4,7 +4,7 @@ use ft_plugin_guest::core::protocol::{FromPlugin, PictureId};
 use ft_plugin_guest::core::ui::{ChatColours, ChatFace, Picture};
 use ft_plugin_guest::Remote;
 
-use crate::who::Who;
+use ai_line::who::Who;
 
 /// The panel shows all of the signs all the time, so FinalTools keeps them.
 pub fn send(remote: &Remote) {

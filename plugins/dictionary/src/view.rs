@@ -3,6 +3,8 @@
 //! A word's page has nothing on it that takes the focus, so that Up and Down scroll it and Enter stays with the input box,
 //! where it is the first of the actions. The line under the word is always there: what comes later never moves what is read.
 
+mod passage;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ft_plugin_guest::core::protocol::Level;
@@ -14,8 +16,9 @@ use lang::Text;
 use crate::answer::{base_of, taken_from};
 use crate::kept::{self, Kept, Note};
 use crate::kinds::{Accent, Entry, Found, Lang, Term, Tongue, Word};
-use crate::panel::{brief, Keeps, Page, Trouble};
+use crate::panel::{brief, Keeps, Page, Shown, Trouble};
 use crate::youdao::encoded;
+pub(crate) use passage::{chosen_by, Askable};
 
 /// What the settings open the panel with to write the file: a program may only do that with its panel open.
 const EXPORT: Text = Text::new("导出收藏", "Export Starred Words");
@@ -155,6 +158,10 @@ pub(crate) struct Scene<'a> {
     pub keeps: Keeps,
     /// The Japanese word that the Chinese on show is as well.
     pub also: Option<&'a Entry>,
+    /// What is known of the passage, where it is one.
+    pub shown: Option<Shown>,
+    /// Passages are not to be translated. Where they are and this is no page of one, there is nobody to do it.
+    pub off: bool,
     /// What is under it, where it was opened from another page.
     pub back: Option<&'static str>,
     /// There is a file to be shown.
@@ -179,7 +186,11 @@ pub(crate) fn tree(scene: &Scene) -> Tree {
         Page::Given { entry, words } => given_page(scene, entry, words),
         Page::Parts(entries) => parts(entries, lang),
         Page::Chinese { text, .. } => chinese(scene, text),
-        Page::Other(text) => other(text, lang),
+        Page::Passage { word, .. } => match &scene.shown {
+            Some(shown) => passage::page(scene, shown, word.is_some()),
+            None => (Vec::new(), Vec::new()),
+        },
+        Page::Other(text) => other(text, scene.off, lang),
     };
     if let Some(back) = scene.back {
         actions.push(action("back", back, "ctrl+b"));
@@ -580,29 +591,15 @@ fn chinese(scene: &Scene, text: &str) -> Part {
     )
 }
 
-fn other(text: &str, lang: Lang) -> Part {
+fn other(text: &str, off: bool, lang: Lang) -> Part {
     // A number, an address or a key is no sentence.
-    let one = text.is_ascii() && !text.contains(char::is_whitespace);
-    let lines = if one {
+    let lines = if crate::passage::meant(text, lang).is_none() {
         vec![text_line(lang.say(
             "这不是词典里的词，也不会发送出去",
             "This isn’t a word for a dictionary. It isn’t sent anywhere",
         ))]
     } else {
-        // FinalTools empties the input box when the panel goes.
-        vec![
-            text_line(lang.say(
-                "词典帮不上这段文字，也不会发送出去",
-                "A dictionary can’t help with this text. It isn’t sent anywhere",
-            )),
-            hint(
-                "ask",
-                lang.say(
-                    "想翻译：按 Enter 复制，按 Esc 退出查词，贴到输入框，再按 Ctrl+Enter 交给「问 AI」插件",
-                    "To translate it, press Enter to copy it, then press Esc to leave Dictionary. Paste it into the launcher and press Ctrl+Enter to send it to the Ask AI extension",
-                ),
-            ),
-        ]
+        passage::nobody(off, lang)
     };
     (lines, vec![action("copy", lang.say("复制", "Copy"), "")])
 }
@@ -678,8 +675,8 @@ fn empty(scene: &Scene) -> Part {
         }
     } else {
         lines.push(text_line(lang.say(
-            "打英文或日语看意思，打中文找英文或日语说法",
-            "Type a Chinese or Japanese word to see what it means, or an English word to see it in Chinese",
+            "打一个词看意思，打一句话翻译",
+            "Type a word to look it up, or a sentence to translate it",
         )));
     }
     let danger = |id, label| Action {
@@ -696,8 +693,8 @@ fn empty(scene: &Scene) -> Part {
         actions.push(danger(
             "restart",
             lang.say(
-                "重新设置，收藏和最近查过的会清空",
-                "Start Over and Delete Starred and Recent Words",
+                "重新设置，收藏、最近查过的和 API 密钥会清空",
+                "Start Over and Delete Starred and Recent Words and API Keys",
             ),
         ));
     }
@@ -713,12 +710,23 @@ fn empty(scene: &Scene) -> Part {
             lang.say("记住最近查过的", "Remember Recent Words")
         };
         actions.push(action("online", online, ""));
+        let passages = if scene.off {
+            lang.say("打开翻译句子", "Translate Sentences")
+        } else {
+            lang.say("关掉翻译句子", "Stop Translating Sentences")
+        };
+        actions.push(action("passages", passages, ""));
         actions.push(action("remember", remember, ""));
     }
     (lines, actions)
 }
 
-pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::Page {
+pub(crate) fn settings_page(
+    kept: &Kept,
+    keeps: Keeps,
+    askable: &Askable,
+    lang: Lang,
+) -> settings::Page {
     if keeps != Keeps::Yes {
         return settings::Page::new().group(unread(keeps, lang));
     }
@@ -734,7 +742,7 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::
         Tongue::Japanese => JAPANESE,
         _ => ENGLISH,
     };
-    let mut look = Group::new().toggle(
+    let mut look = Group::titled(lang.say("查词", "Words")).toggle(
         "online",
         lang.say("联网查词", "Look up words online"),
         kept.online,
@@ -756,8 +764,8 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::
             accent,
         )
         .note(lang.say(
-            "例句、新词、中文找外文和发音来自有道词典，会发送你查的那个词。看起来像整句的不发送；词库没有的短语和超过四个字的中文、日语，按 Enter 才发送。关掉后只查本机的词库，发音也不能用。",
-            "Examples, new words, and pronunciations come from Youdao Dictionary, which receives the word you look up. Text that looks like a sentence isn’t sent. If the dictionary on this PC doesn’t have a phrase, or Chinese or Japanese text longer than four characters, it’s sent only when you press Enter. When this is off, only the dictionary on this PC is used, and pronunciations aren’t available.",
+            "例句、新词、中文找外文和发音来自有道词典，会发送你查的那个词。句子不会发给有道；词库没有的短语和超过四个字的中文、日语，按 Enter 才发送。关掉后只查本机的词库，发音也不能用。",
+            "Examples, new words, and pronunciations come from Youdao Dictionary, which receives the word you look up. Sentences aren’t sent to Youdao. If the dictionary on this PC doesn’t have a phrase, or Chinese or Japanese text longer than four characters, it’s sent only when you press Enter. When this is off, only the dictionary on this PC is used, and pronunciations aren’t available.",
         ));
     let (seen, starred) = (kept.seen().len(), kept.starred().len());
     let many = |count: usize| match count {
@@ -789,14 +797,18 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps, lang: Lang) -> settings::
             "记录加密保存在这台电脑上。导出的是 CSV 文件，可以用 Excel 或 Anki 打开。",
             "Your history is encrypted and stays on this PC. Starred words are exported as a CSV file that opens in Excel or Anki.",
         ));
-    settings::Page::new().group(look).group(list)
+    let page = settings::Page::new()
+        .group(passage::settings_group(kept, askable, lang))
+        .group(look)
+        .group(list);
+    passage::settings_pages(page, kept, lang)
 }
 
 fn unread(keeps: Keeps, lang: Lang) -> Group {
     let detail = match keeps {
         Keeps::Odd(kept::Odd::Newer) => lang.say(
-            "它来自更新版的查词。更新插件后就能用",
-            "They’re from a newer version of Dictionary. Update the extension to use them",
+            "它来自更新版的翻译。更新插件后就能用",
+            "They’re from a newer version of Translate. Update the extension to use them",
         ),
         Keeps::Odd(kept::Odd::Broken) => lang.say(
             "它已经损坏。现在只查本机的词库",
@@ -819,8 +831,8 @@ fn unread(keeps: Keeps, lang: Lang) -> Group {
         .detail(detail);
     if let Keeps::Odd(_) = keeps {
         let gone = lang.say(
-            "收藏和最近查过的词会清空，不能恢复。",
-            "Your starred and recent words are deleted. This can’t be undone.",
+            "收藏、最近查过的词和 API 密钥会清空，不能恢复。",
+            "Your starred and recent words and API keys are deleted. This can’t be undone.",
         );
         return group.danger(
             "restart",

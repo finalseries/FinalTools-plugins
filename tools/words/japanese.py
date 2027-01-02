@@ -1,4 +1,4 @@
-"""Makes the Japanese words that come with the 查词 plug-in.
+"""Makes the Japanese words that come with the 翻译 plug-in.
 
     python -I tools/words/japanese.py <folder>             writes plugins/dictionary/data/japanese.bin
     python -I tools/words/japanese.py <folder> --say WORD  shows what is kept of some words, and writes nothing

@@ -3,9 +3,9 @@
 use lang::Text;
 use serde::{Deserialize, Serialize};
 
-use crate::api::Turn;
-use crate::cli::Offer;
-use crate::who::Who;
+use ai_line::api::Turn;
+use ai_line::cli::Offer;
+use ai_line::who::Who;
 use lang::Spoken;
 
 const VERSION: u32 = 3;

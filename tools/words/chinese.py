@@ -1,4 +1,4 @@
-"""Makes the Chinese words with their pinyin and English meanings that come with the 查词 plug-in.
+"""Makes the Chinese words with their pinyin and English meanings that come with the 翻译 plug-in.
 
     python -I tools/words/chinese.py <folder>             writes plugins/dictionary/data/chinese.bin
     python -I tools/words/chinese.py <folder> --say WORD  shows what is kept of some words, and writes nothing
