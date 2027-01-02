@@ -134,7 +134,7 @@ impl Lack {
         };
         // Nothing is the same game as one that says nothing.
         let Some(name) = name else {
-            return tr!("对方玩的那个游戏，你的游戏库里没有。两边都要有两个人玩的游戏。", "Your friend’s game isn’t in your library. You both need the games you’re both playing.").into();
+            return tr!("对方玩的那个游戏，你的游戏库里没有一样的文件。两边都要有两个人玩的游戏，而且文件要一样。", "Your library doesn’t have a file that matches your friend’s game. You both need the games you’re both playing, with files that match.").into();
         };
         let Some(near) = &self.near else {
             return self.not_there(lacks, &name);
@@ -177,13 +177,13 @@ impl Lack {
     }
 
     /// For who plays something else, and has the friend's game in the library as `near`. The check code that is on the page is
-    /// that of what is played.
+    /// that of what is played. There may be more in the library than could be read, so it only says what was found.
     fn elsewhere(&self, near: &Make, name: &str) -> String {
         let game = self.named(name);
         match near.edition() {
             Some(yours) if self.game.edition().is_some_and(|e| e != yours) => trf!(
-                "朋友玩的是{game}，你的游戏库里没有这一版，有的是{yours}。\n两边都要有两个人玩的游戏，而且是同一个版本。",
-                "Your friend is playing {game}. Your library doesn’t have that version, but has the {yours}.\nYou both need the games you’re both playing, in the same version."
+                "朋友玩的是{game}，你的游戏库里没有一样的文件，找到的是{yours}。\n两边都要有两个人玩的游戏，而且是同一个版本。",
+                "Your friend is playing {game}.\nYour library doesn’t have a file that matches. It has the {yours}.\nYou both need the games you’re both playing, in the same version."
             ),
             _ => trf!(
                 "朋友玩的是{game}，你的游戏库里也有，但文件内容不一样。\n在游戏库里选你的那一个，再点「和朋友联机」，就看得到它的核对码，可以和朋友对一下。",
@@ -192,14 +192,14 @@ impl Lack {
         }
     }
 
+    /// One of the same name may be there and could not be read, so it only says that none is the same.
     fn not_there(&self, lacks: bool, name: &str) -> String {
         let game = self.named(name);
         match lacks {
             true => trf!(
-                "朋友玩的是{game}，你的游戏库里没有。\n两边都要有两个人玩的游戏。",
-                "Your friend is playing {game}. It isn’t in your library.\nYou both need the games you’re both playing."
+                "朋友玩的是{game}，你的游戏库里没有一样的文件。\n两边都要有两个人玩的游戏，而且文件要一样。",
+                "Your friend is playing {game}. Your library doesn’t have a file that matches.\nYou both need the games you’re both playing, with files that match."
             ),
-            // The other one does not say what else it has.
             false => trf!(
                 "你玩的是{game}，朋友的游戏库里没有一样的文件。\n两边都要有两个人玩的游戏，而且文件要一样。",
                 "You’re playing {game}. Your friend’s library doesn’t have a file that matches.\nYou both need the games you’re both playing, with files that match."
@@ -290,7 +290,8 @@ pub mod tests {
         // And what is in the library is not what the check code on the page is of.
         let other = (&make("OTHER", "AXXE", 0), "别的");
         let words = lack.words(true, other);
-        let says = "朋友玩的是「HILL」美版（AHSE），你的游戏库里没有这一版，有的是欧版（AHSP）";
+        let says =
+            "朋友玩的是「HILL」美版（AHSE），你的游戏库里没有一样的文件，找到的是欧版（AHSP）";
         assert!(words.contains(says) && !words.contains("核对码"), "{words}");
 
         // There may be more of them than the one that is named.
@@ -325,10 +326,10 @@ pub mod tests {
         };
         assert!(none
             .words(true, other)
-            .contains("朋友玩的是「HILL」美版（AHSE）"));
+            .contains("朋友玩的是「HILL」美版（AHSE），你的游戏库里没有一样的文件"));
         assert!(none
             .words(false, (&us, "山丘"))
-            .contains("你玩的是「山丘」美版（AHSE）"));
+            .contains("你玩的是「山丘」美版（AHSE），朋友的游戏库里没有一样的文件"));
         let nothing = Lack {
             game: Make::default(),
             near: None,
