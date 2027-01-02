@@ -4149,6 +4149,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-switches"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "lang",
+ "program-about",
+ "serde",
+ "serde_json",
+ "shown-pictures",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

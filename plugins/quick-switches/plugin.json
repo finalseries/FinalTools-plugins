@@ -1,0 +1,17 @@
+{
+  "api": 2,
+  "id": "quick-switches",
+  "name": "快捷开关",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "常用的系统开关，打开就能按：让电脑保持唤醒，到时间自动关闭；切换浅色和深色外观；一键静音全部麦克风。输入 45 就保持唤醒 45 分钟。不联网，不录音。",
+  "keywords": ["快捷开关", "保持唤醒", "深色", "浅色", "麦克风", "awake", "dark", "mic"],
+  "entry": "quick-switches.exe",
+  "background": true,
+  "settings": true,
+  "icon": "icon.png",
+  "en": {
+    "name": "Quick Switches",
+    "description": "The system switches you use most, one press away. Keep your PC awake for as long as you choose, switch between light and dark, and mute every microphone at once. Type 45 to stay awake for 45 minutes. It doesn’t go online or record audio."
+  }
+}
