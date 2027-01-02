@@ -22,6 +22,7 @@ fn main() {
             "uiautomationcore",
             "userenv",
             "winmm",
+            "wtsapi32",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");
         }
