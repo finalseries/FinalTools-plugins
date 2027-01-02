@@ -112,9 +112,13 @@ impl Log {
         Log { folder, file: None }
     }
 
-    /// The oldest first, by number.
     fn names(&self) -> std::io::Result<Vec<String>> {
-        let mut names = self.folder.names()?;
+        Log::names_in(&self.folder)
+    }
+
+    /// The oldest first, by number.
+    fn names_in(folder: &Folder) -> std::io::Result<Vec<String>> {
+        let mut names = folder.names()?;
         names.retain(|n| number(n).is_some());
         names.sort_by_key(|n| number(n));
         Ok(names)
@@ -122,6 +126,16 @@ impl Log {
 
     fn path(&self, name: &str) -> PathBuf {
         self.folder.path().join(name)
+    }
+
+    /// The folder, made if there is none. It fails where that is a way to another: nothing is written or removed there.
+    fn held(&self) -> std::io::Result<Folder> {
+        if let Some(held) = self.folder.held()? {
+            return Ok(held);
+        }
+        std::fs::create_dir_all(self.folder.path())?;
+        let held = self.folder.held()?;
+        held.ok_or_else(|| std::io::ErrorKind::NotFound.into())
     }
 
     /// The file to write to: the last one until it is full, then another, and the oldest go.
@@ -132,17 +146,17 @@ impl Log {
             .is_none_or(|(_, length)| *length >= LENGTH)
         {
             self.file = None;
-            let mut names = self.names()?;
+            let held = self.held()?;
+            let mut names = Log::names_in(&held)?;
             let length = |n: &String| std::fs::metadata(self.path(n)).map_or(LENGTH, |m| m.len());
             if names.last().is_none_or(|n| length(n) >= LENGTH) {
                 let last = names.last().and_then(|n| number(n)).unwrap_or(0);
                 names.push(name(last + 1));
                 for name in &names[..names.len().saturating_sub(FILES)] {
-                    self.folder.remove(name)?;
+                    held.remove(name)?;
                 }
             }
             let path = self.path(names.last().expect("one was put in"));
-            std::fs::create_dir_all(self.folder.path())?;
             let file = OpenOptions::new().append(true).create(true).open(path)?;
             let length = file.metadata()?.len();
             self.file = Some((file, length));
@@ -201,13 +215,61 @@ impl Log {
             // There is none, or it is a way to another folder, where nothing is removed.
             other => return other.is_ok(),
         };
-        let Ok(names) = self.names() else {
+        let Ok(names) = Log::names_in(&held) else {
             return false;
         };
         // Each is tried, whatever became of the one before.
         let left = names.iter().filter(|n| held.remove(n).is_err()).count();
         left == 0
     }
+}
+
+/// Whether a line is one that [`Event::line`] gives: a time, a name and numbers, and for a panic a place in the source.
+#[cfg(any(test, feature = "trial"))]
+pub fn is_line(line: &str) -> bool {
+    const KINDS: [(&str, &[&str]); 14] = [
+        ("started", &["version", "kept"]),
+        ("ended", &[]),
+        ("ended-badly-before", &[]),
+        ("window-started", &[]),
+        ("window-ended", &[]),
+        ("window-not-started", &["code"]),
+        ("window-ended-by-force", &[]),
+        ("page-failed", &["page"]),
+        ("state", &["is"]),
+        ("problem", &["code", "there"]),
+        ("not-written", &["file", "code"]),
+        ("window-not-saved", &["code"]),
+        ("panic", &["at"]),
+        ("trial", &["n"]),
+    ];
+    let is_number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let Some((time, what)) = line.split_once("Z ") else {
+        return false;
+    };
+    let is_time = time.len() == 19 && time.split(['-', ' ', ':']).all(is_number);
+    let mut words = what.split(' ');
+    let kind = words.next().unwrap_or_default();
+    let Some((_, keys)) = KINDS.iter().find(|(k, _)| *k == kind) else {
+        return false;
+    };
+    let has_keys = keys.iter().all(|key| {
+        let of = words.next().and_then(|w| w.split_once('='));
+        of.is_some_and(|(k, value)| {
+            let is_sound = match *key {
+                "version" => value == env!("CARGO_PKG_VERSION"),
+                "at" => value.rsplit_once(':').is_some_and(|(file, at)| {
+                    file.ends_with(".rs") && file.matches(['/', '\\']).count() <= 1 && is_number(at)
+                }),
+                _ => is_number(value.trim_start_matches('-')),
+            };
+            k == *key && is_sound
+        })
+    });
+    // Only to make it long.
+    let rest = words.collect::<String>();
+    let is_done = rest.is_empty() || kind == "trial" && rest.bytes().all(|b| b == b'x');
+    is_time && has_keys && is_done
 }
 
 enum Ask {
@@ -291,7 +353,7 @@ pub fn finish(limit: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::tests::Temp;
+    use crate::disk::tests::{leads, Temp};
     use crate::disk::Step;
 
     #[test]
@@ -351,6 +413,69 @@ mod tests {
         assert_eq!(log.summary().unwrap(), Summary::default());
         log.write(Event::Started(false), 0);
         assert_eq!(log.summary().unwrap().files, 1);
+    }
+
+    /// The folder may lead to another, or the one it is in: there is nothing of this program's then.
+    #[test]
+    fn nothing_is_written_or_removed_in_another_folder() {
+        let temp = Temp::new();
+        let (other, way) = (temp.0.join("other"), temp.0.join("way"));
+        let log = other.join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        for n in 1..=FILES as u64 {
+            let file = std::fs::File::create(log.join(name(n))).unwrap();
+            file.set_len(LENGTH).unwrap();
+        }
+        let there = || {
+            let all = Folder::new(&log).names().unwrap();
+            let long = |n: &String| std::fs::metadata(log.join(n)).unwrap().len();
+            all.iter().map(long).collect::<Vec<_>>()
+        };
+        for (to, folder) in [
+            (&log, Folder::new(&way)),
+            (&other, Folder::new(&way).inner(FOLDER)),
+        ] {
+            leads(&way, to);
+            Log::new(folder).write(Event::Started(false), 0);
+            assert_eq!(there(), [LENGTH; FILES]);
+            std::fs::remove_dir(&way).unwrap();
+        }
+        Log::new(Folder::new(&other).inner(FOLDER)).write(Event::Started(false), 0);
+        assert!(!log.join(name(1)).exists() && log.join(name(FILES as u64 + 1)).exists());
+    }
+
+    #[test]
+    fn every_line_is_made_of_names_and_numbers() {
+        for event in [
+            Event::Started(true),
+            Event::Ended,
+            Event::EndedBadlyBefore,
+            Event::WindowStarted,
+            Event::WindowEnded,
+            Event::WindowNotStarted(-1),
+            Event::WindowEndedByForce,
+            Event::PageFailed(3),
+            Event::State(1),
+            Event::Problem(7, true),
+            Event::NotWritten(0, 112),
+            Event::FrameNotSaved(5),
+            Event::Panic(short(r"C:\Users\somebody\src\a.rs"), 12),
+        ] {
+            let line = event.line(1_798_450_205_999);
+            assert!(is_line(line.trim_end()), "{line}");
+        }
+        for line in [
+            "",
+            "somebody",
+            "2026-12-28 09:30:05Z somebody",
+            "2026-12-28 09:30:05Z ended somebody",
+            "2026-12-28 09:30:05Z state is=somebody",
+            "2026-12-28 09:30:05Z state",
+            r"2026-12-28 09:30:05Z panic at=C:\Users\somebody\a.rs:1",
+            "somebody was hereZ ended",
+        ] {
+            assert!(!is_line(line), "{line}");
+        }
     }
 
     #[test]

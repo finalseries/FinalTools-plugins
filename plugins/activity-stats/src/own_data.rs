@@ -218,7 +218,7 @@ mod tests {
         let folder = temp.0.join("data");
         fill(&folder);
         let fault = |step, name: &str| {
-            let is_it = step == Step::Write && name == "window.json";
+            let is_it = step == Step::Remove && name == "window.json";
             is_it.then(|| std::io::Error::from_raw_os_error(5))
         };
         let left = delete(&Folder::with_fault(&folder, fault));

@@ -9,6 +9,7 @@ mod person;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use activity_stats::diagnostics::is_line;
 use activity_stats::status::State;
 use activity_stats::words::{self, Word};
 use ft_plugin_run::host::Action;
@@ -64,7 +65,7 @@ fn told_and_closed(run: Run, words: Word) {
     let window = until("the message", LONG, || windows(process).first().copied());
     let person = Person::beside(run, window);
     let text = words.text();
-    let first = text.split('\n').next().unwrap();
+    let first = text.split(['\n', '{']).next().unwrap();
     person.waits_for(first, LONG);
     person.post(WM_CLOSE, 0, 0);
     is_gone_in(process, seconds(5));
@@ -136,7 +137,9 @@ fn what_is_paused_stays_paused() {
     let began = Instant::now();
     chooses(resident, 1);
     person.waits_for(&is(State::Paused), seconds(5));
-    println!("paused after {:?}, with the menu", began.elapsed());
+    let took = began.elapsed();
+    println!("paused after {took:?}, with the menu");
+    assert!(took <= seconds(1), "{took:?}");
     person.waits_to_hear(&is(State::Paused), seconds(5));
     chooses(resident, 1);
     person.waits_for(&is(State::Recording), seconds(5));
@@ -178,7 +181,9 @@ fn twenty_starts_are_one_window() {
             run
         })
         .collect();
-    println!("twenty starts in {:?}", began.elapsed());
+    let took = began.elapsed();
+    println!("twenty starts in {took:?}");
+    assert!(took <= seconds(5), "{took:?}");
     for run in &others {
         is_gone_in(run.pid(), seconds(10));
     }
@@ -209,7 +214,7 @@ fn what_cannot_be_read_is_taken_for_paused() {
         person.presses(words::KEEP_PAUSED);
         person.waits_without(&words::STATE_UNREAD.text(), LONG);
         waits_for_kept(&place, "state.json", "\"Paused\"");
-        assert_eq!(kept(&place, "unread-1-state.json").as_bytes(), *bad);
+        assert_eq!(place.read("unread-1-state.json").unwrap(), *bad);
         drop(person);
     }
     // Another program has it all the while.
@@ -382,6 +387,37 @@ fn the_end_of_the_session_is_kept() {
     assert!(person.finds(&is(State::Recording)));
 }
 
+/// C5: with other rights than the usual ones all of the data stays, which is said, and FinalTools asks about the rest.
+#[test]
+fn nothing_is_deleted_with_other_rights() {
+    for wish in ["administrator", "rights-unknown"] {
+        let place = Place::new(&format!("removal-{wish}"));
+        place.has_agreed("Recording");
+        place.wish(wish);
+        let before = place.read("state.json").unwrap();
+        let mut run = place.launch(&exe(), None);
+        run.tell(|h| h.removing());
+        told_and_closed(run, words::REMOVE_KEEPS);
+        assert_eq!(place.names(), ["state.json"]);
+        assert_eq!(place.read("state.json").unwrap(), before);
+    }
+}
+
+/// AS-REQ-103, 128: where what it records cannot be shown nobody is asked whether it may.
+#[test]
+fn without_the_first_page_nobody_can_agree() {
+    let place = Place::new("first-breaks");
+    place.wish("page-fails");
+    let person = place.open(&exe(), Some(false));
+    let failed = words::PAGE_FAILED.with(&[&words::OVERVIEW.text()]);
+    person.waits_for(&failed, LONG);
+    assert!(!person.finds(&words::START.text()));
+    place.unwish("page-fails");
+    person.presses(words::RETRY);
+    person.waits_for(&words::WELCOME_WHAT.text(), LONG);
+    assert!(person.finds(&words::START.text()));
+}
+
 /// AS-REQ-108, C2: FinalTools starts it with itself. It stays only where the person has said so, and has no window.
 #[test]
 fn it_starts_with_finaltools_only_where_that_was_chosen() {
@@ -456,24 +492,68 @@ fn a_page_that_breaks_breaks_nothing_else() {
     person.waits_for(&words::RIGHTS_WHAT.text(), LONG);
 }
 
+/// Everything that is kept is a number or a word that this program itself gives, whatever the account and the computer are
+/// called, and has nothing of what was `said`.
+fn has_only_its_own(place: &Place, said: &str) {
+    fn words_in(of: &serde_json::Value, all: &mut Vec<String>) {
+        match of {
+            serde_json::Value::String(word) => all.push(word.clone()),
+            serde_json::Value::Array(of) => of.iter().for_each(|v| words_in(v, all)),
+            serde_json::Value::Object(of) => of.values().for_each(|v| words_in(v, all)),
+            _ => {}
+        }
+    }
+    let files = place.all_files();
+    assert!(!files.is_empty());
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert!(!text.contains(said), "{name}");
+        if name.ends_with(".txt") {
+            let other = text.lines().find(|l| !is_line(l));
+            assert_eq!(other, None, "{name}");
+            continue;
+        }
+        let mut all = Vec::new();
+        words_in(&serde_json::from_str(&text).unwrap(), &mut all);
+        let is_sign_in = |w: &str| w.split('-').all(|n| i64::from_str_radix(n, 16).is_ok());
+        for word in all {
+            let is_own = match name {
+                "state.json" => word == "Recording",
+                "settings.json" => word == "System",
+                "run.json" => is_sign_in(&word),
+                "window.json" => word == "page-overview" || word == "page-settings",
+                _ => false,
+            };
+            assert!(is_own, "{name}: {word}");
+        }
+    }
+}
+
 /// AS-REQ-125 to 127, AS-SAFE-03, 05, 09: 10 MB at most, cleared on request, and nothing in it that anybody typed or has.
 #[test]
 fn the_log_is_short_and_says_nothing_of_the_person() {
     let (place, person) = recording("log");
     place.wish("clipboard");
-    place.wish_with("breaks", "a-secret-7f3a9c52");
-    until("the mistakes", LONG, || {
-        (!place.said("breaks-done.txt").is_empty()).then_some(())
-    });
-    place.wish("flood");
-    until("20 MB", seconds(60), || {
-        (!place.said("flood-done.txt").is_empty()).then_some(())
-    });
+    let secret = "a-secret-7f3a9c52";
+    place.wish_with("breaks", secret);
     let logs = || -> Vec<PathBuf> {
         let all = place.all_files().into_iter();
         all.filter(|f| f.parent().unwrap().ends_with("log"))
             .collect()
     };
+    // Before so much comes that the first of it goes.
+    until("the last mistake", LONG, || {
+        let text = std::fs::read_to_string(logs().first()?).ok()?;
+        text.contains("window-ended-by-force").then_some(())
+    });
+    let text = std::fs::read_to_string(&logs()[0]).unwrap();
+    assert!(text.contains("panic at="), "{text}");
+    has_only_its_own(&place, secret);
+    place.wish("flood");
+    until("20 MB", seconds(60), || {
+        (!place.said("flood-done.txt").is_empty()).then_some(())
+    });
     until("the last of it", seconds(60), || {
         let last = logs().into_iter().max()?;
         let text = std::fs::read_to_string(last).ok()?;
@@ -482,15 +562,7 @@ fn the_log_is_short_and_says_nothing_of_the_person() {
     let size: u64 = logs().iter().map(|f| f.metadata().unwrap().len()).sum();
     println!("{size} bytes of log");
     assert!(size > 7_000_000 && size <= 10_000_000, "{size}");
-    for file in place.all_files() {
-        let text = std::fs::read(&file).unwrap();
-        let text = String::from_utf8_lossy(&text).to_lowercase();
-        for name in ["USERNAME", "COMPUTERNAME"] {
-            let name = std::env::var(name).unwrap().to_lowercase();
-            assert!(!text.contains(&name), "{}", file.display());
-        }
-        assert!(!text.contains("7f3a9c52"), "{}", file.display());
-    }
+    has_only_its_own(&place, secret);
     person.presses(words::SETTINGS);
     person.presses(words::INFO_COPY);
     person.waits_for(&words::INFO_ASK.text(), LONG);

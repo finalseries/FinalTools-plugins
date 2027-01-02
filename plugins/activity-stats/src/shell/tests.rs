@@ -266,6 +266,19 @@ fn what_is_told_can_be_answered_and_comes_again(cx: &mut TestAppContext) {
     };
     tell(&shell, cx, now);
     assert_eq!(keys(cx), ["settings-unread"]);
+    // So is that it will end with its window.
+    for (stays, is_told) in [(false, true), (true, false), (false, true)] {
+        let now = Now {
+            stays: Some(stays),
+            ..agreed(State::Paused)
+        };
+        tell(&shell, cx, now);
+        assert_eq!(keys(cx) == ["stays"], is_told, "{stays}");
+        if is_told {
+            press(&shell, cx, "stays-dismiss");
+            assert!(keys(cx).is_empty());
+        }
+    }
 }
 
 /// Who cannot see the sign hears that it is another one (AS-REQ-139).
@@ -379,10 +392,74 @@ fn the_information_for_a_report_is_shown_first(cx: &mut TestAppContext) {
         panic!("another question");
     };
     assert!(text.contains("26100") && text.contains("2 7"), "{text}");
-    for name in ["USERNAME", "COMPUTERNAME"] {
-        let name = std::env::var(name).unwrap();
-        assert!(!text.contains(&name), "{text}");
-    }
+    // Each line is known, whatever the account and the computer are called.
+    let line = |what: Word, is: &str| words::INFO_LINE.with(&[&what.text(), is]).to_string();
+    let (on, off) = (words::ON.text(), words::OFF.text());
+    let known = [
+        words::INFO_PROGRAM
+            .with(&[env!("CARGO_PKG_VERSION"), "26100"])
+            .to_string(),
+        line(words::INFO_STATE, &words::of_state(State::Unable).text()),
+        line(words::INFO_PROBLEMS, "2 7"),
+        line(words::WITH_HOST, &off),
+        line(words::BACKGROUND, &on),
+    ];
+    let lines: Vec<_> = text.lines().collect();
+    let (own, log) = lines.split_at(known.len());
+    assert_eq!(own, known);
+    // Other tests of this process may have begun a log.
+    assert!(words::INFO_NO_LOG.text() == log[0] || log.len() > 1);
+    assert!(
+        log[1..].iter().all(|l| crate::diagnostics::is_line(l)),
+        "{text}"
+    );
+}
+
+/// What was put together in the language that was there before is neither shown nor copied.
+#[gpui::test]
+fn the_information_is_in_the_language_there_is(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(agreed(State::Recording), cx);
+    shell.update_in(cx, |s, window, cx| {
+        s.in_another_language(window, cx);
+        s.take(Letter::Info(0, "old".into()), window, cx);
+        assert!(s.asking.is_none());
+    });
+    until(&shell, cx, |s| s.asking.is_some());
+    let Some(Question::CopyInfo(text)) = asks(&shell, cx) else {
+        panic!("another question");
+    };
+    assert!(text.contains("26100"), "{text}");
+}
+
+/// AS-REQ-103: whoever cannot read what is recorded is not asked about it.
+#[gpui::test]
+fn without_the_first_page_there_is_no_answer_to_it(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let first = Now {
+        welcome: true,
+        ..Now::default()
+    };
+    let (shell, cx) = stage.start(first, cx);
+    let has = |cx: &mut VisualTestContext, name: &str| {
+        cx.run_until_parked();
+        let all = shell.update(cx, |s, _| s.controls.borrow().names());
+        all.iter().any(|n| *n == name)
+    };
+    assert!(has(cx, "start") && has(cx, "not-now"));
+    shell.update(cx, |s, cx| {
+        s.broke(Page::Overview);
+        cx.notify();
+    });
+    assert!(!has(cx, "start") && !has(cx, "switch"));
+    shell.update(cx, |s, cx| s.retry_page(Page::Overview, cx));
+    assert!(has(cx, "start"));
+    // Called from the icon it is there, whatever page was looked at.
+    press(&shell, cx, "page-privacy");
+    assert!(!has(cx, "start"));
+    let show = Letter::Resident(ToWindow::Show(1));
+    shell.update_in(cx, |s, window, cx| s.take(show, window, cx));
+    assert!(has(cx, "start"));
 }
 
 /// Without an icon nobody would know that it goes on: the window stays in the taskbar instead (AS-EDGE-107).
@@ -482,8 +559,11 @@ fn another_language_comes_at_once(cx: &mut TestAppContext) {
         s.ask(Question::CopyInfo("中文".into()), window, cx);
     });
     lang::with(lang::Lang::En, || {
-        let letter = Letter::Resident(ToWindow::Language("en".into()));
-        shell.update_in(cx, |s, window, cx| s.take(letter, window, cx));
+        // The letter itself would have all tests of this process in English.
+        shell.update_in(cx, |s, window, cx| {
+            s.in_another_language(window, cx);
+            cx.notify();
+        });
         assert_eq!(asks(&shell, cx), None, "its text is in the other one");
         let done = shell.update(cx, |s, _| s.done.as_ref().map(|d| d.text()));
         assert_eq!(done, Some(words::INFO_COPIED.text()));

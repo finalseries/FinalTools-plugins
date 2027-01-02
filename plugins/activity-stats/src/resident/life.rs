@@ -166,6 +166,19 @@ fn minute(of: i64) -> i64 {
     of.div_euclid(60_000) * 60_000
 }
 
+/// What is told of the times the program broke off, when nobody has read of the one before yet: one that has both.
+fn with_before(before: Option<Broken>, last: Broken) -> Broken {
+    match before {
+        Some(before) if before.recorded && last.recorded => Broken {
+            from: before.from.zip(last.from).map(|(a, b)| a.min(b)),
+            ..last
+        },
+        // Only of what was recorded may anything be missing.
+        Some(before) if before.recorded => before,
+        _ => last,
+    }
+}
+
 impl<H: Hands> Life<H> {
     /// `kept` is what was found, `stays` what FinalTools said at the start, and `login` the person's sign-in. With `is_kept`
     /// it is there without a window.
@@ -183,10 +196,24 @@ impl<H: Hands> Life<H> {
         slots[File::Settings as usize].sets_aside = kept.settings == Read::Unread;
         slots[File::Run as usize].sets_aside = kept.run == Read::Unread;
         let mut problems = Vec::new();
+        let broke_off = kept.broke_off();
+        let run = kept.run.value();
+        let was_paused = run.as_ref().is_some_and(|r| r.paused);
+        // The pause could not be kept where it belongs (AS-SAFE-08).
+        let mut is_old = false;
         let consent = match (kept.installed, kept.consent) {
             // Whatever was agreed to before it was removed is asked again (AS-EDGE-113).
             (false, _) => Consent::default(),
-            (true, Read::Value(of)) => of,
+            (true, Read::Value(of)) => {
+                is_old = was_paused && of.state == State::Recording;
+                match is_old {
+                    true => Consent {
+                        state: State::Paused,
+                        ..of
+                    },
+                    false => of,
+                }
+            }
             (true, Read::None | Read::Unread) => {
                 problems.push(Problem::StateUnread);
                 Consent {
@@ -203,20 +230,18 @@ impl<H: Hands> Life<H> {
                 Settings::default()
             }
         };
-        let broken = match &kept.run {
-            Read::Value(run) => run.ended.is_none().then_some(Broken {
-                from: Some(run.alive),
-                to: clock,
-                recorded: run.recorded,
-            }),
-            Read::None => None,
-            Read::Unread => Some(Broken {
-                from: None,
-                to: clock,
-                recorded: consent.state == State::Recording,
-            }),
-        };
-        let mut told = kept.run.value().map(|r| r.told).unwrap_or_default();
+        let mut broken = run.as_ref().and_then(|r| r.broken);
+        if broke_off {
+            let last = Broken {
+                from: run.as_ref().map(|r| r.alive),
+                to: minute(clock),
+                recorded: run
+                    .as_ref()
+                    .map_or(consent.state == State::Recording, |r| r.recorded),
+            };
+            broken = Some(with_before(broken, last));
+        }
+        let mut told = run.map(|r| r.told).unwrap_or_default();
         // Whether there are these is known by now. Of the others it shows later.
         told.retain(|(p, _)| {
             problems.contains(p) || !matches!(p, Problem::StateUnread | Problem::SettingsUnread)
@@ -237,6 +262,8 @@ impl<H: Hands> Life<H> {
             consent,
             run: Run {
                 login,
+                paused: was_paused,
+                broken,
                 told,
                 ..Run::default()
             },
@@ -256,6 +283,9 @@ impl<H: Hands> Life<H> {
             end: End::No,
             over: false,
         };
+        if is_old {
+            life.save(File::State);
+        }
         life.save(File::Run);
         life.settle(at);
         life
@@ -314,6 +344,8 @@ impl<H: Hands> Life<H> {
                 self.show();
             }
             Event::Again | Event::Icon(Press::Open) => self.show(),
+            // What is recorded is said before it is, and the answer to that is given there (AS-REQ-103).
+            Event::Icon(Press::Switch(_)) if self.now.welcome => self.show(),
             // The menu may have been open while it changed: what it said is what is done.
             Event::Icon(Press::Switch(to)) => self.switch_to(to),
             Event::Icon(Press::End) => self.end_all(at),
@@ -377,6 +409,7 @@ impl<H: Hands> Life<H> {
                 }
             }
             ToResident::Pause => self.switch_to(State::Paused),
+            ToResident::Continue if self.now.welcome => self.show(),
             ToResident::Continue => self.switch_to(State::Recording),
             ToResident::Appearance(of) => {
                 self.now.settings.appearance = of;
@@ -387,7 +420,10 @@ impl<H: Hands> Life<H> {
                 self.save(File::Settings);
             }
             ToResident::Stay => self.ask_to_stay(at),
-            ToResident::Read => self.now.broken = None,
+            ToResident::Read => {
+                (self.now.broken, self.run.broken) = (None, None);
+                self.save(File::Run);
+            }
             ToResident::End => self.end_all(at),
         }
     }
@@ -480,6 +516,10 @@ impl<H: Hands> Life<H> {
             File::Run => {
                 self.run.alive = minute(self.hands.clock());
                 self.run.recorded = self.now.state == State::Recording;
+                // As long as the state could not be read nobody has decided, and what they had said before still counts.
+                if !self.now.problems.contains(&Problem::StateUnread) {
+                    self.run.paused = self.consent.state == State::Paused;
+                }
                 self.kept_told.clone_from(&self.run.told);
                 bytes(&self.run)
             }
@@ -663,7 +703,7 @@ impl<H: Hands> Life<H> {
 
     /// Has the person told of each problem once, as long as it goes on (AS-REQ-114).
     fn tell(&mut self) {
-        let clock = self.hands.clock();
+        let clock = minute(self.hands.clock());
         let problems = &self.now.problems;
         if self.says.is_some() {
             let needs = problems.iter().copied().filter(|p| p.needs_attention());

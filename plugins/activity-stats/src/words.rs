@@ -252,7 +252,7 @@ words! {
     NOT_X64 = "活动统计只能在 x64 的电脑上运行。", "Activity Stats runs only on x64 PCs.";
     NO_PLACE = "找不到存放数据的位置，活动统计没有启动。", "Couldn’t find the place for its data, so Activity Stats didn’t start.";
     NO_WINDOW = "窗口打不开。请再试一次；如果还是不行，重新启动 FinalTools。", "Couldn’t open the window. Try again, and if it still doesn’t work, restart FinalTools.";
-    OPEN_ALREADY = "活动统计已经在运行，但叫不到它的窗口。", "Activity Stats is already running, but its window couldn’t be reached.";
+    OPEN_ALREADY = "活动统计可能已经在运行，但叫不到它的窗口。请重新启动 FinalTools 再试。", "Activity Stats might already be running, but its window couldn’t be reached. Restart FinalTools and try again.";
 
     // As it is removed.
     REMOVE_TITLE = "移除活动统计", "Remove Activity Stats";
@@ -272,6 +272,7 @@ words! {
     REMOVE_LEFT_MORE = "还有 {} 项。", "{} more [item|items].";
     REMOVE_LEFT_UNSURE = "有文件夹读不出来，里面可能还有别的。", "A folder couldn’t be read, so there may be more.";
     REMOVE_OPEN = "活动统计还在运行。请先结束它，再移除。", "Activity Stats is still running. Quit it first, then remove it.";
+    REMOVE_KEEPS = "活动统计只在一般权限下才会改动你的数据，现在不是，所以不会删除它们。继续移除的话，数据会留在 {}。\n\n想一起删除，请先取消移除，结束 FinalTools，再用一般方式启动它，然后移除。", "Activity Stats changes your data only with standard permissions, which it doesn’t have now, so your data won’t be deleted. If you continue, your data stays in {}.\n\nTo delete it too, cancel, quit FinalTools, open it normally, and then remove Activity Stats.";
     DONE = "完成", "Done";
 }
 

@@ -165,7 +165,7 @@ fn the_data_goes_only_when_that_was_chosen(cx: &mut TestAppContext) {
 fn what_is_left_is_told_before_it_goes(cx: &mut TestAppContext) {
     let temp = Temp::new();
     let folder = Folder::with_fault(temp.0.join("data"), |step, name| {
-        let is_it = step == Doing::Write && name == "window.json";
+        let is_it = step == Doing::Remove && name == "window.json";
         is_it.then(|| std::io::Error::from_raw_os_error(5))
     });
     let (this, cx, said) = open(folder, cx);

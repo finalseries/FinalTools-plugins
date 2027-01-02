@@ -394,9 +394,8 @@ pub fn switch(is_on: bool, colors: Palette) -> Div {
         .rounded_full()
         .when(is_on, |d| d.justify_end())
         .map(|d| match (is_on, colors.contrast) {
-            (true, false) => d.bg(color(colors.chosen)),
+            (true, _) => d.bg(color(colors.chosen)),
             (false, false) => d.bg(color(colors.edge).opacity(0.45)),
-            (true, true) => d.bg(color(colors.chosen)),
             (false, true) => d.border_1().border_color(color(colors.edge)),
         })
         .child(match (is_on, colors.contrast) {

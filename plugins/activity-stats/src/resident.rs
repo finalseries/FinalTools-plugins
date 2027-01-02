@@ -90,9 +90,10 @@ pub fn run(start: Start) {
         remote: start.remote,
         keeper: keeper.clone(),
     };
+    let broke_off = start.kept.broke_off();
     let at = Instant::now();
     let life = Life::new(machine, start.kept, stays, start.login, start.is_kept, at);
-    if life.now().broken.is_some() {
+    if broke_off {
         note(Noted::EndedBadlyBefore);
     }
     #[cfg(feature = "trial")]

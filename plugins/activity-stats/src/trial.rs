@@ -83,7 +83,7 @@ pub fn folder() -> Option<Folder> {
         match step {
             Step::Read if name == store::STATE && wants("state-unread") => of(32),
             Step::Read if name == store::SETTINGS && wants("settings-unread") => of(32),
-            Step::Write if name == frame::FILE && wants("delete-fails") => of(5),
+            Step::Remove if name == frame::FILE && wants("delete-fails") => of(5),
             Step::Write if store::is_own(name) && wants("save-fails") => of(112),
             _ => None,
         }

@@ -49,8 +49,8 @@ pub enum Letter {
     /// How much there is in the log.
     Log(Option<Summary>),
     LogCleared(bool),
-    /// The text for [`Question::CopyInfo`].
-    Info(String),
+    /// The text for [`Question::CopyInfo`], and the number of the language it was asked for in.
+    Info(u64, String),
 }
 
 /// What the window is opened with.
@@ -234,6 +234,8 @@ pub struct Shell {
     asking: Option<Asking>,
     /// How many questions there have been.
     asked: u64,
+    /// How often the language was another one.
+    languages: u64,
     /// None until it is known, and then whether it could be had.
     log: Option<Option<Summary>>,
     /// The word on what was just done.
@@ -355,6 +357,7 @@ impl Shell {
             broken: HashSet::new(),
             asking: None,
             asked: 0,
+            languages: 0,
             log: None,
             done: None,
             dismissed: HashSet::new(),
@@ -446,17 +449,16 @@ impl Shell {
                     system::bring_forward(own);
                 }
                 self.wait_again();
+                // Whoever calls it is to come to what has to be answered first.
+                if self.now.welcome {
+                    self.go(Page::Overview, window, cx);
+                }
                 self.say(ToResident::Shown(number));
             }
             Letter::Resident(ToWindow::Now(now)) => self.is_now(now, window),
             Letter::Resident(ToWindow::Language(language)) => {
                 lang::told(&language);
-                // What it has to copy is in the other one.
-                self.settle(window, cx);
-                if let Some(done) = &mut self.done {
-                    done.in_another_language();
-                }
-                window.set_window_title(&words::NAME.text());
+                self.in_another_language(window, cx);
             }
             // These two are heard before they come here.
             Letter::Resident(ToWindow::Hello(_) | ToWindow::Quit) => {}
@@ -472,10 +474,25 @@ impl Shell {
                 });
                 self.read_log();
             }
-            Letter::Info(text) => self.ask(Question::CopyInfo(text.into()), window, cx),
+            Letter::Info(of, text) if of == self.languages => {
+                self.ask(Question::CopyInfo(text.into()), window, cx);
+            }
+            // Some of it may be in the language that was there before.
+            Letter::Info(..) => self.collect_info(),
         }
         self.read_out(cx);
         cx.notify();
+    }
+
+    /// The process is in another language by now.
+    fn in_another_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.languages += 1;
+        // What it has to copy is in the other one.
+        self.settle(window, cx);
+        if let Some(done) = &mut self.done {
+            done.in_another_language();
+        }
+        window.set_window_title(&words::NAME.text());
     }
 
     fn is_now(&mut self, now: Now, window: &mut Window) {
@@ -485,6 +502,9 @@ impl Shell {
             if !self.now.problems.contains(&problem) {
                 self.dismissed.remove(key_of(problem));
             }
+        }
+        if self.now.stays != before.stays {
+            self.dismissed.remove("stays");
         }
         if self.now.state != before.state {
             let state = words::of_state(self.now.state).text();
@@ -692,6 +712,7 @@ impl Shell {
     /// account or of a file is in it (AS-REQ-125, 126).
     fn collect_info(&self) {
         let (now, build, mail) = (self.now.clone(), self.build.to_string(), self.mail.clone());
+        let language = self.languages;
         std::thread::spawn(move || {
             let on = |is| if is { words::ON } else { words::OFF };
             let line = |what: Word, is: SharedString| {
@@ -720,7 +741,7 @@ impl Shell {
                 }
                 None => lines.push(words::INFO_NO_LOG.text().to_string()),
             }
-            mail.send(Letter::Info(lines.join("\n")));
+            mail.send(Letter::Info(language, lines.join("\n")));
         });
     }
 

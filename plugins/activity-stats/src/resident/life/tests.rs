@@ -148,6 +148,14 @@ impl Trial {
         serde_json::from_str(&last.2).unwrap()
     }
 
+    /// What is found at the next start, when `state` is all that could be kept of that.
+    fn next(&self, state: State) -> Kept {
+        Kept {
+            run: Read::Value(serde_json::from_value(self.last(File::Run)).unwrap()),
+            ..kept(state)
+        }
+    }
+
     fn state(&self) -> State {
         self.life.now().state
     }
@@ -350,6 +358,91 @@ fn a_pause_that_cannot_be_kept_counts_at_once_and_is_tried_again() {
     assert!(trial.life.now().problems.is_empty());
 }
 
+/// AS-SAFE-08: the disk kept how far it got, and not the pause itself.
+#[test]
+fn a_pause_that_could_not_be_kept_counts_at_the_next_start_too() {
+    let mut trial = Trial::open(kept(State::Recording), Some(true));
+    trial.says(ToResident::Pause);
+    let mut next = Trial::kept(trial.next(State::Recording));
+    assert_eq!(next.face(), (State::Paused, false));
+    assert_eq!(next.last(File::State)["state"], "Paused");
+    // It is still so when the state can not be read either, and nobody has decided.
+    let unread = Kept {
+        consent: Read::Unread,
+        ..next.next(State::Recording)
+    };
+    let unread = Trial::kept(unread);
+    let after = Trial::kept(unread.next(State::Recording));
+    assert_eq!(after.state(), State::Paused);
+
+    next.take(Event::Icon(Press::Switch(State::Recording)));
+    let after = Trial::kept(next.next(State::Recording));
+    assert_eq!(after.state(), State::Recording);
+    // Whoever could not read it once has not paused it by that.
+    let unread = Kept {
+        consent: Read::Unread,
+        ..after.next(State::Recording)
+    };
+    let unread = Trial::kept(unread);
+    let after = Trial::kept(unread.next(State::Recording));
+    assert_eq!(after.state(), State::Recording);
+}
+
+/// AS-REQ-103: the icon is there before the first page is, and does not stand for it.
+#[test]
+fn only_the_first_page_has_the_first_answer() {
+    let mut trial = Trial::with(Fake::default(), new_one(), Some(false), false);
+    trial.take(Event::Icon(Press::Switch(State::Recording)));
+    assert_eq!(trial.life.hands.started.len(), 1);
+    trial.take(Event::Icon(Press::Switch(State::Recording)));
+    assert_eq!(trial.life.hands.said, [ToWindow::Show(1)]);
+    trial.says(ToResident::Continue);
+    assert_eq!(trial.face(), (State::NotStarted, false));
+    assert!(trial.life.now().welcome);
+    assert!(trial.life.hands.jobs.iter().all(|j| j.0 == File::Run));
+    trial.says(ToResident::Start { with_host: false });
+    assert_eq!(trial.face(), (State::Recording, false));
+}
+
+/// AS-REQ-201: no file says more of when something was than the minute.
+#[test]
+fn no_time_that_is_kept_has_seconds() {
+    let hands = Fake {
+        clock: 1_798_450_205_999,
+        ..Fake::default()
+    };
+    let run = Run {
+        alive: 60_000,
+        recorded: true,
+        ..Run::default()
+    };
+    let mut trial = Trial::with(
+        hands,
+        Kept {
+            run: Read::Value(run),
+            ..kept(State::Recording)
+        },
+        Some(true),
+        true,
+    );
+    trial.take(Event::Input(false));
+    let run = trial.last(File::Run);
+    assert!(run["alive"].as_i64().unwrap() > 0 && run["broken"]["to"].as_i64().unwrap() > 0);
+    assert_eq!(run["told"][0][0], "NoInput");
+    fn whole(of: &serde_json::Value) -> bool {
+        match of {
+            serde_json::Value::Number(n) => n.as_i64().unwrap() % 60_000 == 0,
+            serde_json::Value::Array(all) => all.iter().all(whole),
+            serde_json::Value::Object(all) => all
+                .iter()
+                .filter(|(k, _)| *k != "version")
+                .all(|(_, v)| whole(v)),
+            _ => true,
+        }
+    }
+    assert!(whole(&run), "{run}");
+}
+
 /// AS-REQ-114
 #[test]
 fn the_person_is_told_of_a_problem_once_a_day() {
@@ -491,7 +584,7 @@ fn what_was_broken_off_is_told_with_what_may_be_missing() {
         alive: 120_000,
         ended: None,
         recorded: true,
-        told: Vec::new(),
+        ..Run::default()
     };
     let hands = || Fake {
         clock: 500_000,
@@ -503,7 +596,7 @@ fn what_was_broken_off_is_told_with_what_may_be_missing() {
     };
     let mut trial = Trial::with(hands(), of(Read::Value(run)), Some(true), true);
     let broken = trial.life.now().broken.unwrap();
-    assert_eq!((broken.from, broken.to), (Some(120_000), 500_000));
+    assert_eq!((broken.from, broken.to), (Some(120_000), 480_000));
     assert!(broken.recorded);
     // To the minute, and no more than that is written.
     assert_eq!(trial.last(File::Run)["alive"], 480_000);
@@ -514,6 +607,51 @@ fn what_was_broken_off_is_told_with_what_may_be_missing() {
     assert_eq!(trial.life.now().broken.unwrap().from, None);
     let trial = Trial::with(hands(), new_one(), Some(true), false);
     assert_eq!(trial.life.now().broken, None);
+}
+
+/// AS-REQ-129: nobody may look at it for days.
+#[test]
+fn what_was_broken_off_is_told_until_somebody_has_read_it() {
+    let at = |clock, run: Run| {
+        let hands = Fake {
+            clock,
+            ..Fake::default()
+        };
+        let kept = Kept {
+            run: Read::Value(run),
+            ..kept(State::Recording)
+        };
+        Trial::with(hands, kept, Some(true), true)
+    };
+    let run = |of: &Trial| -> Run { serde_json::from_value(of.last(File::Run)).unwrap() };
+    let broken = |from, to| {
+        Some(Broken {
+            from: Some(from),
+            to,
+            recorded: true,
+        })
+    };
+    let first = Run {
+        alive: 60_000,
+        recorded: true,
+        ..Run::default()
+    };
+    let mut trial = at(180_000, first);
+    trial.take(Event::Quit);
+    assert_eq!(trial.last(File::Run)["ended"], "Host");
+    // It ended as it should since, and was broken off once more after that.
+    let trial = at(600_000, run(&trial));
+    assert_eq!(trial.life.now().broken, broken(60_000, 180_000));
+    let mut trial = at(1_200_000, run(&trial));
+    assert_eq!(trial.life.now().broken, broken(60_000, 1_200_000));
+    // While it was paused nothing is missing.
+    trial.take(Event::Icon(Press::Switch(State::Paused)));
+    let mut trial = at(2_400_000, run(&trial));
+    assert_eq!(trial.life.now().broken, broken(60_000, 1_200_000));
+    trial.take(Event::Open);
+    trial.says(ToResident::Read);
+    trial.take(Event::Quit);
+    assert_eq!(at(3_000_000, run(&trial)).life.now().broken, None);
 }
 
 #[test]

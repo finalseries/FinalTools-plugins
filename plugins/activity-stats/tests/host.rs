@@ -1,6 +1,7 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`): what is in it, what it loads, and one window from
 //! its opening to the host's `quit`. It keeps its data where a person's is, in `%LOCALAPPDATA%\ActivityStats`; a test may
-//! not say otherwise to the program that is shipped. When there is such a folder it is a person's, and nothing is started.
+//! not say otherwise to the program that is shipped. When there is such a folder it is a person's, and nothing is started. What
+//! goes afterwards is only what this test made, and only while no other one of the program is there.
 //!
 //! An administrator's programs, such as those of the computers of GitHub, are refused (AS-EDGE-104): there it is that which is
 //! looked at, and the window only by tests/trial.rs on a person's computer.
@@ -8,11 +9,15 @@
 
 mod person;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use activity_stats::app::INSTANCE;
+use activity_stats::disk::Folder;
+use activity_stats::own_data;
 use activity_stats::status::State;
-use activity_stats::system::{self, Rights};
+use activity_stats::system::{self, Instance, Rights};
 use activity_stats::words;
 use ft_plugin_run::host::Action;
 use ft_plugin_run::{build, Run};
@@ -20,24 +25,56 @@ use person::unseen::{answers, is_gone_in, kills, quits};
 use person::{modules, pause, until, windows, Person, LONG, NETWORK};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
-/// Its folder of data, which goes with the test.
-struct Data(PathBuf);
+/// Its folder of data, which goes with the test if that made it.
+struct Data {
+    folder: PathBuf,
+    is_own: Cell<bool>,
+}
 
 impl Data {
     fn new() -> Data {
         let folder = system::local_data().unwrap().join("ActivityStats");
+        let data = Data {
+            folder,
+            is_own: Cell::new(false),
+        };
         assert!(
-            !folder.exists(),
+            !data.is_there(),
             "{} is there: this test is for an account that has not used it",
-            folder.display()
+            data.folder.display()
         );
-        Data(folder)
+        data
+    }
+
+    fn is_there(&self) -> bool {
+        self.folder.try_exists().unwrap()
+    }
+
+    /// Makes it, which only one can. From here on it is this test's.
+    fn makes(&self) {
+        std::fs::create_dir(&self.folder).unwrap();
+        self.is_own.set(true);
     }
 }
 
 impl Drop for Data {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.is_own.get() {
+            return;
+        }
+        // One that is there now may be the person's, started meanwhile. This keeps any other from starting.
+        let is_alone = (0..50).any(|n| {
+            if n > 0 {
+                pause(100);
+            }
+            matches!(system::claim(INSTANCE, false), Instance::First(_))
+        });
+        if is_alone {
+            let left = own_data::delete(&Folder::new(&self.folder));
+            println!("still there: {left:?}");
+        } else {
+            println!("{} stays: the program is there", self.folder.display());
+        }
     }
 }
 
@@ -48,10 +85,13 @@ fn the_program_that_is_shipped() {
     // Where nothing can be built, as in a virtual machine, `AS_EXE` is the one that was.
     let exe = std::env::var_os("AS_EXE").map_or_else(|| build("activity-stats"), PathBuf::from);
     has_nothing_it_should_not(&exe);
-    asks_before_it_goes(&exe, &data);
-    let names = match system::rights() {
-        Rights::Usual => is_one_window(&exe, &data),
-        _ => is_refused(&exe, &data),
+    let is_usual = system::rights() == Rights::Usual;
+    asks_before_it_goes(&exe, &data, is_usual);
+    let names = if is_usual {
+        data.makes();
+        is_one_window(&exe, &data)
+    } else {
+        is_refused(&exe, &data)
     };
     loads_nothing_from_beside_it(&exe, &names);
 }
@@ -93,10 +133,15 @@ fn has_nothing_it_should_not(exe: &Path) {
     assert!(!has("requireAdministrator") && !has("highestAvailable"));
 }
 
-/// AS-REQ-134: whoever closes the question does not have it removed, and it has left nothing.
-fn asks_before_it_goes(exe: &Path, data: &Data) {
+/// AS-REQ-134: whoever closes the question does not have it removed, and it has left nothing. An administrator is told that the
+/// data stays, and FinalTools asks (C5).
+fn asks_before_it_goes(exe: &Path, data: &Data, is_usual: bool) {
     let mut run = Run::start(exe, |_| ());
     run.tell(|h| h.removing());
+    if !is_usual {
+        is_told(&run);
+        return assert!(!data.is_there());
+    }
     let mut person = Person::at(run);
     person.waits_for(r"%LOCALAPPDATA%\ActivityStats", LONG);
     person.post(WM_CLOSE, 0, 0);
@@ -104,7 +149,7 @@ fn asks_before_it_goes(exe: &Path, data: &Data) {
     let answer = person.run().wait(LONG, is_answer);
     assert_eq!(answer, Action::Removal { go: false });
     until("its end", LONG, || (!person.is_there()).then_some(()));
-    assert!(!data.0.exists());
+    assert!(!data.is_there());
 }
 
 fn starts(exe: &Path) -> Run {
@@ -132,7 +177,7 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     let state = words::of_state(State::Recording).text();
     person.waits_for(&words::STATE_IS.with(&[&state]), LONG);
     until("what was chosen", LONG, || {
-        let kept = std::fs::read_to_string(data.0.join("state.json")).ok()?;
+        let kept = std::fs::read_to_string(data.folder.join("state.json")).ok()?;
         kept.contains("\"Recording\"").then_some(())
     });
 
@@ -155,9 +200,8 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     names
 }
 
-/// It says why, and has touched nothing when that is closed.
-fn is_refused(exe: &Path, data: &Data) -> Vec<String> {
-    let run = starts(exe);
+/// A message, which is closed. What was loaded meanwhile.
+fn is_told(run: &Run) -> Vec<PathBuf> {
     let pid = run.pid();
     let message = until("the message", LONG, || windows(pid).first().copied());
     let loaded = modules(pid);
@@ -172,7 +216,13 @@ fn is_refused(exe: &Path, data: &Data) -> Vec<String> {
     }
     .unwrap();
     is_gone_in(pid, LONG);
-    assert!(!data.0.exists());
+    loaded
+}
+
+/// It says why, and has touched nothing when that is closed.
+fn is_refused(exe: &Path, data: &Data) -> Vec<String> {
+    let loaded = is_told(&starts(exe));
+    assert!(!data.is_there());
     names_of(&loaded)
 }
 

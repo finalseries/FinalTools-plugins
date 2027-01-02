@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::size_of;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -18,7 +19,7 @@ use windows::Win32::Security::Authentication::Identity::{
 };
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
-use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_HANDLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -171,71 +172,99 @@ unsafe fn sid_text(sid: PSID) -> windows::core::Result<String> {
     }
 }
 
-/// Makes the folder, which this account alone may use, whatever the folder it is in allows. One that is there gets
-/// the same, unless it has nothing of this program in it and is another's.
-pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
-    // Nothing from above; all for the account, for what is in it too.
-    let rights = format!("D:P(A;OICI;FA;;;{})", account()?);
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let path = HSTRING::from(folder);
-    // SAFETY: the descriptor is freed once, after the last call that reads it; all else lives through its call.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &HSTRING::from(rights),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: false.into(),
-        };
-        let mut done = CreateDirectoryW(&path, Some(&attributes));
-        if done
-            .as_ref()
-            .is_err_and(|e| e.code() == ERROR_ALREADY_EXISTS.to_hresult())
-        {
-            let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
-            let mut empty = true;
-            let is_ours = names.any(|n| {
-                empty = false;
-                own.iter().any(|o| n == *o)
-            });
-            done = if (is_ours || empty) && !has_own_rights(&path) {
-                restrict(&path, descriptor)
-            } else {
-                Ok(())
-            };
-        }
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        done?;
+/// Who owns something and who may do what with it, as Windows gave it. Freed once, when it is dropped.
+struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: nothing else frees it, and what was read of it is not kept.
+        unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
     }
-    Ok(())
 }
 
-/// Whether nobody but this account, Windows and administrators has any right to the folder.
-pub fn is_private(folder: &Path) -> bool {
-    let Ok(own) = account() else { return false };
-    let path = HSTRING::from(folder);
-    let (mut list, mut descriptor) = (std::ptr::null_mut(), PSECURITY_DESCRIPTOR::default());
-    // SAFETY: the list is a part of the descriptor, which is freed once, after both were read. Every entry begins with
-    // its header, and one that allows something has the account's number where `SidStart` is.
-    unsafe {
-        let asked = GetNamedSecurityInfoW(
-            &path,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut list),
-            None,
-            &mut descriptor,
-        );
-        if asked != ERROR_SUCCESS {
-            return false;
+impl Descriptor {
+    fn new(text: &str) -> windows::core::Result<Descriptor> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the text outlives the call, and what Windows makes is this one's to free.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(text),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
         }
-        let is_one_of_us = |n: u32| {
+        Ok(Descriptor(descriptor))
+    }
+
+    fn of_folder(path: &HSTRING) -> Option<Descriptor> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: as above.
+        let asked = unsafe {
+            GetNamedSecurityInfoW(
+                path,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                &mut descriptor,
+            )
+        };
+        (asked == ERROR_SUCCESS).then(|| Descriptor(descriptor))
+    }
+
+    /// For what is made with it while this lives.
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0 .0,
+            bInheritHandle: false.into(),
+        }
+    }
+
+    /// The list of who may do what. Null where there is none.
+    fn list(&self) -> windows::core::Result<*mut ACL> {
+        let (mut list, mut has, mut by_default) =
+            (std::ptr::null_mut(), false.into(), false.into());
+        // SAFETY: the descriptor lives, and so does the list, as it is a part of that.
+        unsafe { GetSecurityDescriptorDacl(self.0, &mut has, &mut list, &mut by_default)? };
+        Ok(if has.as_bool() {
+            list
+        } else {
+            std::ptr::null_mut()
+        })
+    }
+
+    /// Whether what the folder it is in allows is not allowed by that here as well.
+    fn is_protected(&self) -> bool {
+        let (mut control, mut revision) = (SECURITY_DESCRIPTOR_CONTROL::default(), 0);
+        // SAFETY: the descriptor lives, and both outlive the call.
+        let read = unsafe { GetSecurityDescriptorControl(self.0, &mut control.0, &mut revision) };
+        read.is_ok() && control.contains(SE_DACL_PROTECTED)
+    }
+
+    /// Whether nobody but the account `own`, Windows and administrators has any right, or can give themselves one, as
+    /// the owner of a thing can.
+    fn is_of_one(&self, own: &str) -> bool {
+        // SAFETY: each is a number of an account in the descriptor, which lives.
+        let is_one_of_us = |of: PSID| unsafe {
+            !of.is_invalid()
+                && (IsWellKnownSid(of, WinLocalSystemSid).as_bool()
+                    || IsWellKnownSid(of, WinBuiltinAdministratorsSid).as_bool()
+                    || sid_text(of).is_ok_and(|t| t == own))
+        };
+        let (mut owner, mut by_default) = (PSID::default(), false.into());
+        // SAFETY: the descriptor lives.
+        let asked = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut by_default) };
+        // Without a list everybody may do everything.
+        let Some(list) = self.list().ok().filter(|l| !l.is_null()) else {
+            return false;
+        };
+        // SAFETY: the list lives as the descriptor does. Every entry begins with its header, and one that allows
+        // something has the account's number where `SidStart` is.
+        let is_allowed = |n: u32| unsafe {
             let mut entry: *mut c_void = std::ptr::null_mut();
             if GetAce(list, n, &mut entry).is_err() {
                 return false;
@@ -243,19 +272,15 @@ pub fn is_private(folder: &Path) -> bool {
             match (*entry.cast::<ACE_HEADER>()).AceType {
                 ALLOWED => {
                     let start = &raw mut (*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart;
-                    let of = PSID(start.cast());
-                    IsWellKnownSid(of, WinLocalSystemSid).as_bool()
-                        || IsWellKnownSid(of, WinBuiltinAdministratorsSid).as_bool()
-                        || sid_text(of).is_ok_and(|t| t == own)
+                    is_one_of_us(PSID(start.cast()))
                 }
                 DENIED => true,
                 _ => false,
             }
         };
-        // Without a list everybody may do everything.
-        let private = !list.is_null() && (0..(*list).AceCount.into()).all(is_one_of_us);
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        private
+        // SAFETY: as above.
+        let count: u32 = unsafe { (*list).AceCount.into() };
+        asked.is_ok() && is_one_of_us(owner) && (0..count).all(is_allowed)
     }
 }
 
@@ -263,36 +288,48 @@ pub fn is_private(folder: &Path) -> bool {
 const ALLOWED: u8 = 0;
 const DENIED: u8 = 1;
 
-/// Whether the folder has rights of its own only.
-fn has_own_rights(path: &HSTRING) -> bool {
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let (mut control, mut revision) = (SECURITY_DESCRIPTOR_CONTROL::default(), 0);
-    // SAFETY: the descriptor is freed once, after it was read.
-    unsafe {
-        let asked = GetNamedSecurityInfoW(
-            path,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            None,
-            None,
-            &mut descriptor,
-        );
-        if asked != ERROR_SUCCESS {
-            return false;
-        }
-        let read = GetSecurityDescriptorControl(descriptor, &mut control.0, &mut revision);
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        read.is_ok() && control.contains(SE_DACL_PROTECTED)
+/// Makes the folder, which this account alone may use, whatever the folder it is in allows. One that is there gets
+/// the same, unless it has nothing of this program in it and is another's, or is only a way to one.
+pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
+    let account = account()?;
+    // Nothing from above; all for the account, for what is in it too.
+    let wanted = Descriptor::new(&format!("D:P(A;OICI;FA;;;{account})"))?;
+    let path = HSTRING::from(folder);
+    // SAFETY: all lives through the call.
+    match unsafe { CreateDirectoryW(&path, Some(&wanted.attributes())) } {
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+        done => return Ok(done?),
     }
+    let of = std::fs::symlink_metadata(folder)?;
+    if of.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Ok(());
+    }
+    let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
+    let mut empty = true;
+    let is_ours = names.any(|n| {
+        empty = false;
+        own.iter().any(|o| n == *o)
+    });
+    let is_private =
+        Descriptor::of_folder(&path).is_some_and(|d| d.is_protected() && d.is_of_one(&account));
+    if (is_ours || empty) && !is_private {
+        restrict(&path, &wanted)?;
+    }
+    Ok(())
 }
 
-/// SAFETY: `descriptor` is one with a list of rights, and lives.
-unsafe fn restrict(path: &HSTRING, descriptor: PSECURITY_DESCRIPTOR) -> windows::core::Result<()> {
-    let (mut list, mut has, mut by_default) = (std::ptr::null_mut(), false.into(), false.into());
+/// Whether nobody but this account, Windows and administrators has any right to the folder.
+pub fn is_private(folder: &Path) -> bool {
+    let is = |own: String| {
+        Descriptor::of_folder(&HSTRING::from(folder)).is_some_and(|d| d.is_of_one(&own))
+    };
+    account().is_ok_and(is)
+}
+
+fn restrict(path: &HSTRING, to: &Descriptor) -> windows::core::Result<()> {
+    let list = to.list()?;
+    // SAFETY: the list lives as the descriptor does.
     unsafe {
-        GetSecurityDescriptorDacl(descriptor, &mut has, &mut list, &mut by_default)?;
         SetNamedSecurityInfoW(
             path,
             SE_FILE_OBJECT,
@@ -379,43 +416,42 @@ pub enum Instance {
     First(Receiver<()>),
     /// There is one, and it was told if it was to be.
     Told,
-    /// There is one, and it cannot be told.
+    /// There is one that cannot be told, or nobody can say that there is none.
     NotTold,
 }
 
 /// `name` tells the ones for tests apart. `tells` is whether the one that is there comes forward because of this one.
 pub fn claim(name: &str, tells: bool) -> Instance {
     let Ok(sid) = account() else {
-        return Instance::First(channel().1);
+        return Instance::NotTold;
     };
     // The one that is there may have an administrator's rights, and this one not. So the account may use
     // both from there: all that can be done with them is to have the window come forward.
-    let rights = HSTRING::from(format!("D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)"));
+    let Ok(rights) = Descriptor::new(&format!("D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)")) else {
+        return Instance::NotTold;
+    };
+    let attributes = rights.attributes();
     let mutex = HSTRING::from(format!(r"Local\{name}-{sid}"));
     let event = HSTRING::from(format!(r"Local\{name}-{sid}-show"));
-    // SAFETY: the handles stay open as long as the process, which is what they are for. The descriptor is freed once,
-    // after the calls that read it. The texts outlive the calls.
+    // SAFETY: the handles stay open as long as the process, which is what they are for. The rights and the texts outlive
+    // the calls.
     unsafe {
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let _ = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &rights,
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        );
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: false.into(),
-        };
         // First what the others are told by: whoever finds that there is one can tell it from then on, and it hears that
         // even if it does not listen yet.
         let event = CreateEventW(Some(&attributes), false, false, &event);
         let taken = match CreateMutexW(Some(&attributes), false, &mutex) {
-            Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
-            Err(_) => false,
+            Ok(mut mutex) => {
+                let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+                if taken {
+                    // Or this one would be there itself for whoever comes next.
+                    mutex.free();
+                }
+                taken
+            }
+            // There is one that this program may not even ask for.
+            Err(_) => return Instance::NotTold,
         };
-        let instance = if taken && !tells {
+        if taken && !tells {
             Instance::Told
         } else if taken {
             // The person has just chosen this one, so it may pass on the right to come forward.
@@ -435,9 +471,7 @@ pub fn claim(name: &str, tells: bool) -> Instance {
                 });
             }
             Instance::First(rx)
-        };
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        instance
+        }
     }
 }
 
@@ -695,7 +729,7 @@ fn rest_if_minimized(window: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::tests::Temp;
+    use crate::disk::tests::{leads, Temp};
 
     #[test]
     fn the_folder_is_this_accounts_alone() {
@@ -712,11 +746,47 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("strange"), "").unwrap();
         make_private(&other, &["settings.json"]).unwrap();
-        assert!(!has_own_rights(&HSTRING::from(other.as_path())));
+        let of = |folder: &Path| Descriptor::of_folder(&HSTRING::from(folder)).unwrap();
+        assert!(!of(&other).is_protected());
         std::fs::write(other.join("settings.json"), "").unwrap();
         make_private(&other, &["settings.json"]).unwrap();
         assert!(is_private(&other));
         std::fs::read(other.join("strange")).unwrap();
+
+        // Somebody else was let in, and nothing of it comes from above.
+        let everyone = Descriptor::new(&format!(
+            "D:P(A;OICI;FA;;;{})(A;OICI;FR;;;WD)",
+            account().unwrap()
+        ));
+        restrict(&HSTRING::from(other.as_path()), &everyone.unwrap()).unwrap();
+        assert!(of(&other).is_protected() && !is_private(&other));
+        make_private(&other, &["settings.json"]).unwrap();
+        assert!(is_private(&other));
+
+        // Of a folder that is somewhere else nothing is changed.
+        let (elsewhere, way) = (temp.0.join("elsewhere"), temp.0.join("way"));
+        std::fs::create_dir(&elsewhere).unwrap();
+        leads(&way, &elsewhere);
+        make_private(&way, &[]).unwrap();
+        assert!(!of(&elsewhere).is_protected());
+        std::fs::remove_dir(&way).unwrap();
+    }
+
+    /// Who owns a thing can let themselves in.
+    #[test]
+    fn what_another_one_owns_is_not_private() {
+        let own = account().unwrap();
+        let is = |text: &str| Descriptor::new(text).unwrap().is_of_one(&own);
+        let all = format!("D:P(A;;FA;;;{own})(A;;FA;;;SY)(A;;FA;;;BA)");
+        for owner in [&*own, "SY", "BA"] {
+            assert!(is(&format!("O:{owner}{all}")), "{owner}");
+        }
+        for owner in ["BU", "WD", "S-1-5-21-1-2-3-1001"] {
+            assert!(!is(&format!("O:{owner}{all}")), "{owner}");
+        }
+        assert!(!is(&all), "nobody knows whose it is");
+        assert!(!is(&format!("O:{own}D:P(A;;FR;;;BU)")));
+        assert!(!is(&format!("O:{own}")), "everybody may do everything");
     }
 
     #[test]
@@ -739,5 +809,16 @@ mod tests {
         assert!(matches!(claim(&name, false), Instance::Told));
         let short = std::time::Duration::from_millis(300);
         assert!(shown.recv_timeout(short).is_err());
+    }
+
+    #[test]
+    fn one_that_may_not_be_asked_for_is_there_all_the_same() {
+        let name = format!("as-test-{}-closed", std::process::id());
+        let mutex = HSTRING::from(format!(r"Local\{name}-{}", account().unwrap()));
+        let nobody = Descriptor::new("D:").unwrap();
+        // SAFETY: all lives through the call. The handle stays open until the process ends.
+        let _there = unsafe { CreateMutexW(Some(&nobody.attributes()), false, &mutex) }.unwrap();
+        assert!(matches!(claim(&name, true), Instance::NotTold));
+        assert!(matches!(claim(&name, false), Instance::NotTold));
     }
 }

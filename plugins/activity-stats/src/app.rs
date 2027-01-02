@@ -35,6 +35,9 @@ const OWN: [&str; 5] = [
     diagnostics::FOLDER,
 ];
 
+/// What [`system::claim`] knows the person's own one by.
+pub const INSTANCE: &str = "FinalTools-ActivityStats";
+
 /// The least that Windows has to be: 24H2 (AS-EDGE-101).
 const BUILD: u32 = 26100;
 
@@ -165,6 +168,11 @@ pub fn run() {
         Err(RecvTimeoutError::Timeout) => true,
         Err(RecvTimeoutError::Disconnected) => return,
     };
+    let explain = |why: &str| system::explain(&words::NAME.text(), why);
+    // Before anything of the person's is so much as read (AS-EDGE-104).
+    if let Some(why) = why_not() {
+        return explain(&why);
+    }
     let login = login();
     let mark = own.join(store::INSTALLED);
     #[cfg(feature = "trial")]
@@ -183,11 +191,6 @@ pub fn run() {
                 _ => return,
             }
         }
-    }
-    let explain = |why: &str| system::explain(&words::NAME.text(), why);
-    // Before anything of the person's is touched (AS-EDGE-104).
-    if let Some(why) = why_not() {
-        return explain(&why);
     }
     let Some((folder, _)) = place else {
         return explain(&words::NO_PLACE.text());
@@ -262,11 +265,16 @@ fn kept(folder: Folder, mark: PathBuf) -> Option<Kept> {
 }
 
 /// Asks what is to become of the data. Nothing of what a start does otherwise is done here: whoever thinks better of it finds
-/// all as it was. When there is no window, there is no answer either, and FinalTools asks in its own words.
+/// all as it was. When there is no window, there is no answer either, and FinalTools asks in its own words. So it is with other
+/// rights than the usual ones, with which nothing of the person's is touched (C5): then it has been said that all of it stays.
 fn say_farewell(way: Remote) {
     let Some((folder, shown_as)) = folder() else {
         return;
     };
+    if rights() != Rights::Usual {
+        let why = words::REMOVE_KEEPS.with(&[&shown_as]);
+        return system::explain(&words::REMOVE_TITLE.text(), &why);
+    }
     let shown = match system::claim(&instance(), true) {
         Instance::First(shown) => shown,
         // FinalTools has it closed first; this is one of another FinalTools, or was opened a moment ago.
@@ -315,7 +323,7 @@ fn instance() -> String {
     if let Some(name) = crate::trial::instance() {
         return name;
     }
-    "FinalTools-ActivityStats".to_owned()
+    INSTANCE.to_owned()
 }
 
 pub fn bind(cx: &mut App) {

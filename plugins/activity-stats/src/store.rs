@@ -2,6 +2,7 @@
 //! far the program got. Each is a small file, written whole or not at all. Only the process FinalTools starts writes them.
 
 use std::io::{self, ErrorKind};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::disk::{Content, Folder};
-use crate::status::{Problem, Settings, State};
+use crate::status::{Broken, Problem, Settings, State};
 
 pub const STATE: &str = "state.json";
 pub const SETTINGS: &str = "settings.json";
@@ -21,6 +22,9 @@ pub const INSTALLED: &str = "installed.txt";
 
 /// What could not be read is kept under such a name before another is written in its place.
 const ASIDE: &str = "unread-";
+
+/// Under how many such names there may be one.
+const ASIDES: RangeInclusive<u32> = 1..=999;
 
 /// Longer than any of them ever is.
 const MOST: u64 = 64 << 10;
@@ -72,7 +76,7 @@ fn aside(name: &str, number: u32) -> String {
 fn of_aside(name: &str) -> Option<&str> {
     let (number, of) = name.strip_prefix(ASIDE)?.split_once('-')?;
     let n: u32 = number.parse().ok()?;
-    (aside(of, n) == name).then_some(of)
+    (ASIDES.contains(&n) && aside(of, n) == name).then_some(of)
 }
 
 /// What the person has said to it.
@@ -102,7 +106,13 @@ pub struct Run {
     /// None as long as it runs, so that one that was broken off is told.
     pub ended: Option<EndedBy>,
     pub recorded: bool,
-    /// When the person was told of each problem there still is (AS-REQ-114).
+    /// The person had it paused. The state is a file of its own, and this one may be kept when that could not be.
+    #[serde(default)]
+    pub paused: bool,
+    /// What the person has not read yet of how it ended before (AS-REQ-129).
+    #[serde(default)]
+    pub broken: Option<Broken>,
+    /// When the person was told of each problem there still is (AS-REQ-114), without the seconds as well.
     #[serde(default)]
     pub told: Vec<(Problem, i64)>,
 }
@@ -182,6 +192,15 @@ impl Kept {
             settings: read(folder, File::Settings),
             run: read(folder, File::Run),
             installed: mark.exists(),
+        }
+    }
+
+    /// Whether the program did not end as it should the last time, as far as is known.
+    pub fn broke_off(&self) -> bool {
+        match &self.run {
+            Read::Value(run) => run.ended.is_none(),
+            Read::None => false,
+            Read::Unread => true,
         }
     }
 
@@ -298,10 +317,11 @@ fn work(
         waiting.extend(asks.try_iter());
         match waiting.remove(0) {
             Ask::Done(to) => drop(to.send(())),
-            // A later one of the same file has all of this one.
+            // A later one of the same file has all of this one. Whoever waits in between is to find this one kept.
             Ask::Write(job)
                 if waiting
                     .iter()
+                    .take_while(|a| !matches!(a, Ask::Done(_)))
                     .any(|a| matches!(a, Ask::Write(later) if later.file == job.file)) => {}
             Ask::Write(mut job) => {
                 // What is there by now is this program's own, though who asked may not have heard of it yet.
@@ -330,27 +350,32 @@ fn write(folder: &Folder, mark: &std::path::Path, job: &Job) -> io::Result<()> {
     Ok(())
 }
 
-/// Nothing that is there is written over.
+/// Nothing that is there is written over, and nothing gets another name in a folder that this one only leads to.
 fn set_aside(folder: &Folder, name: &str) -> io::Result<()> {
-    let from = folder.path().join(name);
-    let is_there = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
-    if !is_there(&from) {
-        return Ok(());
-    }
-    let free = (1..1000).map(|n| folder.path().join(aside(name, n)));
-    let to = free
-        .into_iter()
-        .find(|to| !is_there(to))
-        .ok_or(ErrorKind::AlreadyExists)?;
     let until = Instant::now() + Duration::from_millis(400);
     loop {
-        match std::fs::rename(&from, &to) {
+        match set_aside_once(folder, name) {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < until => {
                 std::thread::sleep(BETWEEN);
             }
             done => return done,
         }
     }
+}
+
+fn set_aside_once(folder: &Folder, name: &str) -> io::Result<()> {
+    let Some(held) = folder.held()? else {
+        return Ok(());
+    };
+    for n in ASIDES {
+        match held.rename(name, &aside(name, n)) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            // There is nothing to be kept.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            done => return done,
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 /// Reads `f` on another thread, and not longer than that.
@@ -366,7 +391,7 @@ pub fn in_time<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::tests::Temp;
+    use crate::disk::tests::{leads, Temp};
     use crate::disk::Step;
 
     fn job(file: File, number: u64, bytes: &[u8]) -> Job {
@@ -409,6 +434,12 @@ mod tests {
             alive: 60_000,
             ended: Some(EndedBy::Session),
             recorded: true,
+            paused: true,
+            broken: Some(Broken {
+                from: None,
+                to: 60_000,
+                recorded: true,
+            }),
             told: vec![(Problem::NotSaved, 5)],
         };
         keeper.write(Job {
@@ -451,7 +482,74 @@ mod tests {
             let read = Kept::read(&folder, &mark).consent;
             assert_eq!(read, Read::Value(agreed(State::Recording)));
         }
-        assert!(!is_own("unread-01-state.json") && !is_own("unread-1-other.json"));
+        for name in [
+            "unread-01-state.json",
+            "unread-1-other.json",
+            "unread-0-state.json",
+            "unread-1000-settings.json",
+        ] {
+            assert!(!is_own(name), "{name}");
+        }
+        assert!(is_own("unread-999-state.json"));
+    }
+
+    #[test]
+    fn what_was_put_aside_before_stays_however_many_there_are() {
+        let temp = Temp::new();
+        let folder = Folder::new(&temp.0);
+        let of = |n| temp.0.join(aside(STATE, n));
+        for n in ASIDES {
+            std::fs::write(of(n), n.to_string()).unwrap();
+        }
+        std::fs::write(temp.0.join(STATE), "{").unwrap();
+        let done = set_aside(&folder, STATE).unwrap_err();
+        assert_eq!(done.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(temp.0.join(STATE)).unwrap(), b"{");
+        std::fs::remove_file(of(999)).unwrap();
+        set_aside(&folder, STATE).unwrap();
+        assert_eq!(std::fs::read(of(999)).unwrap(), b"{");
+        assert_eq!(std::fs::read(of(1)).unwrap(), b"1");
+        assert!(!of(1000).exists());
+    }
+
+    #[test]
+    fn nothing_is_put_aside_in_another_folder() {
+        let temp = Temp::new();
+        let (other, way) = (temp.0.join("other"), temp.0.join("way"));
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(STATE), "{").unwrap();
+        leads(&way, &other);
+        let job = Job {
+            sets_aside: true,
+            ..job(File::State, 1, b"new")
+        };
+        assert!(write(&Folder::new(&way), &temp.0.join("m"), &job).is_err());
+        assert_eq!(Folder::new(&other).names().unwrap(), [STATE]);
+        assert_eq!(std::fs::read(other.join(STATE)).unwrap(), b"{");
+        std::fs::remove_dir(&way).unwrap();
+    }
+
+    /// Whoever waits for what was asked before finds it kept, whatever else was asked since.
+    #[test]
+    fn what_is_waited_for_is_written_before_the_answer() {
+        let temp = Temp::new();
+        let (to, asks) = channel();
+        let (first, done) = channel();
+        to.send(Ask::Write(job(File::State, 1, b"1"))).unwrap();
+        to.send(Ask::Write(job(File::State, 2, b"2"))).unwrap();
+        to.send(Ask::Done(first)).unwrap();
+        to.send(Ask::Write(job(File::State, 3, b"3"))).unwrap();
+        drop(to);
+        let written = std::cell::RefCell::new(Vec::new());
+        work(
+            &Folder::new(&temp.0),
+            &temp.0.join("m"),
+            &asks,
+            |_, n, _| {
+                written.borrow_mut().push((n, done.try_recv().is_ok()));
+            },
+        );
+        assert_eq!(*written.borrow(), [(2, false), (3, true)]);
     }
 
     #[test]

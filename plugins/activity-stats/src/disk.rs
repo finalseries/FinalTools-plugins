@@ -16,6 +16,7 @@ mod held;
 pub enum Step {
     Read,
     Write,
+    Remove,
     /// To say which files there are. It has no name.
     List,
 }
@@ -26,6 +27,8 @@ type Fault = dyn Fn(Step, &str) -> Option<io::Error> + Send + Sync;
 pub struct Folder {
     path: PathBuf,
     fault: Option<Arc<Fault>>,
+    /// The folder of this program's that this one is in.
+    above: Option<PathBuf>,
     held: Option<Arc<Held>>,
 }
 
@@ -50,6 +53,7 @@ impl Folder {
         Folder {
             path: path.into(),
             fault: None,
+            above: None,
             held: None,
         }
     }
@@ -62,6 +66,7 @@ impl Folder {
         Folder {
             path: path.into(),
             fault: Some(Arc::new(fault)),
+            above: None,
             held: None,
         }
     }
@@ -100,21 +105,32 @@ impl Folder {
 
     fn begin(&self, name: &str, from: &mut dyn Read) -> io::Result<(Staged, File)> {
         self.may(Step::Write, name)?;
-        let to = self.path.join(name);
+        fs::create_dir_all(&self.path)?;
+        let (path, mut file) = self.beside(name)?;
+        // Only now: what this one did not make is not its to remove.
         let staged = Staged {
-            from: self
-                .path
-                .join(format!("{name}.{}.{STAGED}", std::process::id())),
-            to,
+            from: path,
+            to: self.path.join(name),
             put: false,
         };
-        if let Some(folder) = staged.to.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        let mut file = File::create(&staged.from)?;
         io::copy(from, &mut file)?;
         file.flush()?;
         Ok((staged, file))
+    }
+
+    /// A new file to stage a content for `name` in. Nothing that has such a name already is written to: it may be another
+    /// name of a file that is somewhere else.
+    fn beside(&self, name: &str) -> io::Result<(PathBuf, File)> {
+        const TRIES: u32 = 100;
+        for n in 0..TRIES {
+            let number = std::process::id().wrapping_add(n);
+            let path = self.path.join(format!("{name}.{number}.{STAGED}"));
+            match File::create_new(&path) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                file => return Ok((path, file?)),
+            }
+        }
+        Err(ErrorKind::AlreadyExists.into())
     }
 
     /// For what may be lost when the computer loses its power: a busy disk can take longer than there is at the end.
@@ -128,7 +144,7 @@ impl Folder {
 
     /// Removes a file. One that is not there is no mistake.
     pub fn remove(&self, name: &str) -> io::Result<()> {
-        self.may(Step::Write, name)?;
+        self.may(Step::Remove, name)?;
         let path = self.path.join(name);
         let done = match &self.held {
             Some(held) => held.remove(&path, name),
@@ -138,6 +154,13 @@ impl Folder {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+
+    /// Gives a file another name in the same folder. Fails where that name is taken, and unless this is held.
+    pub fn rename(&self, name: &str, to: &str) -> io::Result<()> {
+        self.may(Step::Write, name)?;
+        let held = self.held.as_ref().ok_or(ErrorKind::InvalidInput)?;
+        held.rename(&self.path.join(name), name, to)
     }
 
     /// The names of the files in it, without what was staged. None when there is no such folder.
@@ -176,9 +199,10 @@ impl Folder {
     }
 
     /// The same folder, which stays what it is until this is dropped, and so do those made of it. None when it is not
-    /// there. A way to another folder cannot be held: what is there is not known to be this program's.
+    /// there. A way to another folder cannot be held: what is there is not known to be this program's. Nor can what is in
+    /// one ([`Folder::inner`]).
     pub fn held(&self) -> io::Result<Option<Folder>> {
-        match Held::new(&self.path) {
+        match Held::new(&self.path, self.above.as_deref()) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             held => Ok(Some(Folder {
                 held: Some(Arc::new(held?)),
@@ -197,6 +221,7 @@ impl Folder {
         Folder {
             path: self.path.join(name),
             fault: self.fault.clone(),
+            above: Some(self.path.clone()),
             held: None,
         }
     }
@@ -217,7 +242,7 @@ impl Folder {
     }
 }
 
-/// The `<name>` of `<name>.<number>.tmp`, the only names [`Folder::stage`] makes.
+/// The `<name>` of `<name>.<number>.tmp`, the only names [`Folder::beside`] makes.
 fn staged_for(name: &str) -> Option<&str> {
     let (name, pid) = name
         .strip_suffix(STAGED)?
@@ -312,6 +337,64 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
         folder.stage("a", b"new").unwrap().put().unwrap();
         assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"new".into()));
+    }
+
+    /// A file may have several names: what is written to one of them is in all.
+    #[test]
+    fn what_has_the_name_already_is_not_written_to() {
+        let temp = Temp::new();
+        let (other, folder) = (temp.0.join("other"), Folder::new(temp.0.join("own")));
+        fs::write(&other, "somebody else's").unwrap();
+        fs::create_dir(folder.path()).unwrap();
+        let name = format!("a.{}.tmp", std::process::id());
+        fs::hard_link(&other, folder.path().join(&name)).unwrap();
+        folder.write("a", b"new").unwrap();
+        folder.write_lightly("a", b"newer").unwrap();
+        drop(folder.stage("a", b"none").unwrap());
+        assert_eq!(fs::read(&other).unwrap(), b"somebody else's");
+        assert_eq!(
+            folder.read("a", 9).unwrap(),
+            Content::Bytes(b"newer".into())
+        );
+        assert_eq!(folder.left_over(|_| true).unwrap(), [name]);
+    }
+
+    #[test]
+    fn another_name_is_given_only_where_it_is_free_and_only_here() {
+        let temp = Temp::new();
+        let (path, other) = (temp.0.join("own"), temp.0.join("other"));
+        for folder in [&path, &other] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("a"), "a").unwrap();
+            fs::write(folder.join("b"), "b").unwrap();
+        }
+        let folder = Folder::new(&path);
+        assert!(folder.rename("a", "c").is_err(), "it is not held");
+        let held = folder.held().unwrap().unwrap();
+        let why = |done: io::Result<()>| done.unwrap_err().kind();
+        assert_eq!(why(held.rename("a", "b")), ErrorKind::AlreadyExists);
+        assert_eq!(why(held.rename("none", "c")), ErrorKind::NotFound);
+        assert_eq!(fs::read(path.join("b")).unwrap(), b"b");
+        held.rename("a", "c").unwrap();
+        assert_eq!(held.names().unwrap(), ["b", "c"]);
+        let elsewhere = Folder {
+            path: other.clone(),
+            ..held
+        };
+        assert!(elsewhere.rename("a", "c").is_err());
+        assert!(other.join("a").exists());
+    }
+
+    /// What is in a folder that leads elsewhere is elsewhere, though it is a folder itself.
+    #[test]
+    fn what_is_in_a_way_to_another_folder_is_not_held() {
+        let temp = Temp::new();
+        let (way, other) = (temp.0.join("way"), temp.0.join("other"));
+        fs::create_dir_all(other.join("log")).unwrap();
+        leads(&way, &other);
+        assert!(Folder::new(&way).inner("log").held().is_err());
+        assert!(Folder::new(&other).inner("log").held().unwrap().is_some());
+        fs::remove_dir(&way).unwrap();
     }
 
     #[test]

@@ -46,10 +46,10 @@ impl Render for Shell {
         let top = self.top(window, cx);
         let state = self.state_view(cx).into_any_element();
         let notices = self.notices_view(cx).map(|n| n.into_any_element());
-        let made = self.made_page(cx);
-        let answers = self
-            .welcomes()
-            .then(|| self.welcome_answers(cx).into_any_element());
+        let (made, is_made) = self.made_page(cx);
+        // Nobody is asked about what they cannot read.
+        let answers =
+            (is_made && self.welcomes()).then(|| self.welcome_answers(cx).into_any_element());
         let above: Vec<_> = [Some(state), notices].into_iter().flatten().collect();
         let rest: Vec<_> = match self.is_low {
             true => vec![self.page_view(above, made, answers, cx)],
@@ -382,19 +382,20 @@ impl Shell {
     }
 
     /// The page, or that it cannot be shown: what breaks one leaves the others and the recording alone (AS-REQ-128).
-    fn made_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// And whether it is the page.
+    fn made_page(&mut self, cx: &mut Context<Self>) -> (AnyElement, bool) {
         let page = self.page;
         if !self.broken.contains(&page) {
             let seen = self.controls.borrow().count();
             match catch_unwind(AssertUnwindSafe(|| self.make(page, cx))) {
-                Ok(made) => return made,
+                Ok(made) => return (made, true),
                 Err(_) => {
                     self.controls.get_mut().forget_after(seen);
                     self.broke(page);
                 }
             }
         }
-        self.failed_view(page, cx)
+        (self.failed_view(page, cx), false)
     }
 
     /// With what is scrolled together with it in a low window.
