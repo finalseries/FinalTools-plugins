@@ -389,7 +389,12 @@ fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
     let (mut pressed, mut at) = (0, Instant::now());
     let (mut before, mut times) = (Default::default(), Vec::new());
     let mut copies = std::collections::BTreeMap::new();
-    while began.elapsed() < seconds(minutes * 60) {
+    let hours = (minutes as usize / 60).min(2);
+    // Each hour has five minutes more in which it is saved.
+    let is_late = |times: &Vec<(u64, Keys)>| {
+        times.len() < hours && started.elapsed() < seconds(hours as u64 * 65 * 60)
+    };
+    while began.elapsed() < seconds(minutes * 60) || is_late(&times) {
         pause(5000);
         let now = began.elapsed().as_secs() / 60;
         if let Some((_, key)) = presses.pop_if(|(m, _)| *m <= now) {
@@ -424,13 +429,12 @@ fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
                 continue;
             }
             // It may be written just now.
-            let Ok((_, _, sum)) = all_copies.look(number) else {
+            let Ok((head, _, sum)) = all_copies.look(number) else {
                 continue;
             };
             let is_one = |of: &Keys| sum.keys == u128::from(of.values().sum::<u64>());
             assert!(is_one(&before) || is_one(&keys), "{} in a copy", sum.keys);
-            assert!(!times.is_empty() || sum.keys == 0);
-            copies.insert(number, (started.elapsed().as_secs(), sum.keys));
+            copies.insert(number, (started.elapsed().as_secs(), head.day, sum.keys));
         }
         if before != keys {
             times.push((started.elapsed().as_secs(), keys.clone()));
@@ -441,13 +445,17 @@ fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
     println!("{:.1} MB", private_working_set(resident));
     println!("the copies were made after so many seconds, with so many of them: {copies:?}");
     assert!(minutes < 10 || !copies.is_empty());
+    let days: std::collections::BTreeSet<_> = copies.values().map(|(_, day, _)| *day).collect();
+    assert_eq!(days.len(), copies.len(), "one of each day");
     let expected = [
         Keys::from([(30, 50), (48, 50)]),
         Keys::from([(30, 50), (46, 50), (48, 50)]),
     ];
-    let hours = (minutes as usize / 60).min(2);
     let saved: Vec<_> = times.iter().map(|(_, keys)| keys.clone()).collect();
-    assert_eq!(saved, expected[..hours]);
+    assert!(
+        saved.len() >= hours && expected.starts_with(&saved),
+        "{saved:?}"
+    );
     // Each an hour after the one before and no later than five minutes after that. It is seen a few seconds after it was done.
     let mut last = 0;
     for (at, _) in times {

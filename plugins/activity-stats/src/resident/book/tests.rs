@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::disk::tests::Temp;
 use crate::disk::Step;
-use crate::stats::day::{Keys, Totals};
+use crate::stats::day::{Counts, Keys, Program, Totals};
 use crate::stats::place::tests::as_earlier;
 use crate::stats::place::{COPIES, LOCK, STATS};
 use crate::stats::set;
@@ -602,14 +602,90 @@ fn what_is_put_back_before_the_first_save_is_gone_on_with() {
         std::fs::rename(old.path(STATS), trial.path(STATS)).unwrap();
         let before = trial.files(STATS);
         trial.passes(MINUTE);
-        if damaged {
-            assert_eq!(trial.problems(), [Problem::StatsDamaged]);
-            assert_eq!(trial.files(STATS), before);
-        } else {
+        if !damaged {
             assert_eq!(trial.problems(), []);
             assert_eq!(trial.there_of(Count::Keys), 4);
+            assert!(!trial.path("kept-1").exists());
+            continue;
         }
-        assert!(!trial.path("kept-1").exists());
+        assert_eq!(trial.problems(), [Problem::StatsDamaged]);
+        assert_eq!(trial.files(STATS), before);
+        // What was counted before that is not lost without a word, and nothing is counted any more.
+        trial.presses();
+        trial.passes(5 * MINUTE);
+        assert_eq!(trial.stats().unsaved, Some(START));
+        let Some(Say::Finished(Some((from, _)))) = trial.hear(Ask::Finish) else {
+            panic!("it is not saved");
+        };
+        assert_eq!(from, START);
+        assert_eq!(trial.files(STATS), before);
+        trial.hear(Ask::Choose(None));
+        trial.passes(MINUTE);
+        assert_eq!(trial.files("kept-1"), before);
+        assert_eq!(trial.there_of(Count::Keys), 1);
+        assert_eq!(trial.hear(Ask::Finish), Some(Say::Finished(None)));
+        let recorded = trial.there().unwrap().recent[&TODAY].clone();
+        let recorded = recorded.of(Of::Recorded).ranges();
+        assert!(recorded.len() == 2, "not while nothing was: {recorded:?}");
+    }
+}
+
+/// What was counted before it was known what there is has the numbers of no content, and gets those of the one it goes to.
+#[test]
+fn what_waited_gets_the_numbers_of_what_is_there() {
+    let of = |id, path: &str, trial: &Trial| {
+        let when = When::of(trial.time.now().clocks.shown, |at| at).unwrap();
+        let mut counts = Counts::default();
+        counts.more(Count::Keys, 1);
+        let mut news = News::default();
+        let day = news.days.entry(when.day).or_default();
+        day.programs.insert(id, counts);
+        let program = Program {
+            name: path.into(),
+            ..Program::default()
+        };
+        news.names.programs.insert(id, program);
+        Ask::News(Box::new(news))
+    };
+    for damaged in [false, true] {
+        let mut trial = Trial::filled();
+        trial.hear(of(3, "a", &trial));
+        trial.hear(Ask::Finish);
+        let good = trial.files(STATS);
+        if damaged {
+            trial.damages();
+        }
+        let other = {
+            trial.book = None;
+            Place::new(trial.folder()).unwrap().unwrap()
+        };
+        trial.starts(true);
+        trial.hear(Ask::Records(true));
+        trial.hear(of(3, "b", &trial));
+        trial.hear(of(5, "a", &trial));
+        drop(other);
+        trial.passes(MINUTE);
+        if damaged {
+            assert_eq!(trial.problems(), [Problem::StatsDamaged]);
+            for (name, bytes) in good {
+                std::fs::write(trial.path(STATS).join(name), bytes).unwrap();
+            }
+            trial.passes(2 * REOPEN);
+        }
+        assert_eq!(trial.problems(), []);
+        let there = trial.there().unwrap();
+        let counts = &there.recent[&TODAY].programs;
+        let all: Vec<_> = there.names.programs.iter().collect();
+        let all: Vec<_> = all
+            .iter()
+            .map(|(id, p)| {
+                (
+                    p.name.to_str().unwrap().to_owned(),
+                    counts[id].get(Count::Keys),
+                )
+            })
+            .collect();
+        assert_eq!(all, [("a".to_owned(), 2), ("b".to_owned(), 1)]);
     }
 }
 

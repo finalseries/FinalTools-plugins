@@ -368,21 +368,24 @@ impl<T: Time> Book<T> {
     }
 
     fn bad(&mut self, problem: Problem) {
-        // Nothing is recorded before the person has said what is to become of it (AS-REQ-218).
-        self.drops();
-        self.choice = None;
+        // Nothing more is recorded before the person has said what is to become of it (AS-REQ-218). What was counted until now
+        // stays here for what there is then.
+        self.renumbers(&Names::default());
+        (self.fails, self.choice) = (None, None);
         if matches!(problem, Problem::StatsDamaged | Problem::StatsMissing) {
             self.offers();
         }
         self.is = Is::Bad(problem, self.on() + REOPEN);
     }
 
-    /// Nothing waits to be saved any more.
-    fn drops(&mut self) {
-        self.news = News::default();
-        self.known.clear();
-        (self.since, self.since_keys, self.dirty) = (None, None, None);
-        self.fails = None;
+    /// What waits has the numbers of the content there was until now, and gets those of another one.
+    fn renumbers(&mut self, to: &Names) {
+        let none = Names::default();
+        let from = match &self.is {
+            Is::Open(before) => before.names(),
+            _ => &none,
+        };
+        self.news.rebase(from, to);
     }
 
     fn open(&mut self) {
@@ -434,6 +437,7 @@ impl<T: Time> Book<T> {
                 return self.bad(Problem::StatsNotConverted);
             }
         }
+        self.renumbers(set.names());
         let meta = set.meta();
         self.watch
             .get_or_insert_with(|| Watch::new(now, meta.saved, meta.doubt));
@@ -493,10 +497,6 @@ impl<T: Time> Book<T> {
         let doubt = self.watch.as_ref().and_then(|w| w.doubt(now));
         match place.replace(copy, |meta| meta.doubt = doubt) {
             Ok((set, kept)) => {
-                // What was counted since is for the numbers of the one that was there.
-                if let Is::Open(before) = &self.is {
-                    self.news.rebase(before.names(), set.names());
-                }
                 self.kept = kept;
                 (self.fails, self.looked) = (None, now.on);
                 self.takes(set);
@@ -604,8 +604,6 @@ impl<T: Time> Book<T> {
         match place.open() {
             Found::Nothing => {}
             Found::Set(set) => {
-                self.news.rebase(&Names::default(), set.names());
-                self.known.clear();
                 // What was saved then says more of what time it can be, if nothing is known to be wrong.
                 self.watch = self.watch.take().filter(Watch::is_doubtful);
                 self.takes(set);
@@ -688,7 +686,7 @@ impl<T: Time> Book<T> {
     /// Saves all of it. From when to when something is not saved, if that is so.
     pub fn finish(&mut self, at: Times) -> Option<Span> {
         self.looks_at_the_clock(at, true);
-        if self.save(true) || self.is_bad() {
+        if self.save(true) {
             return None;
         }
         // The clock may have been set back since.
@@ -712,7 +710,9 @@ impl<T: Time> Book<T> {
         let fails = self.fails.as_ref();
         // Another program may have had it only for a moment.
         let is_told = |f: &&Fails| f.why != Failure::Busy || self.on() >= f.since + PATIENCE;
-        let waits = self.fails.is_some() || self.changed || matches!(self.is, Is::Waits { .. });
+        let waits = self.fails.is_some()
+            || self.changed
+            || matches!(self.is, Is::Waits { .. } | Is::Bad(..));
         let unsaved = self.since().any.filter(|_| waits).map(floor);
         if unsaved.is_some() && fails.filter(is_told).is_some() {
             problems.push(Problem::StatsNotSaved);
