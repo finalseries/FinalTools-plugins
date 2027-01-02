@@ -196,10 +196,7 @@ fn finish(
         width,
         height,
         small,
-        control: level.map(|level| Control {
-            kind: level.kind,
-            name: level.name.chars().take(NAME).collect(),
-        }),
+        control: level.map(Level::control),
         program: window.and_then(Window::program).unwrap_or_default(),
         title: window.map(Window::title).unwrap_or_default(),
         texts,
@@ -401,6 +398,15 @@ impl Level {
             ..Level::default()
         }
     }
+
+    /// What is told of it. What a program calls a box for a password could be anything.
+    fn control(self) -> Control {
+        let name = if self.secret { "" } else { &self.name };
+        Control {
+            kind: self.kind,
+            name: name.chars().take(NAME).collect(),
+        }
+    }
 }
 
 struct Own(HWND);
@@ -540,7 +546,7 @@ impl<'a> Over<'a> {
                             return Some(Chosen::Area(place));
                         }
                         // That was nothing: it goes on.
-                        self.moves(x, y);
+                        self.goes(x, y);
                         self.show();
                     } else {
                         self.pressed = Some(Instant::now());
@@ -551,7 +557,7 @@ impl<'a> Over<'a> {
                     self.aim.from.take()?;
                     // SAFETY: taken above.
                     let _ = unsafe { ReleaseCapture() };
-                    self.moves(self.aim.x, self.aim.y);
+                    self.goes(self.aim.x, self.aim.y);
                     self.show();
                 }
                 WM_MOUSEWHEEL if self.aim.from.is_none() && self.pressed.is_none() => {
@@ -576,6 +582,8 @@ impl<'a> Over<'a> {
                 };
                 drop(asked);
                 if is_heard || pressed.elapsed() > WAIT {
+                    // It may have come while the button was down, or be told of only after this.
+                    self.hears();
                     if let (Some(window), Some(lit)) = (self.aim.window, self.aim.lit()) {
                         return Some(Chosen::Level(window, lit.clone()));
                     }
@@ -593,6 +601,11 @@ impl<'a> Over<'a> {
         if (self.aim.x, self.aim.y) == (x, y) && self.aim.from.is_none() {
             return;
         }
+        self.goes(x, y);
+    }
+
+    /// Also to where it is already, once what was dragged is over: what is there was not looked for meanwhile.
+    fn goes(&mut self, x: i32, y: i32) {
         // SAFETY: only asks, and says how much room there is.
         unsafe {
             let screen = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
@@ -1007,6 +1020,9 @@ mod tests {
             assert_eq!(label(&one), "30 × 20");
             (one.secret, one.name) = (true, "hunter2".into());
             assert!(!label(&one).contains("hunter2"));
+            assert_eq!(one.clone().control().name, "");
+            one.secret = false;
+            assert_eq!(one.control().name, "hunter2");
         });
     }
 }

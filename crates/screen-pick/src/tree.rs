@@ -14,15 +14,15 @@ pub struct Rect {
 
 impl Rect {
     pub fn width(&self) -> i32 {
-        self.right - self.left
+        self.right.saturating_sub(self.left)
     }
 
     pub fn height(&self) -> i32 {
-        self.bottom - self.top
+        self.bottom.saturating_sub(self.top)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.width() <= 0 || self.height() <= 0
+        self.right <= self.left || self.bottom <= self.top
     }
 
     pub fn area(&self) -> i64 {
@@ -338,6 +338,15 @@ mod tests {
         let levels = tree.at(601, 101, || true).unwrap();
         assert_eq!(names(&tree, &levels), ["window", "right", "button"]);
         assert_eq!(tree.source().asked.len(), 4);
+    }
+
+    /// A program may say anything.
+    #[test]
+    fn a_place_that_is_none_is_empty() {
+        let odd = facts(100, 100, i32::MIN, 200, "").rect;
+        assert!(odd.is_empty() && odd.area() == 0);
+        let all = facts(i32::MIN, 0, i32::MAX, 1, "").rect;
+        assert!(!all.is_empty() && all.area() > 0);
     }
 
     #[test]

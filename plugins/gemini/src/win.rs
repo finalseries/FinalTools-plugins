@@ -196,6 +196,9 @@ pub fn installed(who: Who) -> bool {
 
 /// Whether an app opens addresses that begin so.
 fn opens(scheme: PCWSTR) -> bool {
+    // Windows uses COM for it. Without its own, this would use that of any other thread, and crash where that one ends with
+    // it in the middle. A thread that has another kind has its own.
+    let _com = Com::new();
     let mut length = 0;
     // SAFETY: only the length of the app's name is asked for.
     let found = unsafe {

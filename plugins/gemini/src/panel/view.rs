@@ -199,7 +199,7 @@ impl Panel {
         self.others_part(&mut children);
         // What is always there comes after what is there for now, in the same order.
         if !self.setting && !app {
-            let some = self.outward().is_some();
+            let some = self.outward(&self.text).is_some();
             let out = trf!("拿到 {} 里问", "Ask in the {}", self.place(self.who()));
             actions.push(action("out", &out, "ctrl+e", some));
         }
@@ -911,7 +911,9 @@ impl Panel {
                 self.asking_part(asking, children);
             }
             if turn.cut || shown.cut {
-                let again = self.again().is_some() || turn.question == self.text.trim();
+                // Typed once more, one about a picture is another question.
+                let typed = !turn.pictured && turn.question == self.text.trim();
+                let again = self.again().is_some() || typed;
                 let note = if turn.cut && i == last && again {
                     tr!(
                         "没有写完就停了；再按一次 Enter 重新问。",

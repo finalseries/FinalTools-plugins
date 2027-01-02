@@ -2666,6 +2666,46 @@ fn a_talk_about_a_picture_is_not_taken_elsewhere_without_it() {
     assert!(!can(&panel, "out"));
     write(&mut panel, "Why is the sky blue?");
     assert!(can(&panel, "out"));
+
+    // The host is told of it, though one question only takes the place of another.
+    let mut told = |text: &str| {
+        write(&mut panel, text);
+        let tree = sent()
+            .into_iter()
+            .rev()
+            .find_map(|(message, _)| match message {
+                FromPlugin::Ui { tree } => Some(tree),
+                _ => None,
+            });
+        tree.map(|tree| tree.acts("do", "out"))
+    };
+    assert_eq!(told("What is this?"), Some(false));
+    assert_eq!(told("What is that?"), Some(true));
+    assert_eq!(told("What is that there?"), None);
+}
+
+#[test]
+fn a_question_whose_picture_is_gone_is_not_asked_again_without_it() {
+    let desk = answering();
+    let mut panel = open(&desk, Some(&Kept::new(Who::Claude)));
+    point(&mut panel, &desk);
+    enter(&mut panel, "");
+    act(&mut panel, "stop");
+    assert!(can(&panel, "ask"));
+    // As it is once it was kept.
+    panel.talk_mut().failed.as_mut().unwrap().shot = None;
+    assert!(!can(&panel, "ask"));
+    enter(&mut panel, "");
+    assert!(panel.talk().asking.is_none());
+
+    point(&mut panel, &desk);
+    enter(&mut panel, "");
+    let number = desk.runs().number;
+    panel.told(number, Told::Words("A".into()));
+    act(&mut panel, "stop");
+    assert!(can(&panel, "ask") && reads(&panel, "cut.0").contains("Enter"));
+    panel.talk_mut().turns[0].shot = None;
+    assert!(!can(&panel, "ask") && !reads(&panel, "cut.0").contains("Enter"));
 }
 
 #[test]
@@ -2739,4 +2779,10 @@ fn with_a_key_the_latest_pictures_go_along_again() {
         panel.hear(ToPlugin::Http { request, outcome }, &answer);
     }
     assert_eq!(panel.talk().turns.len(), PICTURES + 2);
+
+    // The one that is asked anew takes no room twice.
+    panel.talk_mut().turns.last_mut().unwrap().cut = true;
+    enter(&mut panel, "");
+    let (.., body) = asked().remove(0);
+    assert_eq!(body.to_string().matches("Zm9vYg==").count(), PICTURES);
 }

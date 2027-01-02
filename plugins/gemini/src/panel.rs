@@ -235,11 +235,12 @@ impl Talk {
         &self.turns[..self.turns.len() - again]
     }
 
-    /// Lets the oldest pictures go where there are too many, `shot` being the next.
-    fn make_room(&mut self, shot: Option<&Shot>) {
+    /// Lets the oldest pictures go where there are too many for `question` to go along with all that was said before it.
+    fn make_room(&mut self, question: &Asked) {
+        let (before, shot) = (self.before(question).len(), question.shot.as_deref());
         let size = |shot: Option<&Shot>| shot.map_or(0, |shot| shot.coded().len());
         let (mut count, mut long) = (usize::from(shot.is_some()), size(shot));
-        for turn in self.turns.iter_mut().rev() {
+        for turn in self.turns[..before].iter_mut().rev() {
             count += usize::from(turn.shot.is_some());
             long += size(turn.shot.as_deref());
             if count > PICTURES || long > PICTURED {
@@ -789,6 +790,7 @@ impl Panel {
             && !talk.news
             && !self.text.trim().is_empty()
             && !text.trim().is_empty()
+            && self.outward(&self.text).is_some() == self.outward(text).is_some()
     }
 
     fn write(&mut self, text: String) {
@@ -1077,13 +1079,16 @@ impl Panel {
         {
             return None;
         }
-        if talk.failed.is_some() {
-            return talk.failed.clone();
-        }
-        let model = self.model(self.who());
-        let last = talk.turns.last()?;
-        let another = talk.another && last.model != model;
-        (last.cut || another).then(|| Asked::of(last))
+        let asked = if talk.failed.is_some() {
+            talk.failed.clone()
+        } else {
+            let model = self.model(self.who());
+            let last = talk.turns.last()?;
+            let another = talk.another && last.model != model;
+            (last.cut || another).then(|| Asked::of(last))
+        };
+        // Without its picture, which is not kept, it would be about nothing.
+        asked.filter(|a| !a.pictured || a.shot.is_some())
     }
 
     /// Keeps the talk with `who` as it is now, with what there is of an answer, or the question that has none.
@@ -1303,23 +1308,24 @@ impl Panel {
         paid.or(all.first()).copied()
     }
 
-    /// The question that would be taken to the app or the page: not one about what they cannot be shown.
-    fn outward(&self) -> Option<String> {
+    /// The question that would be taken to the app or the page with `text` in the input box: not one about what they cannot
+    /// be shown.
+    fn outward<'a>(&'a self, text: &'a str) -> Option<&'a str> {
         if self.shot.is_some() {
             return None;
         }
-        let text = self.text.trim();
+        let text = text.trim();
         let talk = self.talk();
         let last = talk.asking.as_ref().map(|a| &a.question);
-        let last = last.or(talk.failed.as_ref()).cloned();
-        let last = last.or(talk.turns.last().map(Asked::of));
+        let last = last.or(talk.failed.as_ref());
+        let last = last.map(|a| (a.text.as_str(), a.pictured));
+        let turn = talk.turns.last();
+        let last = last.or(turn.map(|t| (t.question.as_str(), t.pictured)));
         // An earlier FinalTools leaves what was asked in the box.
-        let typed = last.as_ref().is_none_or(|last| last.text != text);
-        if typed && !text.is_empty() {
-            return Some(text.into());
+        if !text.is_empty() && last.is_none_or(|(last, _)| last != text) {
+            return Some(text);
         }
-        let last = last?;
-        (!last.pictured).then_some(last.text)
+        last.filter(|(_, pictured)| !pictured).map(|(last, _)| last)
     }
 
     /// What is asked where `text` is sent.
@@ -1333,7 +1339,7 @@ impl Panel {
 
     /// Takes a question to the app or the page of the one that is chosen, which goes on being asked as it is.
     fn send_out(&mut self) -> Option<Question> {
-        let text = self.outward()?;
+        let text = self.outward(&self.text)?.to_string();
         if self.is_key(&text) {
             return None;
         }
@@ -1458,7 +1464,7 @@ impl Panel {
             return;
         }
         let talk = self.talk_mut();
-        talk.make_room(question.shot.as_deref());
+        talk.make_room(&question);
         talk.trouble = Spoken::default();
         talk.lost = Spoken::default();
         talk.failed = None;
