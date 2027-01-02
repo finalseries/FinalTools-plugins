@@ -135,6 +135,8 @@ pub struct Engine {
     strips: Option<Remote>,
     /// What the page of the settings shows, while it is looked at.
     sheet: Arc<Mutex<Option<Sheet>>>,
+    /// An external source action is running; ignore further clicks until it ends.
+    busy: Arc<AtomicBool>,
     /// The number of the last record that FinalTools was given.
     latest: Arc<AtomicU32>,
     /// The connection that is on its way out. It may save something yet.
@@ -150,8 +152,6 @@ struct Sheet {
     python: String,
     /// Last action status message shown on the settings page.
     status: Option<(bool, String)>,
-    /// An external source action is running; ignore further clicks until it ends.
-    busy: bool,
     /// The hotkeys that another program has.
     taken: Vec<Press>,
     /// Whether the host keeps records.
@@ -307,6 +307,7 @@ impl Engine {
             away,
             strips: None,
             sheet: Arc::default(),
+            busy: Arc::default(),
             latest: Arc::default(),
             leaving: None,
         }
@@ -388,7 +389,6 @@ impl Engine {
             externals,
             python,
             status: None,
-            busy: false,
             taken,
             keeps,
             remote,
@@ -493,37 +493,34 @@ impl Engine {
             }
             return Ok(());
         } else if let Some(action_id) = id.strip_prefix(page::EXT_ACTION_PREFIX) {
-            let target = {
-                let mut guard = lock(&self.sheet);
-                let Some(sheet) = guard.as_mut() else {
+            let (source_id, label, terminal) = {
+                let guard = lock(&self.sheet);
+                let Some(sheet) = guard.as_ref() else {
                     return Ok(());
                 };
-                if sheet.busy {
-                    return Ok(());
-                }
                 let Some(active) = sheet.active_ext() else {
                     return Ok(());
                 };
                 let Some(action) = active.actions.iter().find(|a| a.id == action_id) else {
                     return Ok(());
                 };
-                let target = (
+                (
                     active.id.clone(),
                     action.display_label().to_string(),
                     action.terminal,
-                );
-                sheet.busy = true;
-                target
+                )
             };
-            let (source_id, label, terminal) = target;
+            if self.busy.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
             if terminal {
                 let (wrong, text) =
                     match ext::run_action(self.store.folder(), Some(&source_id), action_id) {
                         Ok(msg) => (false, msg),
                         Err(err) => (true, err),
                     };
+                self.busy.store(false, Ordering::Release);
                 if let Some(sheet) = &mut *lock(&self.sheet) {
-                    sheet.busy = false;
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
@@ -537,6 +534,7 @@ impl Engine {
                 sheet.tell();
             }
             let sheet = self.sheet.clone();
+            let busy = self.busy.clone();
             let folder = self.store.folder().to_path_buf();
             let action_id = action_id.to_string();
             std::thread::spawn(move || {
@@ -544,8 +542,8 @@ impl Engine {
                     Ok(msg) => (false, msg),
                     Err(err) => (true, err),
                 };
+                busy.store(false, Ordering::Release);
                 if let Some(sheet) = &mut *lock(&sheet) {
-                    sheet.busy = false;
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
@@ -1026,6 +1024,28 @@ mod tests {
         assert_eq!(roon.set("lyrics", &Value::On(true)), Ok(()));
         assert!(records().is_empty());
         assert_eq!(newest(&roon.store, Kept::default()), kept);
+    }
+
+    #[test]
+    fn an_action_still_running_after_settings_reopen_is_ignored() {
+        let folder = Folder::new();
+        let source = folder.0.join("sources").join("demo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("source.json"),
+            r#"{"name":"Demo","command":["cmd"],"actions":[{"id":"check","label":"Check","mode":"check"}]}"#,
+        )
+        .unwrap();
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
+        roon.settings_opened(None, Host::default().remote());
+        assert!(!roon.busy.swap(true, Ordering::AcqRel));
+        roon.settings_closed();
+        roon.settings_opened(None, Host::default().remote());
+        assert_eq!(roon.set("ext.action.check", &Value::Pressed), Ok(()));
+        assert!(
+            roon.busy.load(Ordering::Acquire),
+            "reopening settings must not clear a running action"
+        );
     }
 
     #[test]
