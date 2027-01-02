@@ -12,6 +12,8 @@ games themselves are not in this repository; these may be shown, and go into one
     FT_STORE=1 FT_DECK=<new folder>/appdata FT_LOOK=<folder> cargo test -p retro --lib -- --ignored pictures
     python tools/shots/retro.py store <that folder>
 
+In English (`<name>-en.png`): `FT_PLUGIN_LANGUAGE=en` for the last two of these.
+
 Needs Pillow, Chrome or Edge, and Windows' own fonts.
 """
 import math
@@ -24,6 +26,8 @@ import sys
 import tempfile
 
 from PIL import Image, ImageDraw
+
+from window import language
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GAMES = ["Skyland.gba", "Tobu Tobu Girl.gb", "Tobu Tobu Girl Deluxe.gbc", "Shock Lobster.gb", "Libbet and the Magic Floor.gb"]
@@ -175,7 +179,8 @@ def deck(into, games, systems):
 
 def store(look):
     """The window of FinalTools, and what it stands on, are as in the pictures of the other plug-ins."""
-    frame = Image.open(os.path.join(ROOT, "tools", "shots", "samples", "retro-frame.png")).convert("RGB")
+    end = "-en.png" if language() == "en" else ".png"
+    frame = Image.open(os.path.join(ROOT, "tools", "shots", "samples", "retro-frame" + end)).convert("RGB")
     ground = Image.open(os.path.join(ROOT, "plugins", "currency", "store", "common.png")).convert("RGB")
     left, top, head = 105, 40, 72
     mask = Image.new("L", (frame.width * 4, frame.height * 4), 0)
@@ -187,7 +192,7 @@ def store(look):
         window.paste(panel, (0, head))
         shot = ground.copy()
         shot.paste(window, (left, top), mask)
-        into = os.path.join(ROOT, "plugins", "retro", "store", name + ".png")
+        into = os.path.join(ROOT, "plugins", "retro", "store", name + end)
         os.makedirs(os.path.dirname(into), exist_ok=True)
         shot.save(into, optimize=True)
         print(into, os.path.getsize(into))

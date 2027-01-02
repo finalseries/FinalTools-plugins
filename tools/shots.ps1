@@ -2,11 +2,11 @@
 # contents, and FinalTools' own window draws them. A window comes up in a corner of the screen for about three seconds each,
 # over everything else and without the focus; only that part of the screen is read.
 #
-#   tools\shots.ps1 -FinalTools <a FinalTools checkout> [-Only <plug-in>] [-Look light|dark]
-#   tools\shots.ps1 -PanelsOnly [-Only <plug-in>]
+#   tools\shots.ps1 -FinalTools <a FinalTools checkout> [-Only <plug-in>] [-Look light|dark] [-Language zh|en]
+#   tools\shots.ps1 -PanelsOnly [-Only <plug-in>] [-Language zh|en]
 #
-# They end up in target\shots\<plug-in>-<name>.png (use -- before a hyphenated name).
-# The ones that are to be in the store go to plugins\<plug-in>\store\<name>.png
+# They end up in target\shots\<plug-in>-<name>.png (use -- before a hyphenated name), the English ones in target\shots\en.
+# The ones that are to be in the store go to plugins\<plug-in>\store\<name>.png, or <name>-en.png,
 # by hand, once they were looked at.
 [CmdletBinding(DefaultParameterSetName = 'Capture')]
 param(
@@ -14,7 +14,8 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Panels')][switch]$PanelsOnly,
     [string]$Only = '*',
     [Parameter(ParameterSetName = 'Capture')]
-    [ValidateSet('light', 'dark')][string]$Look = 'light'
+    [ValidateSet('light', 'dark')][string]$Look = 'light',
+    [ValidateSet('zh', 'en')][string]$Language = 'zh'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -25,6 +26,7 @@ if ($PanelsOnly) {
     $FinalTools = (Resolve-Path -LiteralPath $FinalTools).ProviderPath
     $out = Join-Path $root 'target\shots'
 }
+if ($Language -ne 'zh') { $out = Join-Path $out $Language }
 New-Item -ItemType Directory -Force $out | Out-Null
 
 $ids = @(Get-ChildItem -LiteralPath (Join-Path $root 'plugins') -Directory -Filter $Only | ForEach-Object Name)
@@ -51,9 +53,11 @@ $folders = foreach ($id in $ids) {
     $folder.FullName
 }
 $previous = $env:FT_STORE_SHOTS
+$spoken = $env:FT_PLUGIN_LANGUAGE
 Push-Location -LiteralPath $root
 try {
     $env:FT_STORE_SHOTS = $out
+    $env:FT_PLUGIN_LANGUAGE = $Language
     cargo test --locked --lib @($ids | ForEach-Object { '-p'; $_ }) -- --ignored store_shots
     if ($LASTEXITCODE) { throw 'the panels were not written' }
     if ($PanelsOnly) {
@@ -67,6 +71,7 @@ try {
     if ($LASTEXITCODE) { throw 'the gallery was not built' }
 } finally {
     $env:FT_STORE_SHOTS = $previous
+    $env:FT_PLUGIN_LANGUAGE = $spoken
     Pop-Location
 }
 $gallery = Join-Path $FinalTools 'target\debug\examples\glass_gallery.exe'
@@ -107,7 +112,7 @@ foreach ($panel in Get-ChildItem -LiteralPath $folders -File -Filter 'panel-*.js
     $icon = Join-Path $root "plugins\$($panel.Directory.Name)\icon.png"
     $icon = if (Test-Path -LiteralPath $icon -PathType Leaf) { "`"icon=$icon`" " }
     try {
-        $run = Start-Process $gallery "shown $Look `"tree=$($panel.FullName)`" ${icon}20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
+        $run = Start-Process $gallery "shown $Look $(if ($Language -eq 'en') { 'en ' })`"tree=$($panel.FullName)`" ${icon}20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
         # It says where it is once it is there; the window then takes a moment to come up.
         for ($t = 0; $t -lt 100 -and !(Get-Content -LiteralPath $said); $t++) { Start-Sleep -Milliseconds 100 }
         $at = @((Get-Content -LiteralPath $said -First 1) -split ' ' | ForEach-Object { [int]$_ })

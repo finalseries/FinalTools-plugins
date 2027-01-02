@@ -12,6 +12,7 @@ import os
 from PIL import Image, ImageDraw, ImageFilter
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
+# How large all is drawn before it is made smaller. `preview.py` needs more, and sets it.
 BIG = 1280
 
 
@@ -55,11 +56,11 @@ def pier() -> Image.Image:
     for step in range(9):
         y, wide = 0.612 + step * 0.019, 0.075 - step * 0.004 * (1 + step % 2)
         draw.rounded_rectangle(
-            [(0.72 - wide) * BIG, y * BIG, (0.72 + wide) * BIG, (y + 0.006) * BIG], radius=4, fill="#cdbfe6"
+            [(0.72 - wide) * BIG, y * BIG, (0.72 + wide) * BIG, (y + 0.006) * BIG], radius=BIG // 320, fill="#cdbfe6"
         )
     light = Image.new("L", p.size, 0)
     ImageDraw.Draw(light).polygon([(0.235 * BIG, 0.363 * BIG), (BIG, 0.2 * BIG), (BIG, 0.33 * BIG)], fill=70)
-    p.paste("#ffe9b0", (0, 0), light.filter(ImageFilter.GaussianBlur(10)))
+    p.paste("#ffe9b0", (0, 0), light.filter(ImageFilter.GaussianBlur(BIG // 128)))
     draw.polygon([(v * BIG, w * BIG) for v, w in [(0.205, 0.39), (0.265, 0.39), (0.285, 0.64), (0.185, 0.64)]], fill="#f1e6dc")
     draw.polygon([(v * BIG, w * BIG) for v, w in [(0.199, 0.46), (0.271, 0.46), (0.277, 0.53), (0.193, 0.53)]], fill="#d8604f")
     draw.rectangle([0.212 * BIG, 0.34 * BIG, 0.258 * BIG, 0.39 * BIG], fill="#ffe9b0")
@@ -166,8 +167,13 @@ def speaker() -> Image.Image:
     return p
 
 
-for number, cover in enumerate([night, dawn, rings, paper], 1):
-    cover().resize((360, 360), Image.LANCZOS).save(os.path.join(HERE, f"cover-{number}.jpg"), quality=90)
-pier().resize((960, 540), Image.LANCZOS).save(os.path.join(HERE, "cover-wide.jpg"), quality=88)
-for name in [music, web, compass, talk, game, speaker]:
-    name().resize((64, 64), Image.LANCZOS).save(os.path.join(HERE, f"app-{name.__name__}.png"), optimize=True)
+def main() -> None:
+    for number, cover in enumerate([night, dawn, rings, paper], 1):
+        cover().resize((360, 360), Image.LANCZOS).save(os.path.join(HERE, f"cover-{number}.jpg"), quality=90)
+    pier().resize((960, 540), Image.LANCZOS).save(os.path.join(HERE, "cover-wide.jpg"), quality=88)
+    for name in [music, web, compass, talk, game, speaker]:
+        name().resize((64, 64), Image.LANCZOS).save(os.path.join(HERE, f"app-{name.__name__}.png"), optimize=True)
+
+
+if __name__ == "__main__":
+    main()

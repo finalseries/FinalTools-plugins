@@ -4,6 +4,8 @@ window of files that is drawn here from `samples/`, or over nothing, so that nob
     cargo run --release -p drag-ring --example looks -- <folder>
     python tools/shots/ring.py <folder>
 
+In English (`<name>-en.png`): `FT_PLUGIN_LANGUAGE=en` for both of these.
+
 And the one of the windows that ask, from what the test `ask::look::pictures` of 格式转换 wrote into FT_LOOK:
 
     python tools/shots/ring.py --asked <folder>
@@ -15,6 +17,8 @@ import sys
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from window import language
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLES = os.path.join(ROOT, "tools", "shots", "samples")
 STORE = os.path.join(ROOT, "plugins", "convert", "store")
@@ -22,16 +26,26 @@ OPENS = os.path.join(ROOT, "plugins", "quick-ring", "store")
 WIDE, HIGH = 1680, 1050
 WINDOW = (150, 78, WIDE - 150, HIGH - 78)
 ACROSS, EACH, TALL = 4, 306, 392
+IS_ENGLISH = language() == "en"
 FILES = [
     ("夜色", "cover-1.jpg"), ("日落", "cover-2.jpg"), ("山谷", "cover-3.jpg"), ("海报", "cover-4.jpg"),
     ("灯塔", "cover-wide.jpg"), ("旋钮", "made-1.jpg"), ("唱片", "made-2.jpg"), ("星光", "made-3.jpg"),
 ]
+NAMES = ["Night", "Sunset", "Valley", "Poster", "Lighthouse", "Dial", "Record", "Starlight"]
 
 PAPERS = ["会议纪要", "读书笔记", "项目计划", "旅行清单", "采访提纲", "课程大纲", "菜谱", "年终总结"]
+if IS_ENGLISH:
+    FILES = [(name, file) for name, (_, file) in zip(NAMES, FILES)]
+    PAPERS = ["Minutes", "Book Notes", "Project Plan", "Packing List", "Interview", "Syllabus", "Recipes", "Year in Review"]
 
 
 def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", "msyhbd.ttc" if bold else "msyh.ttc"), size)
+    names = ("segoeui.ttf", "seguisb.ttf") if IS_ENGLISH else ("msyh.ttc", "msyhbd.ttc")
+    return ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", names[bold]), size)
+
+
+def store(page: Image.Image, where: str, name: str) -> None:
+    page.save(os.path.join(where, f"{name}-en.png" if IS_ENGLISH else f"{name}.png"), optimize=True)
 
 
 def rounded(size: tuple[int, int], radius: int) -> Image.Image:
@@ -59,8 +73,10 @@ def files(kind: str) -> Image.Image:
     page.paste("#fbfbfc", WINDOW[:2], rounded(size, 16))
     draw = ImageDraw.Draw(page)
     left, top = WINDOW[0] + 36, WINDOW[1]
-    draw.text((left, top + 24), "素材", font=font(27, True), fill="#1d1d1f")
-    draw.text((WINDOW[2] - 36, top + 30), f"已选择 {len(FILES)} 个项目", font=font(21), fill="#6e6e73", anchor="ra")
+    title = "素材" if not IS_ENGLISH else "Documents" if kind == "docx" else "Artwork"
+    draw.text((left, top + 24), title, font=font(27, True), fill="#1d1d1f")
+    chosen = f"{len(FILES)} items selected" if IS_ENGLISH else f"已选择 {len(FILES)} 个项目"
+    draw.text((WINDOW[2] - 36, top + 30), chosen, font=font(21), fill="#6e6e73", anchor="ra")
     draw.line([WINDOW[0], top + 78, WINDOW[2], top + 78], fill="#e6e6ea", width=1)
     gap = (size[0] - 72 - ACROSS * EACH) // (ACROSS - 1)
     for n, (name, file) in enumerate(FILES):
@@ -120,7 +136,7 @@ def asked(folder: str) -> None:
     for name, y in (("size", 75), ("all-films", 528)):
         card = of(name)
         page.paste(card, (WIDE - card.width + 6, y), card)
-    page.save(os.path.join(STORE, "asked.png"), optimize=True)
+    store(page, STORE, "asked")
 
 
 def main() -> None:
@@ -140,15 +156,15 @@ def main() -> None:
         page.paste(picture, (middle[0] - picture.width // 2, middle[1] - picture.height // 2), picture)
         if tip:
             pointer(page, middle[0] + tip[0], middle[1] + tip[1])
-        page.save(os.path.join(STORE, f"{name}.png"), optimize=True)
+        store(page, STORE, name)
         if name == "ring":
-            page.save(os.path.join(OPENS, "files.png"), optimize=True)
+            store(page, OPENS, "files")
     # What is opened: the ring for as long as the key is held, towards the right.
     page = backdrop()
     picture = Image.open(os.path.join(drawn, "2-open-03.png")).convert("RGBA")
     page.paste(picture, ((WIDE - picture.width) // 2, (HIGH - picture.height) // 2), picture)
     pointer(page, WIDE // 2 + 150, HIGH // 2 + 6)
-    page.save(os.path.join(OPENS, "ring.png"), optimize=True)
+    store(page, OPENS, "ring")
 
 
 if __name__ == "__main__":

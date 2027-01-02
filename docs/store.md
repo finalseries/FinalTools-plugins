@@ -114,18 +114,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -PanelsOnly 
 截图是真的面板加虚构的内容，不会拍到任何人的文件、应用或音乐：每个插件的 `store_shots` 测试把面板带到要拍的样子，FinalTools 的窗口照画出来。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools <FinalTools 的 checkout> [-Only <id>] [-Look dark]
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools <FinalTools 的 checkout> [-Only <id>] [-Look dark] [-Language en]
 ```
 
-每张会在屏幕左上方出现两三秒，不抢焦点；这时不要让别的窗口盖住它。结果在 `target/shots`，看过之后把要用的复制成 `plugins/<id>/store/<名字>.png`。用到的封面和应用图标由 `tools/shots/samples.py` 画出；`made-*.jpg` 是为本仓库用生图模型做的。
+每张会在屏幕左上方出现两三秒，不抢焦点；这时不要让别的窗口盖住它。结果在 `target/shots`，看过之后把要用的复制成 `plugins/<id>/store/<名字>.png`。英文界面的用 `-Language en` 拍，结果在 `target/shots/en`，复制成 `<名字>-en.png`，写进 `store.json` 的 `en.shots`。用到的封面和应用图标由 `tools/shots/samples.py` 画出；`made-*.jpg` 是为本仓库用生图模型做的。
 
-用自己的窗口放进面板的插件（汇率、Home Assistant、LocalSend），`shots.ps1` 只拍得到外框。面板里的画面由各自 `window` 下的 `look.rs` 用显卡画出，不会上屏幕，运行方法写在文件里；画出的 PNG 是预乘透明度的，叠到外框输入栏下面就是商店的图。
+用自己的窗口放进面板的插件（汇率、Home Assistant、LocalSend），`shots.ps1` 只拍得到外框。面板里的画面由各自 `window` 下的 `look.rs` 用显卡画出，不会上屏幕，运行方法写在文件里；画出的 PNG 是预乘透明度的，叠到外框输入栏下面就是商店的图。汇率和 Home Assistant 的由 `tools/shots/hosted.py` 叠好，中文或英文都行，也不会上屏幕，用法写在文件开头。
 
 复古游戏的图要有游戏在跑：`tools/shots/retro.py` 摆好可以展示的自制游戏和画出来的封面，插件自己的测试画出面板，再由它放进窗口里，用法写在文件里。
 
 系统监控有自己的窗口：它的测试 `store` 用虚构的电脑、进程、连接和历史打开每一页，再由 `tools/shots/window.py` 拍下来，用法写在 `plugins/system-monitor/tests/store.rs` 开头。
 
 格式转换和快捷圆环的圆环不在面板里：`drag-ring` 的例子 `looks` 用程序自己的画法把它写成图，`tools/shots/ring.py` 再把它放到虚构的文件窗口或空白的底色上，用法写在文件里。
+
+分镜速写板也有自己的窗口：`tools/shots/storyboard.py` 在别人看不到的桌面上打开它自带的示例，一次拍完商店的五张，中文或英文都行，用法写在文件开头。
+
+文件编辑器的窗口由 `tools/shots/editor.py` 同样在别人看不到的桌面上拍：它先写出虚构的 Word、PDF 和 Markdown，再打开它们，用法写在文件开头。
+
+图片与视频编辑同样在别人看不到的桌面上拍：`tools/shots/media_editor.py` 画出虚构的订单，打开样图，再照步骤点好，中文或英文都行，用法写在文件开头。
+
+文件预览的图由 `tools/shots/preview.py` 拍，最后一个参数选 `zh` 或 `en`，用法写在文件开头。
 
 ## index.json.sig
 

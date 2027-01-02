@@ -22,16 +22,23 @@ pub struct Shots {
 }
 
 impl Shots {
-    /// None without a folder in [`FOLDER`]: there is nothing to do then. The plug-in is in the language of `lang::VARIABLE`.
+    /// None without a folder in [`FOLDER`]: there is nothing to do then. The plug-in is in the language of `lang::VARIABLE`,
+    /// `en` for the English pictures.
     pub fn of(id: &'static str) -> Option<Shots> {
         let folder = PathBuf::from(std::env::var_os(FOLDER)?).join(id);
         lang::inherit();
         std::fs::create_dir_all(&folder).unwrap();
         let manifest = crate::workspace().join(format!("plugins/{id}/plugin.json"));
         let manifest: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let is_english = lang::current() == lang::Lang::En;
         Some(Shots {
             folder,
-            chip: manifest["name"].clone(),
+            chip: if is_english {
+                &manifest["en"]
+            } else {
+                &manifest
+            }["name"]
+                .clone(),
             large: manifest["large"] == true,
             lines: manifest["lines"] == true,
             pictures: Vec::new(),
