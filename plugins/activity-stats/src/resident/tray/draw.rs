@@ -214,8 +214,10 @@ fn is_bold(number: u32) -> bool {
     number == 1
 }
 
-pub fn measures(window: HWND, l: LPARAM) -> LRESULT {
-    // SAFETY: with this message Windows gives such a structure. The font is let go of before it is deleted, and the
+/// SAFETY: `l` is what Windows gives with `WM_MEASUREITEM`: a [`MEASUREITEMSTRUCT`] that nothing else uses until this returns. Of
+/// an item of a menu its `itemData` is 0 or what [`Items::get`] gave, and those items live.
+pub unsafe fn measures(window: HWND, l: LPARAM) -> LRESULT {
+    // SAFETY: as said above. The font is let go of before it is deleted, and the
     // surface given back.
     unsafe {
         let of = &mut *(l.0 as *mut MEASUREITEMSTRUCT);
@@ -242,8 +244,11 @@ pub fn measures(window: HWND, l: LPARAM) -> LRESULT {
 }
 
 /// `window` is that of the menu's owner, by which it was measured, too.
-pub fn draws(window: HWND, l: LPARAM) -> LRESULT {
-    // SAFETY: as above.
+///
+/// SAFETY: `l` is what Windows gives with `WM_DRAWITEM`: a [`DRAWITEMSTRUCT`] that lives until this returns, and the rest as for
+/// [`measures`].
+pub unsafe fn draws(window: HWND, l: LPARAM) -> LRESULT {
+    // SAFETY: as said above.
     unsafe {
         let of = &*(l.0 as *const DRAWITEMSTRUCT);
         let Some(mut text) = (of.CtlType == ODT_MENU)

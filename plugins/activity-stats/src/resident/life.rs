@@ -214,7 +214,10 @@ impl<H: Hands> Life<H> {
             matches!(&kept.consent, Read::Value(of) if of.state == State::Recording);
         let consent = match (kept.installed, kept.consent) {
             // Whatever was agreed to before it was removed is asked again (AS-EDGE-113).
-            (false, _) => Consent::default(),
+            (false, before) => Consent {
+                told_not_saved: before.value().and_then(|of| of.told_not_saved),
+                ..Consent::default()
+            },
             // The two do not say the same: the person is asked, as where nothing can be read.
             (true, Read::Value(of)) if was_paused && was_recording => {
                 problems.push(Problem::StateUnread);
@@ -560,10 +563,13 @@ impl<H: Hands> Life<H> {
             File::Run => {
                 self.run.alive = minute(self.hands.clock());
                 self.run.recorded = self.now.state == State::Recording;
-                // As long as the state could not be read, or the first page has no answer, nobody has decided, and what they had
-                // said before still counts.
-                if !self.now.welcome && !self.now.problems.contains(&Problem::StateUnread) {
-                    self.run.paused = self.consent.state == State::Paused;
+                // As long as the state could not be read, or the person has not started it since the first page came, nobody
+                // has decided, and what they had said before still counts.
+                if !self.now.problems.contains(&Problem::StateUnread) {
+                    self.run.paused = match self.consent.state {
+                        State::NotStarted => self.run.paused,
+                        of => of == State::Paused,
+                    };
                 }
                 self.kept_told.clone_from(&self.run.told);
                 bytes(&self.run)

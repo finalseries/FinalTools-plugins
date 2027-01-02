@@ -610,6 +610,43 @@ fn everything_is_reached_in_a_small_window_with_large_text(cx: &mut TestAppConte
     }
 }
 
+/// AS-REQ-109, 111: also where there is hardly any room, whether it is recorded is in sight, and what changes that.
+#[gpui::test]
+fn the_state_is_in_sight_wherever_a_page_was_scrolled_to(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(agreed(State::Recording), cx);
+    let (wide, high) = crate::app::LEAST;
+    cx.simulate_resize(gpui::size(px(wide), px(high)));
+    for (language, text) in [
+        (lang::Lang::Zh, 1.),
+        (lang::Lang::Zh, 2.25),
+        (lang::Lang::En, 2.25),
+    ] {
+        lang::with(language, || {
+            shell.update_in(cx, |s, window, _| {
+                s.look.text = text;
+                s.dress(window);
+            });
+            for state in State::ALL {
+                tell(&shell, cx, agreed(state));
+                for page in PAGES {
+                    press(&shell, cx, page.key());
+                    shell.update_in(cx, |s, window, cx| s.scroll(|_| px(-1e6), window, cx));
+                    cx.run_until_parked();
+                    let (at, view) = shell.update(cx, |s, _| {
+                        let at = s.controls.borrow().place_of("switch");
+                        (at, s.page_scroll.bounds())
+                    });
+                    let what = format!("{language:?} {text} {state:?} {page:?}: {at:?} {view:?}");
+                    assert!(at.top() >= px(0.) && at.bottom() <= view.top(), "{what}");
+                    assert!(at.left() >= px(0.) && at.right() <= px(wide), "{what}");
+                    assert!(view.size.height >= px(90.), "{what}");
+                }
+            }
+        });
+    }
+}
+
 #[gpui::test]
 fn all_of_it_is_in_english(cx: &mut TestAppContext) {
     lang::with(lang::Lang::En, || {

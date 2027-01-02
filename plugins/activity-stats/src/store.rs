@@ -344,9 +344,12 @@ fn work(
             Ask::Write(mut job) => {
                 // What is there by now is this program's own, though who asked may not have heard of it yet.
                 job.sets_aside &= !written.contains(&job.file);
-                let done = write(folder, mark, &job);
-                if done.is_ok() && !written.contains(&job.file) {
-                    written.push(job.file);
+                let mut done = put(folder, &job);
+                if done.is_ok() {
+                    if !written.contains(&job.file) {
+                        written.push(job.file);
+                    }
+                    done = marks(mark, &job);
                 }
                 tell(job.file, job.number, done.map_err(Failure::from));
             }
@@ -356,12 +359,16 @@ fn work(
 
 /// What is there goes only when all that takes its place is on the disk. What ends between the two is known at the next start
 /// ([`is_set_aside`]).
-fn write(folder: &Folder, mark: &Path, job: &Job) -> io::Result<()> {
+fn put(folder: &Folder, job: &Job) -> io::Result<()> {
     let staged = folder.stage(job.file.name(), &job.bytes)?;
     if job.sets_aside {
         set_aside(folder, job.file.name())?;
     }
-    staged.put()?;
+    staged.put()
+}
+
+/// Only once the answer itself is kept.
+fn marks(mark: &Path, job: &Job) -> io::Result<()> {
     if job.installs && !is_marked(mark) {
         if let Some(own) = mark.parent() {
             std::fs::create_dir_all(own)?;
@@ -419,6 +426,10 @@ mod tests {
     use super::*;
     use crate::disk::tests::{leads, Temp};
     use crate::disk::Step;
+
+    fn write(folder: &Folder, mark: &Path, job: &Job) -> io::Result<()> {
+        put(folder, job).and_then(|()| marks(mark, job))
+    }
 
     fn job(file: File, number: u64, bytes: &[u8]) -> Job {
         Job {
@@ -644,6 +655,35 @@ mod tests {
         assert_eq!(std::fs::read(temp.0.join(STATE)).unwrap(), b"2");
         assert_eq!(std::fs::read(temp.0.join(aside(STATE, 1))).unwrap(), b"{");
         assert!(!temp.0.join(aside(STATE, 2)).exists());
+    }
+
+    /// The state is kept, and that it was answered is not: what is tried again is not put aside each time.
+    #[test]
+    fn what_was_written_without_the_mark_is_not_put_aside() {
+        let temp = Temp::new();
+        let (data, mark) = (temp.0.join("data"), temp.0.join("m"));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join(STATE), "{").unwrap();
+        std::fs::create_dir(&mark).unwrap();
+        let (to, done) = channel();
+        let keeper = Keeper::start(Folder::new(&data), mark.clone(), move |_, _, d| {
+            to.send(d).unwrap();
+        });
+        for n in 1..=4 {
+            if n == 4 {
+                std::fs::remove_dir(&mark).unwrap();
+            }
+            keeper.write(Job {
+                sets_aside: true,
+                installs: true,
+                ..job(File::State, n, format!("{n}").as_bytes())
+            });
+            let done = done.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(done.is_ok(), n == 4);
+        }
+        let names = Folder::new(&data).names().unwrap();
+        assert_eq!(names, [STATE, &aside(STATE, 1)]);
+        assert!(is_marked(&mark));
     }
 
     #[test]

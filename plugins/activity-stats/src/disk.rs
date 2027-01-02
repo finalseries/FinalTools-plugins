@@ -109,6 +109,10 @@ impl Folder {
     fn begin(&self, name: &str, from: &mut dyn Read) -> io::Result<Staged> {
         self.may(Step::Write, name)?;
         let made = self.made()?;
+        // It was when the program started, and may be another or have other rights by now (C11).
+        if !made.is_private()? {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         let held = made.holds()?;
         let mut staged = Staged {
             file: made.beside(name)?,
@@ -350,6 +354,19 @@ pub(crate) mod tests {
         assert!(made.status.success());
     }
 
+    /// Lets everybody read it.
+    pub fn lets_in(path: &Path) {
+        let how = match path.is_dir() {
+            true => "*S-1-1-0:(OI)(CI)R",
+            false => "*S-1-1-0:R",
+        };
+        let done = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", how])
+            .output();
+        assert!(done.unwrap().status.success());
+    }
+
     /// A folder that the test made and nobody else has, removed with it.
     pub(crate) struct Temp(pub PathBuf);
 
@@ -448,6 +465,20 @@ pub(crate) mod tests {
         assert_eq!(Folder::new(&other).everything().unwrap().unwrap(), ["a"]);
         assert_eq!(fs::read(other.join("a")).unwrap(), b"somebody else's");
         fs::remove_dir(&way).unwrap();
+    }
+
+    /// C11: also where that came to be while the program runs.
+    #[test]
+    fn nothing_is_written_where_others_may_read_it() {
+        let temp = Temp::new();
+        let folder = Folder::new(temp.0.join("own"));
+        folder.write("a", b"old").unwrap();
+        lets_in(folder.path());
+        for done in [folder.write("a", b"new"), folder.write_lightly("b", b"new")] {
+            assert_eq!(done.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        }
+        assert_eq!(folder.everything().unwrap().unwrap(), ["a"]);
+        assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"old".into()));
     }
 
     /// A file may have several names: what is written to one of them is in all.

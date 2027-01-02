@@ -109,10 +109,6 @@ impl Controls {
         seen.unwrap().place.as_ref().unwrap().get()
     }
 
-    fn is_there(&self, name: &str) -> bool {
-        self.now.iter().any(|s| s.name == name)
-    }
-
     /// What the keyboard is to go to, when what it was at is not there any more: the nearest that is. A screen
     /// reader can bring it to what is behind a question, too: from there it goes back to where it was.
     pub fn instead(
@@ -135,8 +131,11 @@ impl Controls {
             .unwrap_or(0);
         let after = self.before.iter().skip(at);
         let earlier = self.before.iter().take(at).rev();
-        let near = after.chain(earlier).find(|s| self.is_there(&s.name));
-        near.or(self.now.first()).map(|s| s.name.clone())
+        let mut reached = self.now.iter().filter(|s| is_reached(s.region));
+        let near = after
+            .chain(earlier)
+            .find(|s| reached.clone().any(|n| n.name == s.name));
+        near.or(reached.next()).map(|s| s.name.clone())
     }
 
     /// Where the control the keyboard has just come to was drawn.
@@ -419,5 +418,45 @@ pub fn as_chosen(kind: Kind) -> Option<bool> {
     match kind {
         Kind::Button | Kind::Main | Kind::Ends | Kind::Warns => None,
         Kind::Tab(chosen) | Kind::Choice(chosen) => Some(chosen),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Also where nobody knows any more what the keyboard was at.
+    #[test]
+    fn the_keyboard_goes_only_to_what_is_reached() {
+        let seen = |all: &[(&'static str, Option<Region>)]| -> Vec<Seen> {
+            let of = |(name, region): &(&'static str, _)| Seen {
+                name: (*name).into(),
+                region: *region,
+                place: None,
+            };
+            all.iter().map(of).collect()
+        };
+        let behind = [("page-overview", None), ("log-clear", Some(Region::Page))];
+        let answers = [CANCEL, CONFIRM].map(|n| (n, Some(Region::Question)));
+        let mut controls = Controls {
+            now: seen(&[&behind[..], &answers].concat()),
+            before: seen(&behind),
+            ..Controls::default()
+        };
+        let to = |c: &Controls, from: Option<&'static str>, asks: bool| {
+            let is_reached = |r| (r == Some(Region::Question)) == asks;
+            c.instead(from.map(SharedString::from).as_ref(), is_reached)
+        };
+        for from in [None, Some("log-clear"), Some("gone")] {
+            assert_eq!(
+                to(&controls, from, true).as_deref(),
+                Some(CANCEL),
+                "{from:?}"
+            );
+        }
+        assert_eq!(to(&controls, Some(CONFIRM), true), None, "it stays");
+        controls.now = seen(&behind);
+        assert_eq!(to(&controls, None, false).as_deref(), Some("page-overview"));
+        assert_eq!(to(&controls, None, true), None, "nothing is");
     }
 }

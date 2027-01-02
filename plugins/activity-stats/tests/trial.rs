@@ -17,8 +17,8 @@ use ft_plugin_run::host::Action;
 use ft_plugin_run::Run;
 use person::unseen::*;
 use person::{
-    pause, picture, private_working_set, processor_time, unseen_window, until, window_processes,
-    windows, Person, Place, LONG,
+    is_message_of, message_of, pause, picture, private_working_set, processor_time, unseen_window,
+    until, window_processes, windows, Person, Place, LONG,
 };
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -357,7 +357,8 @@ fn it_ends_in_time() {
     ] {
         let (place, mut person) = recording("ends");
         let (resident, own) = (person.resident, person.pid);
-        let began = Instant::now();
+        // It counts from when it is to end.
+        let mut began = Instant::now();
         match way {
             "menu" => chooses(resident, 2),
             "window" => person.presses(words::END),
@@ -365,6 +366,7 @@ fn it_ends_in_time() {
             _ => {
                 let mut run = person.leaves();
                 is_in_the_background(resident);
+                began = Instant::now();
                 quits(&mut run, resident);
             }
         }
@@ -408,7 +410,7 @@ fn nothing_is_touched_where_it_may_not_be() {
     let place = Place::new("window-alone");
     place.has_agreed("Recording");
     place.wish("administrator");
-    tells_and_goes(place.launch_window(&exe()));
+    tells_and_goes(place.launch_window(&exe()), words::ELEVATED);
     assert_eq!(place.names(), ["state.json"]);
 
     let place = Place::new("open-to-all");
@@ -426,17 +428,18 @@ fn nothing_is_touched_where_it_may_not_be() {
 
     // Nor by the process of the window alone, even where it is this program's.
     place.has_agreed("Recording");
-    tells_and_goes(place.launch_window(&exe()));
+    tells_and_goes(place.launch_window(&exe()), words::NOT_OWN);
     let mut names = place.names();
     names.sort();
     assert_eq!(names, ["notes.txt", "state.json"]);
 }
 
 /// The process of the window alone, which says why it does not go on.
-fn tells_and_goes(mut alone: std::process::Child) {
+fn tells_and_goes(mut alone: std::process::Child, why: Word) {
     let hello = ToWindow::Hello(Hello::default());
     write(alone.stdin.as_mut().unwrap(), &hello).unwrap();
     let message = until("the message", LONG, || windows(alone.id()).first().copied());
+    assert!(is_message_of(message, why), "{}", message_of(message));
     // SAFETY: a message without pointers.
     unsafe { PostMessageW(Some(message), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     is_gone_in(alone.id(), seconds(5));
@@ -550,6 +553,13 @@ fn a_page_that_breaks_breaks_nothing_else() {
     person.waits_for(&words::RIGHTS_WHAT.text(), LONG);
 }
 
+/// The words there are in the log.
+const LOG_WORDS: &[&str] = &[
+    "Z", "badly", "before", "by", "code", "ended", "failed", "file", "force", "is", "kept", "line",
+    "n", "not", "page", "panic", "problem", "saved", "started", "state", "there", "trial",
+    "version", "window", "written",
+];
+
 /// Everything that is kept is a number or a word that this program itself gives, whatever the account and the computer are
 /// called, and has nothing of what was `said`.
 fn has_only_its_own(place: &Place, said: &str) {
@@ -612,6 +622,13 @@ fn has_only_its_own(place: &Place, said: &str) {
         if name.ends_with(".txt") {
             let other = text.lines().find(|l| !is_line(l));
             assert_eq!(other, None, "{name}");
+            // And by what this test knows itself: besides numbers there are these words, and no others.
+            let words = text.split(|c: char| !c.is_alphabetic());
+            let other = words.filter(|w| !w.is_empty()).find(|w| {
+                let is_filler = w.len() == 200 && w.bytes().all(|b| b == b'x');
+                !is_filler && !LOG_WORDS.contains(w)
+            });
+            assert_eq!(other, None, "{name}");
             continue;
         }
         let content = serde_json::from_str(&text).unwrap();
@@ -655,7 +672,7 @@ fn the_log_is_short_and_says_nothing_of_the_person() {
         text.contains("window-ended-by-force").then_some(())
     });
     let text = std::fs::read_to_string(&logs()[0]).unwrap();
-    assert!(text.contains("panic at="), "{text}");
+    assert!(text.contains("panic file="), "{text}");
     has_only_its_own(&place, secret);
     place.wish("flood");
     until("20 MB", seconds(60), || {

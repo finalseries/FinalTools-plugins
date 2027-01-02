@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::OnceLock;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -142,8 +143,17 @@ pub fn login() -> Option<String> {
     }
 }
 
-/// The account's number, as text.
+/// The account's number, as text. A process has the same one until it ends.
 pub fn account() -> windows::core::Result<String> {
+    static ACCOUNT: OnceLock<String> = OnceLock::new();
+    if let Some(of) = ACCOUNT.get() {
+        return Ok(of.clone());
+    }
+    let of = read_account()?;
+    Ok(ACCOUNT.get_or_init(|| of).clone())
+}
+
+fn read_account() -> windows::core::Result<String> {
     let token = token()?;
     // The longest there is, with the pointer to it in front, on a boundary for that.
     let mut user = [0u64; 32];
@@ -247,19 +257,19 @@ impl Descriptor {
         read.is_ok() && control.contains(SE_DACL_PROTECTED)
     }
 
+    /// Whether it belongs to the account `own`, Windows or administrators. Not where Windows does not say.
+    fn is_owned_by(&self, own: &str) -> bool {
+        let (mut owner, mut by_default) = (PSID::default(), false.into());
+        // SAFETY: the descriptor lives, and so does the number of the account in it.
+        unsafe {
+            GetSecurityDescriptorOwner(self.0, &mut owner, &mut by_default).is_ok()
+                && is_one_of_us(owner, own)
+        }
+    }
+
     /// Whether nobody but the account `own`, Windows and administrators has any right, or can give themselves one, as
     /// the owner of a thing can.
     fn is_of_one(&self, own: &str) -> bool {
-        // SAFETY: each is a number of an account in the descriptor, which lives.
-        let is_one_of_us = |of: PSID| unsafe {
-            !of.is_invalid()
-                && (IsWellKnownSid(of, WinLocalSystemSid).as_bool()
-                    || IsWellKnownSid(of, WinBuiltinAdministratorsSid).as_bool()
-                    || sid_text(of).is_ok_and(|t| t == own))
-        };
-        let (mut owner, mut by_default) = (PSID::default(), false.into());
-        // SAFETY: the descriptor lives.
-        let asked = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut by_default) };
         // Without a list everybody may do everything.
         let Some(list) = self.list().ok().filter(|l| !l.is_null()) else {
             return false;
@@ -274,7 +284,7 @@ impl Descriptor {
             match (*entry.cast::<ACE_HEADER>()).AceType {
                 ALLOWED => {
                     let start = &raw mut (*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart;
-                    is_one_of_us(PSID(start.cast()))
+                    is_one_of_us(PSID(start.cast()), own)
                 }
                 DENIED => true,
                 _ => false,
@@ -282,7 +292,18 @@ impl Descriptor {
         };
         // SAFETY: as above.
         let count: u32 = unsafe { (*list).AceCount.into() };
-        asked.is_ok() && is_one_of_us(owner) && (0..count).all(is_allowed)
+        self.is_owned_by(own) && (0..count).all(is_allowed)
+    }
+}
+
+/// SAFETY: `of` is the number of an account or nothing, and lives.
+unsafe fn is_one_of_us(of: PSID, own: &str) -> bool {
+    // SAFETY: as said above.
+    unsafe {
+        !of.is_invalid()
+            && (IsWellKnownSid(of, WinLocalSystemSid).as_bool()
+                || IsWellKnownSid(of, WinBuiltinAdministratorsSid).as_bool()
+                || sid_text(of).is_ok_and(|t| t == own))
     }
 }
 
@@ -291,7 +312,7 @@ const ALLOWED: u8 = 0;
 const DENIED: u8 = 1;
 
 /// Makes the folder, which this account alone may use, whatever the folder it is in allows. One that is there gets
-/// the same, unless it has nothing of this program in it and is another's. It fails when somebody else may still read what
+/// the same, unless it has nothing of this program in it and is another's. What belongs to another account is not changed. It fails when somebody else may still read what
 /// will be in it, or it is only a way to another folder.
 pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
     let account = account()?;
@@ -306,6 +327,9 @@ pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
     let held = Held::with(folder, None, WRITE_DAC.0)?;
     let is =
         |of: &dyn Fn(&Descriptor) -> bool| Descriptor::of(held.handle()).is_some_and(|d| of(&d));
+    if !is(&|d| d.is_owned_by(&account)) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     if !is(&|d| d.is_protected() && d.is_of_one(&account)) {
         let mut names = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name());
         let mut empty = true;
@@ -788,12 +812,17 @@ mod tests {
         let own = account().unwrap();
         let is = |text: &str| Descriptor::new(text).unwrap().is_of_one(&own);
         let all = format!("D:P(A;;FA;;;{own})(A;;FA;;;SY)(A;;FA;;;BA)");
+        // Whose it is counts for itself: before anything is changed there is nothing else to go by.
+        let is_ours = |text: &str| Descriptor::new(text).unwrap().is_owned_by(&own);
         for owner in [&*own, "SY", "BA"] {
             assert!(is(&format!("O:{owner}{all}")), "{owner}");
+            assert!(is_ours(&format!("O:{owner}D:P(A;;FA;;;WD)")), "{owner}");
         }
         for owner in ["BU", "WD", "S-1-5-21-1-2-3-1001"] {
             assert!(!is(&format!("O:{owner}{all}")), "{owner}");
+            assert!(!is_ours(&format!("O:{owner}{all}")), "{owner}");
         }
+        assert!(!is_ours(&all));
         assert!(!is(&all), "nobody knows whose it is");
         assert!(!is(&format!("O:{own}D:P(A;;FR;;;BU)")));
         assert!(!is(&format!("O:{own}")), "everybody may do everything");

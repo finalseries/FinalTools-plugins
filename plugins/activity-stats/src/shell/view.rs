@@ -10,7 +10,7 @@ use gpui::{
     Window, WindowControlArea,
 };
 
-use super::controls::{together, Kind, Region, CANCEL, CONFIRM, NOTICES};
+use super::controls::{faced, together, Kind, Region, CANCEL, CONFIRM, NOTICES};
 use super::icons::{self, icon, own};
 use super::*;
 use crate::theme::{color, font};
@@ -45,17 +45,21 @@ impl Render for Shell {
         self.is_low = window.viewport_size().height / window.rem_size() < LOW;
         let top = self.top(window, cx);
         let state = self.state_view(cx).into_any_element();
+        let more = self.is_low.then(|| self.more_view(cx).into_any_element());
         let notices = self.notices_view(cx).map(|n| n.into_any_element());
         let (made, is_made) = self.made_page(cx);
         // Nobody is asked about what they cannot read.
         let answers =
             (is_made && self.welcomes()).then(|| self.welcome_answers(cx).into_any_element());
-        let above: Vec<_> = [Some(state), notices].into_iter().flatten().collect();
         let rest: Vec<_> = match self.is_low {
-            true => vec![self.page_view(above, made, answers, cx)],
+            true => {
+                let above = more.into_iter().chain(notices).collect();
+                vec![state, self.page_view(above, made, answers, cx)]
+            }
             false => {
                 let page = self.page_view(Vec::new(), made, None, cx);
-                above.into_iter().chain([page]).chain(answers).collect()
+                let above = [Some(state), notices].into_iter().flatten();
+                above.chain([page]).chain(answers).collect()
             }
         };
         let question = self.question_view(cx);
@@ -224,12 +228,10 @@ impl Shell {
         div().h_full().flex().children(buttons)
     }
 
-    /// Whether it is recorded, and what changes that: on every page, and never scrolled away (AS-REQ-109, 111).
-    fn state_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// That something needs attention, if it does.
+    fn attention(&self) -> Option<gpui::Div> {
         let colors = self.colors();
-        let state = self.now.state;
-        let name = words::of_state(state).text();
-        let attention = self.now.needs_attention().then(|| {
+        self.now.needs_attention().then(|| {
             div()
                 .flex()
                 .items_center()
@@ -237,27 +239,61 @@ impl Shell {
                 .text_color(color(colors.attention))
                 .child(icon(icons::attention, 1.1, color(colors.attention)))
                 .child(words_of("attention", words::ATTENTION.text()))
-        });
-        // It is answered on the first page, with what that says in sight.
-        let switch = (!self.now.welcome).then(|| {
-            let label = words::of_switch(state).text();
-            self.control(
-                "switch",
-                label,
-                Kind::Main,
-                self.beside(),
-                cx,
-                |this, _, _| this.switch(),
-            )
-        });
-        let end = self.control(
+        })
+    }
+
+    fn end_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.control(
             "end",
             words::END.text(),
             Kind::Button,
             self.beside(),
             cx,
             |this, _, _| this.say(ToResident::End),
-        );
+        )
+    }
+
+    /// What is beside the state where there is room for it.
+    fn more_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(rems(PAGE))
+            .pb_2()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_3()
+            .gap_y_1()
+            .children(self.attention())
+            .child(div().flex_1())
+            .child(self.end_button(cx))
+    }
+
+    /// Whether it is recorded, and what changes that: on every page, and never scrolled away (AS-REQ-109, 111). In a low window
+    /// there is nothing else with it, so that something of the page is in sight as well.
+    fn state_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        let is_low = self.is_low;
+        let state = self.now.state;
+        let name = words::of_state(state).text();
+        // It is answered on the first page, with what that says in sight.
+        let switch = (!self.now.welcome).then(|| {
+            let label = words::of_switch(state).text();
+            let shown = match is_low {
+                true => words::of_switch_short(state).text(),
+                false => label.clone(),
+            };
+            self.pressable(
+                "switch".into(),
+                Role::Button,
+                label,
+                None,
+                cx,
+                |this, _, _| this.switch(),
+            )
+            .child(faced(shown, Kind::Main, colors))
+        });
+        let attention = self.attention().filter(|_| !is_low);
+        let end = (!is_low).then(|| self.end_button(cx));
         let is = div()
             .id("state")
             .role(Role::Group)
@@ -268,14 +304,15 @@ impl Shell {
             .child(icon(sign(state), 1.15, color(colors.text)))
             .child(
                 div()
-                    .text_size(rems(0.9375))
+                    .text_size(rems(if is_low { 0.8125 } else { 0.9375 }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(name),
             );
-        div().flex_none().px(rems(PAGE)).pb(rems(0.9)).child(
+        let below = if is_low { 0.4 } else { 0.9 };
+        div().flex_none().px(rems(PAGE)).pb(rems(below)).child(
             self.ground()
-                .px(rems(1.))
-                .py(rems(0.5))
+                .px(rems(if is_low { 0.7 } else { 1. }))
+                .py(rems(if is_low { 0.2 } else { 0.5 }))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -284,7 +321,14 @@ impl Shell {
                 .child(is)
                 .children(attention)
                 .child(div().flex_1())
-                .child(div().flex().flex_wrap().gap_1().children(switch).child(end)),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(switch)
+                        .children(end),
+                ),
         )
     }
 

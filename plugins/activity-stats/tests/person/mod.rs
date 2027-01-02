@@ -166,6 +166,26 @@ pub fn windows(pid: u32) -> Vec<HWND> {
     all
 }
 
+/// What a message box says.
+pub fn message_of(window: HWND) -> String {
+    // The number that Windows gives the text of each.
+    const TEXT: i32 = 0xffff;
+    let mut text = vec![0; 4096];
+    let (long, to) = (WPARAM(text.len()), LPARAM(text.as_mut_ptr() as isize));
+    // SAFETY: the place is as long as said and outlives the call.
+    let long = unsafe {
+        let it = GetDlgItem(Some(window), TEXT).unwrap();
+        SendMessageW(it, WM_GETTEXT, Some(long), Some(to)).0 as usize
+    };
+    String::from_utf16_lossy(&text[..long])
+}
+
+/// Whether it is the one of these words, up to what is put into them.
+pub fn is_message_of(window: HWND, words: Word) -> bool {
+    let words = words.text();
+    message_of(window).starts_with(words.split("{}").next().unwrap())
+}
+
 pub fn process_of(window: HWND) -> u32 {
     let mut of = 0;
     // SAFETY: a number that outlives the call.
@@ -592,6 +612,9 @@ impl Person {
                 UIA_IsKeyboardFocusablePropertyId,
                 UIA_ValueValuePropertyId,
                 UIA_IsValuePatternAvailablePropertyId,
+                UIA_IsInvokePatternAvailablePropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
+                UIA_IsTogglePatternAvailablePropertyId,
             ] {
                 with.AddProperty(of)?;
             }
@@ -688,18 +711,19 @@ impl Person {
         }
     }
 
-    fn can_be_pressed(e: &IUIAutomationElement) -> bool {
-        // SAFETY: as above.
-        unsafe {
-            e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .is_ok()
-                || e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                    UIA_SelectionItemPatternId,
-                )
-                .is_ok()
-                || e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .is_ok()
+    /// By what was asked with all the rest: that it cannot be asked now is not that it cannot be pressed.
+    fn can_be_pressed(e: &IUIAutomationElement) -> windows_core::Result<bool> {
+        for way in [
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+        ] {
+            // SAFETY: as above.
+            if bool::try_from(&unsafe { e.GetCachedPropertyValue(way) }?)? {
+                return Ok(true);
+            }
         }
+        Ok(false)
     }
 
     fn to_press(
@@ -709,7 +733,7 @@ impl Person {
         for e in all.iter().rev() {
             let is_text = [UIA_TextControlTypeId, UIA_HeaderControlTypeId];
             let is_it = Self::kind_of(e, name)?.is_some_and(|k| !is_text.contains(&k));
-            if is_it && Self::can_be_pressed(e) {
+            if is_it && Self::can_be_pressed(e)? {
                 return Ok(Some(e.clone()));
             }
         }

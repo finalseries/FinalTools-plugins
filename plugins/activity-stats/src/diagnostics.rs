@@ -4,12 +4,11 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
-use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::disk::{Content, Folder};
+use crate::disk::{held, Content, Folder};
 
 /// The folder it is in.
 pub const FOLDER: &str = "log";
@@ -40,8 +39,8 @@ pub enum Event {
     /// Which of the files, and Windows' number for it.
     NotWritten(u32, i32),
     FrameNotSaved(i32),
-    /// Where in the source. Built in, and shortened so that no folder of the computer it was built on is in it.
-    Panic(&'static str, u32),
+    /// Where in the source: the number of the file ([`source`]), and the line.
+    Panic(u32, u32),
     #[cfg(feature = "trial")]
     Trial(u32),
 }
@@ -70,7 +69,7 @@ impl Event {
             }
             Event::NotWritten(file, code) => write!(line, "not-written file={file} code={code}"),
             Event::FrameNotSaved(code) => write!(line, "window-not-saved code={code}"),
-            Event::Panic(file, at) => write!(line, "panic at={file}:{at}"),
+            Event::Panic(file, at) => write!(line, "panic file={file} line={at}"),
             #[cfg(feature = "trial")]
             Event::Trial(n) => write!(line, "trial n={n} {}", "x".repeat(200)),
         };
@@ -79,10 +78,16 @@ impl Event {
     }
 }
 
-/// The last two parts of a path of the source.
-pub fn short(file: &'static str) -> &'static str {
+/// A number for a file of the source, by the last two parts of its path: what is in the log is no text, and who reads it can
+/// see that it is none. Which file it is says the test `which_file_a_number_stands_for`.
+pub fn source(file: &str) -> u32 {
     let cut = file.rmatch_indices(['/', '\\']).nth(1);
-    cut.map_or(file, |(at, _)| &file[at + 1..])
+    let short = cut.map_or(file, |(at, _)| &file[at + 1..]);
+    // FNV-1a: it is the same with every compiler.
+    short.bytes().fold(0x811c_9dc5, |hash, b| {
+        let b = if b == b'\\' { b'/' } else { b };
+        (hash ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
 }
 
 /// How much there is, and the lines that came last.
@@ -113,10 +118,6 @@ impl Log {
         Log { folder, file: None }
     }
 
-    fn names(&self) -> std::io::Result<Vec<String>> {
-        Log::names_in(&self.folder)
-    }
-
     /// The oldest first, by number.
     fn names_in(folder: &Folder) -> std::io::Result<Vec<String>> {
         let mut names = folder.names()?;
@@ -125,16 +126,15 @@ impl Log {
         Ok(names)
     }
 
-    fn path(&self, name: &str) -> PathBuf {
-        self.folder.path().join(name)
-    }
-
     /// The file to write to: the last one until it is full, then another, and the oldest go. It fails where the folder is a way
     /// to another, or others may read what is in it: nothing is written or removed there.
     fn file(&mut self) -> std::io::Result<&mut File> {
-        // The other process writes to it as well.
-        let length = self.file.as_ref().map(|f| f.metadata()).transpose()?;
-        if length.is_none_or(|of| of.len() >= LENGTH) {
+        // The other process writes to it as well, and others may have been let in since the last line.
+        let goes_on = match &self.file {
+            Some(file) => file.metadata()?.len() < LENGTH && held::is_own(file)?,
+            None => false,
+        };
+        if !goes_on {
             self.file = None;
             self.file = Some(match self.next() {
                 // The other process was faster.
@@ -177,10 +177,14 @@ impl Log {
     }
 
     pub fn summary(&self) -> std::io::Result<Summary> {
-        let names = self.names()?;
+        // Where it is a way to another folder, what is there is none of this.
+        let Some(folder) = self.folder.held()? else {
+            return Ok(Summary::default());
+        };
+        let names = Log::names_in(&folder)?;
         let mut bytes = 0;
         for name in &names {
-            bytes += std::fs::metadata(self.path(name))?.len();
+            bytes += std::fs::symlink_metadata(folder.path().join(name))?.len();
         }
         Ok(Summary {
             files: names.len(),
@@ -230,7 +234,7 @@ impl Log {
     }
 }
 
-/// Whether a line is one that [`Event::line`] gives: a time, a name and numbers, and for a panic a place in the source.
+/// Whether a line is one that [`Event::line`] gives: a time, a name and numbers.
 pub fn is_line(line: &str) -> bool {
     const KINDS: [(&str, &[&str]); 14] = [
         ("started", &["version", "kept"]),
@@ -245,7 +249,7 @@ pub fn is_line(line: &str) -> bool {
         ("problem", &["code", "there"]),
         ("not-written", &["file", "code"]),
         ("window-not-saved", &["code"]),
-        ("panic", &["at"]),
+        ("panic", &["file", "line"]),
         ("trial", &["n"]),
     ];
     let is_number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
@@ -264,9 +268,6 @@ pub fn is_line(line: &str) -> bool {
             let is_sound = match *key {
                 // It may be from before an update.
                 "version" => value.split('.').count() == 3 && value.split('.').all(is_number),
-                "at" => value.rsplit_once(':').is_some_and(|(file, at)| {
-                    file.ends_with(".rs") && file.matches(['/', '\\']).count() <= 1 && is_number(at)
-                }),
                 _ => is_number(value.trim_start_matches('-')),
             };
             k == *key && is_sound
@@ -359,7 +360,7 @@ pub fn finish(limit: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::tests::{leads, Temp};
+    use crate::disk::tests::{leads, lets_in, Temp};
     use crate::disk::Step;
 
     #[test]
@@ -442,7 +443,9 @@ mod tests {
             (&other, Folder::new(&way).inner(FOLDER)),
         ] {
             leads(&way, to);
-            Log::new(folder).write(Event::Started(false), 0);
+            let mut of = Log::new(folder);
+            of.write(Event::Started(false), 0);
+            assert!(of.summary().is_err() && of.last().is_err() && !of.clear());
             assert_eq!(there(), [LENGTH; FILES]);
             std::fs::remove_dir(&way).unwrap();
         }
@@ -485,7 +488,7 @@ mod tests {
         let summary = logs[0].summary().unwrap();
         assert_eq!(summary.files, FILES);
         assert!(summary.bytes <= 10_000_000, "{summary:?}");
-        let names = logs[0].names().unwrap();
+        let names = Log::names_in(&Folder::new(&temp.0)).unwrap();
         let (last, full) = names.split_last().unwrap();
         for name in full {
             let long = std::fs::metadata(temp.0.join(name)).unwrap().len();
@@ -519,27 +522,20 @@ mod tests {
         std::fs::write(&own, mixed).unwrap();
         assert_eq!(of.last().unwrap(), last);
 
-        // Others are let in.
-        let lets_in = |path: &std::path::Path, what: &str| {
-            let done = std::process::Command::new("icacls")
-                .arg(path)
-                .args(["/grant", what])
-                .output();
-            assert!(done.unwrap().status.success());
-        };
-        lets_in(&own, "*S-1-1-0:R");
+        // Others are let in, while the file is open.
+        let count = || Folder::new(&log).names().unwrap().len();
+        assert!(of.file.is_some());
+        lets_in(&own);
         let was = std::fs::read(&own).unwrap();
-        let mut of = Log::new(Folder::new(&log));
         of.write(Event::Ended, 0);
         assert_eq!(std::fs::read(&own).unwrap(), was);
         assert!(of.last().unwrap().ends_with("ended"));
-        assert_eq!(of.names().unwrap().len(), 3);
-        of.file = None;
-        lets_in(&log, "*S-1-1-0:(OI)(CI)R");
+        assert_eq!(count(), 3);
+        lets_in(&log);
         let was = std::fs::read(log.join(name(3))).unwrap();
         of.write(Event::Ended, 0);
         assert_eq!(std::fs::read(log.join(name(3))).unwrap(), was);
-        assert_eq!(of.names().unwrap().len(), 3, "nor is another made");
+        assert_eq!(count(), 3, "nor is another made");
     }
 
     /// The two processes of the program do so.
@@ -573,7 +569,7 @@ mod tests {
             Event::Problem(7, true),
             Event::NotWritten(0, 112),
             Event::FrameNotSaved(5),
-            Event::Panic(short(r"C:\Users\somebody\src\a.rs"), 12),
+            Event::Panic(source(r"C:\Users\somebody\src\a.rs"), 12),
         ] {
             let line = event.line(1_798_450_205_999);
             assert!(is_line(line.trim_end()), "{line}");
@@ -586,6 +582,7 @@ mod tests {
             "2026-12-28 09:30:05Z state is=somebody",
             "2026-12-28 09:30:05Z state",
             r"2026-12-28 09:30:05Z panic at=C:\Users\somebody\a.rs:1",
+            "2026-12-28 09:30:05Z panic file=somebody/a.rs line=1",
             "somebody was hereZ ended",
         ] {
             assert!(!is_line(line), "{line}");
@@ -615,13 +612,40 @@ mod tests {
         assert_eq!(log.last().unwrap().lines().count(), 1, "nor written to");
     }
 
+    fn sources(folder: &std::path::Path, all: &mut Vec<String>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, all);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                all.push(path.to_str().unwrap().to_owned());
+            }
+        }
+    }
+
     #[test]
-    fn a_place_in_the_source_has_no_folder_of_the_computer_it_was_built_on() {
-        assert_eq!(
-            short(r"C:\Users\somebody\.cargo\registry\src\gpui-0.3.0\src\window.rs"),
-            r"src\window.rs"
+    fn a_file_of_the_source_has_the_same_number_wherever_it_was_built() {
+        let here = source(r"C:\Users\somebody\.cargo\registry\src\gpui-0.3.0\src\window.rs");
+        assert_eq!(here, source("src/window.rs"));
+        assert_ne!(source("a.rs"), source("b.rs"));
+        let mut all = Vec::new();
+        sources(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src").as_ref(),
+            &mut all,
         );
-        assert_eq!(short("src/a.rs"), "src/a.rs");
-        assert_eq!(short("a.rs"), "a.rs");
+        let mut numbers: Vec<_> = all.iter().map(|f| source(f)).collect();
+        numbers.sort();
+        numbers.dedup();
+        assert_eq!(numbers.len(), all.len());
+    }
+
+    /// `AS_SOURCE` is the folder to look in, such as that of the crates Cargo has; otherwise it is this program's own.
+    #[test]
+    #[ignore = "for who reads a log"]
+    fn which_file_a_number_stands_for() {
+        let own = concat!(env!("CARGO_MANIFEST_DIR"), "/src").to_owned();
+        let mut all = Vec::new();
+        sources(std::env::var("AS_SOURCE").unwrap_or(own).as_ref(), &mut all);
+        all.iter().for_each(|f| println!("{} {f}", source(f)));
     }
 }

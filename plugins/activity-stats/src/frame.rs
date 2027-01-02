@@ -75,7 +75,7 @@ impl Frame {
 }
 
 /// The place for a window that was at `area`: on which of the `screens`, and where on it in pixels of 100 %. All of it
-/// can be seen. None when none of them has the middle of its title bar.
+/// can be seen. None when none of them has anything of its title bar.
 pub fn place(area: Area, least: (f32, f32), screens: &[Screen]) -> Option<(usize, Area)> {
     let sound = |v: f32| v.is_finite() && v.abs() < 1e6;
     if ![area.x, area.y, area.width, area.height]
@@ -89,7 +89,21 @@ pub fn place(area: Area, least: (f32, f32), screens: &[Screen]) -> Option<(usize
         let w = s.work;
         (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
     };
-    let at = screens.iter().position(holds)?;
+    // The size is that of the screen it was on. Where it lay across two of another scale each, none may have the middle by its
+    // own scale: then it is the one that has most of it.
+    let has = |s: &Screen| {
+        let of = |start: f32, length: f32, from: f32, room: f32| {
+            ((start + length).min(from + room) - start.max(from)).max(0.) / length
+        };
+        let w = s.work;
+        of(area.x, area.width * s.scale, w.x, w.width) * of(area.y, 20. * s.scale, w.y, w.height)
+    };
+    let most = || {
+        let all = screens.iter().map(has).enumerate();
+        let most = all.max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        (most.1 > 0.).then_some(most.0)
+    };
+    let at = screens.iter().position(holds).or_else(most)?;
     Some((at, screens[at].fit(area, least)))
 }
 
@@ -197,6 +211,19 @@ mod tests {
         assert_eq!(there, Some((0, area(120., 19., 1040., 648.))));
         assert_eq!(middle(usual, LEAST, &two[..1]), None);
         assert_eq!(middle(usual, LEAST, &[]), None);
+    }
+
+    /// By the scale of each, the middle of it is on the other one.
+    #[test]
+    fn across_two_screens_it_goes_to_the_one_that_has_most_of_it() {
+        let two = [
+            screen(0., 1920., 1040., 1.5),
+            screen(1920., 1920., 1040., 1.),
+        ];
+        let there = place(area(1300., 90., 1000., 600.), LEAST, &two);
+        assert_eq!(there, Some((0, area(280., 60., 1000., 600.))));
+        let there = place(area(1420., 90., 1000., 600.), LEAST, &two);
+        assert_eq!(there, Some((1, area(1920., 90., 1000., 600.))));
     }
 
     #[test]

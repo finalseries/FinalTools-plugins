@@ -222,16 +222,16 @@ impl Tray {
 
     /// [`Heard::Wake`] comes after that time, and not at all with None.
     pub fn wakes_in(&self, due: Option<Duration>) {
+        let Some(due) = due else {
+            // SAFETY: the window is this thread's.
+            let _ = unsafe { KillTimer(Some(self.window), DUE) };
+            return;
+        };
+        // Rather a little too late than twice.
+        let due = due.min(Duration::from_secs(3600)) + Duration::from_millis(1);
         // SAFETY: the window is this thread's.
-        unsafe {
-            match due {
-                Some(due) => {
-                    // Rather a little too late than twice.
-                    let due = due.as_millis().min(3_600_000) as u32 + 1;
-                    SetTimer(Some(self.window), DUE, due, None);
-                }
-                None => drop(KillTimer(Some(self.window), DUE)),
-            }
+        if unsafe { SetTimer(Some(self.window), DUE, due.as_millis() as u32, None) } == 0 {
+            wakes_without_timer(self.number(), due);
         }
     }
 
@@ -244,6 +244,19 @@ impl Tray {
             }
             PostQuitMessage(0);
         }
+    }
+}
+
+/// Windows has no timer to give. What is due is looked at all the same: nothing else may say by then that it records (AS-SAFE-17).
+fn wakes_without_timer(window: isize, due: Duration) {
+    let waits = std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(due);
+        wake(window);
+    });
+    if waits.is_err() {
+        // Nor a thread. Then it looks again and again, and not too often.
+        std::thread::sleep(due.min(Duration::from_millis(100)));
+        wake(window);
     }
 }
 
@@ -285,8 +298,10 @@ extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             _ => {}
         },
-        WM_MEASUREITEM => return draw::measures(window, l),
-        WM_DRAWITEM => return draw::draws(window, l),
+        // SAFETY: with these two Windows gives such a structure, and the only menu is that of `with_menu`, whose items live
+        // until it is closed.
+        WM_MEASUREITEM => return unsafe { draw::measures(window, l) },
+        WM_DRAWITEM => return unsafe { draw::draws(window, l) },
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DISPLAYCHANGE
         | WM_DPICHANGED => {
             // SAFETY: as above.

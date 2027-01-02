@@ -130,13 +130,7 @@ impl Held {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)?;
         self.has(&file, name)?;
-        let mut of = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle is open, and the structure outlives the call.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }
-            .map_err(|_| io::Error::last_os_error())?;
-        let is_way = of.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-        let is_own = !is_way && of.nNumberOfLinks == 1;
-        Ok((is_own && system::is_of_one(HANDLE(file.as_raw_handle()))).then_some(file))
+        Ok(is_own(&file)?.then_some(file))
     }
 
     /// Removes the file `name` that is in this folder and in no other. `path` is how it is reached.
@@ -164,6 +158,17 @@ impl Held {
             false => Err(leads_elsewhere()),
         }
     }
+}
+
+/// Whether what [`Held::open`] has opened still is this account's alone.
+pub fn is_own(file: &File) -> io::Result<bool> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut of = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open, and the structure outlives the call.
+    unsafe { GetFileInformationByHandle(handle, &mut of) }
+        .map_err(|_| io::Error::last_os_error())?;
+    let is_way = of.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+    Ok(!is_way && of.nNumberOfLinks == 1 && system::is_of_one(handle))
 }
 
 /// Removes the folder if nothing is in it. A way to another one stays, as whoever made it wants it there.

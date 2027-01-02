@@ -15,7 +15,7 @@ use ft_plugin_guest::{Host, Plugin, Remote};
 use gpui::{App, Application, KeyBinding, QuitMode, SharedString};
 
 use crate::between::WINDOW;
-use crate::diagnostics::{self, note, short, Event};
+use crate::diagnostics::{self, note, source, Event};
 use crate::disk::Folder;
 use crate::mail::Mail;
 use crate::resident::{self, life, Way};
@@ -132,8 +132,8 @@ fn note_panics() {
     std::panic::set_hook(Box::new(|info| {
         let at = info
             .location()
-            .map(|l: &Location<'static>| (short(l.file()), l.line()));
-        let (file, line) = at.unwrap_or(("", 0));
+            .map(|l: &Location<'static>| (source(l.file()), l.line()));
+        let (file, line) = at.unwrap_or_default();
         note(Event::Panic(file, line));
     }));
 }

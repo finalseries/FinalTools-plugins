@@ -69,15 +69,19 @@ pub fn key_to(window: HWND, key: VIRTUAL_KEY) {
     pause(60);
 }
 
+/// That it cannot be asked is not that it has ended.
 pub fn is_there(process: u32) -> bool {
     // SAFETY: the handle is closed once.
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) else {
-            return false;
+        let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, process) {
+            // There is none of that number.
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return false,
+            handle => handle.unwrap(),
         };
-        let is = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        let is = WaitForSingleObject(handle, 0);
         let _ = CloseHandle(handle);
-        is
+        assert!([WAIT_TIMEOUT, WAIT_OBJECT_0].contains(&is), "{is:?}");
+        is == WAIT_TIMEOUT
     }
 }
 

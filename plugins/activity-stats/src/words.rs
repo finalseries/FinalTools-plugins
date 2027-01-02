@@ -96,6 +96,10 @@ words! {
     START = "开始记录", "Start Recording";
     PAUSE = "暂停记录", "Pause Recording";
     CONTINUE = "继续记录", "Resume Recording";
+    // Where there is hardly any room, beside the state.
+    START_SHORT = "开始", "Start";
+    PAUSE_SHORT = "暂停", "Pause";
+    CONTINUE_SHORT = "继续", "Resume";
     END = "结束活动统计", "Quit Activity Stats";
 
     // Beside the icon.
@@ -305,6 +309,15 @@ pub fn of_switch(from: State) -> Word {
         State::NotStarted => START,
         State::Recording | State::Unable => PAUSE,
         State::Paused => CONTINUE,
+    }
+}
+
+/// The same as is shown where there is hardly any room. It is called as always.
+pub fn of_switch_short(from: State) -> Word {
+    match from {
+        State::NotStarted => START_SHORT,
+        State::Recording | State::Unable => PAUSE_SHORT,
+        State::Paused => CONTINUE_SHORT,
     }
 }
 

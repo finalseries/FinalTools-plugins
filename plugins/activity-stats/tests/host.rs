@@ -18,11 +18,14 @@ use activity_stats::disk::Folder;
 use activity_stats::own_data;
 use activity_stats::status::State;
 use activity_stats::system::{self, Instance, Rights};
-use activity_stats::words;
+use activity_stats::words::{self, Word};
 use ft_plugin_run::host::Action;
 use ft_plugin_run::{build, Run};
 use person::unseen::{answers, is_gone_in, kills, quits};
-use person::{modules, new_folder, pause, until, window_processes, windows, Person, LONG, NETWORK};
+use person::{
+    is_message_of, message_of, modules, new_folder, pause, until, window_processes, windows,
+    Person, LONG, NETWORK,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 /// Its folder of data, which goes with the test if that made it.
@@ -149,7 +152,7 @@ fn asks_before_it_goes(exe: &Path, data: &Data, is_usual: bool) {
     let mut run = Run::start(exe, |_| ());
     run.tell(|h| h.removing());
     if !is_usual {
-        is_told(&run);
+        is_told(&run, words::REMOVE_KEEPS);
         return assert!(!data.is_there());
     }
     let mut person = Person::at(run);
@@ -212,9 +215,11 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
 }
 
 /// A message, which is closed. What was loaded meanwhile.
-fn is_told(run: &Run) -> Vec<PathBuf> {
+fn is_told(run: &Run, words: Word) -> Vec<PathBuf> {
     let pid = run.pid();
     let message = until("the message", LONG, || windows(pid).first().copied());
+    let said = message_of(message);
+    assert!(is_message_of(message, words), "{said}");
     let loaded = modules(pid);
     // SAFETY: a message without pointers.
     unsafe {
@@ -232,7 +237,11 @@ fn is_told(run: &Run) -> Vec<PathBuf> {
 
 /// It says why, and has touched nothing when that is closed.
 fn is_refused(exe: &Path, data: &Data) -> Vec<String> {
-    let loaded = is_told(&starts(exe));
+    let why = match system::rights() {
+        Rights::Other => words::ELEVATED,
+        _ => words::RIGHTS_UNKNOWN,
+    };
+    let loaded = is_told(&starts(exe), why);
     assert!(!data.is_there());
     names_of(&loaded)
 }

@@ -563,9 +563,36 @@ fn a_pause_outlives_a_first_page_without_an_answer() {
     });
     assert_eq!(again.state(), State::Paused);
 
-    first.says(ToResident::Start { with_host: false });
+    // Nor is it enough that they do not want it now, when that cannot be kept where it belongs.
+    first.says(ToResident::NotNow);
+    first.writes(File::State, Err(Failure::Denied));
+    first.passes(BEAT);
+    first.writes(File::Run, Ok(()));
+    let again = Trial::kept(Kept {
+        installed: true,
+        ..trial.disk.clone()
+    });
+    assert_eq!(again.state(), State::Paused);
+
+    first.says(ToResident::Continue);
     first.written(Ok(()));
     assert_eq!(first.again().state(), State::Recording);
+}
+
+/// AS-REQ-114: nobody has answered the first page, and it is the same problem all the same.
+#[test]
+fn what_was_told_beside_the_first_page_is_not_told_again() {
+    let told = |of: &Trial| of.life.hands.told.len();
+    let mut trial = Trial::open(new_one(), Some(true));
+    trial.writes(File::Run, Err(Failure::Denied));
+    assert_eq!(told(&trial), 1);
+    trial.writes(File::State, Ok(()));
+    trial.take(Event::Gone(1));
+    assert!(!trial.disk.installed);
+    let mut again = Trial::open(trial.disk.clone(), Some(true));
+    assert!(again.life.now().welcome);
+    again.writes(File::Run, Err(Failure::Denied));
+    assert_eq!(told(&again), 0);
 }
 
 /// AS-EDGE-113: the disk does not say in time what there is.
