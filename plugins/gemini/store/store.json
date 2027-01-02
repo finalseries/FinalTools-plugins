@@ -14,7 +14,8 @@
     "没成功时会写明原因和怎么办，问题还在输入框里"
   ],
   "changes": [
-    "翻译搬到「翻译」扩展里了：复制一句话，第一行就是，还能译成外文。这里不再出现「用 问 AI 翻译」"
+    "翻译搬到「翻译」扩展里了：复制一句话，第一行就是，还能译成外文。这里不再出现「用 问 AI 翻译」",
+    "修好关掉面板马上再打开时，偶尔会自己退出的问题"
   ],
   "needs": "装好并登录 Claude Code、Codex 或 Grok CLI；没有的话，在那一家的应用或网页登录过，或者有 API 密钥",
   "network": "问题会发给你选的那一家；上网和登录由它的程序负责，插件自己只在用 API 时连它的接口",
@@ -40,7 +41,8 @@
       "If something goes wrong, it tells you why and what to do. Your question stays in the text box"
     ],
     "changes": [
-      "Translating has moved to the Translate extension: copy a sentence and it’s on the first line, now into other languages too. “Translate with Ask AI” no longer appears here"
+      "Translating has moved to the Translate extension: copy a sentence and it’s on the first line, now into other languages too. “Translate with Ask AI” no longer appears here",
+      "Fixed an occasional crash when you close the panel and open it again right away"
     ],
     "needs": "Claude Code, Codex, or Grok CLI, installed and signed in. Otherwise, an account signed in to one of the apps or websites, or an API key",
     "network": "Questions go to the company you choose. Its own program handles sign-in and the connection. The extension itself connects to the company only when you use an API key",
