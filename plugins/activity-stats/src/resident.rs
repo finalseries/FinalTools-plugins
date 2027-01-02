@@ -23,8 +23,9 @@ use ft_plugin_guest::Remote;
 use crate::between::{Hello, ToWindow};
 use crate::diagnostics::{self, note, Event as Noted};
 use crate::disk::Folder;
+use crate::input::ears::Ears;
 use crate::stats::when::Clocks;
-use crate::status::{Problem, State};
+use crate::status::{Problem, Span, State};
 use crate::store::{Job, Keeper, Kept, Read};
 use crate::{system, words};
 use book::{Ask, Books, Say, Time, Times};
@@ -106,9 +107,14 @@ pub fn run(start: Start) {
     let books = Books::start(start.folder.clone(), Windows, had, move |say| {
         to.send(match say {
             Say::Stats(stats, since) => Event::Stats(stats, since),
+            Say::Today(today) => Event::Today(today),
             Say::Finished(lost) => Event::Finished(lost),
         });
     });
+    let to = start.way.clone();
+    let own = books.clone();
+    let pass = move |news, at| own.ask_of(Ask::News(Box::new(news)), at);
+    let ears = Ears::start(Windows, pass, move |deaf| to.send(Event::Deaf(deaf)));
     let to = start.way.clone();
     let keeper = Keeper::start(start.folder, start.mark, move |file, number, done| {
         if let Err(why) = done {
@@ -124,6 +130,7 @@ pub fn run(start: Start) {
         remote: start.remote,
         keeper: keeper.clone(),
         books: books.clone(),
+        ears: ears.clone(),
     };
     let broke_off = start.kept.broke_off();
     let at = Instant::now();
@@ -132,13 +139,14 @@ pub fn run(start: Start) {
         note(Noted::EndedBadlyBefore);
     }
     #[cfg(feature = "trial")]
-    crate::trial::watch(start.way.clone(), books.clone());
+    crate::trial::watch(books.clone());
     let run = Rc::new(Run {
         life: RefCell::new(life),
         events: start.events,
         way: start.way,
         keeper,
         books,
+        ears,
         noted: RefCell::default(),
     });
     let own = run.clone();
@@ -146,8 +154,8 @@ pub fn run(start: Start) {
     // What came before there was a window to be woken by.
     run.goes_on();
     tray::pump();
-    let lost = run.books.finish(LAST);
-    run.life.borrow_mut().lost(lost);
+    let lost = run.all_saved();
+    run.life.borrow_mut().lost(lost.0, lost.1);
     run.keeper.finish(LAST);
     note(Noted::Ended);
     diagnostics::finish(Duration::from_millis(200));
@@ -159,11 +167,22 @@ struct Run {
     way: Way,
     keeper: Keeper,
     books: Books,
+    ears: Ears,
     /// What the log has of how things are.
     noted: RefCell<(Option<State>, Vec<Problem>)>,
 }
 
 impl Run {
+    /// All that was counted until now. What of it is not saved then, as far as is known, and what did not even come there.
+    fn all_saved(&self) -> (Option<Option<Span>>, Option<Span>) {
+        let late = self.ears.finish().map(|since| {
+            // The clock may have been set back since.
+            let now = crate::time::now();
+            (life::minute(since.min(now)), life::minute(since.max(now)))
+        });
+        (self.books.finish(LAST), late)
+    }
+
     /// Called for whatever Windows has for the icon's window, and that also while its menu is open.
     fn hear(&self, heard: Heard) {
         match heard {
@@ -179,10 +198,10 @@ impl Run {
             }
             Heard::Session(ends) => {
                 // It is not said that it ended as it should before what it has is saved.
-                let lost = ends.then(|| self.books.finish(LAST));
+                let lost = ends.then(|| self.all_saved());
                 if let Ok(mut life) = self.life.try_borrow_mut() {
-                    if let Some(lost) = lost {
-                        life.lost(lost);
+                    if let Some((lost, late)) = lost {
+                        life.lost(lost, late);
                     }
                     life.session(ends);
                 }
@@ -246,6 +265,7 @@ struct Machine {
     remote: Remote,
     keeper: Keeper,
     books: Books,
+    ears: Ears,
 }
 
 impl Hands for Machine {
@@ -321,7 +341,30 @@ impl Hands for Machine {
     }
 
     fn books(&mut self, ask: Ask) {
-        self.books.ask(ask);
+        match ask {
+            // What was counted before it stops comes there with the time when it was, and is recorded however late that is.
+            // What was done after the same moment is not.
+            Ask::Records(false) => {
+                let at = self.ears.stops();
+                self.books.ask_of(ask, at);
+            }
+            Ask::Records(true) => {
+                self.books.ask(ask);
+                self.ears.starts();
+            }
+            // All that was counted has to be there first. Where nothing more can come, what is there is saved.
+            Ask::Finish => {
+                let books = self.books.clone();
+                if !self.ears.then(move || books.ask(Ask::Finish)) {
+                    self.books.ask(Ask::Finish);
+                }
+            }
+            _ => self.books.ask(ask),
+        }
+    }
+
+    fn shows(&mut self, is: bool) {
+        self.books.ask(Ask::Today(is));
     }
 
     fn clock(&self) -> i64 {

@@ -12,6 +12,7 @@ pub mod diagnostics;
 #[allow(unsafe_code)]
 pub mod disk;
 pub mod frame;
+pub mod input;
 pub mod own_data;
 pub mod resident;
 pub mod shell;

@@ -84,7 +84,7 @@ pub fn run() {
         loop {
             match read(&mut input) {
                 Some(ToWindow::Quit) | None => break,
-                Some(what) => to.send(Letter::Resident(what)),
+                Some(what) => to.send(Letter::Resident(Box::new(what))),
             }
         }
         // The program ends, or the other process is gone: then nothing here is true any more.

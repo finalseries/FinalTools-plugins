@@ -45,7 +45,7 @@ const READY: Duration = Duration::from_millis(500);
 
 pub enum Letter {
     /// From the process that has the icon.
-    Resident(ToWindow),
+    Resident(Box<ToWindow>),
     News(News),
     /// How much there is in the log.
     Log(u64, Option<Summary>),
@@ -288,6 +288,40 @@ fn length(bytes: u64) -> String {
     }
 }
 
+/// `12,345`.
+fn grouped(many: u64) -> String {
+    let digits = many.to_string();
+    let mut text = String::new();
+    for (n, digit) in digits.chars().enumerate() {
+        if n > 0 && (digits.len() - n).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// So many parts of which `whole` are one, with a place after the point where there is something: what is too little for that
+/// is not nothing.
+fn parts(many: u64, whole: u64) -> String {
+    let tenths = (u128::from(many) * 10 / u128::from(whole)) as u64;
+    match (many, tenths % 10) {
+        (0, _) => "0".into(),
+        _ if tenths == 0 => "<0.1".into(),
+        (_, 0) => grouped(tenths / 10),
+        (_, rest) => format!("{}.{rest}", grouped(tenths / 10)),
+    }
+}
+
+/// How far it is, of thousandths of a millimetre.
+fn distance(of: u64) -> SharedString {
+    const METRE: u64 = 1_000_000;
+    match of / METRE {
+        0..1000 => words::METRES.with(&[&parts(of, METRE)]),
+        _ => words::KILOMETRES.with(&[&parts(of, 1000 * METRE)]),
+    }
+}
+
 /// Moves what is scrolled there by so much, given its height.
 fn scroll_by(handle: &ScrollHandle, by: impl Fn(Pixels) -> Pixels) {
     let mut offset = handle.offset();
@@ -484,9 +518,9 @@ impl Shell {
         std::thread::spawn(move || mail.send(Letter::Log(number, diagnostics::summary())));
     }
 
-    pub(crate) fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
-        match letter {
-            Letter::Resident(ToWindow::Show(number)) => {
+    fn hear(&mut self, what: ToWindow, window: &mut Window, cx: &mut Context<Self>) {
+        match what {
+            ToWindow::Show(number) => {
                 if let Some(own) = system::handle(window) {
                     system::bring_forward(own);
                 }
@@ -497,13 +531,19 @@ impl Shell {
                 }
                 self.say(ToResident::Shown(number));
             }
-            Letter::Resident(ToWindow::Now(now)) => self.is_now(now, window, cx),
-            Letter::Resident(ToWindow::Language(language)) => {
+            ToWindow::Now(now) => self.is_now(now, window, cx),
+            ToWindow::Language(language) => {
                 lang::told(&language);
                 self.in_another_language(window, cx);
             }
             // These two are heard before they come here.
-            Letter::Resident(ToWindow::Hello(_) | ToWindow::Quit) => {}
+            ToWindow::Hello(_) | ToWindow::Quit => {}
+        }
+    }
+
+    pub(crate) fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
+        match letter {
+            Letter::Resident(what) => self.hear(*what, window, cx),
             Letter::News(_) => {
                 self.look = Look::now();
                 self.dress(window);
@@ -984,7 +1024,8 @@ fn key_of(problem: Problem) -> &'static str {
         Problem::ClockDoubt => "clock-doubt",
         Problem::NoCopies => "no-copies",
         Problem::StateUnread => "state-unread",
-        Problem::NoInput => "no-input",
+        Problem::NoKeyboard => "no-keyboard",
+        Problem::NoMouse => "no-mouse",
         Problem::StateNotSaved => "state-not-saved",
         Problem::NotSaved => "not-saved",
         Problem::SettingsUnread => "settings-unread",

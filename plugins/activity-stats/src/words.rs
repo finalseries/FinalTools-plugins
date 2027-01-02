@@ -137,11 +137,29 @@ words! {
     DATA_PLACE = "数据只放在这台电脑上：{}", "Your data stays on this PC: {}";
 
     // The overview.
-    NOT_YET = "统计功能还在制作。这个测试版本只会记住你选的状态和哪些时间在记录，不会产生任何次数或使用时间。", "The statistics are still being made. This test version remembers the status you choose and when it was recording, and doesn’t produce any counts or times in use.";
+    NOT_YET = "这是测试版本：按键、点击、滚动和光标移动距离已经会计数，其他统计还在制作。", "This is a test version. It counts key presses, clicks, scrolling, and pointer distance. The other statistics are still being made.";
     NOT_STARTED_WHAT = "你还没有同意记录，所以什么都没有记录。想开始时，随时可以按“开始记录”。", "You haven’t agreed to recording, so nothing is recorded. You can start at any time with Start Recording.";
     RECORDING_WHAT = "从你开始或继续的那一刻起记录。", "It records from the moment you started or resumed.";
     PAUSED_WHAT = "现在什么都不记录。暂停的这段时间以后会显示为“未记录”，不会补算。要继续时按“继续记录”。", "Nothing is recorded now. This time will show as “Not recorded” and isn’t filled in later. To go on, choose Resume Recording.";
     UNABLE_WHAT = "你选了记录，但现在做不到。原因写在上方。", "You chose to record, but it isn’t possible now. The reason is at the top.";
+
+    // What was counted today.
+    TODAY = "今天", "Today";
+    KEYS_TODAY = "按键", "Key Presses";
+    CLICKS_TODAY = "点击", "Clicks";
+    SCROLLS_TODAY = "滚动", "Scrolling";
+    DISTANCE_TODAY = "光标移动距离（估计值）", "Pointer Distance (Estimate)";
+    KEYS_ARE = "按住不放只算一次。", "Holding a key down counts once.";
+    CLICKS_ARE = "左键 {} · 右键 {} · 中键 {} · 后退键 {} · 前进键 {}", "Left {} · Right {} · Middle {} · Back {} · Forward {}";
+    SCROLLS_ARE = "向上 {} · 向下 {} · 向左 {} · 向右 {}", "Up {} · Down {} · Left {} · Right {}";
+    DISTANCE_IS = "按各个屏幕向 Windows 报告的尺寸换算。", "Worked out from the size each screen reports to Windows.";
+    NOTCHES = "{} 格", "{} [notch|notches]";
+    METRES = "{} 米", "{} m";
+    KILOMETRES = "{} 公里", "{} km";
+    UNHEARD = "无法计数的时间", "Time That Couldn’t Be Counted";
+    UNHEARD_KEYBOARD = "键盘 {} 分钟", "Keyboard {} min";
+    UNHEARD_MOUSE = "鼠标 {} 分钟", "Mouse {} min";
+    UNHEARD_IS = "这些时间 Windows 没有提供输入，通常是因为最前面的窗口权限较高。上面的数字只含计到的部分，没有补算。", "Windows didn’t provide input during this time, usually because the window in front has higher permissions. The numbers above are only what was counted, and nothing is filled in.";
 
     // What there is to be told.
     NOTICES = "通知", "Notices";
@@ -150,8 +168,10 @@ words! {
     KEEP_PAUSED = "保持暂停", "Keep Paused";
     STATE_UNREAD = "读不出上次是在记录还是暂停", "Couldn’t read whether recording was paused";
     STATE_UNREAD_WHAT = "已经先暂停，现在什么都不记录。请选“继续记录”或“保持暂停”。读不出来的文件会另外留一份。", "It’s paused for now, and nothing is recorded. Choose Resume Recording or Keep Paused. A copy of the unreadable file is kept.";
-    NO_INPUT = "取得不到要记录的内容", "Nothing to record from";
-    NO_INPUT_WHAT = "所有统计都受影响，这段时间会显示为“未记录”。恢复后会自动接着记录，也可以先暂停。", "All statistics are affected, and this time will show as “Not recorded.” Recording goes on once it’s back. You can also pause it.";
+    NO_KEYBOARD = "Windows 没有提供键盘输入", "Windows isn’t providing keyboard input";
+    NO_KEYBOARD_WHAT = "按键现在无法计数，这段时间会标成“输入未记录”。其他统计不受影响。每 30 秒会再试一次，恢复后自动接着计数。", "Key presses can’t be counted now, and this time is marked as “Input not recorded.” Other statistics aren’t affected. It tries again every 30 seconds, and counting goes on once it’s back.";
+    NO_MOUSE = "Windows 没有提供鼠标输入", "Windows isn’t providing mouse input";
+    NO_MOUSE_WHAT = "点击、滚动和移动距离现在无法计数，这段时间会标成“输入未记录”。其他统计不受影响。每 30 秒会再试一次，恢复后自动接着计数。", "Clicks, scrolling, and distance can’t be counted now, and this time is marked as “Input not recorded.” Other statistics aren’t affected. It tries again every 30 seconds, and counting goes on once it’s back.";
     STATE_NOT_SAVED = "记录状态没有保存下来", "Couldn’t save the recording status";
     STATE_NOT_SAVED_WHAT = "你选的状态已经生效，但下次启动时可能不会维持。每 10 秒会再试一次。请检查磁盘空间，以及数据文件夹能不能写入。", "The status you chose is in effect but may not last after the next start. It tries again every 10 seconds. Check the free space and whether the data folder can be written to.";
     NOT_SAVED = "记录的进度没有保存下来", "Couldn’t save the recording progress";
@@ -268,7 +288,7 @@ words! {
     OFF = "关", "Off";
 
     // The privacy page.
-    PRIVACY_TEST = "这是测试版本：下面写的是活动统计会记录的内容，但次数和使用时间还没有接上。所以现在只保存你选的状态、设置、哪些时间在记录、运行到什么时候和诊断记录。", "This is a test version. Below is what Activity Stats is made to record, but the counts and times in use aren’t connected yet. For now it keeps only the status you choose, your settings, when it was recording, how long it ran, and the diagnostic log.";
+    PRIVACY_TEST = "这是测试版本：下面写的是活动统计会记录的内容，其中应用、使用时间、开机时间和网络流量还没有接上。现在保存的是按键、点击、滚动和移动距离，哪些时间在记录、哪些时间无法计数，你选的状态、设置、运行到什么时候和诊断记录。", "This is a test version. Below is what Activity Stats is made to record. Apps, time in use, uptime, and network traffic aren’t connected yet. For now it keeps key presses, clicks, scrolling, and distance; when it was recording and when input couldn’t be counted; the status you choose, your settings, how long it ran, and the diagnostic log.";
     HOW_LONG = "保留多久", "How long it’s kept";
     HOW_LONG_WHAT = "一直保留，直到你删除。移除活动统计时可以选择一起删除；也可以先结束活动统计，再自己删除上面的文件夹。", "Until you delete it. You can have it deleted when you remove Activity Stats. You can also quit Activity Stats and delete the folder above yourself.";
     HOW_SAVED = "次数和时间大约每分钟保存一次，每个键的次数每小时保存一次。意外结束时，会少掉还没保存的部分。", "Counts and times are saved about every minute, and the count of each key every hour. If Activity Stats quits unexpectedly, what wasn’t saved yet is lost.";
@@ -276,6 +296,8 @@ words! {
     WHO_CAN_READ = "谁能读到", "Who can read it";
     WHO_CAN_READ_WHAT = "数据没有加密。能用你的 Windows 账号运行程序的人，就能读取。", "The data isn’t encrypted. Anyone who can run apps with your Windows account can read it.";
     KEYS_SHOW = "每天各键的次数不含先后顺序，但看得出那天用过哪些键。", "The daily count of each key has no order, but it shows which keys were used that day.";
+    PASSWORDS_TOO = "输入密码时，各键的次数也会增加，因为活动统计不知道你正在输入密码。不想算进去，可以先暂停。", "Keys you press for a password are counted too, as Activity Stats can’t tell that it’s a password. If you don’t want that, pause it first.";
+    OTHERS_TOO = "次数里可能包含远程控制和自动化工具送出的输入。", "The counts may include input sent by remote control and automation tools.";
     NOT_PRIVATE = "数据文件夹的权限没有设好，这台电脑上的其他账号可能也读得到。", "The data folder’s permissions couldn’t be set, so other accounts on this PC may be able to read it.";
     ONLINE = "网络", "Network";
     ONLINE_WHAT = "活动统计的程序从不连接网络，也不开放任何端口。商店列表和扩展更新由 FinalTools 自己联网取得。", "Activity Stats never connects to a network and never opens a port. FinalTools itself goes online for the store and for extension updates.";
@@ -342,7 +364,8 @@ pub fn of(problem: Problem) -> [Word; 2] {
         Problem::ClockDoubt => [CLOCK_DOUBT, CLOCK_DOUBT_WHAT],
         Problem::NoCopies => [NO_COPIES, NO_COPIES_WHAT],
         Problem::StateUnread => [STATE_UNREAD, STATE_UNREAD_WHAT],
-        Problem::NoInput => [NO_INPUT, NO_INPUT_WHAT],
+        Problem::NoKeyboard => [NO_KEYBOARD, NO_KEYBOARD_WHAT],
+        Problem::NoMouse => [NO_MOUSE, NO_MOUSE_WHAT],
         Problem::StateNotSaved => [STATE_NOT_SAVED, STATE_NOT_SAVED_WHAT],
         Problem::NotSaved => [NOT_SAVED, NOT_SAVED_WHAT],
         Problem::SettingsUnread => [SETTINGS_UNREAD, SETTINGS_UNREAD_WHAT],

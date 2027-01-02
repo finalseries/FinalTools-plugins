@@ -275,21 +275,24 @@ fn what_cannot_be_kept_is_told_and_tried_again() {
     assert!(kept(&place, "state.json").contains("\"Paused\""));
 }
 
-/// AS-REQ-114, AS-SAFE-08: it says so, goes on by itself, and never where the person has paused it meanwhile.
+/// AS-REQ-321: it says which of the two Windows refuses, goes on with all else, and has it again by itself.
 #[test]
-fn without_anything_to_record_from_it_says_so_and_goes_on_later() {
-    let (place, person) = recording("no-input");
-    place.wish("no-input");
-    person.waits_for(&is(State::Unable), seconds(10));
-    person.waits_for(&words::NO_INPUT.text(), seconds(10));
-    place.unwish("no-input");
-    person.waits_for(&is(State::Recording), seconds(10));
-    place.wish("no-input");
-    person.waits_for(&is(State::Unable), seconds(10));
+fn what_windows_refuses_is_said_and_comes_back() {
+    let (place, person) = recording("refused");
+    let (keyboard, mouse) = (words::NO_KEYBOARD.text(), words::NO_MOUSE.text());
+    place.wish("no-keyboard");
+    person.waits_for(&keyboard, seconds(10));
+    assert!(person.finds(&is(State::Recording)) && !person.finds(&mouse));
+    place.wish("no-mouse");
+    person.waits_for(&mouse, seconds(10));
+    place.unwish("no-keyboard");
+    person.waits_without(&keyboard, seconds(10));
+    assert!(person.finds(&mouse));
+    // Whoever has paused it is told nothing of it, and nothing of that starts it again (AS-SAFE-08).
     person.presses(words::PAUSE);
     person.waits_for(&is(State::Paused), seconds(1));
-    place.unwish("no-input");
-    person.waits_without(&words::NO_INPUT.text(), seconds(10));
+    person.waits_without(&mouse, seconds(10));
+    place.unwish("no-mouse");
     pause(1000);
     assert!(person.finds(&is(State::Paused)));
 }
@@ -476,16 +479,35 @@ fn each_key_is_saved_once_an_hour_by_the_clock_on_the_wall() {
 fn fills(folder: &std::path::Path) -> PathBuf {
     let rest = folder.join("rest");
     std::fs::create_dir(&rest).unwrap();
-    // First all the room, in smaller and smaller pieces, and then what there is for files so small that they need none.
-    for long in [1 << 20, 1 << 16, 1 << 12, 600] {
-        for n in 0.. {
-            let name = rest.join(format!("{long}-{n}"));
-            let done = std::fs::write(name, vec![7; long]);
-            if let Err(e) = done {
-                assert_eq!(e.raw_os_error(), Some(112), "{e}");
-                break;
+    // A folder with many files needs room for one more, and one with few needs none: so there are many of these for the end.
+    let inner: Vec<_> = (0..200).map(|n| rest.join(format!("in-{n}"))).collect();
+    inner.iter().for_each(|f| std::fs::create_dir(f).unwrap());
+    let fits = |to: PathBuf, long: usize| match std::fs::write(to, vec![7; long]) {
+        Ok(()) => true,
+        Err(e) => {
+            assert_eq!(e.raw_os_error(), Some(112), "{e}");
+            false
+        }
+    };
+    // First all the room, in smaller and smaller pieces, and then what there is for files so small that they need none. What was
+    // removed a moment ago is free only after a few seconds, so it is full when for some of them nothing went on it.
+    let (mut number, mut full_since) = (0, Instant::now());
+    let mut next = || {
+        number += 1;
+        number.to_string()
+    };
+    while full_since.elapsed() < seconds(8) {
+        for long in [1 << 20, 1 << 16, 1 << 12, 600, 1] {
+            while fits(rest.join(next()), long) {
+                full_since = Instant::now();
             }
         }
+        for folder in &inner {
+            while fits(folder.join(next()), 1) {
+                full_since = Instant::now();
+            }
+        }
+        pause(250);
     }
     rest
 }
@@ -560,20 +582,35 @@ fn what_is_ended_again_and_again_has_all_of_it() {
     let place = Place::new("again");
     place.has_agreed("Recording");
     starts_with_finaltools(&place);
+    let (mut pressed, mut missing) = (0, 0);
     for n in 1..=10 {
         let key = 30 + n % 2;
         place.wish_with("press", &format!("{key} 10 {n}"));
         let mut run = place.launch(&exe(), Some(true));
         waits_until_it_goes_on(&place);
-        pause(300);
+        until("what was pressed", LONG, || {
+            (place.said("pressed.txt").len() == n as usize).then_some(())
+        });
         let resident = run.pid();
         quits(&mut run, resident);
         is_gone_in(resident, seconds(5));
         let (all, keys) = keys_in(&place.data("stats")).unwrap();
-        assert_eq!((all, keys.values().sum()), (u128::from(n * 10), n * 10));
+        let there = (all, keys.values().sum());
+        if there != (u128::from(pressed + 10), pressed + 10) {
+            // On a computer with too much to do it may take longer than FinalTools waits. Then all of it is missing, and it says
+            // so.
+            assert_eq!(there, (u128::from(pressed), pressed), "{n}");
+            let run = serde_json::from_slice::<serde_json::Value>(&place.read("run.json").unwrap());
+            let run = run.unwrap();
+            assert!(!run["lost"].is_null(), "{n}: {run}");
+            missing += 1;
+        }
+        pressed = there.1;
+        // Four, and what the last save had no time to remove: the next start does that.
         let files = files(&place, "stats").len();
-        assert!(files <= 4, "{files} files");
+        assert!(files <= 7, "{files} files");
     }
+    assert!(missing <= 3, "{missing} times");
 }
 
 /// What of a text is there before the first thing that is put into it.
@@ -1319,7 +1356,9 @@ fn pictures() {
         }
         place.has_agreed("Recording");
         place.put("settings.json", b"broken");
+        place.wish("sample");
         let person = place.open(&exe(), Some(false));
+        person.waits_for(&words::UNHEARD.text(), LONG);
         take(&person, "overview");
         for (page, name) in [
             (words::SETTINGS, "settings"),

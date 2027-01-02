@@ -513,6 +513,11 @@ impl Set {
         &self.index.meta
     }
 
+    /// What was saved of one of the last days.
+    pub fn recent(&self, day: Day) -> Option<&Totals> {
+        self.recent.get(&day)
+    }
+
     pub fn names(&self) -> &Names {
         &self.names
     }

@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
+use serde::{Deserialize, Serialize};
+
 use crate::time;
 
 /// A day of the calendar at the place where the computer was: the days since 1970.
@@ -79,7 +81,7 @@ pub enum Count {
 
 pub const COUNTS: usize = Count::Unheard as usize + 1;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts(pub [u64; COUNTS]);
 
 impl Counts {

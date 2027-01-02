@@ -8,8 +8,9 @@
 use std::time::{Duration, Instant};
 
 use crate::between::{Hello, ToResident, ToWindow};
+use crate::input::deaf::Deaf;
 use crate::resident::book::Ask;
-use crate::status::{Broken, Now, Problem, Settings, Since, Span, State, Stats};
+use crate::status::{Broken, Now, Problem, Settings, Since, Span, State, Stats, Today};
 use crate::store::{bytes, Consent, EndedBy, Failure, File, Job, Kept, Read, Run};
 
 /// How long FinalTools may take to say whether the program stays, when its window is gone already.
@@ -49,10 +50,12 @@ pub enum Event {
     Gone(u64),
     /// What became of that content of the file.
     Written(File, u64, Result<(), Failure>),
-    /// Whether there is anything that what is recorded could come from.
-    Input(bool),
+    /// Which of the two Windows refuses to tell of. Only said while it is recorded.
+    Deaf(Deaf),
     /// How it is with what was recorded, and since when something of it is not saved.
     Stats(Box<Stats>, Since),
+    /// What was counted today. Only said while there is a window.
+    Today(Option<Box<Today>>),
     /// All was to be saved, and that was not.
     Finished(Option<Span>),
     /// Another language was chosen in FinalTools.
@@ -108,6 +111,8 @@ pub trait Hands {
     fn writes(&mut self, job: Job);
     /// Asks it of the one who saves what is recorded.
     fn books(&mut self, ask: Ask);
+    /// Whether there is anybody from now on to see what was counted today.
+    fn shows(&mut self, is: bool);
     /// Milliseconds since 1970.
     fn clock(&self) -> i64;
     /// Tells FinalTools.
@@ -187,6 +192,8 @@ pub struct Life<H> {
     /// Whether the one who saves knows that it records, and ever did.
     records: bool,
     has_recorded: bool,
+    /// Whether there was a window when that was last said.
+    shows_today: bool,
     since: Since,
     leaves: Option<Leaves>,
     /// As long as the person is asked it is tried again then.
@@ -198,7 +205,7 @@ pub struct Life<H> {
 }
 
 /// The minute it is of.
-fn minute(of: i64) -> i64 {
+pub fn minute(of: i64) -> i64 {
     of.div_euclid(60_000) * 60_000
 }
 
@@ -320,6 +327,7 @@ impl<H: Hands> Life<H> {
             broken,
             lost,
             stats: Stats::default(),
+            today: None,
             leaves: None,
             stays,
             asks: false,
@@ -355,6 +363,7 @@ impl<H: Hands> Life<H> {
             refused: None,
             records: false,
             has_recorded: false,
+            shows_today: false,
             since: Since::default(),
             leaves: None,
             saves_again: None,
@@ -464,8 +473,20 @@ impl<H: Hands> Life<H> {
                 }
             }
             Event::Written(file, number, done) => self.written(file, number, done, at),
-            Event::Input(true) => self.over_with(Problem::NoInput),
-            Event::Input(false) => self.has(Problem::NoInput),
+            // One that comes late says nothing of how it is now.
+            Event::Deaf(_) if !self.records => {}
+            Event::Deaf(of) => {
+                for (is, problem) in [
+                    (of.keyboard, Problem::NoKeyboard),
+                    (of.mouse, Problem::NoMouse),
+                ] {
+                    match is {
+                        true => self.has(problem),
+                        false => self.over_with(problem),
+                    }
+                }
+            }
+            Event::Today(today) => self.now.today = today,
             Event::Stats(stats, since) => self.stats(*stats, since),
             Event::Finished(lost) => self.finished(lost, at),
             Event::Language => {
@@ -494,14 +515,22 @@ impl<H: Hands> Life<H> {
     }
 
     /// The program is about to be gone, and that was not saved: the next start says so (AS-EDGE-203). None when nobody has
-    /// said what.
-    pub fn lost(&mut self, lost: Option<Option<Span>>) {
-        let lost = lost.unwrap_or_else(|| self.unsaved());
+    /// said what. `late` is of what was counted and did not come to where it is saved.
+    pub fn lost(&mut self, lost: Option<Option<Span>>, late: Option<Span>) {
+        let lost = lost.unwrap_or_else(|| self.maybe_lost());
+        let lost = both(lost, late);
         let all = both(self.now.lost, lost.filter(|_| !self.gave_up));
         if self.run.lost != all {
             self.run.lost = all;
             self.save(File::Run);
         }
+    }
+
+    /// What may be lost as long as nobody has said more: what came last may not have been heard of here, and while it records
+    /// there is always something.
+    fn maybe_lost(&self) -> Option<Span> {
+        let now = minute(self.hands.clock());
+        self.unsaved().or(self.records.then_some((now, now)))
     }
 
     /// What is not saved, as far as is known here.
@@ -619,6 +648,11 @@ impl<H: Hands> Life<H> {
         let records = now == State::Recording;
         if std::mem::replace(&mut self.records, records) != records {
             self.has_recorded |= records;
+            if !records {
+                // Nobody asks Windows for it any more. That the person was told of it still counts.
+                let refused = [Problem::NoKeyboard, Problem::NoMouse];
+                self.now.problems.retain(|p| !refused.contains(p));
+            }
             self.hands.books(Ask::Records(records));
         }
     }
@@ -881,6 +915,8 @@ impl<H: Hands> Life<H> {
                 if by == EndedBy::Host && self.has_recorded {
                     // While the window closes.
                     self.hands.books(Ask::Finish);
+                    // The disk may take too long for that and for saying so later. When it is saved this is taken back.
+                    self.run.lost = both(self.now.lost, self.maybe_lost());
                 }
                 self.ends(by);
                 self.hands.says(ToWindow::Quit);
@@ -918,6 +954,10 @@ impl<H: Hands> Life<H> {
         if self.over {
             self.hands.icon(None);
             return;
+        }
+        let shows = self.window.is_some();
+        if std::mem::replace(&mut self.shows_today, shows) != shows {
+            self.hands.shows(shows);
         }
         if let Some(window) = &mut self.window {
             window.by.get_or_insert(at + SHOWS);

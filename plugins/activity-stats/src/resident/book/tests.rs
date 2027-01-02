@@ -333,6 +333,29 @@ fn what_is_heard_late_was_then() {
     assert_eq!(recorded, [(480, 482), (501, 512)], "{recorded:?}");
 }
 
+/// What was counted before the person stopped it is recorded however late it comes, and nothing that was after that
+/// (AS-SAFE-08).
+#[test]
+fn what_was_counted_before_it_stopped_is_kept() {
+    let mut trial = Trial::recording();
+    trial.passes(MINUTE);
+    let keys = |trial: &mut Trial| {
+        trial.hear(Ask::Finish);
+        trial.there_of(Count::Keys)
+    };
+    let before = keys(&mut trial);
+    let stopped = trial.time.now();
+    trial.hear(Ask::Records(false));
+    trial.passes(100);
+    let later = trial.time.now();
+    let news = || Ask::News(Box::new(press(stopped.clocks.shown)));
+    trial.book().hear(news(), stopped);
+    let one = keys(&mut trial);
+    assert!(one > before);
+    trial.book().hear(news(), later);
+    assert_eq!(keys(&mut trial), one);
+}
+
 /// AS-REQ-211, 212, AS-EDGE-201, 202: nothing is lost as long as it runs, and it is tried again.
 #[test]
 fn what_cannot_be_saved_waits_and_is_told() {
@@ -875,6 +898,44 @@ fn the_earlier_version_is_kept_for_a_month() {
     trial.days(2);
     assert!(!is_there(&trial));
     assert_eq!(trial.there().unwrap().index.meta.converted, None);
+}
+
+/// AS-REQ-315, 320: what was counted today is known at once, whether it is saved or not, and only to who wants to.
+#[test]
+fn what_was_counted_today_is_known() {
+    let mut trial = Trial::recording();
+    trial.hear(Ask::News(Box::new(press(START))));
+    assert_eq!(trial.book().of_today(), None);
+    trial.hear(Ask::Today(true));
+    let keys = |trial: &mut Trial| trial.book().of_today().unwrap().counts.get(Count::Keys);
+    assert_eq!(keys(&mut trial), 1);
+    trial.passes(MINUTE);
+    assert_eq!(trial.there_of(Count::Keys), 1);
+    assert_eq!(keys(&mut trial), 1, "once, though it is saved");
+    trial.hear(Ask::News(Box::new(press(START))));
+    assert_eq!(keys(&mut trial), 2);
+    // The same minute may be told of before and after it was saved.
+    let mut missing = News::default();
+    let day = missing.days.entry(TODAY).or_default();
+    day.of_mut(Of::NoKeyboard).add(480, 482);
+    trial.hear(Ask::News(Box::new(missing.clone())));
+    trial.passes(MINUTE);
+    trial.hear(Ask::News(Box::new(missing)));
+    let today = trial.book().of_today().unwrap();
+    assert_eq!((today.no_keyboard, today.no_mouse), (2, 0));
+    // The next day begins with nothing, without anything being done.
+    trial.moves(16 * HOUR, 16 * HOUR, 16 * HOUR);
+    trial.book().goes_on();
+    assert_eq!(trial.book().of_today(), Some(Today::default()));
+    // What cannot be used has no numbers.
+    trial.hear(Ask::Finish);
+    trial.starts(true);
+    trial.hear(Ask::Today(true));
+    assert_eq!(trial.book().of_today(), Some(Today::default()));
+    trial.fails(Some((Step::Read, STATS, 32)));
+    trial.starts(true);
+    trial.hear(Ask::Today(true));
+    assert_eq!(trial.book().of_today(), None);
 }
 
 /// AS-REQ-204: as long as nothing happens hardly anything is written.

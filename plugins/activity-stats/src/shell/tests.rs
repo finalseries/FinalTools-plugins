@@ -7,7 +7,8 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use super::*;
 use crate::disk::tests::Temp;
 use crate::disk::Folder;
-use crate::status::Appearance;
+use crate::stats::day::Count;
+use crate::status::{Appearance, Today};
 
 pub struct Stage {
     temp: Temp,
@@ -71,7 +72,7 @@ impl Stage {
 }
 
 fn tell(shell: &Entity<Shell>, cx: &mut VisualTestContext, now: Now) {
-    let letter = Letter::Resident(ToWindow::Now(now));
+    let letter = Letter::Resident(Box::new(ToWindow::Now(now)));
     shell.update_in(cx, |s, window, cx| s.take(letter, window, cx));
     cx.run_until_parked();
 }
@@ -160,14 +161,19 @@ pub fn drawn(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
 
 /// All that a screen reader has of the window in English, of which nothing may be Chinese.
 pub fn in_english(cx: &mut VisualTestContext) -> String {
+    let tree = words_there(cx);
+    let chinese: Vec<_> = tree.lines().filter(|l| lang::has_chinese(l)).collect();
+    assert!(chinese.is_empty(), "{chinese:#?}");
+    tree
+}
+
+/// All that a screen reader could say of the window.
+fn words_there(cx: &mut VisualTestContext) -> String {
     cx.simulate_accessibility_activation();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     let tree = cx.update(|window, _| window.debug_a11y_tree_json());
-    let tree = tree.expect("somebody listens");
-    let chinese: Vec<_> = tree.lines().filter(|l| lang::has_chinese(l)).collect();
-    assert!(chinese.is_empty(), "{chinese:#?}");
-    tree
+    tree.expect("somebody listens")
 }
 
 /// Nothing is agreed to by going round with the keyboard, and what was chosen with it goes with the answer (AS-REQ-103).
@@ -522,7 +528,7 @@ fn the_information_for_a_report_is_shown_first(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start(
         Now {
-            problems: vec![Problem::NoInput, Problem::NoIcon],
+            problems: vec![Problem::NoKeyboard, Problem::NoIcon],
             ..agreed(State::Unable)
         },
         cx,
@@ -533,7 +539,7 @@ fn the_information_for_a_report_is_shown_first(cx: &mut TestAppContext) {
     let Some(Question::CopyInfo(text)) = asks(&shell, cx) else {
         panic!("another question");
     };
-    assert!(text.contains("26100") && text.contains("2 7"), "{text}");
+    assert!(text.contains("26100") && text.contains("17 7"), "{text}");
     // Each line is known, whatever the account and the computer are called.
     let line = |what: Word, is: &str| words::INFO_LINE.with(&[&what.text(), is]).to_string();
     let (on, off) = (words::ON.text(), words::OFF.text());
@@ -542,7 +548,7 @@ fn the_information_for_a_report_is_shown_first(cx: &mut TestAppContext) {
             .with(&[env!("CARGO_PKG_VERSION"), "26100"])
             .to_string(),
         line(words::INFO_STATE, &words::of_state(State::Unable).text()),
-        line(words::INFO_PROBLEMS, "2 7"),
+        line(words::INFO_PROBLEMS, "17 7"),
         line(words::WITH_HOST, &off),
         line(words::BACKGROUND, &on),
     ];
@@ -699,7 +705,7 @@ fn without_the_first_page_there_is_no_answer_to_it(cx: &mut TestAppContext) {
     // Called from the icon it is there, whatever page was looked at.
     press(&shell, cx, "page-privacy");
     assert!(!has(cx, "start"));
-    let show = Letter::Resident(ToWindow::Show(1));
+    let show = Letter::Resident(Box::new(ToWindow::Show(1)));
     shell.update_in(cx, |s, window, cx| s.take(show, window, cx));
     assert!(has(cx, "start"));
 }
@@ -802,6 +808,64 @@ fn the_state_is_in_sight_wherever_a_page_was_scrolled_to(cx: &mut TestAppContext
     }
 }
 
+/// AS-REQ-315, 320: what was counted today, and of how much time it could not be.
+#[gpui::test]
+fn the_numbers_of_today_are_on_the_first_page(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(agreed(State::Recording), cx);
+    let title = words::DISTANCE_TODAY.text();
+    assert!(!words_there(cx).contains(&*title), "nobody knows yet");
+    let mut now = agreed(State::Recording);
+    let mut today = Today::default();
+    for (count, many) in [
+        (Count::Keys, 12_345),
+        (Count::Left, 1_000),
+        (Count::Back, 2),
+        (Count::ScrollDown, 60),
+        (Count::ScrollUp, 3 * 120),
+        (Count::Distance, 1_234_567_000),
+    ] {
+        today.counts.more(count, many);
+    }
+    now.today = Some(Box::new(today));
+    tell(&shell, cx, now.clone());
+    let there = words_there(cx);
+    for is in [
+        "12,345".into(),
+        "1,002".into(),
+        words::CLICKS_ARE.with(&["1,000", "0", "0", "2", "0"]),
+        words::NOTCHES.with(&["3.5"]),
+        words::SCROLLS_ARE.with(&["3", "0.5", "0", "0"]),
+        words::KILOMETRES.with(&["1.2"]),
+        words::DISTANCE_TODAY.text(),
+    ] {
+        assert!(there.contains(&*is), "{is}: {there}");
+    }
+    assert!(!there.contains(&*words::UNHEARD.text()));
+    today.no_keyboard = 2;
+    now.today = Some(Box::new(today));
+    tell(&shell, cx, now);
+    let there = words_there(cx);
+    assert!(there.contains(&*words::UNHEARD_KEYBOARD.with(&["2"])));
+    assert!(there.contains(&*words::UNHEARD_IS.text()) && there.contains("12,345"));
+    let none = words::UNHEARD_MOUSE.with(&["0"]);
+    assert!(!there.contains(&*none), "{there}");
+}
+
+/// AS-REQ-605: what is little is not nothing.
+#[test]
+fn numbers_are_written_as_they_are() {
+    assert_eq!([0, 999, 1000].map(grouped), ["0", "999", "1,000"]);
+    assert_eq!(grouped(u64::MAX), "18,446,744,073,709,551,615");
+    assert_eq!(
+        [0, 1, 12, 120, 1_200_060].map(|n| parts(n, 120)),
+        ["0", "<0.1", "0.1", "1", "10,000.5"]
+    );
+    assert_eq!(distance(40_000), words::METRES.with(&["<0.1"]));
+    assert_eq!(distance(999_999_999), words::METRES.with(&["999.9"]));
+    assert_eq!(distance(1_000_000_000), words::KILOMETRES.with(&["1"]));
+}
+
 #[gpui::test]
 fn all_of_it_is_in_english(cx: &mut TestAppContext) {
     lang::with(lang::Lang::En, || {
@@ -819,7 +883,16 @@ fn all_of_it_is_in_english(cx: &mut TestAppContext) {
         let (shell, cx) = stage.start(first, cx);
         assert!(in_english(cx).contains("Before You Start"));
         for state in State::ALL {
-            tell(&shell, cx, agreed(state));
+            let today = Today {
+                no_keyboard: 1,
+                no_mouse: 2,
+                ..Today::default()
+            };
+            let now = Now {
+                today: Some(Box::new(today)),
+                ..agreed(state)
+            };
+            tell(&shell, cx, now);
             for page in PAGES {
                 press(&shell, cx, page.key());
                 let all = in_english(cx);
