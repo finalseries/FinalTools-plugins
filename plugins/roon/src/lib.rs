@@ -135,6 +135,8 @@ pub struct Engine {
     strips: Option<Remote>,
     /// What the page of the settings shows, while it is looked at.
     sheet: Arc<Mutex<Option<Sheet>>>,
+    /// An external source action is running; ignore further clicks until it ends.
+    busy: Arc<AtomicBool>,
     /// The number of the last record that FinalTools was given.
     latest: Arc<AtomicU32>,
     /// The connection that is on its way out. It may save something yet.
@@ -305,6 +307,7 @@ impl Engine {
             away,
             strips: None,
             sheet: Arc::default(),
+            busy: Arc::default(),
             latest: Arc::default(),
             leaving: None,
         }
@@ -490,18 +493,26 @@ impl Engine {
             }
             return Ok(());
         } else if let Some(action_id) = id.strip_prefix(page::EXT_ACTION_PREFIX) {
-            let target = lock(&self.sheet).as_ref().and_then(|s| {
-                let active = s.active_ext()?;
-                let action = active.actions.iter().find(|a| a.id == action_id)?;
-                Some((
+            let (source_id, label, terminal) = {
+                let guard = lock(&self.sheet);
+                let Some(sheet) = guard.as_ref() else {
+                    return Ok(());
+                };
+                let Some(active) = sheet.active_ext() else {
+                    return Ok(());
+                };
+                let Some(action) = active.actions.iter().find(|a| a.id == action_id) else {
+                    return Ok(());
+                };
+                (
                     active.id.clone(),
                     action.display_label().to_string(),
                     action.terminal,
-                ))
-            });
-            let Some((source_id, label, terminal)) = target else {
-                return Ok(());
+                )
             };
+            if self.busy.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
             if terminal {
                 let (wrong, text) =
                     match ext::run_action(self.store.folder(), Some(&source_id), action_id) {
@@ -512,6 +523,7 @@ impl Engine {
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
+                self.busy.store(false, Ordering::Release);
                 return Ok(());
             }
             if let Some(sheet) = &mut *lock(&self.sheet) {
@@ -522,6 +534,7 @@ impl Engine {
                 sheet.tell();
             }
             let sheet = self.sheet.clone();
+            let busy = self.busy.clone();
             let folder = self.store.folder().to_path_buf();
             let action_id = action_id.to_string();
             std::thread::spawn(move || {
@@ -529,10 +542,13 @@ impl Engine {
                     Ok(msg) => (false, msg),
                     Err(err) => (true, err),
                 };
-                if let Some(sheet) = &mut *lock(&sheet) {
+                let mut guard = lock(&sheet);
+                if let Some(sheet) = guard.as_mut() {
                     sheet.status = Some((wrong, text));
                     sheet.tell();
                 }
+                drop(guard);
+                busy.store(false, Ordering::Release);
             });
             return Ok(());
         } else if id == page::COMPAT {
@@ -1010,6 +1026,28 @@ mod tests {
         assert_eq!(roon.set("lyrics", &Value::On(true)), Ok(()));
         assert!(records().is_empty());
         assert_eq!(newest(&roon.store, Kept::default()), kept);
+    }
+
+    #[test]
+    fn an_action_still_running_after_settings_reopen_is_ignored() {
+        let folder = Folder::new();
+        let source = folder.0.join("sources").join("demo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("source.json"),
+            r#"{"name":"Demo","command":["cmd"],"actions":[{"id":"check","label":"Check","mode":"check"}]}"#,
+        )
+        .unwrap();
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
+        roon.settings_opened(None, Host::default().remote());
+        assert!(!roon.busy.swap(true, Ordering::AcqRel));
+        roon.settings_closed();
+        roon.settings_opened(None, Host::default().remote());
+        assert_eq!(roon.set("ext.action.check", &Value::Pressed), Ok(()));
+        assert!(
+            roon.busy.load(Ordering::Acquire),
+            "reopening settings must not clear a running action"
+        );
     }
 
     #[test]
