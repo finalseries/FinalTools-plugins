@@ -333,6 +333,29 @@ fn what_is_heard_late_was_then() {
     assert_eq!(recorded, [(480, 482), (501, 512)], "{recorded:?}");
 }
 
+/// What was counted before the person stopped it is recorded however late it comes, and nothing that was after that
+/// (AS-SAFE-08).
+#[test]
+fn what_was_counted_before_it_stopped_is_kept() {
+    let mut trial = Trial::recording();
+    trial.passes(MINUTE);
+    let keys = |trial: &mut Trial| {
+        trial.hear(Ask::Finish);
+        trial.there_of(Count::Keys)
+    };
+    let before = keys(&mut trial);
+    let stopped = trial.time.now();
+    trial.hear(Ask::Records(false));
+    trial.passes(100);
+    let later = trial.time.now();
+    let news = || Ask::News(Box::new(press(stopped.clocks.shown)));
+    trial.book().hear(news(), stopped);
+    let one = keys(&mut trial);
+    assert!(one > before);
+    trial.book().hear(news(), later);
+    assert_eq!(keys(&mut trial), one);
+}
+
 /// AS-REQ-211, 212, AS-EDGE-201, 202: nothing is lost as long as it runs, and it is tried again.
 #[test]
 fn what_cannot_be_saved_waits_and_is_told() {

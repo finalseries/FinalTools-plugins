@@ -125,6 +125,8 @@ pub struct Book<T> {
     /// Somebody else removed or changed what there was while this runs, and what was counted since is only here.
     changed: bool,
     records: bool,
+    /// When it last stopped, in milliseconds since the computer is on.
+    stopped: Option<i64>,
     /// When it was last looked what time it is, while it recorded.
     last: Option<Times>,
     watch: Option<Watch>,
@@ -166,6 +168,7 @@ impl<T: Time> Book<T> {
             },
             changed: false,
             records: false,
+            stopped: None,
             last: None,
             watch: None,
             known: BTreeMap::new(),
@@ -253,12 +256,17 @@ impl<T: Time> Book<T> {
             Ask::Records(is) => {
                 // Until then it was as before.
                 self.looks_at_the_clock(at, true);
+                if self.records && !is {
+                    self.stopped = Some(at.clocks.on);
+                }
                 self.records = is;
                 self.last = None;
                 self.looks_at_the_clock(at, true);
             }
             Ask::News(news) => {
-                if self.records && !self.is_bad() {
+                // What was counted while it recorded may be heard of only after that.
+                let was_then = self.stopped.is_some_and(|on| at.clocks.on <= on);
+                if (self.records || was_then) && !self.is_bad() {
                     self.adds(&news, at.clocks);
                 }
             }
@@ -821,7 +829,12 @@ impl Books {
     }
 
     pub fn ask(&self, ask: Ask) {
-        let _ = self.0.send(Letter::Ask(ask, (self.1)()));
+        self.ask_of(ask, (self.1)());
+    }
+
+    /// The same of what was `at` that moment.
+    pub fn ask_of(&self, ask: Ask, at: Times) {
+        let _ = self.0.send(Letter::Ask(ask, at));
     }
 
     /// Saves all, and waits for that no longer than `limit`. What was not saved by then, as far as is known: None when nobody

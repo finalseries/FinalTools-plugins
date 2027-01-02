@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use activity_stats::disk::Folder;
@@ -64,24 +65,34 @@ struct Seen {
 }
 
 impl Seen {
-    fn new() -> Seen {
-        // SAFETY: calls by value, places that outlive the calls, and a desktop that is closed once.
+    /// Ends the test where it would be in somebody's way: while they are at the computer, or at their own desktop.
+    fn is_allowed() {
+        // SAFETY: calls by value, and a place that outlives its call and is as long as said.
         unsafe {
             let (last, now) = (last_done(), GetTickCount());
             let is_own = last.wrapping_sub(OWN.load(Ordering::Relaxed)) < 100;
             // Who has said that they leave does not have to be waited for so long.
             let quiet = std::env::var_os("AS_NOW").map_or(120_000, |_| 2_000);
             assert!(is_own || now.wrapping_sub(last) > quiet, "somebody is here");
+            let own = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+            let mut is_seen = BOOL(1);
+            let (to, long) = ((&raw mut is_seen).cast(), size_of::<BOOL>() as u32);
+            GetUserObjectInformationW(HANDLE(own.0), UOI_IO, Some(to), long, None).unwrap();
+            assert!(!is_seen.as_bool(), "this is the desktop of the person");
+        }
+    }
+
+    fn new() -> Seen {
+        // They may have come meanwhile.
+        Seen::is_allowed();
+        // SAFETY: calls by value, places that outlive the calls, and a desktop that is closed once.
+        unsafe {
             let mut place = POINT::default();
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let before =
                 OpenInputDesktop(Default::default(), false, DESKTOP_SWITCHDESKTOP).unwrap();
             let _ = GetCursorPos(&mut place);
             let own = GetThreadDesktop(GetCurrentThreadId()).unwrap();
-            let mut is_seen = BOOL(1);
-            let (to, long) = ((&raw mut is_seen).cast(), size_of::<BOOL>() as u32);
-            GetUserObjectInformationW(HANDLE(own.0), UOI_IO, Some(to), long, None).unwrap();
-            assert!(!is_seen.as_bool(), "this is the desktop of the person");
             SwitchDesktop(own).unwrap();
             Seen { before, place }
         }
@@ -107,6 +118,16 @@ type Came = Arc<Mutex<Vec<(usize, u16, bool, Instant)>>>;
 struct Target {
     window: isize,
     came: Came,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        let own = Some(HWND(self.window as _));
+        // SAFETY: a message without pointers.
+        let _ = unsafe { PostMessageW(own, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
 }
 
 thread_local! {
@@ -123,6 +144,11 @@ extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
             CAME.with_borrow(|came| came.lock().unwrap().push(it));
             LRESULT(0)
         }
+        WM_DESTROY => {
+            // SAFETY: a call by value.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
         // SAFETY: passed on as it came.
         _ => unsafe { DefWindowProcW(window, message, w, l) },
     }
@@ -133,7 +159,7 @@ impl Target {
         let (to, made) = channel();
         let came = Came::default();
         let own = came.clone();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             CAME.set(own);
             // SAFETY: the class is of this process, and the window of this thread.
             unsafe {
@@ -196,7 +222,12 @@ impl Target {
             }
         });
         let window = made.recv().unwrap();
-        Target { window, came }
+        let thread = Some(thread);
+        Target {
+            window,
+            came,
+            thread,
+        }
     }
 
     fn comes_first(&self) {
@@ -294,6 +325,7 @@ struct Trial {
 
 impl Trial {
     fn new(name: &str, wishes: &[&str]) -> Trial {
+        Seen::is_allowed();
         let place = Place::new(name);
         for wish in [&["quick", "listens"], wishes].concat() {
             place.wish(wish);
@@ -332,6 +364,23 @@ impl Trial {
         drop(seen);
         person.quits();
         saved(&place)
+    }
+}
+
+/// The buttons of the mouse are the other way round as long as it is there.
+struct Swapped(bool);
+
+impl Swapped {
+    fn new() -> Swapped {
+        // SAFETY: a call by value.
+        Swapped(unsafe { SwapMouseButton(true) }.as_bool())
+    }
+}
+
+impl Drop for Swapped {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        let _ = unsafe { SwapMouseButton(self.0) };
     }
 }
 
@@ -374,12 +423,10 @@ fn each_is_counted_once() {
     trial.person.waits_for(&all.to_string(), seconds(1));
     println!("{all} keys are seen after {:?}", at.elapsed());
 
-    // SAFETY: calls by value, and the buttons are as they were at once after it.
-    unsafe {
-        let was = SwapMouseButton(true).as_bool();
+    {
+        let _swapped = Swapped::new();
         clicks(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0);
         pause(50);
-        let _ = SwapMouseButton(was);
     }
     for (down, up, data, many) in [
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0, 99),
@@ -551,16 +598,19 @@ fn waits(began: Instant, until: Duration) {
 /// How long it took each of a thousand to come, with Shift held for the half of them.
 fn delays(target: &Target, began_with: usize) -> Vec<Duration> {
     target.came.lock().unwrap().clear();
-    let mut sent = Vec::new();
-    let shift = |flags| key(VK_SHIFT.0, 0x2A, flags, 1);
+    let (mut sent, mut expected) = (Vec::new(), Vec::new());
     for n in 0..1000usize {
-        match n {
-            250 => send(&[shift(Default::default())]),
-            750 => send(&[shift(UP)]),
-            _ => {}
-        }
-        sent.push(Instant::now());
         let of = began_with + n;
+        for (at, flags) in [(250, Default::default()), (750, UP)] {
+            if n == at {
+                // No other has that number.
+                let number = began_with + 5_000 + n;
+                send(&[key(VK_SHIFT.0, 0x2A, flags, number)]);
+                expected.push((number, VK_SHIFT.0, flags != UP));
+            }
+        }
+        expected.extend([true, false].map(|is| (of, VK_A.0, is)));
+        sent.push(Instant::now());
         send(&[
             key(b'A'.into(), 0x1E, Default::default(), of),
             key(b'A'.into(), 0x1E, UP, of),
@@ -569,22 +619,12 @@ fn delays(target: &Target, began_with: usize) -> Vec<Duration> {
     }
     pause(300);
     let came = target.came.lock().unwrap().clone();
-    let numbers: Vec<_> = came
-        .iter()
-        .filter(|c| c.0 >= began_with)
-        .map(|c| (c.0, c.2))
-        .collect();
-    let expected: Vec<_> = (0..1000)
-        .flat_map(|n| [true, false].map(|is| (began_with + n, is)))
-        .collect();
-    assert!(
-        numbers == expected,
-        "not all of it came, or not in its order"
-    );
+    let all: Vec<_> = came.iter().map(|c| (c.0, c.1, c.2)).collect();
+    assert!(all == expected, "not all of it came, or not in its order");
     // SAFETY: calls by value.
     let held = unsafe { [VK_SHIFT, VK_A].map(|k| GetAsyncKeyState(k.0.into()) < 0) };
     assert_eq!(held, [false; 2]);
-    let downs = came.iter().filter(|c| c.0 >= began_with && c.2);
+    let downs = came.iter().filter(|c| c.1 == VK_A.0 && c.2);
     downs
         .zip(sent)
         .map(|(c, sent)| c.3.saturating_duration_since(sent))

@@ -112,9 +112,9 @@ pub fn run(start: Start) {
         });
     });
     let to = start.way.clone();
-    let ears = Ears::start(books.clone(), Windows, move |deaf| {
-        to.send(Event::Deaf(deaf))
-    });
+    let own = books.clone();
+    let pass = move |news, at| own.ask_of(Ask::News(Box::new(news)), at);
+    let ears = Ears::start(Windows, pass, move |deaf| to.send(Event::Deaf(deaf)));
     let to = start.way.clone();
     let keeper = Keeper::start(start.folder, start.mark, move |file, number, done| {
         if let Err(why) = done {
@@ -175,8 +175,12 @@ struct Run {
 impl Run {
     /// All that was counted until now. What of it is not saved then, as far as is known.
     fn all_saved(&self) -> Option<Option<Span>> {
-        self.ears.pass();
-        self.books.finish(LAST)
+        let is_passed = self.ears.pass();
+        let lost = self.books.finish(LAST)?;
+        // What was counted in the last moment did not come there, and is not saved then.
+        let now = crate::time::now();
+        let last = (!is_passed).then(|| (life::minute(now - 1000), life::minute(now)));
+        Some(life::both(lost, last))
     }
 
     /// Called for whatever Windows has for the icon's window, and that also while its menu is open.
@@ -337,10 +341,11 @@ impl Hands for Machine {
     }
 
     fn books(&mut self, ask: Ask) {
-        // What is counted has to come there while it still records, or records already.
+        // What is counted has to come there before that, or not before it. Where that takes longer than it may, it comes with the
+        // time when it was, and is recorded if that was before this.
         match ask {
-            Ask::Records(false) => self.ears.records(false),
-            Ask::Finish => self.ears.pass(),
+            Ask::Records(false) => drop(self.ears.records(false)),
+            Ask::Finish => drop(self.ears.pass()),
             _ => {}
         }
         let begins = ask == Ask::Records(true);

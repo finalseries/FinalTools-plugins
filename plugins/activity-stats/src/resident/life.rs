@@ -205,7 +205,7 @@ pub struct Life<H> {
 }
 
 /// The minute it is of.
-fn minute(of: i64) -> i64 {
+pub fn minute(of: i64) -> i64 {
     of.div_euclid(60_000) * 60_000
 }
 
@@ -223,7 +223,7 @@ fn with_before(before: Option<Broken>, last: Broken) -> Broken {
 }
 
 /// From the first of both to the last.
-fn both(a: Option<Span>, b: Option<Span>) -> Option<Span> {
+pub fn both(a: Option<Span>, b: Option<Span>) -> Option<Span> {
     match (a, b) {
         (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
         (a, b) => a.or(b),

@@ -12,6 +12,8 @@ const MINUTE: i64 = 60_000;
 const PART: i64 = MINUTE / 2;
 /// So long something is done and nothing of it is heard, before that is taken for more than a delay.
 const SILENT: i64 = 5_000;
+/// So late something may be heard that was done before.
+const LATE: i64 = 100;
 /// When more than that went by since the last look the computer slept.
 const ASLEEP: i64 = 5_000;
 
@@ -68,23 +70,30 @@ pub struct Front {
     is_deaf: bool,
     /// Something was heard since it is in front.
     is_heard: bool,
+    /// When it came there.
+    came: i64,
+    is_new: bool,
 }
 
 impl Front {
     /// Something was heard.
     pub fn hears(&mut self, on: i64) {
         (self.heard, self.missed, self.is_deaf) = (on, 0, false);
-        self.is_heard = true;
+        // What is heard at once may still be from before it came.
+        self.is_heard |= on - self.came >= LATE;
     }
 
     /// `done` is when Windows says that something was last done. All times are of the clock that nobody can set.
     pub fn look(&mut self, window: isize, level: Level, on: i64, done: i64) -> Hears {
-        if (window, level) != (self.window, self.level) {
+        self.is_new = (window, level) != (self.window, self.level);
+        if self.is_new {
             *self = Front {
                 window,
                 level,
                 heard: on,
                 done,
+                came: on,
+                is_new: true,
                 ..Front::default()
             };
         }
@@ -107,23 +116,38 @@ impl Front {
     }
 }
 
+impl Front {
+    /// Whether the last look found another one than the one before.
+    pub fn is_new(&self) -> bool {
+        self.is_new
+    }
+}
+
+/// What is missing of a minute of one of the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Part {
+    long: i64,
+    /// Of that it is not known yet. None of it is in the other.
+    perhaps: i64,
+    is_told: bool,
+}
+
 /// How much of each minute is missing.
 #[derive(Debug, Default)]
 pub struct Missing {
     last: Option<(Clocks, Deaf, Hears)>,
-    /// By the minute since 1970. None once it was told.
-    minutes: BTreeMap<i64, [Option<i64>; 2]>,
-    /// The same of the time of which it is not known yet.
-    perhaps: BTreeMap<i64, i64>,
+    /// By the minute since 1970: of the keyboard, and of the mouse.
+    minutes: BTreeMap<i64, [Part; 2]>,
 }
 
 impl Missing {
-    /// From now on it is like that. Gives the minutes of which so much is missing by now.
+    /// From now on it is like that. Gives the minutes of which so much is missing by now. With `is_new` another window is in
+    /// front than before, and what comes out of that one says nothing of this.
     pub fn goes(
         &mut self,
         now: Clocks,
         refused: Deaf,
-        front: Hears,
+        (front, is_new): (Hears, bool),
         local: impl Fn(i64) -> i64,
     ) -> Option<News> {
         let last = self.last.replace((now, refused, front));
@@ -134,14 +158,13 @@ impl Missing {
                 self.adds(last.shown, now.shown, refused, was);
             }
         }
+        if is_new {
+            self.knows(false);
+        }
         match front {
             Hears::Perhaps => {}
-            Hears::No => {
-                for (minute, long) in std::mem::take(&mut self.perhaps) {
-                    self.more(minute, long, Deaf::BOTH);
-                }
-            }
-            Hears::Yes => self.perhaps.clear(),
+            Hears::No => self.knows(true),
+            Hears::Yes => self.knows(false),
         }
         self.tells(now.shown, local)
     }
@@ -149,63 +172,63 @@ impl Missing {
     /// The time from now on is not recorded.
     pub fn stops(&mut self) {
         self.last = None;
-        self.perhaps.clear();
+        self.knows(false);
     }
 
     /// Something was heard, so what was before was heard as well.
     pub fn hears(&mut self) {
-        self.perhaps.clear();
+        self.knows(false);
         if let Some((_, _, was @ Hears::Perhaps)) = &mut self.last {
             *was = Hears::Yes;
         }
     }
 
+    /// Now it is known whether that was missing.
+    fn knows(&mut self, was_missing: bool) {
+        for part in self.minutes.values_mut().flatten() {
+            let perhaps = std::mem::take(&mut part.perhaps);
+            part.long += if was_missing { perhaps } else { 0 };
+        }
+    }
+
     fn adds(&mut self, from: i64, to: i64, refused: Deaf, front: Hears) {
-        let deaf = match front {
-            Hears::No => Deaf::BOTH,
-            _ => refused,
-        };
         let mut at = from;
         while at < to {
             let minute = at.div_euclid(MINUTE);
             let end = ((minute + 1) * MINUTE).min(to);
-            self.more(minute, end - at, deaf);
-            if front == Hears::Perhaps {
-                *self.perhaps.entry(minute).or_default() += end - at;
+            if refused != Deaf::default() || front != Hears::Yes {
+                let parts = self.minutes.entry(minute).or_default();
+                for (part, is_refused) in parts.iter_mut().zip(refused.all()) {
+                    match front {
+                        _ if is_refused => part.long += end - at,
+                        Hears::No => part.long += end - at,
+                        Hears::Perhaps => part.perhaps += end - at,
+                        Hears::Yes => {}
+                    }
+                }
             }
             at = end;
         }
     }
 
-    fn more(&mut self, minute: i64, long: i64, deaf: Deaf) {
-        if deaf == Deaf::default() {
-            return;
-        }
-        let of = self.minutes.entry(minute).or_insert([Some(0); 2]);
-        for (of, is) in of.iter_mut().zip(deaf.all()) {
-            if let (Some(of), true) = (of, is) {
-                // What was refused and is in front of such a window is missing once.
-                *of = (*of + long).min(MINUTE);
-            }
-        }
-    }
-
     fn tells(&mut self, now: i64, local: impl Fn(i64) -> i64) -> Option<News> {
         let mut news = News::default();
-        for (minute, of) in &mut self.minutes {
-            for (is, kind) in of.iter_mut().zip([Of::NoKeyboard, Of::NoMouse]) {
-                if is.is_some_and(|long| long > PART) {
-                    *is = None;
-                    if let Some(when) = When::of(minute * MINUTE, &local) {
-                        let day = news.days.entry(when.day).or_default();
-                        day.of_mut(kind).add(when.minute, when.minute + 1);
-                    }
+        for (minute, parts) in &mut self.minutes {
+            for (part, kind) in parts.iter_mut().zip([Of::NoKeyboard, Of::NoMouse]) {
+                if part.long <= PART || std::mem::replace(&mut part.is_told, true) {
+                    continue;
+                }
+                if let Some(when) = When::of(minute * MINUTE, &local) {
+                    let day = news.days.entry(when.day).or_default();
+                    day.of_mut(kind).add(when.minute, when.minute + 1);
                 }
             }
         }
         let now = now.div_euclid(MINUTE);
-        // What is over got no more than it has.
-        self.minutes.retain(|minute, _| *minute == now);
+        // What is over gets no more than it has, but where that is not known yet.
+        let is_open = |parts: &[Part; 2]| parts.iter().any(|p| p.perhaps > 0 && !p.is_told);
+        self.minutes
+            .retain(|minute, parts| *minute == now || is_open(parts));
         (!news.days.is_empty()).then_some(news)
     }
 }
@@ -234,7 +257,7 @@ mod tests {
                     shown: START + self.at + n * SECOND,
                     on: self.at + n * SECOND,
                 };
-                let news = self.missing.goes(now, refused, front, |at| at);
+                let news = self.missing.goes(now, refused, (front, false), |at| at);
                 let Some(news) = news else { continue };
                 assert!(news.keys.is_empty() && news.days.keys().all(|d| *d == Day(1)));
                 for day in news.days.values() {
@@ -296,6 +319,47 @@ mod tests {
         );
     }
 
+    /// What is not known yet is added once it is, to what there was, and once only.
+    #[test]
+    fn what_comes_out_later_is_added_to_what_is_known() {
+        let keyboard = Deaf {
+            keyboard: true,
+            ..NONE
+        };
+        // The same 16 seconds are not missing twice because of two reasons.
+        let mut trial = Trial::default();
+        trial.goes(16, keyboard, Hears::Perhaps);
+        trial.goes(0, keyboard, Hears::No);
+        trial.goes(44, NONE, Hears::Yes);
+        assert!(trial.keyboard.is_empty() && trial.mouse.is_empty());
+        // 20 seconds are known, 20 are not before the minute is over.
+        let mut trial = Trial::default();
+        trial.goes(20, NONE, Hears::No);
+        trial.goes(20, NONE, Hears::Yes);
+        trial.goes(25, NONE, Hears::Perhaps);
+        assert!(trial.keyboard.is_empty());
+        trial.goes(0, NONE, Hears::No);
+        assert_eq!(trial.keyboard, [10]);
+        assert_eq!(trial.mouse, [10]);
+        // Of another window it says nothing.
+        let mut trial = Trial::default();
+        trial.goes(40, NONE, Hears::Perhaps);
+        let now = Clocks {
+            shown: START + trial.at,
+            on: trial.at,
+        };
+        let news = trial.missing.goes(now, NONE, (Hears::No, true), |at| at);
+        assert_eq!(news, None);
+        trial.goes(15, NONE, Hears::No);
+        assert!(trial.keyboard.is_empty());
+        let mut front = Front::default();
+        let mut is_new = |window| {
+            front.look(window, Level::Unknown, 0, 0);
+            front.is_new()
+        };
+        assert_eq!([7, 7, 8].map(&mut is_new), [true, false, true]);
+    }
+
     /// Nothing is made up of the time it slept, was paused, or had its clock set.
     #[test]
     fn what_nobody_saw_is_not_missing() {
@@ -309,7 +373,11 @@ mod tests {
         assert!(trial.keyboard.is_empty(), "{:?}", trial.missing);
         let clocks = |shown, on| Clocks { shown, on };
         let mut missing = Missing::default();
-        let mut goes = |now| missing.goes(now, NONE, Hears::No, |at| at).is_some();
+        let mut goes = |now| {
+            missing
+                .goes(now, NONE, (Hears::No, false), |at| at)
+                .is_some()
+        };
         assert!(!goes(clocks(START, 0)));
         assert!(!goes(clocks(START + 59 * SECOND, 4 * SECOND)));
     }
@@ -344,7 +412,9 @@ mod tests {
         // One that is taken for an administrator's is none when it is heard.
         let look = |front: &mut Front| front.look(5, Level::Refused, 97_000, 95_000);
         assert_eq!(look(&mut front), Hears::No);
-        front.hears(97_000);
+        front.hears(97_010);
+        assert_eq!(look(&mut front), Hears::No, "that was of the one before");
+        front.hears(97_200);
         assert_eq!(look(&mut front), Hears::Yes);
         assert_eq!(front.look(9, Level::Refused, 98_000, 97_000), Hears::No);
 

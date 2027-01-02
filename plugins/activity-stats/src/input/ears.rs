@@ -1,10 +1,15 @@
 //! Asks Windows for what is done with the keyboard and the mouse, on a thread of its own. Windows gives a copy of it: nothing
 //! waits for this program, nothing is held back, and when it does not answer everything else goes on as it was (AS-REQ-323).
 //! As long as nothing is recorded it is not asked for (AS-SAFE-08).
+//!
+//! What is counted is passed on with the time when it was done, and not when it is passed on: that may be another hour or day,
+//! or nothing may be recorded any more by then.
 
 use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
@@ -25,7 +30,7 @@ use super::deaf::{Deaf, Front, Hears, Level, Missing};
 use super::keys::Raw;
 use super::path::Ground;
 use super::Counter;
-use crate::resident::book::{Ask, Books, Time};
+use crate::resident::book::{Time, Times};
 use crate::stats::day::{Count, News};
 use crate::stats::when::When;
 use crate::system;
@@ -41,86 +46,95 @@ const REST_MS: i64 = 4;
 /// When more than that went by since the last look the computer slept.
 const ASLEEP: i64 = 5_000;
 
+/// An order is carried out at once. Where it is not, nothing else is to wait for it any longer.
+const LIMIT: i64 = 150;
+
 const CLASS: PCWSTR = w!("ActivityStatsInput");
 const WAKE: u32 = WM_APP + 1;
 
-enum Order {
-    Records(bool, Sender<()>),
-    Pass(Sender<()>),
+struct Order {
+    /// Whether to record from now on. None when it only is to pass on what was counted.
+    records: Option<bool>,
+    /// When it was given, in milliseconds since the computer is on.
+    at: i64,
+    done: Sender<()>,
 }
 
 /// The way to the thread.
 #[derive(Clone)]
-pub struct Ears(Sender<Order>, isize);
+pub struct Ears {
+    orders: Sender<Order>,
+    /// It may record, as far as it has said.
+    records: Arc<AtomicBool>,
+    thread: u32,
+    on: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
 
 impl Ears {
-    /// What is counted goes to `books`, and `tell` hears which of the two Windows refuses.
+    /// What is counted goes to `pass` with the time when it was, and `tell` hears which of the two Windows refuses.
     pub fn start(
-        books: Books,
-        time: impl Time + Send + 'static,
+        time: impl Time + Clone + Send + Sync + 'static,
+        pass: impl Fn(News, Times) + Send + 'static,
         tell: impl Fn(Deaf) + Send + 'static,
     ) -> Ears {
         let (to, orders) = channel();
-        let (is_made, window) = channel();
+        let (is_there, thread) = channel();
+        let clock = time.clone();
         std::thread::spawn(move || {
             // The places of the pointer are to be those of the screens, whatever the size of the text on them.
             // SAFETY: a call by value.
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-            let made = Window::new();
-            let _ = is_made.send(made.as_ref().map_or(0, |w| w.0 .0 as isize));
-            let mut thread = Thread {
-                window: made,
-                books,
-                time,
-                tell: Box::new(tell),
-                orders,
-                counter: Counter::default(),
-                records: false,
-                refused: Deaf::default(),
-                told: None,
-                front: Front::default(),
-                was: Hears::Yes,
-                missing: Missing::default(),
-                screens: Vec::new(),
-                is_here: true,
-                is_locked: false,
-                looked: 0,
-                tried: 0,
-                first: None,
-                level: (0, 0, Level::Usual),
-                own: level_of(std::process::id()).unwrap_or(u32::MAX),
-                buffer: vec![0; 8 * 1024],
-                rest: Rest::new(),
-            };
+            let (pass, tell) = (Box::new(pass), Box::new(tell));
+            let mut thread = Thread::new(time, Windows::new(), orders, pass, tell);
+            thread.window = Window::new();
+            // From the first time it looks for messages it can be woken by them, with a window and without.
+            pump();
+            // SAFETY: a call without anything.
+            let _ = is_there.send(unsafe { GetCurrentThreadId() });
             // Until nobody can ask anything of it any more. When it breaks down it says so and begins anew.
             while catch_unwind(AssertUnwindSafe(|| thread.goes_on())).is_err() {
                 thread.broke();
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
-        // What is asked before there is a window would wake nobody.
-        Ears(to, window.recv().unwrap_or_default())
-    }
-
-    /// Returns when it is so, and all that was counted until then was passed on.
-    pub fn records(&self, is: bool) {
-        self.orders(|done| Order::Records(is, done));
-    }
-
-    /// Passes on what was counted.
-    pub fn pass(&self) {
-        self.orders(Order::Pass);
-    }
-
-    fn orders(&self, order: impl FnOnce(Sender<()>) -> Order) {
-        // It answers at once. Where it does not, nothing else is to wait for it.
-        const LIMIT: Duration = Duration::from_millis(150);
-        let (to, done) = channel();
-        if self.0.send(order(to)).is_ok() {
-            // SAFETY: a message without pointers. The window may be gone, and then nothing happens.
-            let _ = unsafe { PostMessageW(Some(HWND(self.1 as _)), WAKE, WPARAM(0), LPARAM(0)) };
-            let _ = done.recv_timeout(LIMIT);
+        // What is asked earlier would wake nobody.
+        Ears {
+            orders: to,
+            records: Arc::default(),
+            thread: thread.recv().unwrap_or_default(),
+            on: Arc::new(move || clock.now().clocks.on),
         }
+    }
+
+    /// Whether it is so, and all that was counted until then was passed on. Otherwise it is done as soon as it can be, and
+    /// what is done at the computer from now on is not counted when it is to stop.
+    pub fn records(&self, is: bool) -> bool {
+        if is {
+            self.records.store(true, Ordering::Relaxed);
+        }
+        let is_done = self.orders(Some(is));
+        if is_done && !is {
+            self.records.store(false, Ordering::Relaxed);
+        }
+        is_done
+    }
+
+    /// Passes on what was counted. Whether that was done, or there is nothing.
+    pub fn pass(&self) -> bool {
+        self.orders(None) || !self.records.load(Ordering::Relaxed)
+    }
+
+    fn orders(&self, records: Option<bool>) -> bool {
+        let (done, is_done) = channel();
+        let at = (self.on)();
+        if self.orders.send(Order { records, at, done }).is_err() {
+            return false;
+        }
+        // SAFETY: a message without pointers. The thread is there as long as an order can be sent.
+        let _ = unsafe { PostThreadMessageW(self.thread, WAKE, WPARAM(0), LPARAM(0)) };
+        is_done
+            .recv_timeout(Duration::from_millis(LIMIT as u64))
+            .is_ok()
     }
 }
 
@@ -215,17 +229,73 @@ extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
             LOOKS.set(true);
         }
         // The program is ended by its other window.
-        WM_CLOSE | WAKE => {}
+        WM_CLOSE => {}
         // SAFETY: passed on as it came.
         _ => return unsafe { DefWindowProcW(window, message, w, l) },
     }
     LRESULT(0)
 }
 
-struct Thread<T> {
+/// What Windows has for it. The tests have something else.
+trait Desk {
+    /// All that was done and not read yet, one after the other.
+    fn reads(&mut self, each: impl FnMut(&RAWINPUT));
+    /// See [`is_own_desktop`].
+    fn is_own(&self) -> bool;
+}
+
+struct Windows(Vec<u64>);
+
+impl Windows {
+    fn new() -> Windows {
+        Windows(vec![0; 8 * 1024])
+    }
+}
+
+impl Desk for Windows {
+    fn reads(&mut self, mut each: impl FnMut(&RAWINPUT)) {
+        const HEADER: u32 = size_of::<RAWINPUTHEADER>() as u32;
+        loop {
+            let mut size = size_of_val(&self.0[..]) as u32;
+            let from = self.0.as_mut_ptr();
+            // SAFETY: the buffer is as long as said, and on the boundary for what comes into it.
+            let count = unsafe { GetRawInputBuffer(Some(from.cast()), &mut size, HEADER) };
+            if count == 0 || count == u32::MAX {
+                return;
+            }
+            let mut at = from.cast::<RAWINPUT>();
+            for _ in 0..count {
+                // SAFETY: Windows has put so many of them there, each with its length, and the next on the boundary after it.
+                unsafe {
+                    each(&*at);
+                    let long = (*at).header.dwSize as usize;
+                    at = at.byte_add(long.next_multiple_of(8));
+                }
+            }
+        }
+    }
+
+    fn is_own(&self) -> bool {
+        is_own_desktop()
+    }
+}
+
+/// What was counted and not passed on yet.
+#[derive(Clone, Copy)]
+struct Batch {
+    /// When the first of it was, in milliseconds since the computer is on.
+    since: i64,
+    /// When the last of it was.
+    at: Times,
+    /// The minute all of it belongs to. None where the clock shows no such time.
+    when: Option<When>,
+}
+
+struct Thread<T, D> {
     window: Option<Window>,
-    books: Books,
     time: T,
+    desk: D,
+    pass: Box<dyn Fn(News, Times)>,
     tell: Box<dyn Fn(Deaf)>,
     orders: Receiver<Order>,
     counter: Counter,
@@ -241,47 +311,92 @@ struct Thread<T> {
     is_locked: bool,
     looked: i64,
     tried: i64,
-    /// When the first of what was not passed on yet was counted, and in which minute of what the computer shows.
-    first: Option<(i64, i64)>,
+    batch: Option<Batch>,
     /// The window in front, its process, and what that may do.
     level: (isize, u32, Level),
     /// What this one may do.
     own: u32,
-    buffer: Vec<u64>,
     rest: Rest,
 }
 
-impl<T: Time> Thread<T> {
+impl<T: Time, D: Desk> Thread<T, D> {
+    fn new(
+        time: T,
+        desk: D,
+        orders: Receiver<Order>,
+        pass: Box<dyn Fn(News, Times)>,
+        tell: Box<dyn Fn(Deaf)>,
+    ) -> Self {
+        Thread {
+            window: None,
+            time,
+            desk,
+            pass,
+            tell,
+            orders,
+            counter: Counter::default(),
+            records: false,
+            refused: Deaf::default(),
+            told: None,
+            front: Front::default(),
+            was: Hears::Yes,
+            missing: Missing::default(),
+            screens: Vec::new(),
+            is_here: true,
+            is_locked: false,
+            looked: 0,
+            tried: 0,
+            batch: None,
+            level: (0, 0, Level::Usual),
+            own: level_of(std::process::id()).unwrap_or(u32::MAX),
+            rest: Rest::new(),
+        }
+    }
+
     fn goes_on(&mut self) {
         loop {
             self.waits();
             // Reading many at a time leaves the mark that there is something new, and then no wait would last. What comes after
             // this sets it again.
             // SAFETY: a call by value.
-            unsafe { GetQueueStatus(QS_ALLINPUT) };
+            let marks = unsafe { GetQueueStatus(QS_ALLINPUT) };
             pump();
-            let has_any = self.reads();
+            // First, as one that waited too long says that nothing more is to be read.
             loop {
                 match self.orders.try_recv() {
                     Ok(order) => self.does(order),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(_) => return,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
                 }
             }
-            if !self.records {
-                continue;
+            if self.records {
+                let has_input = (marks | marks >> 16) & QS_RAWINPUT.0 != 0;
+                self.turns(has_input);
+                if has_input {
+                    self.rest.takes();
+                }
             }
-            let on = self.time.now().clocks.on;
-            GONE.with_borrow_mut(|gone| gone.drain(..).for_each(|k| self.counter.is_gone(k)));
-            if LOOKS.take() || on >= self.looked + LOOK {
-                self.looks();
-            }
-            if self.first.is_some_and(|(first, _)| on >= first + PASS) {
-                self.passes();
-            }
-            if has_any {
-                self.rest.takes();
-            }
+        }
+    }
+
+    /// Counts what there is, and looks around when that is due.
+    fn turns(&mut self, has_input: bool) {
+        // What was done here before the person went away is counted. When they come back that has to be known first.
+        let was_here = self.is_here;
+        if was_here {
+            self.reads();
+        }
+        GONE.with_borrow_mut(|gone| gone.drain(..).for_each(|k| self.counter.is_gone(k)));
+        let on = self.time.now().clocks.on;
+        if LOOKS.take() || on >= self.looked + LOOK || has_input && !was_here {
+            self.looks();
+        }
+        // Otherwise what came since then waits for the next look.
+        if !was_here && (has_input || self.is_here) {
+            self.reads();
+        }
+        if self.batch.is_some_and(|b| on >= b.since + PASS) {
+            self.passes();
         }
     }
 
@@ -290,11 +405,9 @@ impl<T: Time> Thread<T> {
         let limit = match self.records {
             true => {
                 let on = self.time.now().clocks.on;
-                let pass = self.first.map_or(i64::MAX, |(first, _)| first + PASS);
+                let pass = self.batch.map_or(i64::MAX, |b| b.since + PASS);
                 (pass.min(self.looked + LOOK) - on).clamp(0, LOOK) as u32
             }
-            // Without a window nothing says that there is an order.
-            false if self.window.is_none() => LOOK as u32,
             false => INFINITE,
         };
         // SAFETY: a call by value.
@@ -302,39 +415,37 @@ impl<T: Time> Thread<T> {
     }
 
     fn does(&mut self, order: Order) {
-        let done = match order {
-            Order::Records(is, done) => {
-                if is != self.records {
-                    self.reads();
-                    self.passes();
-                    self.records = is;
-                    self.begins_anew();
-                    match is {
-                        true => {
-                            // Whoever hears of it forgot it when it ended.
-                            self.told = None;
-                            self.asks();
-                            self.looks();
-                        }
-                        false => {
-                            listen(&KEYBOARD, None);
-                            listen(&MOUSE, None);
-                            self.refused = Deaf::default();
-                        }
-                    }
+        // Nobody waits for it any more. What there is to be read may be of after it was given, and is not counted then when it
+        // was to stop (AS-SAFE-08).
+        let is_late = self.time.now().clocks.on - order.at >= LIMIT;
+        match order.records {
+            Some(is) if is != self.records => {
+                match self.records && is_late {
+                    true => self.desk.reads(|_| ()),
+                    false => self.reads(),
                 }
-                done
-            }
-            Order::Pass(done) => {
-                if self.records {
-                    self.reads();
+                self.passes();
+                self.records = is;
+                self.begins_anew();
+                if is {
+                    // Whoever hears of it forgot it when it ended.
+                    self.told = None;
+                    self.asks();
                     self.looks();
-                    self.passes();
+                } else {
+                    listen(&KEYBOARD, None);
+                    listen(&MOUSE, None);
+                    self.refused = Deaf::default();
                 }
-                done
             }
-        };
-        let _ = done.send(());
+            None if self.records => {
+                self.turns(false);
+                self.looks();
+                self.passes();
+            }
+            _ => {}
+        }
+        let _ = order.done.send(());
     }
 
     /// Nothing is known of what it was at. It asks Windows again when that is due.
@@ -355,13 +466,19 @@ impl<T: Time> Thread<T> {
     /// Has Windows send both from now on.
     fn asks(&mut self) {
         self.tried = self.time.now().clocks.on;
-        let window = self.window.as_ref().map(|w| w.0);
+        let window = self.has_window();
         let refuses = |of: &(u16, &str)| !window.is_some_and(|w| listen(of, Some(w)));
         self.refused = Deaf {
             keyboard: refuses(&KEYBOARD),
             mouse: refuses(&MOUSE),
         };
         self.says();
+    }
+
+    /// What could not be made before may be made now.
+    fn has_window(&mut self) -> Option<HWND> {
+        self.window = self.window.take().or_else(Window::new);
+        self.window.as_ref().map(|w| w.0)
     }
 
     fn says(&mut self) {
@@ -372,7 +489,8 @@ impl<T: Time> Thread<T> {
 
     /// What is in front, whether anybody is there, and what is missing of the last time.
     fn looks(&mut self) {
-        let clocks = self.time.now().clocks;
+        let now = self.time.now();
+        let clocks = now.clocks;
         if clocks.on - self.looked > ASLEEP {
             // It slept, or this has just begun.
             self.begins_anew();
@@ -387,7 +505,7 @@ impl<T: Time> Thread<T> {
         }
         // That it is over may not have been said.
         self.is_locked = self.is_locked && is_locked();
-        let is_here = !self.is_locked && is_own_desktop();
+        let is_here = !self.is_locked && self.desk.is_own();
         if std::mem::replace(&mut self.is_here, is_here) != is_here {
             self.begins_anew();
         }
@@ -403,8 +521,9 @@ impl<T: Time> Thread<T> {
         }
         self.was = is;
         let local = |at| self.time.local(at);
-        if let Some(news) = self.missing.goes(clocks, self.refused, is, local) {
-            self.books.ask(Ask::News(Box::new(news)));
+        let front = (is, self.front.is_new());
+        if let Some(news) = self.missing.goes(clocks, self.refused, front, local) {
+            (self.pass)(news, now);
         }
     }
 
@@ -434,62 +553,48 @@ impl<T: Time> Thread<T> {
         (window, self.level.2)
     }
 
-    /// Passes on what was counted.
+    /// Passes on what was counted, as of when it was.
     fn passes(&mut self) {
-        self.first = None;
-        let now = self.time.now().clocks.shown;
-        let news: Option<News> =
-            When::of(now, |at| self.time.local(at)).and_then(|when| self.counter.takes(when));
-        if let Some(news) = news {
-            self.books.ask(Ask::News(Box::new(news)));
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        if let Some(news) = batch.when.and_then(|when| self.counter.takes(when)) {
+            (self.pass)(news, batch.at);
         }
     }
 
-    /// Counts all that Windows has by now. Whether that was anything.
-    fn reads(&mut self) -> bool {
-        const HEADER: u32 = size_of::<RAWINPUTHEADER>() as u32;
-        let (mut has_any, mut has_moved) = (false, false);
-        let clocks = self.time.now().clocks;
-        loop {
-            let mut size = size_of_val(&self.buffer[..]) as u32;
-            let from = self.buffer.as_mut_ptr();
-            // SAFETY: the buffer is as long as said, and on the boundary for what comes into it.
-            let count = unsafe { GetRawInputBuffer(Some(from.cast()), &mut size, HEADER) };
-            if count == 0 || count == u32::MAX {
-                break;
-            }
-            if !self.records || !self.is_here {
-                continue;
-            }
-            if !has_any {
-                has_any = true;
-                let minute = clocks.shown.div_euclid(60_000);
-                // What is there by now is of the minute before, and that may be of another hour or day.
-                if self.first.is_some_and(|(_, of)| of != minute) {
-                    self.passes();
-                }
-                if self.first.is_none() {
-                    self.first = Some((clocks.on, minute));
-                }
-            }
-            let mut at = from.cast::<RAWINPUT>();
-            for _ in 0..count {
-                // SAFETY: Windows has put so many of them there, each with its length, and the next on the boundary after it.
-                unsafe {
-                    has_moved |= hears(&mut self.counter, &*at, clocks.on);
-                    let long = (*at).header.dwSize as usize;
-                    at = at.byte_add(long.next_multiple_of(8));
-                }
-            }
+    /// Counts all that there is by now.
+    fn reads(&mut self) {
+        if !self.records || !self.is_here {
+            return self.desk.reads(|_| ());
         }
+        let now = self.time.now();
+        let when = When::of(now.clocks.shown, |at| self.time.local(at));
+        // What is there by now is of the minute before, and that may be of another hour or day.
+        if self.batch.is_some_and(|b| b.when != when) {
+            self.passes();
+        }
+        let on = now.clocks.on;
+        let (mut has_any, mut has_moved) = (false, false);
+        self.desk.reads(|it| {
+            has_any = true;
+            // SAFETY: it is whole, as it comes from there.
+            has_moved |= unsafe { hears(&mut self.counter, it, on) };
+        });
+        if !has_any {
+            return;
+        }
+        let since = self.batch.map_or(on, |b| b.since);
+        self.batch = Some(Batch {
+            since,
+            at: now,
+            when,
+        });
         if has_moved {
             self.moves();
         }
-        if has_any {
-            self.front.hears(clocks.on);
-            self.missing.hears();
-        }
-        has_any
+        self.front.hears(on);
+        self.missing.hears();
     }
 
     fn moves(&mut self) {
@@ -772,7 +877,10 @@ impl Rest {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
+    use crate::stats::when::Clocks;
 
     fn of(kind: RID_DEVICE_INFO_TYPE, data: RAWINPUT_0) -> RAWINPUT {
         let mut it = RAWINPUT::default();
@@ -833,6 +941,200 @@ mod tests {
             (Count::ScrollRight, 30),
         ]);
         assert_eq!(news.days.values().next().unwrap().whole(), expected);
+    }
+
+    #[derive(Clone, Default)]
+    struct Clock(Rc<Cell<i64>>);
+
+    /// A tenth of a second before midnight, where the person is.
+    const START: i64 = 20_001 * 24 * 60 * 60_000 - 100;
+
+    impl Time for Clock {
+        fn now(&self) -> Times {
+            let (shown, on) = (START + self.0.get(), 1_000_000 + self.0.get());
+            Times {
+                clocks: Clocks { shown, on },
+                awake: on,
+            }
+        }
+
+        fn local(&self, at: i64) -> i64 {
+            at
+        }
+    }
+
+    /// What is done, and whether it is done here.
+    #[derive(Clone, Default)]
+    struct Fake(Rc<RefCell<Vec<RAWINPUT>>>, Rc<Cell<bool>>);
+
+    impl Desk for Fake {
+        fn reads(&mut self, mut each: impl FnMut(&RAWINPUT)) {
+            self.0.borrow_mut().drain(..).for_each(|it| each(&it));
+        }
+
+        fn is_own(&self) -> bool {
+            self.1.get()
+        }
+    }
+
+    type Passed = Rc<RefCell<Vec<(News, Times)>>>;
+
+    struct Trial {
+        thread: Thread<Clock, Fake>,
+        clock: Clock,
+        desk: Fake,
+        passed: Passed,
+    }
+
+    impl Trial {
+        /// As if it was asked to record, but without asking Windows for anything.
+        fn new() -> Trial {
+            let (clock, desk, passed) = (Clock::default(), Fake::default(), Passed::default());
+            desk.1.set(true);
+            let to = passed.clone();
+            let pass = Box::new(move |news, at| to.borrow_mut().push((news, at)));
+            let orders = channel().1;
+            let mut thread =
+                Thread::new(clock.clone(), desk.clone(), orders, pass, Box::new(|_| ()));
+            thread.records = true;
+            thread.looks();
+            Trial {
+                thread,
+                clock,
+                desk,
+                passed,
+            }
+        }
+
+        fn goes(&self, by: i64) {
+            self.clock.0.set(self.clock.0.get() + by);
+        }
+
+        fn presses(&self) {
+            let all = [key(0x1E, 0), key(0x1E, RI_KEY_BREAK)];
+            self.desk.0.borrow_mut().extend(all);
+        }
+
+        /// How many keys of which day, and when the last of them was.
+        fn passed(&self) -> Vec<(i32, u64, i64)> {
+            let all = self.passed.borrow_mut().split_off(0);
+            let of = |(news, at): (News, Times)| {
+                let (day, of) = news.days.first_key_value().unwrap();
+                let at = at.clocks.shown - START;
+                (day.0 - 20_000, of.whole().get(Count::Keys), at)
+            };
+            all.into_iter().map(of).collect()
+        }
+
+        fn is_told(&mut self, records: Option<bool>, ago: i64) {
+            let at = self.clock.now().clocks.on - ago;
+            let (done, is_done) = channel();
+            self.thread.does(Order { records, at, done });
+            is_done.try_recv().unwrap();
+        }
+    }
+
+    #[test]
+    fn what_was_counted_is_of_when_it_was() {
+        let mut trial = Trial::new();
+        trial.presses();
+        trial.thread.turns(true);
+        assert_eq!(trial.passed(), []);
+        // Nothing came since, and it is passed on only the next day.
+        trial.goes(PASS);
+        trial.thread.turns(false);
+        assert_eq!(trial.passed(), [(0, 1, 0)]);
+
+        let mut trial = Trial::new();
+        trial.presses();
+        trial.thread.turns(true);
+        trial.goes(150);
+        trial.presses();
+        trial.presses();
+        trial.thread.turns(true);
+        assert_eq!(trial.passed(), [(0, 1, 0)]);
+        trial.is_told(None, 0);
+        assert_eq!(trial.passed(), [(1, 2, 150)]);
+    }
+
+    #[test]
+    fn what_is_done_as_soon_as_somebody_is_back_is_counted() {
+        let mut trial = Trial::new();
+        trial.desk.1.set(false);
+        trial.goes(LOOK);
+        // That was before they went away.
+        trial.presses();
+        trial.thread.turns(true);
+        assert!(!trial.thread.is_here);
+        trial.goes(PASS);
+        // And that is done somewhere else.
+        trial.presses();
+        trial.thread.turns(true);
+        assert_eq!(trial.passed(), [(1, 1, LOOK)]);
+        // It came after it was looked whether there is something.
+        trial.desk.1.set(true);
+        trial.goes(1);
+        trial.presses();
+        trial.thread.turns(false);
+        assert!(!trial.thread.is_here);
+        trial.thread.turns(true);
+        assert!(trial.thread.is_here);
+        trial.goes(PASS);
+        trial.thread.turns(false);
+        assert_eq!(trial.passed(), [(1, 1, LOOK + PASS + 1)]);
+    }
+
+    /// When it takes long until it hears that it is to stop, what was done after that is not counted (AS-SAFE-08).
+    #[test]
+    fn what_is_done_after_it_is_to_stop_is_not_counted() {
+        for (ago, many) in [(0, 2), (LIMIT, 1)] {
+            let mut trial = Trial::new();
+            trial.presses();
+            trial.thread.turns(true);
+            trial.goes(50);
+            trial.presses();
+            trial.is_told(Some(false), ago);
+            assert!(!trial.thread.records);
+            let at = if many == 2 { 50 } else { 0 };
+            assert_eq!(trial.passed(), [(0, many, at)]);
+            trial.presses();
+            trial.thread.reads();
+            assert!(trial.desk.0.borrow().is_empty() && trial.thread.counter.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_window_that_could_not_be_made_is_made_later() {
+        let mut trial = Trial::new();
+        assert!(trial.thread.window.is_none());
+        let first = trial.thread.has_window().unwrap();
+        assert_eq!(trial.thread.has_window(), Some(first));
+    }
+
+    /// It rests until it is asked something, and is woken by that.
+    #[test]
+    fn it_answers() {
+        let ears = Ears::start(Real, |_, _| (), |_| ());
+        // On a computer with much to do one may take too long.
+        assert!((0..50).any(|_| ears.orders(None)));
+    }
+
+    #[derive(Clone)]
+    struct Real;
+
+    impl Time for Real {
+        fn now(&self) -> Times {
+            let (on, awake) = system::on_and_awake();
+            let shown = crate::time::now();
+            Times {
+                clocks: Clocks { shown, on },
+                awake,
+            }
+        }
+
+        fn local(&self, at: i64) -> i64 {
+            at
+        }
     }
 
     #[test]
