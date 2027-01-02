@@ -155,6 +155,7 @@ struct Seat {
 	struct mLockstepUser user;
 	struct GBASIOLockstepDriver driver;
 	struct Game* game;
+	struct mCore* other;
 	int number;
 	bool sleeps;
 	/* The picture that it is to get to. */
@@ -181,7 +182,10 @@ static void seat_sleep(struct mLockstepUser* user) {
 }
 
 static void seat_wake(struct mLockstepUser* user) {
-	((struct Seat*) user)->sleeps = false;
+	struct Seat* seat = (struct Seat*) user;
+	seat->sleeps = false;
+	/* It is the other one that runs now. Where its game waits for the next picture, it would go there in one go. */
+	GBAInterrupt(seat->other->board);
 }
 
 static int seat_number(struct mLockstepUser* user) {
@@ -207,6 +211,7 @@ struct Cable* cable_open(struct Game* first, struct Game* second, const struct C
 		struct Seat* seat = &cable->seats[i];
 		struct mCore* core = (i ? second : first)->core;
 		seat->game = i ? second : first;
+		seat->other = (i ? first : second)->core;
 		seat->number = i;
 		seat->user.sleep = seat_sleep;
 		seat->user.wake = seat_wake;
@@ -234,7 +239,8 @@ void cable_close(struct Cable* cable) {
 	free(cable);
 }
 
-/* One picture of both. 0 when they do not get there, which no game should bring about. */
+/* One picture of both. One that is there stands until the other is too, unless that one waits for it: the one that leads on the
+ * cable could get almost two pictures ahead. 0 when they do not get there, which no game should bring about. */
 int cable_frame(struct Cable* cable, uint32_t first, uint32_t second) {
 	for (int i = 0; i < 2; ++i) {
 		struct mCore* core = cable->seats[i].game->core;
@@ -243,19 +249,19 @@ int cable_frame(struct Cable* cable, uint32_t first, uint32_t second) {
 	}
 	/* Each turn is a few instructions at least; a picture has fewer than 300,000 cycles. */
 	for (int turns = 0; turns < 2000000; ++turns) {
-		bool there = true;
+		bool there[2];
 		bool ran = false;
 		for (int i = 0; i < 2; ++i) {
 			struct Seat* seat = &cable->seats[i];
 			struct mCore* core = seat->game->core;
-			there = there && (int32_t) (core->frameCounter(core) - seat->to) >= 0;
+			there[i] = (int32_t) (core->frameCounter(core) - seat->to) >= 0;
 		}
-		if (there) {
+		if (there[0] && there[1]) {
 			return 1;
 		}
 		for (int i = 0; i < 2; ++i) {
 			struct Seat* seat = &cable->seats[i];
-			if (!seat->sleeps) {
+			if (!seat->sleeps && (!there[i] || cable->seats[1 - i].sleeps)) {
 				clock_on_wall(&seat->ahead);
 				seat->game->core->runLoop(seat->game->core);
 				clock_on_wall(NULL);

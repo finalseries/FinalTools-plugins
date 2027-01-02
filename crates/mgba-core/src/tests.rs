@@ -223,6 +223,71 @@ fn talks() -> Vec<u8> {
     rom
 }
 
+/// A game of these instructions alone.
+fn made(code: &[u32]) -> Game {
+    let mut rom = vec![0; 0x400];
+    rom[..4].copy_from_slice(&0xea00_002e_u32.to_le_bytes());
+    rom[0xa0..0xa4].copy_from_slice(b"MADE");
+    rom[0xb2] = 0x96;
+    for (at, word) in code.iter().enumerate() {
+        rom[0xc0 + at * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    Game::open(rom, &[]).unwrap()
+}
+
+#[test]
+fn neither_of_two_gets_ahead() {
+    // Waits for the next picture all the time, as most games do for most of it.
+    let waits = || {
+        made(&[
+            0xe3a00301, 0xe321f0df, 0xe3a01008,
+            0xe1c010b4, // the screen tells of each picture
+            0xe2802c02, 0xe3a01001, 0xe1c210b0, 0xe1c210b8, 0xe3a03000, // and is heard
+            0xe5c03301, 0xe1a00000, 0xe1c210b2, 0xeafffffb, // stands until then, and again
+        ])
+    };
+    // Has a timer that runs out every 256 cycles, so it gets less far each time that it is run.
+    let busy = || {
+        made(&[
+            0xe3a00301, 0xe2800c01, 0xe3a01cff, 0xe1c010b0, 0xe3a01080, 0xe1c010b2, 0xeafffffe,
+        ])
+    };
+    // Copies so much at a time that it takes longer than a picture, and stands meanwhile.
+    let copies = || {
+        made(&[
+            0xe3a00301, 0xe28000d4, 0xe3a01302, 0xe3a02402,
+            0xe3a03321, // from where, to where
+            0xe5801000, 0xe5802004, 0xe5803008, 0xe1a00000, 0xeafffffa,
+        ])
+    };
+    for (name, games) in [
+        ("copies, busy", [copies(), busy()]),
+        ("copies, waits", [copies(), waits()]),
+        ("waits, copies", [waits(), copies()]),
+        ("waits, busy", [waits(), busy()]),
+        ("busy, waits", [busy(), waits()]),
+        ("waits, waits", [waits(), waits()]),
+    ] {
+        let mut pair = Pair::new(games, Default::default()).unwrap();
+        // As much is to be heard of each picture as there is in one.
+        let one = pair.peek(0).sound_rate() as usize * 280_896 / (1 << 24);
+        let mut sound = Vec::new();
+        for at in 0..300 {
+            assert!(pair.frame([0, 0]));
+            for which in [0, 1] {
+                sound.clear();
+                pair.peek(which).take_sound(&mut sound);
+                let far = sound.len().abs_diff(one);
+                assert!(
+                    at < 2 || far < one / 4,
+                    "{name}: {which} at {at}: {}",
+                    sound.len()
+                );
+            }
+        }
+    }
+}
+
 fn pair() -> Pair {
     let game = || Game::open(talks(), &[]).unwrap();
     Pair::new([game(), game()], Default::default()).unwrap()
