@@ -140,6 +140,10 @@ impl Desk {
                 self.show(remote, cx).await;
             }
             Ask::Back(remote) => {
+                // Whoever presses twice, or closes the panel at once, asked for it when the wall was still there.
+                if !matches!(self.window, Some(Shown::Wall(_))) {
+                    return;
+                }
                 self.leave(cx);
                 self.show(remote, cx).await;
             }

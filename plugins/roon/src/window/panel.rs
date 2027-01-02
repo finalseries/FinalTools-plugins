@@ -148,6 +148,7 @@ impl Board {
                 height,
                 back,
                 keys,
+                action: None,
             };
             let id = "window".into();
             panel.place.remote.ui(Tree {

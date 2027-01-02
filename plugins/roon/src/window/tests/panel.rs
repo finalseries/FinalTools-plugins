@@ -67,6 +67,7 @@ fn stood() -> Vec<(bool, bool)> {
                 height: 592,
                 back,
                 keys,
+                action: None,
             } => Some((back, keys)),
             other => panic!("{other:?}"),
         },
