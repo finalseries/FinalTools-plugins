@@ -13,7 +13,7 @@ use own_window::hosted::LARGE;
 use super::{Begin, Board, Page};
 use crate::find::EmuDeck;
 use crate::hands::{Button, Held, Keys};
-use crate::kept::tests::Temporary;
+use crate::kept::tests::{held, Temporary};
 use crate::kept::{Case, Face, Folder, Kept, SPOTS};
 use crate::library::News;
 use crate::link::code::Code;
@@ -116,6 +116,8 @@ impl Person<'_> {
     }
 
     fn gives(&mut self, path: PathBuf) {
+        // What is heard then is not of a search from before.
+        self.until(|b| b.done);
         self.does(|b, cx| {
             b.all = false;
             b.add(vec![path], cx);
@@ -476,6 +478,7 @@ fn fresh_games_match_whole_paths_in_large_selections(cx: &mut TestAppContext) {
             changed: 0,
             id,
             gba: false,
+            make: None,
         };
         for (path, id) in [
             (r"C:\games\a.gb", "nested"),
@@ -1399,8 +1402,95 @@ fn one_gives_up_waiting(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn another_edition_of_the_friend_is_named(cx: &mut TestAppContext) {
+    use crate::link::tests::edition;
+    let own = Temporary::new();
+    let place = own.0.join("games");
+    fs::create_dir_all(&place).unwrap();
+    let (mine, theirs) = (edition(b"AHSP", 0), edition(b"AHSE", 1));
+    fs::write(place.join("Hill Story (Europe).gba"), &mine).unwrap();
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    // The library is from before that was looked up, and another program has the file while the page is opened, and not any more
+    // when they begin.
+    person.until(|b| b.done);
+    let file = own.0.join("games/Hill Story (Europe).gba");
+    let busy = held(&file);
+    person.does(|b, cx| {
+        b.kept.known.values_mut().for_each(|k| k.make = None);
+        b.open_link(cx);
+    });
+    person.until(|b| b.done);
+    assert!(!person.is(|b| b.link_words()).contains("AHSP"));
+    drop(busy);
+    person.press("enter");
+    person.press("escape");
+    // The two can compare it before they begin.
+    let words = person.is(|b| b.link_words());
+    let check = crate::edition::check(&crate::find::id(&mine));
+    let says = format!("你的是欧版（AHSP），核对码 {check}。");
+    assert!(words.contains(&says), "{words}");
+
+    let files: [(&[u8], &str); 1] = [(&theirs, "theirs.gba")];
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    person.until(|b| b.has_failed());
+    let words = person.is(|b| b.link_words());
+    let says = "你们的「Hill Story」版本不一样：朋友的是美版 1.1（AHSE），你的是欧版（AHSP）。";
+    assert!(words.contains(says), "{words}");
+
+    // It is found too when something else is played, and another program had the file until they were connected.
+    let other = own.0.join("games/Other.gba");
+    fs::write(&other, tiny::gba()).unwrap();
+    person.does(|b, cx| b.close_link(cx));
+    person.gives(other);
+    assert_eq!(person.name(), "Other");
+    person.until(|b| b.done);
+    let busy = held(&file);
+    person.does(|b, cx| {
+        b.kept.known.values_mut().for_each(|k| k.make = None);
+        b.open_link(cx);
+    });
+    person.until(|b| b.done);
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    drop(busy);
+    person.until(|b| b.has_failed() && b.done);
+    let words = person.is(|b| b.link_words());
+    let says = "你的游戏库里没有一样的文件，找到的是欧版（AHSP）。";
+    assert!(words.contains(says), "{words}");
+
+    // It is taken away while they connect, and is not spoken of any more.
+    person.does(|b, cx| b.open_link(cx));
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    fs::remove_file(&file).unwrap();
+    person.until(|b| b.has_failed() && b.done);
+    let words = person.is(|b| b.link_words());
+    assert!(words.contains("你的游戏库里没有一样的文件。"), "{words}");
+
+    // The right one is put there while they connect.
+    person.does(|b, cx| b.open_link(cx));
+    let room = Link::open(offer(&theirs, Vec::new(), &files)).unwrap();
+    let code = waits(&room);
+    person.does(|b, cx| b.join_with(&code, cx));
+    fs::write(&file, &theirs).unwrap();
+    person.until(|b| b.has_failed() && b.done);
+    let words = person.is(|b| b.link_words());
+    assert!(words.contains("你的游戏库里现在有一样的文件了"), "{words}");
+}
+
+#[gpui::test]
 fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
+    use crate::edition::{tests::make, Lack};
     use crate::link::{End, Phase};
+    let lack = Lack {
+        game: make("HILL", "AHSE", 0),
+        near: Some(make("HILL", "AHSP", 0)),
+    };
     lang::with(lang::Lang::En, || {
         let own = Temporary::new();
         let (mut person, _) = for_two(&own, cx);
@@ -1415,7 +1505,8 @@ fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
             (true, waits(false)),
             (true, Phase::Swaps(7)),
             (true, Phase::Ready),
-            (true, Phase::Ends(End::Lacks)),
+            (true, Phase::Ends(End::Lacks(lack, [0; 12]))),
+            (false, Phase::Ends(End::Lacked(lack))),
         ];
         let words = person.is(|b| b.link_words());
         assert!(
@@ -1438,8 +1529,8 @@ fn playing_with_a_friend_is_in_english_too(cx: &mut TestAppContext) {
         End::Offline,
         End::Left,
         End::Gone,
-        End::Lacks,
-        End::Lacked,
+        End::Lacks(lack, [0; 12]),
+        End::Lacked(lack),
         End::Version,
         End::Apart,
         End::Stuck,

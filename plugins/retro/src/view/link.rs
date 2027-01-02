@@ -14,8 +14,11 @@ use super::pages::title;
 use super::parts::{self, icon, main, other, On};
 use super::stage::{layer, round};
 use super::{lock, theme, Board, Page};
+use crate::edition::{check, Make};
+use crate::find;
+use crate::kept::Known;
 use crate::link::code::Code;
-use crate::link::{Link, Offer, Phase};
+use crate::link::{to_id, End, Link, Offer, Phase};
 use crate::play::{saved, words, From};
 use crate::when;
 use crate::win::Place;
@@ -49,6 +52,10 @@ const NOT_LINKED: [Text; 2] = [
 pub struct Linking {
     game: Arc<str>,
     name: String,
+    /// What it says of itself.
+    make: Make,
+    /// The friend's game was not in the library when they connected, and is there now.
+    came: bool,
     /// There is none until the person says which of the two they are, and none after it failed.
     link: Option<Link>,
     guest: bool,
@@ -118,6 +125,8 @@ impl Board {
         self.linking = Some(Linking {
             game: self.games[game].id.clone(),
             name: self.games[game].found.name.clone(),
+            make: self.make(game).unwrap_or_default(),
+            came: false,
             link: None,
             guest: false,
             phase: Phase::Opens,
@@ -128,7 +137,48 @@ impl Board {
             still: false,
         });
         (self.page, self.menu, self.said) = (Page::Link, false, None);
+        // Another program may have had some of them when they were to be looked up.
+        let unread = |k: &Known| k.gba && k.make.is_none();
+        if self.kept.known.values().any(unread) {
+            self.look_for_games();
+        }
         self.changed(cx);
+    }
+
+    /// Looks up the person's own game, and the friend's or what is nearest to it, in what is known of the library by now.
+    pub(super) fn compare_editions(&mut self) {
+        let Some(linking) = &mut self.linking else {
+            return;
+        };
+        #[cfg(test)]
+        if linking.still {
+            return;
+        }
+        let known = self.kept.known.values();
+        let own = known
+            .clone()
+            .find(|k| k.id.as_deref() == Some(&*linking.game));
+        linking.make = own.and_then(|k| k.make).unwrap_or(linking.make);
+        if let Phase::Ends(End::Lacks(lack, id)) = &mut linking.phase {
+            let id = to_id(id);
+            linking.came = known.clone().any(|k| k.id.as_ref() == Some(&id));
+            let own = lack.game.nearest(&[linking.make]);
+            let all = || known.filter_map(|k| k.make).collect::<Vec<_>>();
+            lack.near = own.or_else(|| lack.game.nearest(&all()));
+        }
+    }
+
+    /// What a game says of itself. It is read here when it was not looked up yet, as in a library from before that was done. None
+    /// when another program has the file just now.
+    fn make(&self, game: usize) -> Option<Make> {
+        let game = &self.games[game];
+        let known = self.kept.known.get(&game.found.path);
+        let read = || {
+            let rom = find::read(&game.found.path).ok().flatten();
+            let rom = rom.filter(|rom| *find::id(rom) == *game.id)?;
+            Some(Make::of(&rom))
+        };
+        known.and_then(|k| k.make).or_else(read)
     }
 
     pub(super) fn close_link(&mut self, cx: &mut Context<Self>) {
@@ -145,10 +195,16 @@ impl Board {
     }
 
     /// What this computer brings to a game for two. An error says why it cannot.
-    fn offer(&self) -> Result<Offer, Text> {
-        let linking = self.linking.as_ref();
-        let game = linking.and_then(|l| self.games.iter().position(|g| g.id == l.game));
-        let order = self.order(game.ok_or(NOT_HERE)?, From::Start);
+    fn offer(&mut self) -> Result<Offer, Text> {
+        let linking = self.linking.as_ref().ok_or(NOT_HERE)?;
+        let game = self.games.iter().position(|g| g.id == linking.game);
+        let game = game.ok_or(NOT_HERE)?;
+        // It may not have been there when the page was opened. The page shows the same that is sent.
+        let found = self.make(game);
+        let linking = self.linking.as_mut().ok_or(NOT_HERE)?;
+        linking.make = found.unwrap_or(linking.make);
+        let make = linking.make;
+        let order = self.order(game, From::Start);
         let (save, late) = saved(&order)?;
         let known = self.kept.known.iter().filter(|(_, k)| k.gba);
         let files: BTreeMap<_, _> = known
@@ -158,6 +214,7 @@ impl Board {
             game: order.id,
             save,
             files,
+            make,
             // As it is now. The link adds how long the room waits until both are there.
             clock: when::on_the_wall(when::now()),
             late,
@@ -263,7 +320,15 @@ impl Board {
         }
         match linking.phase {
             Phase::Ready => {}
-            Phase::Ends(_) => return linking.link = None,
+            Phase::Ends(end) => {
+                linking.link = None;
+                if matches!(end, End::Lacks(..)) {
+                    self.compare_editions();
+                    // The files may be others by now. What comes of it is compared again.
+                    self.look_for_games();
+                }
+                return;
+            }
             _ => return,
         }
         let linking = self.linking.take();
@@ -433,6 +498,33 @@ impl Board {
     }
 }
 
+/// Why it did not come to a game for two.
+fn why(end: End, linking: &Linking) -> String {
+    let own = (&linking.make, linking.name.as_str());
+    match end {
+        End::Lacks(..) if linking.came => tr!(
+            "朋友玩的那个游戏，你的游戏库里现在有一样的文件了。\n再联机一次就行。",
+            "Your library now has a file that matches your friend’s game.\nConnect again to play."
+        )
+        .into(),
+        End::Lacks(lack, _) => lack.words(true, own),
+        End::Lacked(lack) => lack.words(false, own),
+        end => words(end).s().into(),
+    }
+}
+
+/// What the two can compare before they begin.
+fn own_edition(linking: &Linking) -> String {
+    let check = check(&linking.game);
+    match linking.make.edition() {
+        Some(edition) => trf!(
+            "你的是{edition}，核对码 {check}。",
+            "Yours is the {edition}, check code {check}."
+        ),
+        None => trf!("核对码 {check}。", "Check code {check}."),
+    }
+}
+
 fn says(linking: &Linking) -> Says {
     let stop: Key = (
         "back",
@@ -444,7 +536,7 @@ fn says(linking: &Linking) -> Says {
     match &linking.phase {
         Phase::Ends(end) => Says {
             head: tr!("没有接上", "Couldn’t connect").into(),
-            words: words(*end).s().into(),
+            words: why(*end, linking),
             small: None,
             keys: vec![
                 ("again", parts::again, tr!("再试一次", "Try Again"), Board::back_from_link),
@@ -454,9 +546,10 @@ fn says(linking: &Linking) -> Says {
         _ if !link => Says {
             head: tr!("和朋友一起玩", "Play with a friend").into(),
             words: trf!(
-                "用「{}」和远方的朋友联机，就像两台 GBA 接上连接线。\n一个人开房间，另一个人用邀请码加入。",
-                "Play “{}” with a friend far away, as if a cable linked your two GBAs.\nOne of you opens a room, and the other joins with its code.",
-                linking.name
+                "用「{}」和远方的朋友联机，就像两台 GBA 接上连接线。\n一个人开房间，另一个人用邀请码加入。\n{}玩同一个游戏时，朋友那边要一样。",
+                "Play “{}” with a friend far away, as if a cable linked your two GBAs.\nOne of you opens a room, and the other joins with its code.\n{} For the same game, your friend’s must match.",
+                linking.name,
+                own_edition(linking)
             ),
             small: Some(
                 tr!("游戏要支持连接线联机，而且两个人都要有对方玩的那个游戏的文件。\n接上后，你们会把各自这个游戏的存档传给对方，也包括别的模拟器留在游戏文件旁边的。\n网络地址要问 Cloudflare 和 Google 的公共服务器，别的只在两台电脑之间传。", "The game has to support the link cable, and you both need the files of the games you’re both playing.\nOnce connected, you each send the other your save for your game, also one that another emulator left next to the game file.\nCloudflare and Google servers are asked for your internet address. Everything else goes straight between your PCs."),
@@ -589,6 +682,7 @@ mod tests {
             game: "0".repeat(24),
             save: vec![0; 1 << 20],
             files: BTreeMap::new(),
+            make: Make::default(),
             clock: 0,
             late: 0,
         };
@@ -604,6 +698,8 @@ mod tests {
         let mut linking = Linking {
             game: "".into(),
             name: String::new(),
+            make: Make::default(),
+            came: false,
             link: None,
             guest: false,
             phase: Phase::Opens,

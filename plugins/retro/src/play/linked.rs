@@ -49,13 +49,14 @@ pub fn words(end: End) -> Text {
             "和对方断开了，联机已结束",
             "The connection to your friend was lost, so the session ended",
         ),
-        End::Lacks => Text::new(
-            "对方玩的那个游戏，你的游戏库里没有。两边都要有两个人玩的游戏",
-            "Your friend’s game isn’t in your library. You both need the games you’re both playing",
+        // The page where the two meet says more.
+        End::Lacks(..) => Text::new(
+            "对方玩的那个游戏，你的游戏库里没有一样的文件。两边都要有两个人玩的游戏",
+            "Your library doesn’t have a file that matches your friend’s game. You both need the games you’re both playing",
         ),
-        End::Lacked => Text::new(
-            "对方的游戏库里没有你的这个游戏。两边都要有两个人玩的游戏",
-            "Your game isn’t in your friend’s library. You both need the games you’re both playing",
+        End::Lacked(_) => Text::new(
+            "你的这个游戏，对方的游戏库里没有一样的文件。两边都要有两个人玩的游戏",
+            "Your friend’s library doesn’t have a file that matches your game. You both need the games you’re both playing",
         ),
         End::Version => Text::new(
             "两边的「复古游戏」版本不一样，都更新到最新再试",

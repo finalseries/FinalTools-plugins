@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
+use crate::edition::{Lack, Make};
 use crate::picture::{pack, unpack};
 use code::{Code, Secret};
 use say::{Bye, Keys, Meet, Packet, Say, Seal, MANY, PART, VERSION};
@@ -70,6 +71,8 @@ pub struct Offer {
     pub save: Vec<u8>,
     /// Every game that could be the other's.
     pub files: BTreeMap<String, PathBuf>,
+    /// What the person's own game says of itself.
+    pub make: Make,
     /// What the clock on the wall says now, in milliseconds, and how many seconds that of the cartridge is behind it.
     pub clock: i64,
     pub late: i64,
@@ -98,9 +101,10 @@ pub enum End {
     Left,
     /// Nothing came from the other one for a while.
     Gone,
-    /// The other's game is not here, or this one's is not there.
-    Lacks,
-    Lacked,
+    /// The other's game is not here, or this one's is not there. What is near it is only looked for in the two that are played:
+    /// what else is in a library is for its own person to see. With the first is what the other's game is known by.
+    Lacks(Lack, [u8; 12]),
+    Lacked(Lack),
     /// The two have another version of this plug-in.
     Version,
     /// The two did not stay the same.
@@ -269,7 +273,7 @@ fn to_bytes(id: &str) -> Option<[u8; 12]> {
     Some(all)
 }
 
-fn to_id(bytes: &[u8; 12]) -> String {
+pub fn to_id(bytes: &[u8; 12]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -677,6 +681,7 @@ impl Inside {
             clock: state.clock,
             late: self.offer.late,
             delay: state.delay,
+            make: self.offer.make,
         };
         self.say(state, Say::Meet(meet));
     }
@@ -788,7 +793,10 @@ impl Inside {
             Say::Bye(why) => {
                 let end = match why {
                     Bye::Ends => End::Left,
-                    Bye::Lacks => End::Lacked,
+                    Bye::Lacks(near) => End::Lacked(Lack {
+                        game: self.offer.make,
+                        near,
+                    }),
                     Bye::Version => End::Version,
                     Bye::Apart => End::Apart,
                     Bye::Stuck => End::Stuck,
@@ -822,7 +830,10 @@ impl Inside {
         }
         if state.met.is_none() {
             let Some(path) = self.offer.files.get(&to_id(&meet.game)) else {
-                return self.end(state, End::Lacks, Some(Bye::Lacks));
+                let game = meet.make;
+                let near = game.nearest(std::slice::from_ref(&self.offer.make));
+                let why = End::Lacks(Lack { game, near }, meet.game);
+                return self.end(state, why, Some(Bye::Lacks(near)));
             };
             let size = meet.size as usize;
             if size > LARGEST || size == 0 && meet.sum != sum(&[]) {

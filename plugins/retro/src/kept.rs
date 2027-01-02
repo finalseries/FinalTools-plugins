@@ -12,6 +12,7 @@ use lang::{tr, Text};
 use serde::{Deserialize, Serialize};
 
 use crate::carry::Pair;
+use crate::edition::Make;
 use crate::esde::Copies;
 use crate::hands::Chosen;
 use crate::picture::{pack, unpack, Picture};
@@ -102,6 +103,9 @@ pub struct Known {
     pub id: Option<String>,
     /// It is for the GBA, whose picture is wider.
     pub gba: bool,
+    /// What it says of itself, when it is for the GBA. None as well when it was read before that was looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make: Option<Make>,
 }
 
 /// One of the pictures of a game.
@@ -609,6 +613,21 @@ pub mod tests {
     impl Drop for Temporary {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The file, for nobody else to read. Its cover may still be made from it, so it is tried for a while.
+    pub fn held(file: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARED: i32 = 32;
+        let began = std::time::Instant::now();
+        loop {
+            match fs::File::options().read(true).share_mode(0).open(file) {
+                Err(e) if e.raw_os_error() == Some(SHARED) && began.elapsed().as_secs() < 10 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                held => return held.unwrap(),
+            }
         }
     }
 

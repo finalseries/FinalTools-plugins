@@ -9,6 +9,7 @@
 
 mod app;
 mod carry;
+mod edition;
 mod esde;
 mod find;
 #[allow(unsafe_code)]

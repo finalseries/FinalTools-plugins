@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mgba_core::{button, Game};
 
+use crate::edition::Make;
 use crate::esde::{self, Away};
 use crate::find::{self, File};
 use crate::kept::{mark, Face, Folder, Known, Spot};
@@ -140,9 +141,16 @@ fn run(
 ) {
     let files = find::all(places);
     let others = away(setup, folder);
-    let is_known = |known: &BTreeMap<PathBuf, Known>, f: &File| {
+    let is_same = |known: &BTreeMap<PathBuf, Known>, f: &File| {
         let known = known.get(&f.path);
         known.is_some_and(|k| (k.size, k.changed) == (f.size, f.changed))
+    };
+    // One that was read before it was looked what it says of itself is read once more.
+    let is_known = |known: &BTreeMap<PathBuf, Known>, f: &File| {
+        is_same(known, f)
+            && known
+                .get(&f.path)
+                .is_some_and(|k| !k.gba || k.make.is_some())
     };
     let tell = |known: &BTreeMap<PathBuf, Known>, others: &[Found], all| {
         let mut games = games(&files, known);
@@ -168,10 +176,13 @@ fn run(
         }
         let Ok(rom) = find::read(&file.path) else {
             // Another program may have it just now: it is read the next time.
-            known.remove(&file.path);
+            if !is_same(&known, file) {
+                known.remove(&file.path);
+            }
             continue;
         };
         let gba = rom.as_deref().and_then(find::is_gba);
+        let make = rom.as_deref().filter(|_| gba == Some(true)).map(Make::of);
         known.insert(
             file.path.clone(),
             Known {
@@ -179,6 +190,7 @@ fn run(
                 changed: file.changed,
                 id: rom.filter(|_| gba.is_some()).map(|rom| find::id(&rom)),
                 gba: gba.unwrap_or(false),
+                make,
             },
         );
         if count % 24 == 23 {
@@ -311,6 +323,12 @@ mod tests {
     use std::fs;
 
     fn news(mail: &Mail<News>, count: usize) -> Vec<News> {
+        let all = all_news(mail);
+        assert_eq!(all.len(), count);
+        all
+    }
+
+    fn all_news(mail: &Mail<News>) -> Vec<News> {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
         let mut cx = Context::from_waker(Waker::noop());
@@ -318,7 +336,6 @@ mod tests {
         while let Poll::Ready(one) = Box::pin(mail.next()).as_mut().poll(&mut cx) {
             all.push(one);
         }
-        assert_eq!(all.len(), count);
         all
     }
 
@@ -389,6 +406,41 @@ mod tests {
         kept.game(&first).hidden = true;
         folder.write(&kept).unwrap();
         assert!(folder.covers(ids(&folder, &Setup::default()), 9).is_empty());
+    }
+
+    #[test]
+    fn what_a_game_says_of_itself_is_looked_up_later_too() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let places = [own.0.join("games")];
+        fs::create_dir_all(&places[0]).unwrap();
+        let (gba, gb) = (places[0].join("a.gba"), places[0].join("b.gb"));
+        fs::write(&gba, tiny::gba()).unwrap();
+        fs::write(&gb, tiny::gb(1)).unwrap();
+        let look = |known| {
+            let mail = Mail::default();
+            let (setup, ends) = (Setup::default(), Arc::default());
+            run(&places, &setup, known, &folder, (&|| true, &ends), &mail);
+            let last = all_news(&mail).into_iter().rev().find_map(|one| match one {
+                News::Games { known, .. } => Some(known),
+                _ => None,
+            });
+            last.unwrap()
+        };
+        let whole = look(BTreeMap::new());
+        assert_eq!(whole[&gba].make, Some(Make::default()));
+        assert_eq!(whole[&gb].make, None);
+        // As it was kept before.
+        let mut old = whole.clone();
+        old.get_mut(&gba).unwrap().make = None;
+        let text = serde_json::to_string(&old[&gba]).unwrap();
+        assert!(!text.contains("make"));
+        assert_eq!(serde_json::from_str::<Known>(&text).unwrap(), old[&gba]);
+        // While another program has it, it stays in the library.
+        let held = crate::kept::tests::held(&gba);
+        assert_eq!(look(old.clone()), old);
+        drop(held);
+        assert_eq!(look(old), whole);
     }
 
     #[test]

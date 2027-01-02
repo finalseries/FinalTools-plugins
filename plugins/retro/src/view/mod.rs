@@ -525,6 +525,7 @@ impl Board {
             } => {
                 let mut new = self.kept.known != known;
                 self.kept.known = known;
+                self.compare_editions();
                 self.all |= all;
                 self.done = all;
                 self.looked |= all;
