@@ -10,7 +10,7 @@
 - 不联网，不需要管理员权限，不装服务、驱动或计划任务。
 - 数据放在 `%LOCALAPPDATA%\ActivityStats`，移除时会问要保留还是删除。
 
-和规格不同的地方写在 [SPEC-ADAPTATIONS.md](SPEC-ADAPTATIONS.md)，验收结果写在 [docs/activity-stats-m1.md](../../docs/activity-stats-m1.md)。
+和规格不同的地方写在 [SPEC-ADAPTATIONS.md](SPEC-ADAPTATIONS.md)，验收结果写在 [docs/activity-stats-m1.md](../../docs/activity-stats-m1.md) 与 [docs/activity-stats-m2.md](../../docs/activity-stats-m2.md)，每个数据文件的内容写在 [docs/activity-stats-data.md](../../docs/activity-stats-data.md)。
 
 ## 开发
 

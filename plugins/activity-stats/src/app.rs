@@ -20,6 +20,7 @@ use crate::disk::Folder;
 use crate::mail::Mail;
 use crate::resident::{self, life, Way};
 use crate::shell::{self, farewell};
+use crate::stats::place;
 use crate::store::{in_time, Kept};
 use crate::system::{self, Instance, Look, Rights};
 use crate::{frame, store, words};
@@ -27,12 +28,14 @@ use crate::{frame, store, words};
 pub use window::LEAST;
 
 /// What this folder has when it is this program's: `make_private` sets no rights on one it did not make.
-const OWN: [&str; 5] = [
+const OWN: [&str; 7] = [
     store::STATE,
     store::SETTINGS,
     store::RUN,
     frame::FILE,
     diagnostics::FOLDER,
+    place::STATS,
+    place::COPIES,
 ];
 
 /// What [`system::claim`] knows the person's own one by.

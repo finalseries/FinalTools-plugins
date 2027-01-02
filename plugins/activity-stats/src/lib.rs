@@ -15,6 +15,7 @@ pub mod frame;
 pub mod own_data;
 pub mod resident;
 pub mod shell;
+pub mod stats;
 pub mod status;
 pub mod store;
 #[allow(unsafe_code)]
