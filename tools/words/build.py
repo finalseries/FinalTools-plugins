@@ -1,4 +1,4 @@
-"""Makes the words that come with the 查词 plug-in, from ECDICT's table and `extra.txt`.
+"""Makes the words that come with the 翻译 plug-in, from ECDICT's table and `extra.txt`.
 
     python -I tools/words/build.py <ecdict.csv>             writes plugins/dictionary/data/words.bin
     python -I tools/words/build.py <ecdict.csv> --say WORD  shows what is kept of some words, and writes nothing

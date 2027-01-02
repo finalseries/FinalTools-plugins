@@ -1917,72 +1917,6 @@ fn what_it_is_opened_with_is_asked_at_once_when_the_person_set_it_so() {
     assert_eq!(*desk.runs().asked.lock().unwrap(), ["a"]);
 }
 
-/// As the host does when the row that offers it is chosen.
-fn open_to_translate(desk: &Desk, text: &str) -> Panel {
-    let mut panel = open(desk, None);
-    panel.translate();
-    write(&mut panel, text);
-    event(&mut panel, Event::Entered { text: text.into() });
-    panel
-}
-
-#[test]
-fn what_was_offered_is_translated_at_once() {
-    let desk = programs();
-    let mut panel = open_to_translate(&desk, "It is safe to retry.");
-    let asked = desk.runs().asked.lock().unwrap().clone();
-    assert_eq!(asked, [question("It is safe to retry.")]);
-    assert!(!panel.offered);
-    // The next thing that is typed is a question like any.
-    write(&mut panel, "Is it?");
-    assert!(panel.foreign.is_none());
-
-    // A key in the clipboard is told to nobody.
-    let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
-    let asked = |desk: &Desk| {
-        let running = desk.running();
-        running
-            .iter()
-            .map(|s| s.asked.lock().unwrap().len())
-            .sum::<usize>()
-    };
-    let desk = programs();
-    let panel = open_to_translate(&desk, key);
-    assert_eq!(asked(&desk), 0);
-    assert!(panel.talk().trouble.contains("密钥"));
-
-    // Opened by its keyword it waits for Enter in the panel, as ever.
-    let desk = programs();
-    let mut panel = open(&desk, None);
-    write(&mut panel, "It is safe to retry.");
-    let text = "It is safe to retry.".into();
-    event(&mut panel, Event::Entered { text });
-    assert_eq!(asked(&desk), 0);
-}
-
-#[test]
-fn what_was_not_sent_is_still_to_be_translated() {
-    let text = "It is safe to retry.";
-    // Gemini's goes to its app by the thread, and that fails.
-    let desk = desk();
-    let mut panel = open(&desk, Some(&Kept::new(Who::Gemini)));
-    panel.translate();
-    write(&mut panel, text);
-    let first = event(&mut panel, Event::Entered { text: text.into() }).unwrap();
-    assert_eq!(first.text, question(text));
-    panel.sent(first.number, Err(Why::Draft));
-    let again = act(&mut panel, "ask").unwrap();
-    assert_eq!(again.text, question(text));
-    panel.sent(again.number, Err(Why::Draft));
-    // And so it is by the page, copied.
-    act(&mut panel, "web");
-    let did = desk.did();
-    assert!(did.iter().any(|d| d.contains(&question(text))), "{did:?}");
-    // Another text is not.
-    write(&mut panel, "And this?");
-    assert_eq!(act(&mut panel, "ask").unwrap().text, "And this?");
-}
-
 const TYPED: Text = Text::new("天空为什么是蓝的", "Why is the sky blue?");
 const ANSWER: Text = Text::new(
     "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
@@ -2219,7 +2153,7 @@ fn all_of_it_is_in_english_too() {
             in_english(&panel);
             let others = Who::ALL.into_iter().filter(|other| *other != who);
             for wrong in others.map(key).chain(["a b"]) {
-                assert!(!lang::has_chinese(&key_fault(who, wrong).unwrap()));
+                assert!(!lang::has_chinese(&api::key_fault(who, wrong).unwrap()));
             }
             for why in [
                 Lost::SignedOut,

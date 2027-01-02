@@ -3,11 +3,15 @@
 //!
 //! The words that come with the plug-in are shown at once. Youdao is asked when the person stops typing, and what it says is
 //! put under what is there. What came for another word than the one on show is kept for when that is asked for again, and
-//! never drawn. A sentence goes nowhere, and what may be one only when the person says so.
+//! never drawn. A sentence is never put to Youdao, and what may be one only when the person says so: it is translated
+//! ([`translating`]), which they say as well.
+
+mod translating;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{
@@ -18,9 +22,16 @@ use ft_plugin_guest::core::settings::{self, Trouble as Refusal, Value};
 use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
 
+use crate::chosen::Chosen;
 use crate::kept::{self, Kept};
 use crate::kinds::{Accent, Asked, Entry, Found, Lang, Sense, Term, Tongue, Voice};
+use crate::passage::Way;
+use crate::translate::{Ask, By};
 use crate::{answer, chinese, japanese, terms, view, words, youdao};
+use ai_line::cli::{Live, Told};
+use ai_line::who::Who;
+use translating::Talk;
+pub(crate) use translating::{Fault, Shown};
 
 /// Milliseconds without another key before Youdao is asked.
 const PAUSE: u64 = 300;
@@ -52,6 +63,14 @@ pub trait Desktop: Send {
     /// What [`Desktop::set_offline`] was told last, in an earlier run too.
     fn is_offline(&self) -> bool;
     fn set_offline(&self, off: bool);
+    /// What [`Desktop::jot`] was told last, in an earlier run too, if anything.
+    fn jotted(&self) -> Option<Chosen>;
+    fn jot(&self, chosen: &Chosen);
+    /// Those whose program is on this computer.
+    fn programs(&self) -> Vec<Who>;
+    /// Starts the program of `who` as one that translates, after `wait` or once it is asked something. What it tells comes to
+    /// [`Panel::told`] with this number.
+    fn start(&self, number: u32, who: Who, wait: Duration) -> Box<dyn Live>;
 }
 
 /// Where the panel looks things up.
@@ -107,6 +126,13 @@ pub(crate) enum Page {
         text: String,
         /// It is a Japanese word too.
         japanese: Option<Entry>,
+    },
+    /// What is translated as a whole.
+    Passage {
+        text: String,
+        way: Way,
+        /// The page of it where it may be an expression all the same, which Youdao can be asked for.
+        word: Option<Box<Page>>,
     },
     /// Nothing for a dictionary.
     Other(String),
@@ -189,6 +215,7 @@ pub(crate) enum Keeps {
 enum Job {
     Look(Term),
     Voice(Clip),
+    Translate(Ask, By),
     /// With the row of the settings it is for.
     Save(Option<String>),
     Write,
@@ -237,6 +264,7 @@ pub struct Panel {
     say: Option<Clip>,
     clips: VecDeque<(Clip, Vec<u8>)>,
     wrote: Option<FileId>,
+    talk: Talk,
 }
 
 impl Panel {
@@ -269,6 +297,7 @@ impl Panel {
             say: None,
             clips: VecDeque::new(),
             wrote: None,
+            talk: Talk::default(),
         }
     }
 
@@ -278,7 +307,8 @@ impl Panel {
             return;
         }
         // In English what is typed may have been turned over to its other language.
-        let turned = self.page != self.read(&self.text);
+        let passage = matches!(self.page, Page::Passage { .. });
+        let turned = !passage && self.page != self.read(&self.text);
         let asked = self.query();
         self.lang = lang;
         let mut found = std::mem::take(&mut self.found);
@@ -295,6 +325,9 @@ impl Panel {
         if self.open {
             let page = self.read(&self.text);
             let page = std::mem::replace(&mut self.page, page);
+            if passage || matches!(self.page, Page::Passage { .. }) {
+                self.drop_passage();
+            }
             let mut over = std::mem::take(&mut self.over);
             if std::mem::take(&mut self.told) {
                 // It came by itself, and in English what is under it is that word.
@@ -324,6 +357,7 @@ impl Panel {
             ToPlugin::Open { record, answer, .. } => {
                 self.opened(record, payload);
                 self.fresh = answer.is_some();
+                self.opened_passage(self.fresh);
             }
             ToPlugin::Close => self.closed(),
             _ if !self.open && !matches!(message, ToPlugin::Saved { .. }) => {}
@@ -338,8 +372,8 @@ impl Panel {
 
     /// What the result list says of `text`. The record may not have been told yet, so nothing in here is kept or sent, and
     /// whether the net may be used is known from the last time.
-    pub fn answer(&self, text: &str, from: AskFrom) -> Option<Answer> {
-        let answer = answer::answer(
+    pub fn answer(&mut self, text: &str, from: AskFrom) -> Option<Answer> {
+        let word = answer::answer(
             (self.books.read)(text, self.lang),
             text,
             from,
@@ -347,7 +381,12 @@ impl Panel {
             self.lang,
         );
         let off = !self.kept.online || self.keeps == Keeps::No && self.desktop.is_offline();
-        answer.filter(|answer| !(answer.offer && off))
+        let word = word.filter(|word| !(word.offer && off));
+        // What is typed without the keyword is for whatever the person is after.
+        word.or_else(|| match from {
+            AskFrom::Typed => None,
+            from => self.offer(text, from == AskFrom::Attached),
+        })
     }
 
     /// In how many milliseconds [`Panel::tick`] has something to do.
@@ -373,6 +412,7 @@ impl Panel {
 
     fn opened(&mut self, record: Option<RecordOutcome>, payload: &[u8]) {
         self.take_record(record, payload);
+        self.look_for_programs();
         self.open = true;
         self.text.clear();
         (self.page, self.over, self.told) = (Page::Empty, Vec::new(), false);
@@ -383,16 +423,16 @@ impl Panel {
             Keeps::Yes => return,
             Keeps::No if self.kept.online => return,
             Keeps::No => self.lang.say(
-                "没读到保存的设置，这次只查本机的词库，也不保存",
-                "Couldn’t read your saved settings. For now, only the dictionary on this PC is used, and nothing is saved",
+                "没读到保存的设置，这次只查本机的词库，不翻译句子，也不保存",
+                "Couldn’t read your saved settings. For now, only the dictionary on this PC is used, sentences aren’t translated, and nothing is saved",
             ),
             Keeps::Odd(kept::Odd::Newer) => self.lang.say(
-                "保存的设置来自更新版的查词，这次只查本机的词库，也不保存",
-                "Your settings are from a newer version of Dictionary. For now, only the dictionary on this PC is used, and nothing is saved",
+                "保存的设置来自更新版的翻译，这次只查本机的词库，不翻译句子，也不保存",
+                "Your settings are from a newer version of Translate. For now, only the dictionary on this PC is used, sentences aren’t translated, and nothing is saved",
             ),
             Keeps::Odd(kept::Odd::Broken) => self.lang.say(
-                "保存的设置已损坏，这次只查本机的词库，也不保存",
-                "Your settings are damaged. For now, only the dictionary on this PC is used, and nothing is saved",
+                "保存的设置已损坏，这次只查本机的词库，不翻译句子，也不保存",
+                "Your settings are damaged. For now, only the dictionary on this PC is used, sentences aren’t translated, and nothing is saved",
             ),
         };
         self.remote.notify(text, Level::Warning);
@@ -404,6 +444,7 @@ impl Panel {
         self.text.clear();
         (self.page, self.over) = (Page::Empty, Vec::new());
         self.desktop.hush();
+        self.closed_passage();
         (self.first, self.due, self.since, self.say) = (None, None, None, None);
         self.drawn = None;
         // The host answers these no more.
@@ -441,7 +482,7 @@ impl Panel {
         } else {
             (self.kept, self.keeps) = (kept, keeps);
         }
-        self.note_online();
+        self.jot();
     }
 
     fn typed(&mut self, text: String) {
@@ -450,7 +491,11 @@ impl Panel {
         let same = page == self.page && (self.over.is_empty() || !typed);
         self.text = text;
         let fresh = std::mem::take(&mut self.fresh);
+        if !fresh {
+            self.opened_passage(false);
+        }
         if !same {
+            self.drop_passage();
             (self.page, self.over) = (page, Vec::new());
             self.told = false;
             if let (Page::Chinese { text, japanese }, true) = (&self.page, fresh) {
@@ -463,10 +508,16 @@ impl Panel {
             // A blank after the word: the person still types.
             self.due = Some(self.desktop.millis() + PAUSE);
         }
+        self.tend_passage();
         self.draw();
     }
 
     fn read(&self, text: &str) -> Page {
+        self.or_passage(text.trim(), self.read_word(text))
+    }
+
+    /// As a dictionary reads it.
+    fn read_word(&self, text: &str) -> Page {
         let text = text.trim();
         if view::is_export(text) {
             return Page::Export;
@@ -528,7 +579,7 @@ impl Panel {
                         tongue: Tongue::Chinese,
                     },
                 ..
-            } => match self.read(&text) {
+            } => match self.read_word(&text) {
                 page @ (Page::Word { .. } | Page::Chinese { .. }) => page,
                 _ => Page::Chinese {
                     text,
@@ -578,11 +629,16 @@ impl Panel {
 
     /// Whether Youdao is asked for what is on show without a word from the person. What is among the words is no secret.
     fn at_once(&self) -> bool {
-        match self.page() {
+        !self.is_held(self.page()) && self.query().is_some()
+    }
+
+    /// Whether `page` is of something that Youdao is asked for only when the person says so.
+    fn is_held(&self, page: &Page) -> bool {
+        match page {
             Page::Word {
                 offline: Some(_), ..
-            } => true,
-            page => (page.query(self.to())).is_some_and(|q| terms::at_once(&q.text)),
+            } => false,
+            page => (page.query(self.to())).is_some_and(|q| !terms::at_once(&q.text)),
         }
     }
 
@@ -591,7 +647,7 @@ impl Panel {
         self.note();
         // Long Chinese that was looked up before may be a sentence all the same: that is asked for again.
         let theirs = matches!(self.page(), Page::Empty);
-        let mut read = self.read(&term.text);
+        let mut read = self.read_word(&term.text);
         let japanese = term.tongue == Tongue::Japanese;
         if let (Page::Chinese { .. }, Lang::English) = (&read, self.lang) {
             // It was starred where it was put together, and says as much again.
@@ -685,6 +741,7 @@ impl Panel {
         match self.jobs.remove(&request) {
             Some(Job::Look(query)) => self.looked(query, came),
             Some(Job::Voice(clip)) => self.heard(clip, came),
+            Some(Job::Translate(ask, by)) => self.translated(ask, by, outcome, body),
             _ => {}
         }
     }
@@ -795,6 +852,7 @@ impl Panel {
             let record = self.kept.record();
             self.sent.push(mark(&record));
             self.remote.save(request, &record);
+            self.jot();
         }
     }
 
@@ -829,6 +887,8 @@ impl Panel {
             Event::Acted { action, .. } => self.act(&action),
             Event::RowClicked { row, .. } => self.pick(&row, false),
             Event::RowButton { row, .. } => self.pick(&row, true),
+            Event::Chosen { option, .. } => self.choose_tone(&option),
+            Event::Entered { .. } if self.entered_passage() => {}
             // The panel was opened with a text, or there is nothing yet for Enter to do. Either way nobody types on. But the
             // person has not seen yet that this would send what may be a sentence.
             Event::Entered { .. } if self.at_once() => self.ask(),
@@ -838,7 +898,11 @@ impl Panel {
     }
 
     fn act(&mut self, action: &str) {
+        let passage = matches!(self.page(), Page::Passage { .. });
         match action {
+            _ if passage && !matches!(action, "back" | "export" | "folder") => {
+                self.act_on_passage(action);
+            }
             "say" => self.say(),
             "star" => self.star(),
             "copy" => {
@@ -902,6 +966,10 @@ impl Panel {
             }
             "restart" => self.restart(),
             "online" => self.go_online(!self.kept.online),
+            "passages" => {
+                self.kept.translate.on = Some(!self.chosen().on);
+                self.save();
+            }
             "remember" => {
                 self.kept.remember = !self.kept.remember;
                 self.save();
@@ -940,6 +1008,10 @@ impl Panel {
                 let words = found.into_iter().flat_map(view::given);
                 let words = words.map(|w| Term::new(&w.word, self.to()));
                 words.chain(self.also().map(Entry::term)).collect()
+            }
+            Page::Passage { .. } => {
+                let words = self.shown().map(|shown| shown.said.words);
+                words.into_iter().flatten().map(|w| w.term).collect()
             }
             _ => Vec::new(),
         }
@@ -1175,7 +1247,6 @@ impl Panel {
     fn restart(&mut self) {
         if let Keeps::Odd(_) = self.keeps {
             (self.kept, self.keeps) = (Kept::default(), Keeps::Yes);
-            self.note_online();
             self.save();
             self.turned();
         }
@@ -1215,15 +1286,15 @@ impl Panel {
     }
 
     /// For [`Panel::answer`], which may be asked before the record is told.
-    fn note_online(&self) {
+    fn jot(&self) {
         if self.keeps != Keeps::No {
             self.desktop.set_offline(!self.kept.online);
+            self.desktop.jot(&self.chosen());
         }
     }
 
     fn go_online(&mut self, online: bool) {
         self.kept.online = online;
-        self.note_online();
         self.save();
         self.say = None;
         self.due = None;
@@ -1252,6 +1323,8 @@ impl Panel {
             lang: self.lang,
             keeps: self.keeps,
             also: self.also(),
+            shown: self.shown(),
+            off: !self.chosen().on,
             back: match self.over.len() {
                 0 => None,
                 1 if self.told => Some(self.lang.say("当中文查", "Look Up as Chinese")),
@@ -1269,6 +1342,7 @@ impl Panel {
 
     pub fn settings_open(&mut self, record: Option<RecordOutcome>, payload: &[u8]) {
         self.take_record(record, payload);
+        self.look_for_programs();
         self.setting = true;
     }
 
@@ -1277,7 +1351,11 @@ impl Panel {
     }
 
     pub fn settings(&self) -> settings::Page {
-        view::settings_page(&self.kept, self.keeps, self.lang)
+        let askable = view::Askable {
+            ways: self.ways().0,
+            first: self.first_way(),
+        };
+        view::settings_page(&self.kept, self.keeps, &askable, self.lang)
     }
 
     pub fn changed(&mut self, id: &str, value: &Value) -> Result<(), String> {
@@ -1288,8 +1366,16 @@ impl Panel {
     }
 
     fn change(&mut self, id: &str, value: &Value) -> Result<(), String> {
+        let (what, whose) = id.split_once('.').unwrap_or((id, ""));
         if id == "restart" {
             self.restart();
+        } else if let ("get", Some(who)) = (what, Who::of(whose)) {
+            let opened = self.desktop.browse(who.keys());
+            let text = self.lang.say(
+                "没能打开网页，请再试一次",
+                "Couldn’t open the website. Try again",
+            );
+            return opened.then_some(()).ok_or_else(|| text.into());
         } else if self.keeps != Keeps::Yes {
             let text = self.lang.say(
                 "现在保存不了设置，请重新打开再试一次",
@@ -1316,9 +1402,11 @@ impl Panel {
                     self.kept.forget_seen();
                     self.save();
                 }
-                _ => return Ok(()),
+                _ => self.change_translating(what, whose, value)?,
             }
         }
+        // Who is asked, or whether anybody is, may be another now.
+        self.read_anew();
         self.draw();
         Ok(())
     }
@@ -1438,11 +1526,32 @@ impl Shared {
     }
 }
 
+/// The way back to the panel for what runs on a thread of its own.
+pub struct Teller(Weak<Shared>);
+
+impl Teller {
+    /// As [`Panel::told`].
+    pub fn tell(&self, number: u32, told: Told) -> bool {
+        let Some(shared) = self.0.upgrade() else {
+            return false;
+        };
+        let mut held = shared.lock();
+        let wanted = held.as_mut().is_some_and(|p| p.told(number, told));
+        shared.changed.notify_all();
+        wanted
+    }
+}
+
 impl Timed {
-    pub fn new(panel: Panel) -> Timed {
-        let shared = Arc::new(Shared {
-            panel: Mutex::new(Some(panel)),
-            changed: Condvar::new(),
+    /// `make` is given one way back for each program that it may start.
+    pub fn new(make: impl FnOnce(Box<dyn Fn() -> Teller + Send>) -> Panel) -> Timed {
+        let shared = Arc::new_cyclic(|shared: &Weak<Shared>| {
+            let shared = shared.clone();
+            let panel = make(Box::new(move || Teller(shared.clone())));
+            Shared {
+                panel: Mutex::new(Some(panel)),
+                changed: Condvar::new(),
+            }
         });
         let own = Arc::clone(&shared);
         std::thread::spawn(move || {

@@ -1,6 +1,7 @@
 //! The makers' own command-line programs, which answer in the panel with the sign-in they have themselves: Claude Code, Codex
-//! and the Grok CLI. This plug-in runs them as they are and reads none of what they keep. None can do more than search the
-//! web: what they have for files and commands is switched off, and what they ask leave for is refused.
+//! and the Grok CLI. They are run as they are, and none of what they keep is read. None can do more than search the web, and
+//! that only for a [`Task`] that needs it: what they have for files and commands is switched off, and what they ask leave for
+//! is refused.
 //!
 //! One is started as soon as the panel may need it, which asks nothing and costs nothing, so that the first word comes in a
 //! second or two after Enter. It ends with the panel, with a stop, and when another model is chosen; the next is then told what
@@ -68,7 +69,7 @@ pub enum Lost {
     Silent,
     /// In its own words.
     Said(String),
-    /// It wanted to use a tool of a server the person has for their work.
+    /// It wanted to use a tool it is not to have, such as one of a server the person has for their work.
     Tools,
 }
 
@@ -88,10 +89,34 @@ trait Tongue: Send {
     fn hear(&mut self, said: &Value, heard: &mut Heard);
 }
 
+/// What a program is there for, which it is told before the first question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// To answer a person's questions. It may search the web.
+    Answer,
+    /// To do with each text it is given what this says, and nothing else. It may use nothing at all. One line, for a program
+    /// that is installed as a batch file takes no more, and without `"` and `%`, which mean something there.
+    Work(String),
+}
+
+impl Task {
+    fn manner(&self) -> String {
+        match self {
+            Task::Answer => answering(),
+            Task::Work(manner) => manner.clone(),
+        }
+    }
+
+    fn searches(&self) -> bool {
+        *self == Task::Answer
+    }
+}
+
 /// What it is started with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wish {
     pub who: Who,
+    pub task: Task,
     /// Empty for the program's own choice.
     pub model: String,
     /// It is to think for longer.
@@ -178,8 +203,8 @@ pub fn find(who: Who) -> Option<PathBuf> {
         .find(|program| program.is_file())
 }
 
-/// What each is told before the first question. One line: a program may be installed as a batch file, which takes no more.
-fn manner() -> String {
+/// What one that answers questions is told. One line, as in [`Task::Work`].
+fn answering() -> String {
     let [year, month, day] = win::today();
     format!(
         "You answer questions typed into a small panel on the user's desktop. Today is {year}-{month:02}-{day:02}. \
@@ -225,6 +250,7 @@ fn prepare(program: &Path, folder: &Path, wish: &Wish) -> Option<(Command, Box<d
 pub fn plan(program: &Path, folder: &Path, who: Who) -> Option<String> {
     let wish = Wish {
         who,
+        task: Task::Answer,
         model: String::new(),
         deep: false,
         wait: Duration::ZERO,

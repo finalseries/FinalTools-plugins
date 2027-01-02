@@ -2,7 +2,7 @@
 //!
 //! Whom to ask, and which model, is what a person decides from one question to the next, so both are always there. How each is
 //! asked is chosen once and kept for each, in the settings; until it is, one whose maker's program is on this computer answers
-//! here by that ([`crate::cli`]), and any other in its app or on its page.
+//! here by that ([`ai_line::cli`]), and any other in its app or on its page.
 //!
 //! Nothing is sent before Enter is pressed in the panel, also when it was opened with a question, unless the person set it
 //! so: only here can be seen who gets it, and another be chosen. What can be made ready without asking is, meanwhile.
@@ -28,14 +28,14 @@ use ft_plugin_guest::Remote;
 use lang::{tr, trf, Text};
 use std::time::{Duration, Instant};
 
-use crate::api::{self, Turn};
-use crate::app::{Step, Why};
-use crate::cli::{self, Live, Lost, Offer, Told, Wish};
-use crate::offer::question;
-use crate::route::{route, web, Route};
-use crate::who::Who;
+use ai_line::api::{self, Turn};
+use ai_line::cli::{self, Live, Lost, Offer, Task, Told, Wish};
+use ai_line::who::Who;
 use kept::{Kept, Open, Past, Way};
 use lang::Spoken;
+
+use crate::app::{Step, Why};
+use crate::route::{route, web, Route};
 
 /// How long another that is chosen has to stay so before its program is started.
 const STAY: Duration = Duration::from_millis(250);
@@ -249,10 +249,6 @@ pub struct Panel {
     parked: Vec<(Who, Talk)>,
     /// No plan was known when it opened, so whom to ask first can still change until the person does something.
     opening: Opening,
-    /// It was opened from what the result list offered ([`crate::offer`]), and its text is not here yet.
-    offered: bool,
-    /// The text to translate, as long as it is what is in the box: sent once more, it is still to be translated.
-    foreign: Option<String>,
 }
 
 /// What came since the panel opened.
@@ -356,8 +352,6 @@ impl Panel {
             talks,
             parked: Vec::new(),
             opening: Opening::Over,
-            offered: false,
-            foreign: None,
         };
         if seen && !panel.kept.last {
             let known = |who: Who| panel.kept.of(who).plan.is_some();
@@ -379,12 +373,6 @@ impl Panel {
         }
         panel.draw();
         panel
-    }
-
-    /// The person pressed Enter on the row that offers to translate, which says who is asked and what for: the text that
-    /// comes next is sent at once.
-    pub fn translate(&mut self) {
-        self.offered = true;
     }
 
     /// The panel closes: what there is of the answers that are still written, where the host does not have it yet.
@@ -634,6 +622,7 @@ impl Panel {
     fn wish(&self, who: Who, wait: Duration) -> Wish {
         Wish {
             who,
+            task: Task::Answer,
             model: self.model(who),
             deep: self.kept.of(who).deep,
             wait,
@@ -747,7 +736,6 @@ impl Panel {
                 _ => Opening::Over,
             };
             self.text = text;
-            self.foreign.take_if(|foreign| *foreign != self.text.trim());
             // FinalTools empties the box when a question went.
             if !self.text.is_empty() {
                 self.talk_mut().go_on();
@@ -769,10 +757,6 @@ impl Panel {
                 if self.opening == Opening::Text {
                     self.opening = Opening::Brought;
                     self.settle_first();
-                }
-                if std::mem::take(&mut self.offered) {
-                    self.foreign = Some(self.text.trim().into());
-                    return self.enter();
                 }
                 if self.kept.at_once {
                     return self.enter();
@@ -1099,7 +1083,7 @@ impl Panel {
 
     fn take_key(&mut self, key: &str) {
         let who = self.who();
-        let fault = key_fault(who, key);
+        let fault = api::key_fault(who, key);
         self.talk_mut().go_on();
         if fault.is_none() {
             self.set_key(who, key.into());
@@ -1170,21 +1154,11 @@ impl Panel {
             .into();
             return None;
         }
-        let text = self.meant(text);
         if self.here() {
             self.ask(text);
             return None;
         }
         self.carry(text)
-    }
-
-    /// What is asked where `text` is sent.
-    fn meant(&self, text: String) -> String {
-        if self.foreign.as_ref() == Some(&text) {
-            question(&text)
-        } else {
-            text
-        }
     }
 
     /// Takes a question to the app or the page of the one that is chosen, which goes on being asked as it is.
@@ -1199,7 +1173,7 @@ impl Panel {
         if self.is_key(&text) {
             return None;
         }
-        self.carry(self.meant(text))
+        self.carry(text)
     }
 
     fn carry(&mut self, text: String) -> Option<Question> {
@@ -1257,7 +1231,7 @@ impl Panel {
         if text.is_empty() {
             return;
         }
-        if self.desktop.copy(&self.meant(text.into())) {
+        if self.desktop.copy(text) {
             self.browse(page, true);
         } else {
             self.talk_mut().trouble = IN_USE.into();
@@ -1548,23 +1522,6 @@ fn way_of(option: &str) -> Way {
     }
 }
 
-/// Why `key` cannot be one for `who`.
-fn key_fault(who: Who, key: &str) -> Option<Spoken> {
-    match Who::of_key(key) {
-        Some(other) if other != who => Some(Spoken::of(|| trf!(
-            "这是 {}；这里要填 {}",
-            "This looks like your {}. Enter your {} here instead.",
-            other.key_name(),
-            who.key_name()
-        ))),
-        _ if api::key_ok(key) => None,
-        _ => Some(Text::new(
-            "这不像一个密钥：不能有空格和中文，至少 8 个字符",
-            "This doesn’t look like an API key. A key has at least 8 characters, no spaces, and only English letters, numbers, and symbols."
-        ).into()),
-    }
-}
-
 /// Why the program of `who` gave no answer, and what to do about it.
 fn lost(who: Who, why: &Lost) -> String {
     let program = cli::name(who);
@@ -1588,8 +1545,8 @@ fn lost(who: Who, why: &Lost) -> String {
             "{program} isn’t responding. Check your internet connection, then ask again."
         ),
         Lost::Tools => trf!(
-            "{program}：它想用你接的其他工具，已经停止；换个说法再问",
-            "{program} tried to use another tool you’ve connected, so it was stopped. Ask again in different words."
+            "{program}：它想动用别的工具，已经停止；换个说法再问",
+            "{program} tried to use another tool, so it was stopped. Ask again in different words."
         ),
         Lost::Said(words) if words.is_empty() => {
             trf!(

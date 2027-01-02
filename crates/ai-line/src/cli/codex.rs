@@ -5,7 +5,7 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use super::{command_in, manner, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
+use super::{command_in, wrong, Heard, Lost, Offer, Told, Tongue, Wish, Words};
 
 /// All it could do beside searching. With nothing of the person's to load it is also ready sooner.
 const OFF: &[&str] = &[
@@ -48,6 +48,7 @@ pub struct Codex {
     model: String,
     effort: &'static str,
     manner: String,
+    searches: bool,
     thread: String,
     /// What it offers, once it said so.
     offers: Option<Vec<Offer>>,
@@ -97,6 +98,15 @@ impl Tongue for Codex {
                     heard.told.push(Told::Looking);
                 }
                 Some("agentMessage") => self.words.pause(),
+                // Newer ones keep some tools that `OFF` does not name. What is in a text does not get to use them.
+                Some(
+                    "commandExecution"
+                    | "fileChange"
+                    | "mcpToolCall"
+                    | "dynamicToolCall"
+                    | "collabToolCall"
+                    | "collabAgentToolCall",
+                ) => heard.told.push(Told::Lost(Lost::Tools)),
                 _ => {}
             },
             ("item/agentMessage/delta", _) => {
@@ -126,7 +136,8 @@ impl Codex {
             folder: folder.to_string_lossy().into(),
             model: wish.model.clone(),
             effort: wish.effort(),
-            manner: manner(),
+            manner: wish.task.manner(),
+            searches: wish.task.searches(),
             ..Codex::default()
         }
     }
@@ -137,6 +148,7 @@ impl Codex {
         let servers: serde_json::Map<_, _> = names
             .map(|name| (name.clone(), json!({"enabled": false})))
             .collect();
+        let search = if self.searches { "live" } else { "disabled" };
         let thread = json!({
             "cwd": self.folder,
             // It keeps no record of the talk.
@@ -144,7 +156,7 @@ impl Codex {
             "approvalPolicy": "never",
             "sandbox": "read-only",
             "baseInstructions": self.manner,
-            "config": {"web_search": "live", "project_doc_max_bytes": 0, "mcp_servers": servers},
+            "config": {"web_search": search, "project_doc_max_bytes": 0, "mcp_servers": servers},
         });
         json!({"id": 3, "method": "thread/start", "params": thread})
     }
@@ -153,7 +165,15 @@ impl Codex {
         let error = said.get("error");
         match (id.as_u64(), error) {
             // Without the list there is still what is known here.
-            (Some(2), _) => self.offers = Some(offers(&said["result"]["data"])),
+            (Some(2), _) => {
+                let offers = offers(&said["result"]["data"]);
+                // Its own choice may be one that is made to think for long.
+                if self.model.is_empty() && !self.searches {
+                    let quick = offers.iter().find(|o| o.id.ends_with("-sol"));
+                    self.model = quick.map(|o| o.id.clone()).unwrap_or_default();
+                }
+                self.offers = Some(offers);
+            }
             // Not without knowing what to leave out.
             (Some(4), Some(_)) => heard.told.push(Told::Lost(Lost::Ended)),
             (Some(4), None) => {
